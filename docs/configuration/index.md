@@ -107,7 +107,9 @@ entries, retries, concurrency and waiting records, its submission record and
 the workflow data it owns. Its call (the arguments) goes too when no other
 invocation shares it, and so does client data that only it held and that was
 not stored again within the retention. A runner's stored context goes once no
-invocation refers to that runner.
+invocation refers to that runner. Stored joins (group, chain, chord) it was a
+member of go too once they are finished (callback submitted, or failed), with
+their member index; a join still waiting keeps them.
 
 **What it keeps.** An invocation that is not finished, one another invocation
 waits on, and one whose parent or workflow root is still running. These are

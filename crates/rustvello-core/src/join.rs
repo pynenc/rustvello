@@ -58,6 +58,13 @@ pub trait StateBackendJoin: Send + Sync {
 
     /// Ids of open joins (`Waiting` or `Claimed`), at most `limit`.
     async fn get_open_joins(&self, limit: usize) -> RustvelloResult<Vec<JoinId>>;
+
+    /// Remove every finished join (`Completed` or `Failed`) that `member`
+    /// belongs to, with all member-index entries of those joins. Open joins
+    /// (`Waiting` or `Claimed`) stay: they still need their member list.
+    /// Returns how many joins were removed. The retention purge calls it for
+    /// each purged invocation.
+    async fn remove_finished_joins_of(&self, member: &InvocationId) -> RustvelloResult<usize>;
 }
 
 /// Process-local join table shared by the in-memory backends.
@@ -127,6 +134,29 @@ impl InMemoryJoins {
             .take(limit)
             .cloned()
             .collect()
+    }
+
+    pub fn remove_finished_of(&mut self, member: &InvocationId) -> usize {
+        let finished: Vec<JoinId> = self
+            .member_joins(member)
+            .into_iter()
+            .filter(|id| self.joins.get(id).is_some_and(|j| !j.state.is_open()))
+            .collect();
+        for join_id in &finished {
+            let Some(join) = self.joins.remove(join_id) else {
+                continue;
+            };
+            for m in &join.members {
+                if let Some(joins) = self.by_member.get_mut(m) {
+                    joins.retain(|id| id != join_id);
+                    if joins.is_empty() {
+                        self.by_member.remove(m);
+                    }
+                }
+            }
+            self.order.retain(|id| id != join_id);
+        }
+        finished.len()
     }
 
     pub fn clear(&mut self) {

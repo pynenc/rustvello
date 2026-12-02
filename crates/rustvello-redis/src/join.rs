@@ -7,7 +7,8 @@
 //! - `state:join_member:{member}`: list of the joins that wait on the member;
 //! - `state:joins_open`: sorted set of open joins by creation time (ms).
 //!
-//! Creation, claim and finish are Lua scripts, so each is atomic.
+//! Creation, claim, finish and the removal of finished joins are Lua
+//! scripts, so each is atomic.
 
 use std::collections::HashMap;
 
@@ -61,6 +62,34 @@ if ARGV[3] ~= '' then
 end
 redis.call('ZREM', KEYS[2], ARGV[2])
 return 1
+";
+
+/// Remove the finished joins of one member with every member-index entry.
+/// ARGV: prefix, member. Returns how many joins were removed.
+const REMOVE_FINISHED_SCRIPT: &str = r"
+local p, member = ARGV[1], ARGV[2]
+local index = p .. 'state:join_member:' .. member
+local seen, removed = {}, 0
+for _, id in ipairs(redis.call('LRANGE', index, 0, -1)) do
+    if not seen[id] then
+        seen[id] = true
+        local state = redis.call('HGET', p .. 'state:join_state:' .. id, 'state')
+        if state == 'completed' or state == 'failed' then
+            local definition = redis.call('GET', p .. 'state:join:' .. id)
+            if definition then
+                for _, m in ipairs(cjson.decode(definition)['members']) do
+                    redis.call('LREM', p .. 'state:join_member:' .. m, 0, id)
+                end
+            end
+            redis.call('LREM', index, 0, id)
+            redis.call('DEL', p .. 'state:join:' .. id, p .. 'state:join_fin:' .. id,
+                p .. 'state:join_state:' .. id)
+            redis.call('ZREM', p .. 'state:joins_open', id)
+            removed = removed + 1
+        end
+    end
+end
+return removed
 ";
 
 fn serialization(e: impl std::fmt::Display) -> RustvelloError {
@@ -246,5 +275,16 @@ impl StateBackendJoin for RedisStateBackend {
             .await
             .map_err(redis_err)?;
         Ok(ids.into_iter().map(JoinId::from_string).collect())
+    }
+
+    async fn remove_finished_joins_of(&self, member: &InvocationId) -> RustvelloResult<usize> {
+        let mut conn = self.pool.conn().await?;
+        let removed: i64 = redis::Script::new(REMOVE_FINISHED_SCRIPT)
+            .arg(self.pool.prefix())
+            .arg(member.as_str())
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(usize::try_from(removed).unwrap_or(0))
     }
 }

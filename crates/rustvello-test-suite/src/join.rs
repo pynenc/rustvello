@@ -184,6 +184,74 @@ pub async fn test_open_joins_and_purge(sb: &dyn StateBackend) {
         .is_empty());
 }
 
+/// Removing a member's finished joins takes their member rows too; open
+/// joins and joins of other members stay.
+pub async fn test_remove_finished_joins_of(sb: &dyn StateBackend) {
+    let member = InvocationId::new();
+    let partner = InvocationId::new();
+    let waiting_partner = InvocationId::new();
+    let other = InvocationId::new();
+    let start = chrono::Utc::now();
+    let mut created = Vec::new();
+    for (i, members) in [
+        vec![member.clone(), partner.clone()],         // completed
+        vec![member.clone()],                          // failed
+        vec![member.clone(), waiting_partner.clone()], // waiting
+        vec![member.clone()],                          // claimed
+        vec![other.clone()],                           // completed, other member
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut record = join(members);
+        record.created_at = start + chrono::Duration::milliseconds(5 * i64::try_from(i).unwrap());
+        assert!(sb.create_join(&record).await.unwrap());
+        created.push(record.join_id);
+    }
+    let [completed, failed, waiting, claimed, others] = <[JoinId; 5]>::try_from(created).unwrap();
+    sb.finish_join(&completed, JoinState::Completed, None)
+        .await
+        .unwrap();
+    sb.finish_join(&failed, JoinState::Failed, Some(&member))
+        .await
+        .unwrap();
+    sb.claim_join(&claimed, 3600).await.unwrap().unwrap();
+    sb.finish_join(&others, JoinState::Completed, None)
+        .await
+        .unwrap();
+
+    assert_eq!(sb.remove_finished_joins_of(&member).await.unwrap(), 2);
+    assert!(sb.get_join(&completed).await.unwrap().is_none());
+    assert!(sb.get_join(&failed).await.unwrap().is_none());
+    assert!(sb.get_member_joins(&partner).await.unwrap().is_empty());
+    assert_eq!(
+        sb.get_member_joins(&member).await.unwrap(),
+        vec![waiting.clone(), claimed.clone()],
+        "open joins keep their member rows"
+    );
+    assert_eq!(
+        sb.get_member_joins(&waiting_partner).await.unwrap(),
+        vec![waiting.clone()]
+    );
+    assert_eq!(
+        sb.get_join(&waiting).await.unwrap().unwrap().state,
+        JoinState::Waiting
+    );
+    assert_eq!(
+        sb.get_join(&claimed).await.unwrap().unwrap().state,
+        JoinState::Claimed
+    );
+    assert!(sb.get_join(&others).await.unwrap().is_some());
+    assert_eq!(sb.get_member_joins(&other).await.unwrap(), vec![others]);
+    assert_eq!(sb.remove_finished_joins_of(&member).await.unwrap(), 0);
+    assert_eq!(
+        sb.remove_finished_joins_of(&InvocationId::new())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
 /// Generate the join tests for a backend constructed synchronously.
 #[macro_export]
 macro_rules! join_suite {
@@ -216,6 +284,12 @@ macro_rules! join_suite {
         async fn suite_join_open_joins_and_purge() {
             let sb = $setup;
             $crate::join::test_open_joins_and_purge(&sb).await;
+        }
+
+        #[tokio::test]
+        async fn suite_join_remove_finished_joins_of() {
+            let sb = $setup;
+            $crate::join::test_remove_finished_joins_of(&sb).await;
         }
     };
 }
@@ -259,6 +333,13 @@ macro_rules! async_join_suite {
         async fn suite_join_open_joins_and_purge() {
             let (_c, sb) = $setup.await;
             $crate::join::test_open_joins_and_purge(&sb).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_join_remove_finished_joins_of() {
+            let (_c, sb) = $setup.await;
+            $crate::join::test_remove_finished_joins_of(&sb).await;
         }
     };
 }
