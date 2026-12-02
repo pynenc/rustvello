@@ -477,9 +477,11 @@ turns the worker slots into a bounded pool of child processes started from a
 line once it has imported the application, then answers one JSON request per
 line (`invocation_id`, task identity, serialized `args`, `num_retries`, parent
 id, trace carrier, workflow context) with `{"ok": true, "result": ...}` or
-`{"ok": false, "error_type", "message", "traceback"}`. Task failures become
-`RustvelloError::TaskExecution`, so `retry_for_errors` matching works exactly as
-for in-process execution; a child that dies mid-task is reported as
+`{"ok": false, ...}` carrying the error report (`error_type`, `message`,
+`traceback`, the class names in `error_types`, and the request of a `Retry` in
+`retry`). The same report is read for in-process Python tasks
+(`task_error_from_report`), so `retry_for_errors` matching and `Retry` work
+exactly as for in-process execution; a child that dies mid-task is reported as
 `WorkerProcessCrashed` and replaced. `py-rustvello` uses this executor for
 `App.run(num_processes=N)` with `python -m rustvello.worker --child` as the
 child command, so N CPU-bound Python tasks run on N cores while claiming,

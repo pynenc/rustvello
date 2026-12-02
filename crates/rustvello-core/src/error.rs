@@ -47,9 +47,9 @@ impl InfraErrorKind {
 #[non_exhaustive]
 pub enum RustvelloError {
     // --- Retry errors (mirror RetryError) ---
-    /// Task explicitly requested a retry
-    #[error("retry requested: {reason}")]
-    Retry { reason: String },
+    /// The task body asked for a retry (see [`Retry`]).
+    #[error("retry requested")]
+    Retry(Box<Retry>),
 
     /// Concurrency control triggered a retry
     #[error("concurrency retry: task {task_id} — {reason}")]
@@ -127,6 +127,10 @@ pub enum RustvelloError {
         error_type: String,
         message: String,
         traceback: Option<String>,
+        /// Every type name the error matches in `retry_for_errors`: for a
+        /// Python exception, the `__qualname__` of its class and of each
+        /// parent class. Empty means `error_type` alone.
+        error_types: Vec<String>,
     },
 
     // --- Infrastructure errors ---
@@ -218,6 +222,133 @@ pub type RustvelloResult<T> = Result<T, RustvelloError>;
 pub fn lock_err(e: impl std::fmt::Display) -> RustvelloError {
     RustvelloError::Internal {
         message: format!("lock poisoned: {}", e),
+    }
+}
+
+/// Error type stored when a [`Retry`] finds its retry budget used up and
+/// names no failure of its own.
+pub const RETRY_BUDGET_EXHAUSTED: &str = "RetryBudgetExhausted";
+
+/// A retry requested by the task body.
+///
+/// Return it as an error (`Err(Retry::new().delay(..).into())`) to ask for
+/// another attempt, whatever `retry_for_errors` says. The arguments of the
+/// invocation never change; `carry` hands a JSON value to the next attempt,
+/// which reads it with `InvocationContext::retry_carry`.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Retry {
+    /// Wait before the next attempt; `None` uses the task's retry backoff.
+    pub delay: Option<std::time::Duration>,
+    /// Retry budget for this decision, compared with the retries already
+    /// made; `None` uses the task's `max_retries`.
+    pub max_retries: Option<u32>,
+    /// JSON text for the next attempt. Each `Retry` replaces the stored
+    /// carry; `None` clears it.
+    pub carry: Option<String>,
+    /// Error stored when the budget is used up; `None` stores a
+    /// [`RETRY_BUDGET_EXHAUSTED`] error.
+    pub failure: Option<TaskError>,
+}
+
+impl Retry {
+    /// A retry with the task's backoff and budget and no carry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wait `delay` before the next attempt instead of the computed backoff.
+    #[must_use]
+    pub fn delay(mut self, delay: std::time::Duration) -> Self {
+        self.delay = Some(delay);
+        self
+    }
+
+    /// Use `max_retries` as the retry budget for this decision.
+    #[must_use]
+    pub fn max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = Some(max_retries);
+        self
+    }
+
+    /// Hand `carry` to the next attempt.
+    #[must_use]
+    pub fn carry(mut self, carry: serde_json::Value) -> Self {
+        self.carry = Some(carry.to_string());
+        self
+    }
+
+    /// Fail with this error when the retry budget is used up.
+    #[must_use]
+    pub fn failure(mut self, error_type: impl Into<String>, message: impl Into<String>) -> Self {
+        self.failure = Some(TaskError {
+            error_type: error_type.into(),
+            message: message.into(),
+            traceback: None,
+        });
+        self
+    }
+}
+
+impl From<Retry> for RustvelloError {
+    fn from(retry: Retry) -> Self {
+        Self::Retry(Box::new(retry))
+    }
+}
+
+/// Build the error of a failed attempt from a language worker's report.
+///
+/// The report is the JSON a Python worker sends for an exception:
+/// `{"error_type", "message", "traceback", "error_types": [..], "retry": null |
+/// {"delay": seconds | null, "max_retries": n | null, "carry": "<json>" | null,
+/// "failure": null | {"error_type", "message", "traceback"}}}`. Missing fields
+/// fall back to a generic `TaskExecutionError`.
+pub fn task_error_from_report(report: &serde_json::Value) -> RustvelloError {
+    let text = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+    if let Some(retry) = report.get("retry").filter(|retry| retry.is_object()) {
+        let failure = retry
+            .get("failure")
+            .filter(|failure| failure.is_object())
+            .map(|failure| TaskError {
+                error_type: text(failure, "error_type")
+                    .unwrap_or_else(|| "TaskExecutionError".to_owned()),
+                message: text(failure, "message").unwrap_or_default(),
+                traceback: text(failure, "traceback"),
+            });
+        return Retry {
+            delay: retry
+                .get("delay")
+                .and_then(serde_json::Value::as_f64)
+                .and_then(|secs| std::time::Duration::try_from_secs_f64(secs).ok()),
+            max_retries: retry
+                .get("max_retries")
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            carry: text(retry, "carry"),
+            failure,
+        }
+        .into();
+    }
+    RustvelloError::TaskExecution {
+        error_type: text(report, "error_type").unwrap_or_else(|| "TaskExecutionError".to_owned()),
+        message: text(report, "message").unwrap_or_default(),
+        traceback: text(report, "traceback"),
+        error_types: report
+            .get("error_types")
+            .and_then(serde_json::Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -355,13 +486,74 @@ mod tests {
     }
 
     #[test]
-    fn retry_display() {
-        let e = RustvelloError::Retry {
-            reason: "transient network error".to_string(),
+    fn retry_builder_converts_into_error() {
+        let e: RustvelloError = Retry::new()
+            .delay(std::time::Duration::from_millis(200))
+            .max_retries(5)
+            .carry(serde_json::json!({"page": 2}))
+            .failure("QuotaError", "quota used up")
+            .into();
+        assert!(e.to_string().contains("retry"));
+        let RustvelloError::Retry(retry) = e else {
+            panic!("expected Retry");
         };
-        let s = e.to_string();
-        assert!(s.contains("retry"));
-        assert!(s.contains("transient network error"));
+        assert_eq!(retry.delay, Some(std::time::Duration::from_millis(200)));
+        assert_eq!(retry.max_retries, Some(5));
+        assert_eq!(retry.carry.as_deref(), Some(r#"{"page":2}"#));
+        assert_eq!(retry.failure.unwrap().error_type, "QuotaError");
+    }
+
+    #[test]
+    fn report_without_retry_is_a_task_execution_error() {
+        let report = serde_json::json!({
+            "error_type": "MyError",
+            "message": "boom",
+            "traceback": "tb",
+            "error_types": ["MyError", "ValueError", "Exception", "BaseException"],
+            "retry": null,
+        });
+        match task_error_from_report(&report) {
+            RustvelloError::TaskExecution {
+                error_type,
+                message,
+                traceback,
+                error_types,
+            } => {
+                assert_eq!(error_type, "MyError");
+                assert_eq!(message, "boom");
+                assert_eq!(traceback.as_deref(), Some("tb"));
+                assert_eq!(error_types[1], "ValueError");
+            }
+            other => panic!("expected TaskExecution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn report_with_retry_is_a_retry_request() {
+        let report = serde_json::json!({
+            "error_type": "Retry",
+            "message": "",
+            "retry": {
+                "delay": 0.25,
+                "max_retries": 7,
+                "carry": "{\"cursor\":3}",
+                "failure": {"error_type": "QuotaError", "message": "no quota", "traceback": null},
+            },
+        });
+        let RustvelloError::Retry(retry) = task_error_from_report(&report) else {
+            panic!("expected Retry");
+        };
+        assert_eq!(retry.delay, Some(std::time::Duration::from_millis(250)));
+        assert_eq!(retry.max_retries, Some(7));
+        assert_eq!(retry.carry.as_deref(), Some(r#"{"cursor":3}"#));
+        assert_eq!(retry.failure.unwrap().error_type, "QuotaError");
+
+        let bare = serde_json::json!({"retry": {"delay": null, "max_retries": null, "carry": null, "failure": null}});
+        let RustvelloError::Retry(retry) = task_error_from_report(&bare) else {
+            panic!("expected Retry");
+        };
+        assert!(retry.delay.is_none() && retry.max_retries.is_none());
+        assert!(retry.carry.is_none() && retry.failure.is_none());
     }
 
     #[test]

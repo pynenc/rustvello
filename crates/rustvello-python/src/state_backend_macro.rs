@@ -101,6 +101,20 @@ macro_rules! impl_py_state_backend {
                     .map_err(crate::error::to_py_err)
             }
 
+            /// JSON text the last `Retry` handed to the next attempt, if any.
+            fn get_retry_carry(
+                &self,
+                py: pyo3::Python<'_>,
+                invocation_id: &str,
+            ) -> pyo3::PyResult<Option<String>> {
+                use rustvello_core::state_backend::StateBackendCore;
+                let id = crate::utils::parse_invocation_id(invocation_id)?;
+                let backend = std::sync::Arc::clone(&self.inner);
+                let rt = crate::runtime::shared_runtime()?;
+                py.detach(|| rt.block_on(backend.get_retry_carry(&id)))
+                    .map_err(crate::error::to_py_err)
+            }
+
             #[pyo3(signature = (invocation_id, error_type, message, traceback=None))]
             fn store_error(
                 &self,

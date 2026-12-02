@@ -74,3 +74,7 @@ def test_crashed_worker_is_replaced(pool_app) -> None:
         pool_app.crash_process().result(timeout=60)
     assert "WorkerProcessCrashed" in str(excinfo.value)
     assert pool_app.worker_pid(0.0).result(timeout=60) != os.getpid()
+
+
+def test_retry_carry_crosses_the_worker_protocol(pool_app) -> None:
+    assert pool_app.paged().result(timeout=60) == [0, 1, 2]

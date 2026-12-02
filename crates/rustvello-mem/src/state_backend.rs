@@ -18,6 +18,8 @@ struct BackendState {
     calls: HashMap<String, CallDTO>,
     results: HashMap<Arc<str>, String>,
     errors: HashMap<Arc<str>, TaskError>,
+    /// invocation_id → retry carry (JSON text)
+    retry_carries: HashMap<Arc<str>, String>,
     histories: HashMap<Arc<str>, Vec<InvocationHistory>>,
     /// workflow_id → member invocation IDs
     workflow_members: HashMap<Arc<str>, Vec<InvocationId>>,
@@ -54,6 +56,7 @@ impl MemStateBackend {
                 calls: HashMap::with_capacity(64),
                 results: HashMap::with_capacity(32),
                 errors: HashMap::new(),
+                retry_carries: HashMap::new(),
                 histories: HashMap::with_capacity(64),
                 workflow_members: HashMap::new(),
                 children: HashMap::new(),
@@ -209,12 +212,40 @@ impl StateBackendCore for MemStateBackend {
             .unwrap_or_default())
     }
 
+    async fn set_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+        carry: Option<&str>,
+    ) -> RustvelloResult<()> {
+        let mut state = self.state.lock().await;
+        match carry {
+            Some(c) => {
+                state
+                    .retry_carries
+                    .insert(Arc::from(invocation_id.as_str()), c.to_string());
+            }
+            None => {
+                state.retry_carries.remove(invocation_id.as_str());
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<Option<String>> {
+        let state = self.state.lock().await;
+        Ok(state.retry_carries.get(invocation_id.as_str()).cloned())
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
         state.invocations.clear();
         state.calls.clear();
         state.results.clear();
         state.errors.clear();
+        state.retry_carries.clear();
         state.histories.clear();
         state.workflow_members.clear();
         state.children.clear();

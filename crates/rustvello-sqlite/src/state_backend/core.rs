@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rusqlite::OptionalExtension;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_core::state_backend::StateBackendCore;
@@ -437,6 +438,52 @@ impl StateBackendCore for SqliteStateBackend {
         .await
     }
 
+    async fn set_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+        carry: Option<&str>,
+    ) -> RustvelloResult<()> {
+        let db = Arc::clone(&self.db);
+        let invocation_id = invocation_id.clone();
+        let carry = carry.map(str::to_owned);
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            match carry {
+                Some(carry) => conn.execute(
+                    "INSERT INTO retry_carries (invocation_id, carry) VALUES (?1, ?2) \
+                     ON CONFLICT(invocation_id) DO UPDATE SET carry = excluded.carry",
+                    rusqlite::params![invocation_id.as_str(), carry],
+                ),
+                None => conn.execute(
+                    "DELETE FROM retry_carries WHERE invocation_id = ?1",
+                    [invocation_id.as_str()],
+                ),
+            }
+            .map_err(sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<Option<String>> {
+        let db = Arc::clone(&self.db);
+        let invocation_id = invocation_id.clone();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            conn.query_row(
+                "SELECT carry FROM retry_carries WHERE invocation_id = ?1",
+                [invocation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)
+        })
+        .await
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let db = Arc::clone(&self.db);
         blocking(move || {
@@ -450,6 +497,7 @@ impl StateBackendCore for SqliteStateBackend {
                  DELETE FROM calls;
                  DELETE FROM results;
                  DELETE FROM errors;
+                 DELETE FROM retry_carries;
                  DELETE FROM history;
                  DELETE FROM status_records;
                  DELETE FROM waiting_for;

@@ -329,6 +329,16 @@ mod tests {
         ) -> RustvelloResult<Vec<rustvello_proto::invocation::InvocationHistory>> {
             Ok(Vec::new())
         }
+        async fn set_retry_carry(
+            &self,
+            _id: &InvocationId,
+            _carry: Option<&str>,
+        ) -> RustvelloResult<()> {
+            Ok(())
+        }
+        async fn get_retry_carry(&self, _id: &InvocationId) -> RustvelloResult<Option<String>> {
+            Ok(None)
+        }
         async fn purge(&self) -> RustvelloResult<()> {
             self.data.lock().unwrap().clear();
             Ok(())

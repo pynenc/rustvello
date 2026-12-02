@@ -66,7 +66,7 @@ pub struct PyTaskConfig {
 #[pymethods]
 impl PyTaskConfig {
     #[new]
-    #[pyo3(signature = (max_retries=0, concurrency_control="unlimited", running_concurrency=None, cache_results=false, queue="default", priority=0.0, is_workflow_task=false, retry_for_errors=vec![]))]
+    #[pyo3(signature = (max_retries=0, concurrency_control="unlimited", running_concurrency=None, cache_results=false, queue="default", priority=0.0, is_workflow_task=false, retry_for_errors=vec![], max_recoveries=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         max_retries: u32,
@@ -77,6 +77,7 @@ impl PyTaskConfig {
         priority: f64,
         is_workflow_task: bool,
         retry_for_errors: Vec<String>,
+        max_recoveries: Option<u32>,
     ) -> PyResult<Self> {
         validate_routing(queue, priority)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
@@ -101,6 +102,7 @@ impl PyTaskConfig {
         inner.priority = priority;
         inner.is_workflow_task = is_workflow_task;
         inner.retry_for_errors = retry_for_errors;
+        inner.max_recoveries = max_recoveries;
         Ok(Self { inner })
     }
 
@@ -113,6 +115,13 @@ impl PyTaskConfig {
     #[getter]
     fn retry_for_errors(&self) -> Vec<String> {
         self.inner.retry_for_errors.clone()
+    }
+
+    /// Recoveries after a dead worker before the invocation fails; ``None``
+    /// uses ``AppConfig.max_invocation_recoveries``, ``0`` never recovers.
+    #[getter]
+    fn max_recoveries(&self) -> Option<u32> {
+        self.inner.max_recoveries
     }
 
     #[getter]

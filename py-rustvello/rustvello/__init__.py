@@ -72,6 +72,7 @@ from rustvello.rustvello import (
 __version__: str = get_version()
 
 from rustvello.app import App, CurrentInvocation, ForeignTaskHandle, Invocation, TaskHandle, TaskLanguage
+from rustvello.retry import Retry
 
 __all__ = [
     # Standalone DX layer
@@ -79,6 +80,7 @@ __all__ = [
     "CurrentInvocation",
     "ForeignTaskHandle",
     "Invocation",
+    "Retry",
     "TaskHandle",
     "TaskLanguage",
     # Public API — types and configuration

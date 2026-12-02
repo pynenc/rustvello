@@ -44,7 +44,7 @@ pub mod prelude {
         current_attempt_signal, get_invocation_context, get_runner_context, AttemptSignal,
         InvocationContext, RunnerContext,
     };
-    pub use crate::error::{RustvelloError, RustvelloResult};
+    pub use crate::error::{Retry, RustvelloError, RustvelloResult};
     pub use crate::invocation::{Invocation, InvocationHandle, SyncInvocation};
     pub use crate::observability::{
         capture_w3c_trace_context, extract_w3c_trace_context, is_valid_w3c_trace_context,

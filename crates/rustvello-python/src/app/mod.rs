@@ -137,7 +137,7 @@ impl PyRustvello {
             Python::attach(|py| {
                 let result = py_func
                     .call1(py, (args_json,))
-                    .map_err(|e| RustvelloError::runner_err(e.to_string()))?;
+                    .map_err(|e| crate::utils::task_error_from_py(py, &e))?;
                 result
                     .extract::<String>(py)
                     .map_err(|e| RustvelloError::Serialization {

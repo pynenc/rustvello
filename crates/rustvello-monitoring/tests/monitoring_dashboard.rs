@@ -2355,6 +2355,10 @@ async fn test_hierarchical_timeline() {
             investigation["error"].is_null(),
             "a successful invocation has no error"
         );
+        assert!(
+            investigation["retry_carry"].is_null(),
+            "no Retry handed a carry"
+        );
         assert!(investigation["history"].is_array());
         assert!(investigation["integrity"]["has_registered_event"]
             .as_bool()

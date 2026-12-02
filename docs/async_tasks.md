@@ -22,6 +22,7 @@ fn network_error(error: std::io::Error) -> RustvelloError {
         error_type: "TransientNetworkError".into(),
         message: error.to_string(),
         traceback: None,
+        error_types: Vec::new(),
     }
 }
 

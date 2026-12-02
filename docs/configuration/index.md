@@ -102,7 +102,7 @@ in a TOML file, or via env vars.
 | `key_arguments`              | `Vec<String>`            | `[]`               | Arg names used as the concurrency key for `Keys` mode                   |
 | `cache_results`              | `bool`                   | `false`            | Cache and return previous result for identical args                     |
 | `disable_cache_args`         | `Vec<String>`            | `[]`               | Args excluded from cache key computation                                |
-| `retry_for_errors`           | `Vec<String>`            | `[]`               | Error type names that trigger a retry                                   |
+| `retry_for_errors`           | `Vec<String>`            | `[]`               | Error type names that trigger a retry (exact names)                     |
 | `on_diff_non_key_args_raise` | `bool`                   | `false`            | Raise if a duplicate is found with different non-key args               |
 | `is_workflow_task`           | `bool`                   | `false`            | Internal marker set by `#[rustvello::workflow]` or language adapters    |
 | `reroute_on_cc`              | `bool`                   | `false`            | Reroute to the existing invocation when hitting concurrency limits      |
@@ -114,6 +114,7 @@ in a TOML file, or via env vars.
 | `retry_jitter`               | `RetryJitter`            | `equal`            | `equal`, `full` or `none`                                               |
 | `timeout_ms`                 | `Option<u64>`            | `None`             | Execution deadline of one attempt; expiry fails with `TaskTimeoutError` |
 | `retry_on_timeout`           | `bool`                   | `true`             | Whether a timed-out attempt may be retried                              |
+| `max_recoveries`             | `Option<u32>`            | `None` (app value) | Recoveries after a dead worker; `0` runs the body at most once          |
 
 Retry delays are stored in the backend, not slept in a worker; see
 {doc}`../retries-timeouts-cancellation` for the backoff formula, per-backend
@@ -170,7 +171,9 @@ FIFO; other backends preserve the original float precision.
 ### Retry only for some exceptions
 
 `retry_for_errors` lists exception class names; an attempt is retried only when
-the raised exception's class name contains one of them. From Python:
+the error's type, or for Python one of its parent classes, has exactly one of
+those names. A task can also raise `Retry` to ask for a retry itself; see
+{doc}`../retries-timeouts-cancellation`. From Python:
 
 ```python
 @app.task(max_retries=3, retry_for=(ConnectionError, TimeoutError))

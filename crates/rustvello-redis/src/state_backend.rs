@@ -32,6 +32,7 @@ pub struct RedisStateBackend {
     call_prefix: String,
     result_prefix: String,
     error_prefix: String,
+    retry_carry_prefix: String,
     history_prefix: String,
     wf_prefix: String,
     child_prefix: String,
@@ -53,6 +54,7 @@ impl RedisStateBackend {
             call_prefix: format!("{p}state:call:"),
             result_prefix: format!("{p}state:result:"),
             error_prefix: format!("{p}state:error:"),
+            retry_carry_prefix: format!("{p}state:retry_carry:"),
             history_prefix: format!("{p}state:history:"),
             wf_prefix: format!("{p}state:wf:"),
             child_prefix: format!("{p}state:child:"),
@@ -276,12 +278,39 @@ impl StateBackendCore for RedisStateBackend {
             .collect()
     }
 
+    async fn set_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+        carry: Option<&str>,
+    ) -> RustvelloResult<()> {
+        let mut conn = self.pool.conn().await?;
+        let key = prefixed_key(&self.retry_carry_prefix, invocation_id.as_ref());
+        match carry {
+            Some(carry) => conn.set::<_, _, ()>(key, carry).await.map_err(redis_err),
+            None => conn.del::<_, ()>(key).await.map_err(redis_err),
+        }
+    }
+
+    async fn get_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<Option<String>> {
+        let mut conn = self.pool.conn().await?;
+        conn.get(prefixed_key(
+            &self.retry_carry_prefix,
+            invocation_id.as_ref(),
+        ))
+        .await
+        .map_err(redis_err)
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let prefixes = [
             &self.inv_prefix,
             &self.call_prefix,
             &self.result_prefix,
             &self.error_prefix,
+            &self.retry_carry_prefix,
             &self.history_prefix,
             &self.wf_prefix,
             &self.child_prefix,

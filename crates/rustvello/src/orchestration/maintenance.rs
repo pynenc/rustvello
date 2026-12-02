@@ -10,8 +10,11 @@
 //! - invocations left in `RUNNING_RECOVERY` / `PENDING_RECOVERY` (a recovery
 //!   interrupted between its two writes) are picked up again once stale.
 //!
-//! An invocation recovered `max_invocation_recoveries` times fails with
-//! `RecoveryLimitExceeded` instead of being re-queued forever.
+//! An invocation recovered as many times as its limit allows fails with
+//! `RecoveryLimitExceeded` instead of being re-queued forever. The limit is
+//! the task's `max_recoveries` when set (`0`: never recovered, so the body
+//! runs at most once), else the app's `max_invocation_recoveries` (`0`: no
+//! limit). It is read from the task catalog, also for foreign tasks.
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_proto::config::AppConfig;
@@ -89,8 +92,7 @@ impl Orchestrator {
         }
         if failed > 0 {
             tracing::error!(
-                "recovery: {failed} invocation(s) failed with {RECOVERY_LIMIT_ERROR} after {} recoveries",
-                app_config.max_invocation_recoveries
+                "recovery: {failed} invocation(s) failed with {RECOVERY_LIMIT_ERROR} (recovery limit reached)"
             );
         }
         if !errors.is_empty() {
@@ -201,19 +203,21 @@ impl Orchestrator {
 
         // The recovery limit does not need the route: a task no runner knows
         // still ends as FAILED instead of waiting forever.
-        let limit = app_config.max_invocation_recoveries as usize;
-        let previous = self.recovery_count(invocation_id).await;
-        let attempts = if resuming { previous } else { previous + 1 };
-        if limit > 0 && attempts > limit {
-            return self
-                .fail_recovery_limit(
-                    invocation_id,
-                    runner_id,
-                    recovery_status,
-                    resuming,
-                    previous,
-                )
-                .await;
+        if let Some(limit) = task_catalog.recovery_limit(app_config, &invocation.task_id) {
+            let previous = self.recovery_count(invocation_id).await;
+            let attempts = if resuming { previous } else { previous + 1 };
+            if attempts > limit as usize {
+                return self
+                    .fail_recovery_limit(
+                        invocation_id,
+                        runner_id,
+                        recovery_status,
+                        resuming,
+                        previous,
+                        limit,
+                    )
+                    .await;
+            }
         }
 
         // Resolve the route before writing anything: a task this process does
@@ -302,6 +306,7 @@ impl Orchestrator {
         recovery_status: InvocationStatus,
         resuming: bool,
         previous: usize,
+        limit: u32,
     ) -> RustvelloResult<RecoveryOutcome> {
         if !resuming {
             match self
@@ -317,11 +322,19 @@ impl Orchestrator {
         }
         let error = TaskError {
             error_type: RECOVERY_LIMIT_ERROR.to_owned(),
-            message: format!(
-                "invocation {invocation_id} was recovered {previous} time(s) (max_invocation_recoveries); \
-                 its worker died or could not run it each time. Check that the worker image imports \
-                 the task module and that the task does not crash its process"
-            ),
+            message: if limit == 0 {
+                format!(
+                    "invocation {invocation_id} was not run again after its worker died or could \
+                     not run it: the task's max_recoveries is 0, so it runs at most once"
+                )
+            } else {
+                format!(
+                    "invocation {invocation_id} was recovered {previous} time(s) (recovery limit \
+                     {limit}: the task's max_recoveries, else max_invocation_recoveries); its worker \
+                     died or could not run it each time. Check that the worker image imports the \
+                     task module and that the task does not crash its process"
+                )
+            },
             traceback: None,
         };
         self.backends

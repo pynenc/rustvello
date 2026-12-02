@@ -47,6 +47,7 @@ fn fail_first(calls: &Arc<AtomicUsize>) -> TaskFn {
                 error_type: "Flaky".into(),
                 message: "first attempt fails".into(),
                 traceback: None,
+                error_types: Vec::new(),
             })
         } else {
             Ok("\"done\"".into())

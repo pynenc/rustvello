@@ -17,6 +17,7 @@ const INV_COL: &str = "state_invocations";
 const CALL_COL: &str = "state_calls";
 const RESULT_COL: &str = "state_results";
 const ERROR_COL: &str = "state_errors";
+const RETRY_CARRY_COL: &str = "state_retry_carries";
 const HISTORY_COL: &str = "state_history";
 const WF_RUNS_COL: &str = "state_workflow_runs";
 const WF_DATA_COL: &str = "state_workflow_data";
@@ -270,6 +271,46 @@ impl StateBackendCore for Mongo3StateBackend {
         Ok(result)
     }
 
+    async fn set_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+        carry: Option<&str>,
+    ) -> RustvelloResult<()> {
+        let db = self.pool.db().await?;
+        let col = db.collection::<mongodb::bson::Document>(RETRY_CARRY_COL);
+        let filter = doc! { "_id": invocation_id.to_string() };
+        match carry {
+            Some(carry) => {
+                col.update_one(
+                    filter,
+                    doc! { "$set": { "carry": carry } },
+                    Some(
+                        mongodb::options::UpdateOptions::builder()
+                            .upsert(true)
+                            .build(),
+                    ),
+                )
+                .await
+                .map_err(mongo_err)?;
+            }
+            None => {
+                col.delete_one(filter, None).await.map_err(mongo_err)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<Option<String>> {
+        let db = self.pool.db().await?;
+        let col = db.collection::<mongodb::bson::Document>(RETRY_CARRY_COL);
+        let filter = doc! { "_id": invocation_id.to_string() };
+        let result = col.find_one(filter, None).await.map_err(mongo_err)?;
+        Ok(result.and_then(|d| d.get_str("carry").ok().map(ToString::to_string)))
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         for col_name in [
@@ -277,6 +318,7 @@ impl StateBackendCore for Mongo3StateBackend {
             CALL_COL,
             RESULT_COL,
             ERROR_COL,
+            RETRY_CARRY_COL,
             HISTORY_COL,
             WF_RUNS_COL,
             WF_DATA_COL,

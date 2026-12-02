@@ -608,6 +608,11 @@ pub(super) fn parse_task_config_override(
     if let Some(toml::Value::Boolean(v)) = table.get("retry_on_timeout") {
         o.retry_on_timeout = Some(*v);
     }
+    if let Some(toml::Value::Integer(v)) = table.get("max_recoveries") {
+        if let Ok(n) = u32::try_from(*v) {
+            o.max_recoveries = Some(Some(n));
+        }
+    }
 
     o
 }

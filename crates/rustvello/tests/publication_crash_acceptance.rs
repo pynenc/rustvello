@@ -185,6 +185,7 @@ async fn app(dir: &Path, role: &str) -> RustvelloApp {
                     error_type: "FixturePermanentError".into(),
                     message: "fixture permanent failure".into(),
                     traceback: None,
+                    error_types: Vec::new(),
                 });
             }
             if dir.join("fail-once").exists() && retries == 0 {

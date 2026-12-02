@@ -1320,6 +1320,17 @@ fn recovery_fixture_with(
             Arc::new(|_args: String| Ok("1".to_owned())),
         ))
         .unwrap();
+    for (name, max_recoveries) in [("at_most_once", 0), ("generous", 5)] {
+        let mut task_config = TaskConfig::default();
+        task_config.max_recoveries = Some(max_recoveries);
+        registry
+            .register(TaskDefinition::new(
+                TaskId::new("test", name),
+                task_config,
+                Arc::new(|_args: String| Ok("1".to_owned())),
+            ))
+            .unwrap();
+    }
     let runner = PersistentTokioRunner::new(
         "test-app".to_string(),
         config,
@@ -1464,6 +1475,60 @@ async fn recovery_limit_fails_the_invocation_with_a_stored_error() {
         .unwrap()
         .expect("stored error");
     assert_eq!(error.error_type, "RecoveryLimitExceeded");
+}
+
+#[tokio::test]
+async fn task_max_recoveries_zero_fails_the_first_recovery() {
+    // The app would recover without limit; the task says "at most once".
+    let mut config = AppConfig::default();
+    config.max_invocation_recoveries = 0;
+    let fixture = recovery_fixture(config);
+    let inv_id = orphaned_running(&fixture, "at_most_once").await;
+
+    assert_eq!(fixture.runner.recover_stale_invocations().await.unwrap(), 0);
+    let status = fixture
+        .orchestrator
+        .get_invocation_status(&inv_id)
+        .await
+        .unwrap();
+    assert_eq!(status.status, InvocationStatus::Failed);
+    let error = fixture
+        .state_backend
+        .get_error(&inv_id)
+        .await
+        .unwrap()
+        .expect("stored error");
+    assert_eq!(error.error_type, "RecoveryLimitExceeded");
+    assert!(error.message.contains("at most once"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn task_max_recoveries_overrides_a_stricter_app_limit() {
+    let mut config = AppConfig::default();
+    config.max_invocation_recoveries = 1;
+    let fixture = recovery_fixture(config);
+    let inv_id = orphaned_running(&fixture, "generous").await;
+    // One recovery already happened: the app limit (1) would fail it now.
+    fixture
+        .state_backend
+        .add_history(&rustvello_proto::invocation::InvocationHistory::new(
+            inv_id.clone(),
+            rustvello_proto::status::InvocationStatusRecord::new(
+                InvocationStatus::RunningRecovery,
+                None,
+            ),
+            None,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.runner.recover_stale_invocations().await.unwrap(), 1);
+    let status = fixture
+        .orchestrator
+        .get_invocation_status(&inv_id)
+        .await
+        .unwrap();
+    assert_eq!(status.status, InvocationStatus::Rerouted);
 }
 
 /// The same three cases on SQLite, whose recovery takes the atomic

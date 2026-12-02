@@ -62,6 +62,7 @@ pub(crate) fn timeout_error(timeout: Duration) -> RustvelloError {
             timeout.as_millis()
         ),
         traceback: None,
+        error_types: Vec::new(),
     }
 }
 

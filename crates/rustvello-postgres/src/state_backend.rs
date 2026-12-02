@@ -400,6 +400,47 @@ impl StateBackendCore for PostgresStateBackend {
         Ok(histories)
     }
 
+    async fn set_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+        carry: Option<&str>,
+    ) -> RustvelloResult<()> {
+        let client = self.db.conn().await?;
+        match carry {
+            Some(carry) => client
+                .execute(
+                    "INSERT INTO retry_carries (invocation_id, carry) VALUES ($1, $2)
+                     ON CONFLICT (invocation_id) DO UPDATE SET carry = $2",
+                    &[&invocation_id.as_str(), &carry],
+                )
+                .await
+                .map_err(pg_err)?,
+            None => client
+                .execute(
+                    "DELETE FROM retry_carries WHERE invocation_id = $1",
+                    &[&invocation_id.as_str()],
+                )
+                .await
+                .map_err(pg_err)?,
+        };
+        Ok(())
+    }
+
+    async fn get_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<Option<String>> {
+        let client = self.db.conn().await?;
+        let row = client
+            .query_opt(
+                "SELECT carry FROM retry_carries WHERE invocation_id = $1",
+                &[&invocation_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let client = self.db.conn().await?;
         client
@@ -409,6 +450,7 @@ impl StateBackendCore for PostgresStateBackend {
                  DELETE FROM calls;
                  DELETE FROM results;
                  DELETE FROM errors;
+                 DELETE FROM retry_carries;
                  DELETE FROM history;
                  DELETE FROM status_records;
                  DELETE FROM waiting_for;

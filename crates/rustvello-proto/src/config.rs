@@ -210,8 +210,9 @@ pub struct TaskConfig {
     pub priority: f64,
     /// Maximum number of retry attempts (0 = no retries)
     pub max_retries: u32,
-    /// Error type names that should trigger a retry.
-    /// Empty means only explicit `RetryError` triggers retries.
+    /// Error type names that trigger a retry, matched exactly against the
+    /// error's type (and, for a Python exception, its parent classes).
+    /// Empty means every error retries while `max_retries` allows.
     pub retry_for_errors: Vec<String>,
     /// Concurrency control strategy for running invocations
     pub concurrency_control: ConcurrencyControlType,
@@ -260,6 +261,12 @@ pub struct TaskConfig {
     /// and `retry_for_errors`). `false` makes a timeout terminal.
     #[serde(default = "default_true")]
     pub retry_on_timeout: bool,
+    /// How many times an invocation of this task may be recovered after its
+    /// worker died, replacing the app's `max_invocation_recoveries`. `Some(0)`
+    /// never recovers: the run fails with `RecoveryLimitExceeded`, so the body
+    /// runs at most once. `None` (default) uses the app value.
+    #[serde(default)]
+    pub max_recoveries: Option<u32>,
 }
 
 impl TaskConfig {
@@ -326,6 +333,7 @@ impl Default for TaskConfig {
             retry_jitter: RetryJitter::Equal,
             timeout_ms: None,
             retry_on_timeout: true,
+            max_recoveries: None,
         }
     }
 }
