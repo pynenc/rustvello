@@ -46,7 +46,9 @@ def is_member_error(value: Any) -> bool:
     return isinstance(value, dict) and set(value) == {JOIN_ERROR_KEY}
 
 
-def _step(handle: Handle, kwargs: dict[str, Any], arg_name: str) -> tuple[str, str, str, dict[str, str], str]:
+def _step(
+    handle: Handle, kwargs: dict[str, Any], arg_name: str, *, single_result: bool = False
+) -> tuple[str, str, str, dict[str, str], str, bool]:
     if arg_name in kwargs:
         raise ValueError(f"{arg_name!r} receives the joined results; do not pass it as an extra argument")
     return (
@@ -55,6 +57,7 @@ def _step(handle: Handle, kwargs: dict[str, Any], arg_name: str) -> tuple[str, s
         handle._name,
         {key: json.dumps(value) for key, value in kwargs.items()},
         arg_name,
+        single_result,
     )
 
 
@@ -199,6 +202,6 @@ def chain(
         for handle, kwargs in normalized:
             invocation = handle(**kwargs, **{result_arg: invocation.result()})
         return JoinHandle(app, None, invocation.id, sync_invocation=invocation)
-    specs = [_step(handle, kwargs, result_arg) for handle, kwargs in normalized]
+    specs = [_step(handle, kwargs, result_arg, single_result=True) for handle, kwargs in normalized]
     join_id, final_id = app._engine.create_join([str(first.id)], specs, "fail")
     return JoinHandle(app, join_id, final_id)

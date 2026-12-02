@@ -17,8 +17,16 @@ use crate::identifiers::PyInvocationId;
 use crate::runtime::shared_runtime;
 use crate::utils::{parse_invocation_id, parse_task_id};
 
-/// One step as Python passes it: (language, module, name, kwargs, arg_name).
-type PyJoinStep = (String, String, String, BTreeMap<String, String>, String);
+/// One step as Python passes it:
+/// (language, module, name, kwargs, arg_name, single_result).
+type PyJoinStep = (
+    String,
+    String,
+    String,
+    BTreeMap<String, String>,
+    String,
+    bool,
+);
 
 #[pymethods]
 impl PyRustvello {
@@ -40,9 +48,10 @@ impl PyRustvello {
             .map(|id| parse_invocation_id(id))
             .collect::<PyResult<Vec<_>>>()?;
         let mut specs = Vec::with_capacity(steps.len());
-        for (language, module, name, kwargs, arg_name) in steps {
+        for (language, module, name, kwargs, arg_name, single_result) in steps {
             let mut spec = JoinStepSpec::new(parse_task_id(&language, &module, &name)?, arg_name);
             spec.kwargs = SerializedArguments(kwargs);
+            spec.single_result = single_result;
             specs.push(spec);
         }
         let app = Arc::clone(&self.inner);

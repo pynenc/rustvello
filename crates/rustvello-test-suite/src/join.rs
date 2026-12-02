@@ -16,6 +16,7 @@ fn step(name: &str) -> JoinStep {
         queue: "default".into(),
         priority: 1.5,
         workflow_root: false,
+        single_result: false,
     }
 }
 

@@ -134,6 +134,10 @@ pub struct JoinStep {
     /// Whether the callback task is a workflow root.
     #[serde(default)]
     pub workflow_root: bool,
+    /// Pass the only member's result itself instead of a one-item list
+    /// (chain steps).
+    #[serde(default)]
+    pub single_result: bool,
 }
 
 /// Lifecycle of a join.
@@ -309,6 +313,7 @@ mod tests {
             queue: "default".into(),
             priority: 0.0,
             workflow_root: false,
+            single_result: false,
         }
     }
 

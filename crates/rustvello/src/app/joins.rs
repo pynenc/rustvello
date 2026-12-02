@@ -51,6 +51,8 @@ pub struct JoinStepSpec {
     pub kwargs: SerializedArguments,
     /// Parameter that receives the joined results.
     pub arg_name: String,
+    /// Pass the previous step's result itself, not a one-item list (chains).
+    pub single_result: bool,
 }
 
 impl JoinStepSpec {
@@ -59,6 +61,15 @@ impl JoinStepSpec {
             task_id,
             kwargs: SerializedArguments::new(),
             arg_name: arg_name.into(),
+            single_result: false,
+        }
+    }
+
+    /// A chain step: receives the previous result itself.
+    pub fn chain_step(task_id: TaskId, arg_name: impl Into<String>) -> Self {
+        Self {
+            single_result: true,
+            ..Self::new(task_id, arg_name)
         }
     }
 }
@@ -137,7 +148,7 @@ impl Chain<'_> {
 
     /// Add a step with extra keyword arguments (JSON values).
     pub fn then_with(mut self, task_id: &TaskId, kwargs: SerializedArguments) -> Self {
-        let mut step = JoinStepSpec::new(task_id.clone(), self.result_arg.clone());
+        let mut step = JoinStepSpec::chain_step(task_id.clone(), self.result_arg.clone());
         step.kwargs = kwargs;
         self.steps.push(step);
         self
@@ -358,6 +369,7 @@ impl RustvelloApp {
             queue: config.queue,
             priority: config.priority,
             workflow_root: config.is_workflow_task,
+            single_result: spec.single_result,
         })
     }
 

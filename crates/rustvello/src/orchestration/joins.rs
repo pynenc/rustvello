@@ -233,10 +233,12 @@ impl Orchestrator {
         for (key, value) in &join.callback.kwargs {
             arguments.insert(key.clone(), value.clone());
         }
-        arguments.insert(
-            join.callback.arg_name.clone(),
-            serde_json::Value::Array(results).to_string(),
-        );
+        let value = if join.callback.single_result && results.len() == 1 {
+            results.swap_remove(0)
+        } else {
+            serde_json::Value::Array(results)
+        };
+        arguments.insert(join.callback.arg_name.clone(), value.to_string());
         self.publish_join_callback(&join.callback, &callback_id, arguments)
             .await?;
         failpoints::boundary("join.complete.submitted", join_id.as_str()).await?;
