@@ -22,7 +22,7 @@ use crate::db::{parse_status, pg_err, Database};
 
 /// PostgreSQL-backed state backend implementation.
 pub struct PostgresStateBackend {
-    db: Arc<Database>,
+    pub(crate) db: Arc<Database>,
 }
 
 impl PostgresStateBackend {
@@ -461,6 +461,10 @@ impl StateBackendCore for PostgresStateBackend {
                  DELETE FROM workflow_sub_invocations;
                  DELETE FROM runner_contexts;",
             )
+            .await
+            .map_err(pg_err)?;
+        client
+            .batch_execute(crate::join::JOIN_PURGE)
             .await
             .map_err(pg_err)?;
         Ok(())

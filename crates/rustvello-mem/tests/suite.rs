@@ -15,6 +15,11 @@ mod state_backend_suite {
     rustvello_test_suite::state_backend_suite!(MemStateBackend::new());
 }
 
+mod join_suite {
+    use rustvello_mem::state_backend::MemStateBackend;
+    rustvello_test_suite::join_suite!(MemStateBackend::new());
+}
+
 mod trigger_suite {
     use rustvello_mem::trigger::MemTriggerStore;
     rustvello_test_suite::trigger_suite!(MemTriggerStore::new());

@@ -333,6 +333,23 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         )
         .await?;
 
+    let join_col = db.collection::<mongodb::bson::Document>(crate::join::JOIN_COL);
+    join_col
+        .create_index(
+            IndexModel::builder()
+                .keys(mongodb::bson::doc! { "members": 1 })
+                .build(),
+            None,
+        )
+        .await?;
+    join_col
+        .create_index(
+            IndexModel::builder()
+                .keys(mongodb::bson::doc! { "state": 1, "created_at": 1 })
+                .build(),
+            None,
+        )
+        .await?;
     Ok(())
 }
 

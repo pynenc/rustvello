@@ -67,7 +67,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from enum import Enum
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from rustvello.backends import create_backends as _create_backends
 from rustvello.rustvello import (
@@ -90,6 +90,9 @@ from rustvello.rustvello import (
     task_body_armed,
     wait_runner_python_calls,
 )
+
+if TYPE_CHECKING:
+    from rustvello.canvas import Group, JoinHandle
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -335,6 +338,8 @@ class CurrentInvocation:
     arguments: dict[str, Any]
     carry: Any = None
     """What the last :class:`rustvello.Retry` handed to this attempt (``None`` when never set)."""
+    group_id: str | None = None
+    """Id of the stored join (group, chord or chain) this invocation is a member of, if any."""
 
 
 class Invocation:
@@ -1361,7 +1366,12 @@ class App:
             arguments = {k: json.loads(v) for k, v in call.get("serialized_arguments", {}).items()}
         except Exception:  # noqa: BLE001 - metadata is best effort; the id and retries are authoritative
             pass
-        return CurrentInvocation(invocation_id, task_key, num_retries, arguments, carry)
+        group_id = None
+        try:
+            group_id = self._engine.join_of_member(invocation_id)
+        except Exception:  # noqa: BLE001 - join membership is best effort, like the metadata above
+            pass
+        return CurrentInvocation(invocation_id, task_key, num_retries, arguments, carry, group_id)
 
     def wait_results(
         self, invocations: Sequence["Invocation"], timeout: float = 60.0, poll_interval: float = 0.05
@@ -1385,6 +1395,44 @@ class App:
                     raise TimeoutError(f"{len(pending)} invocation(s) still pending after {timeout}s")
                 time.sleep(poll_interval)
         return results
+
+    def group(self, invocations: Sequence[Invocation]) -> Group:
+        """Group already-submitted invocations; ``.then(callback)`` runs the callback once all are final.
+
+        No worker waits: the join is stored and the callback is submitted when the
+        last member finishes. See :mod:`rustvello.canvas`.
+        """
+        from rustvello.canvas import Group
+
+        return Group(self, invocations)
+
+    def chord(
+        self,
+        invocations: Sequence[Invocation],
+        callback: TaskHandle | ForeignTaskHandle,
+        *,
+        results_arg: str = "results",
+        on_member_failure: str = "fail",
+        **extra_kwargs: Any,
+    ) -> JoinHandle:
+        """``group(invocations).then(callback, ...)``: the callback receives the results in member order."""
+        return self.group(invocations).then(
+            callback, results_arg=results_arg, on_member_failure=on_member_failure, **extra_kwargs
+        )
+
+    def chain(
+        self,
+        first: Invocation,
+        *steps: TaskHandle | ForeignTaskHandle | tuple[TaskHandle | ForeignTaskHandle, dict[str, Any]],
+        result_arg: str = "result",
+    ) -> JoinHandle:
+        """Run each step (a handle or ``(handle, extra_kwargs)``) with the previous result in ``result_arg``.
+
+        A step runs only when the previous one succeeded; a failure fails the chain.
+        """
+        from rustvello.canvas import chain
+
+        return chain(self, first, steps, result_arg=result_arg)
 
     @property
     def dev_mode_force_sync(self) -> bool:

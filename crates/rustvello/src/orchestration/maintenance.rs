@@ -15,6 +15,9 @@
 //! the task's `max_recoveries` when set (`0`: never recovered, so the body
 //! runs at most once), else the app's `max_invocation_recoveries` (`0`: no
 //! limit). It is read from the task catalog, also for foreign tasks.
+//!
+//! Each pass also sweeps stored joins (see `joins.rs`): an open join whose
+//! members are all final gets its callback submitted exactly once.
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_proto::config::AppConfig;
@@ -107,6 +110,11 @@ impl Orchestrator {
                     ""
                 }
             );
+        }
+        // Joins whose last member's report was lost (a crash between the
+        // member's final status and the join update, or a dead claimer).
+        if let Err(error) = self.sweep_joins(app_config).await {
+            tracing::error!("recovery: join sweep failed: {error}");
         }
         Ok(recovered)
     }

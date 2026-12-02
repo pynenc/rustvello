@@ -81,6 +81,7 @@ from rustvello.app import (
     TaskHandle,
     TaskLanguage,
 )
+from rustvello.canvas import JOIN_ERROR_KEY, Group, JoinHandle, is_member_error
 from rustvello.retry import Retry
 
 __all__ = [
@@ -92,6 +93,11 @@ __all__ = [
     "Retry",
     "TaskHandle",
     "TaskLanguage",
+    # Group, chain and chord
+    "Group",
+    "JOIN_ERROR_KEY",
+    "JoinHandle",
+    "is_member_error",
     # Public API — types and configuration
     "AppConfig",
     "ConcurrencyControlType",

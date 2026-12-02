@@ -1699,6 +1699,15 @@ async fn invocation_investigation_json(
             serde_json::from_str::<serde_json::Value>(&carry)
                 .unwrap_or(serde_json::Value::String(carry))
         });
+    // Stored joins (group, chain, chord) that wait on this invocation.
+    let member_of_joins = app
+        .state_backend
+        .get_member_joins(&invocation_id)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>();
     let mut timeline_scope = MonitoringScope::default().with_invocation(inv_id.clone());
     if let Some(timestamp) = registration_time {
         timeline_scope = timeline_scope.with_time(TimeWindow::fit_default(timestamp, timestamp));
@@ -1720,6 +1729,7 @@ async fn invocation_investigation_json(
                 "workflow_type": workflow.workflow_type.to_string(),
                 "parent_id": workflow.parent_id.as_ref().map(std::string::ToString::to_string),
             })),
+            "member_of_joins": member_of_joins,
         },
         "error": error,
         "retry_carry": retry_carry,

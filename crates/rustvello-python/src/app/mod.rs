@@ -1,4 +1,5 @@
 mod composites;
+mod joins;
 
 use pyo3::prelude::*;
 use std::collections::BTreeMap;

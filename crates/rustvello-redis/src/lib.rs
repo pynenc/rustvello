@@ -12,6 +12,7 @@
 pub mod broker;
 pub mod client_data_store;
 mod connection;
+mod join;
 pub mod orchestrator;
 mod publication;
 pub mod state_backend;

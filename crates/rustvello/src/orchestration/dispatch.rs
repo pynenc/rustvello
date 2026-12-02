@@ -201,7 +201,8 @@ impl Orchestrator {
                 )
                 .await
             {
-                Ok(_) | Err(RustvelloError::InvalidStatusTransition { .. }) => {}
+                Ok(_) => self.report_join_member_final(invocation_id).await,
+                Err(RustvelloError::InvalidStatusTransition { .. }) => {}
                 Err(error) => return Err(error),
             }
         }

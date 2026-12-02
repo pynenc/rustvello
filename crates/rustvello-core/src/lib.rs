@@ -23,6 +23,7 @@ pub mod execution;
 pub mod failpoints;
 pub mod guarantees;
 pub mod invocation;
+pub mod join;
 pub mod logging;
 pub mod middleware;
 pub mod observability;
@@ -59,7 +60,7 @@ pub mod prelude {
     };
     pub use crate::runner::Runner;
     pub use crate::serializer::{SerdeSerializer, Serializer};
-    pub use crate::state_backend::StateBackend;
+    pub use crate::state_backend::{StateBackend, StateBackendJoin};
     pub use crate::task::{
         block_on_task_future, CrossLanguageSafe, DynTask, ForeignTask, ForeignTaskProxy, Task,
         TaskDefinition, TaskFuture, TaskModule, TaskRegistry,

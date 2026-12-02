@@ -74,6 +74,11 @@ mod state_backend_suite {
     rustvello_test_suite::async_state_backend_suite!(make_state_backend());
 }
 
+mod join_suite {
+    use super::*;
+    rustvello_test_suite::async_join_suite!(make_state_backend());
+}
+
 mod trigger_suite {
     use super::*;
     rustvello_test_suite::async_trigger_suite!(make_trigger_store());
