@@ -226,7 +226,7 @@ attempt**. It works in two steps, like Kubernetes stopping a pod (SIGTERM,
 then SIGKILL after a grace period):
 
 1. **At the deadline**, the timeout is raised **inside** the running body:
-   `rustvello.TaskTimeoutError` in Python (alias `SoftTimeLimitExceeded`), so
+   `rustvello.TaskTimeoutError` in Python, so
    `finally` blocks and `except` handlers run. Rust bodies read the deadline
    from their attempt signal.
 2. **`timeout_grace` later** (default 10 s; Rust `timeout_grace_ms`, Python
@@ -332,11 +332,11 @@ or run such work in the process pool.
 
 ### Coming from Celery
 
-| Celery                  | Rustvello                                                    |
-| ----------------------- | ------------------------------------------------------------ |
-| `soft_time_limit`       | `timeout`                                                    |
-| `SoftTimeLimitExceeded` | `TaskTimeoutError` (`rustvello.SoftTimeLimitExceeded` alias) |
-| `time_limit`            | `timeout + timeout_grace`                                    |
+| Celery                  | Rustvello                 |
+| ----------------------- | ------------------------- |
+| `soft_time_limit`       | `timeout`                 |
+| `SoftTimeLimitExceeded` | `TaskTimeoutError`        |
+| `time_limit`            | `timeout + timeout_grace` |
 
 Like Celery's soft limit, the exception is reliable in worker processes. In
 worker threads it is best effort, as described above.

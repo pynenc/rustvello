@@ -12,22 +12,27 @@
 //! 3. The process that sees the set complete claims the join, submits the
 //!    callback under an invocation id derived from the join id, then marks
 //!    the join completed. A repeated completion finds the callback already
-//!    submitted and submits nothing.
+//!    submitted and submits nothing. A join that fails stores its callback
+//!    and every later chain step as FAILED (never run, never queued) before
+//!    it is marked failed, so joins waiting on those steps complete too.
 //! 4. [`Orchestrator::sweep_joins`] (run with recovery) completes open joins
 //!    whose members are all final: a crash between a member's final status
 //!    and the join update, or a claim whose process died.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use rustvello_core::context::get_or_create_runner_context;
-use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_core::failpoints;
 use rustvello_core::publication::{PublicationRoute, SubmissionPublication};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::AppConfig;
-use rustvello_proto::identifiers::InvocationId;
+use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
 use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinState, JoinStep};
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use super::Orchestrator;
 
@@ -42,6 +47,14 @@ const JOIN_SWEEP_BATCH: usize = 500;
 /// (the literal is repeated in `member_error`).
 pub const JOIN_ERROR_KEY: &str = "rustvello_error";
 
+/// Error type stored on a join step that never ran because the join failed.
+pub(crate) const JOIN_MEMBER_FAILED_ERROR: &str = "JoinMemberFailed";
+
+/// A boxed status change: a final status reports to joins, which may fail
+/// more steps, so the call graph loops back here.
+type StatusFuture<'a> =
+    Pin<Box<dyn Future<Output = RustvelloResult<InvocationStatusRecord>> + Send + 'a>>;
+
 /// Where a join (or a whole chain) stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -52,7 +65,7 @@ pub enum JoinOutcome {
     /// The final callback was submitted; follow this invocation.
     Submitted(InvocationId),
     /// A member ended without success under the `fail` policy; the callback
-    /// never runs.
+    /// never runs (it is stored as FAILED with a `JoinMemberFailed` error).
     /// The member's stored error is read with `StateBackend::get_error`.
     Failed {
         member: InvocationId,
@@ -206,6 +219,10 @@ impl Orchestrator {
                 continue;
             }
             if join.on_member_failure == JoinFailurePolicy::Fail {
+                // Before the join is marked failed, so a crash here is
+                // replayed through the stale claim.
+                self.fail_join_steps(&join, member, status).await?;
+                failpoints::boundary("join.complete.steps_failed", join_id.as_str()).await?;
                 self.backends
                     .state_backend
                     .finish_join(join_id, JoinState::Failed, Some(member))
@@ -321,21 +338,7 @@ impl Orchestrator {
             Err(RustvelloError::InvocationNotFound { .. }) => None,
             Err(error) => return Err(error),
         };
-        let invocation = if step.workflow_root {
-            InvocationDTO::with_workflow(
-                invocation_id.clone(),
-                step.task_id.clone(),
-                call.call_id.clone(),
-                None,
-                WorkflowIdentity::root(invocation_id.clone(), step.task_id.clone()),
-            )
-        } else {
-            InvocationDTO::new(
-                invocation_id.clone(),
-                step.task_id.clone(),
-                call.call_id.clone(),
-            )
-        };
+        let invocation = callback_invocation(step, invocation_id, &call);
         let caller = get_or_create_runner_context();
         let runner_id = caller.runner_id.clone();
 
@@ -383,9 +386,32 @@ impl Orchestrator {
                     .await?;
             }
         }
+        self.store_registered(step, &invocation, &call, &runner_id)
+            .await?;
+        self.backends
+            .broker
+            .route_invocation_with_options(
+                invocation_id,
+                Some(&step.task_id),
+                &step.queue,
+                step.priority,
+            )
+            .await
+    }
+
+    /// State records of a registered join step, each write idempotent:
+    /// invocation, workflow run and the `Registered` history entry.
+    async fn store_registered(
+        &self,
+        step: &JoinStep,
+        invocation: &InvocationDTO,
+        call: &CallDTO,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<()> {
+        let invocation_id = &invocation.invocation_id;
         self.backends
             .state_backend
-            .upsert_invocation(&invocation, &call)
+            .upsert_invocation(invocation, call)
             .await?;
         if let Some(workflow) = invocation.workflow.as_ref().filter(|_| step.workflow_root) {
             self.backends
@@ -410,19 +436,124 @@ impl Orchestrator {
                 .state_backend
                 .add_history(
                     &InvocationHistory::new(invocation_id.clone(), record, None)
-                        .with_runner(runner_id),
+                        .with_runner(runner_id.clone()),
                 )
                 .await?;
         }
-        self.backends
-            .broker
-            .route_invocation_with_options(
-                invocation_id,
-                Some(&step.task_id),
-                &step.queue,
-                step.priority,
-            )
+        Ok(())
+    }
+
+    /// Store the callback of a failed join, and every later chain step, as
+    /// FAILED: they never run, but joins that wait on them see them final.
+    async fn fail_join_steps(
+        &self,
+        join: &JoinRecord,
+        member: &InvocationId,
+        status: InvocationStatus,
+    ) -> RustvelloResult<()> {
+        let cause = match self.backends.state_backend.get_error(member).await {
+            Ok(Some(cause)) => format!(" (member error {}: {})", cause.error_type, cause.message),
+            _ => String::new(),
+        };
+        let message = format!(
+            "join {} failed: member {member} ended {status}; this step never ran{cause}",
+            join.join_id
+        );
+        let error = TaskError {
+            error_type: JOIN_MEMBER_FAILED_ERROR.to_owned(),
+            message,
+            traceback: None,
+        };
+        let steps = std::iter::once(&join.callback).chain(&join.remaining_steps);
+        for (link, step) in steps.enumerate() {
+            let step_id = join.join_id.nth_in_chain(link).callback_invocation_id();
+            self.fail_join_step(step, &step_id, &error).await?;
+        }
+        Ok(())
+    }
+
+    /// Create one never-run step as FAILED; resumes a walk a crash cut short
+    /// and leaves a step that is already final.
+    ///
+    /// Never routed. FAILED is reached as REGISTERED, PENDING,
+    /// PENDING_RECOVERY, FAILED, the shortest path the status machine allows.
+    /// The error is stored first, so recovery leaves a step stuck on the way.
+    async fn fail_join_step(
+        &self,
+        step: &JoinStep,
+        invocation_id: &InvocationId,
+        error: &TaskError,
+    ) -> RustvelloResult<()> {
+        let existing = match self
+            .backends
+            .invocation_control
+            .get_invocation_status(invocation_id)
             .await
+        {
+            Ok(record) => Some(record.status),
+            Err(RustvelloError::InvocationNotFound { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        if matches!(existing, Some(status) if status.is_terminal()) {
+            return Ok(());
+        }
+        let runner_id = get_or_create_runner_context().runner_id;
+        if matches!(existing, None | Some(InvocationStatus::Registered)) {
+            let mut arguments = SerializedArguments::new();
+            for (key, value) in &step.kwargs {
+                arguments.insert(key.clone(), value.clone());
+            }
+            let call = CallDTO::new(step.task_id.clone(), arguments);
+            if existing.is_none() {
+                self.backends
+                    .invocation_control
+                    .register_invocation_with_id(invocation_id, &call, Some(&runner_id))
+                    .await?;
+            }
+            let invocation = callback_invocation(step, invocation_id, &call);
+            self.store_registered(step, &invocation, &call, &runner_id)
+                .await?;
+        }
+        self.backends
+            .state_backend
+            .store_error(invocation_id, error)
+            .await?;
+        let mut current = existing.unwrap_or(InvocationStatus::Registered);
+        loop {
+            let next = match current {
+                InvocationStatus::Registered => InvocationStatus::Pending,
+                InvocationStatus::Pending => InvocationStatus::PendingRecovery,
+                InvocationStatus::PendingRecovery => InvocationStatus::Failed,
+                // Final, or moved by someone else: leave it.
+                _ => return Ok(()),
+            };
+            // FAILED reports to the joins that wait on this step.
+            current = self
+                .set_status_boxed(invocation_id, next, &runner_id)
+                .await?
+                .status;
+        }
+    }
+
+    fn set_status_boxed<'a>(
+        &'a self,
+        invocation_id: &'a InvocationId,
+        status: InvocationStatus,
+        runner_id: &'a RunnerId,
+    ) -> StatusFuture<'a> {
+        Box::pin(self.set_invocation_status(invocation_id, status, runner_id))
+    }
+
+    /// Whether this invocation is a join step stored as never run (recovery
+    /// leaves it to the join sweep instead of queueing it).
+    pub(crate) async fn is_unrun_join_step(&self, invocation_id: &InvocationId) -> bool {
+        self.backends
+            .state_backend
+            .get_error(invocation_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|error| error.error_type == JOIN_MEMBER_FAILED_ERROR)
     }
 
     /// Where the join `join_id` stands; a chain is followed to its last link.
@@ -469,5 +600,28 @@ impl Orchestrator {
             .await?
             .into_iter()
             .next())
+    }
+}
+
+/// The invocation record of a join step, under its derived id.
+fn callback_invocation(
+    step: &JoinStep,
+    invocation_id: &InvocationId,
+    call: &CallDTO,
+) -> InvocationDTO {
+    if step.workflow_root {
+        InvocationDTO::with_workflow(
+            invocation_id.clone(),
+            step.task_id.clone(),
+            call.call_id.clone(),
+            None,
+            WorkflowIdentity::root(invocation_id.clone(), step.task_id.clone()),
+        )
+    } else {
+        InvocationDTO::new(
+            invocation_id.clone(),
+            step.task_id.clone(),
+            call.call_id.clone(),
+        )
     }
 }

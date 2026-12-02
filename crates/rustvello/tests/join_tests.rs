@@ -81,6 +81,28 @@ async fn callbacks(app: &RustvelloApp, name: &str) -> Vec<InvocationId> {
         .unwrap()
 }
 
+/// A join step stored as FAILED because its join failed: a `JoinMemberFailed`
+/// error, and a history that never reached RUNNING. Returns the error message.
+async fn assert_never_ran(app: &RustvelloApp, id: &InvocationId) -> String {
+    assert_eq!(app.get_status(id).await.unwrap(), InvocationStatus::Failed);
+    let error = app.state_backend().get_error(id).await.unwrap().unwrap();
+    assert_eq!(error.error_type, "JoinMemberFailed");
+    let statuses: Vec<InvocationStatus> = app
+        .state_backend()
+        .get_history(id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|h| h.status_record.status)
+        .collect();
+    assert!(
+        !statuses.contains(&InvocationStatus::Running),
+        "a never-run step has no RUNNING status: {statuses:?}"
+    );
+    assert_eq!(statuses.last(), Some(&InvocationStatus::Failed));
+    error.message
+}
+
 #[tokio::test]
 async fn chord_passes_results_in_member_order_once() {
     let app = app();
@@ -218,7 +240,12 @@ async fn failed_member_fails_the_join_and_skips_the_callback() {
         }
         other => panic!("expected the member's error, got {other:?}"),
     }
-    assert!(callbacks(&app, "total").await.is_empty());
+    // The callback exists only as FAILED: it never runs.
+    assert_eq!(
+        callbacks(&app, "total").await,
+        vec![handle.invocation_id().clone()]
+    );
+    assert_never_ran(&app, handle.invocation_id()).await;
 }
 
 #[tokio::test]
@@ -240,7 +267,11 @@ async fn failed_chain_step_fails_the_chain() {
         handle.outcome(&app).await.unwrap(),
         JoinOutcome::Failed { member, .. } if member == step
     ));
-    assert!(callbacks(&app, "send_receipt").await.is_empty());
+    assert_eq!(
+        callbacks(&app, "send_receipt").await,
+        vec![handle.invocation_id().clone()]
+    );
+    assert_never_ran(&app, handle.invocation_id()).await;
 }
 
 #[tokio::test]
@@ -357,4 +388,126 @@ async fn joins_reject_unknown_callbacks_and_empty_groups() {
         .submit()
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn join_waiting_on_a_failed_chain_fails() {
+    let app = app();
+    let first = submit(&app, "fetch_price").await;
+    let inner = app
+        .chain(first.clone())
+        .then(&task("double"))
+        .then(&task("send_receipt"))
+        .submit()
+        .await
+        .unwrap();
+    let ok = submit(&app, "fetch_price").await;
+    let outer = app
+        .group([inner.invocation_id().clone(), ok.clone()])
+        .then(&task("total"))
+        .submit()
+        .await
+        .unwrap();
+
+    fail(&app, &first).await;
+    succeed(&app, &ok, "1").await;
+
+    // Every chain step after the failure is FAILED and never ran.
+    let skipped = inner.join_id().callback_invocation_id();
+    assert_never_ran(&app, &skipped).await;
+    let message = assert_never_ran(&app, inner.invocation_id()).await;
+    assert!(message.contains(first.as_str()), "{message}");
+    assert!(message.contains("PriceUnavailable"), "{message}");
+
+    // The inner handle still reports the first member's own error.
+    match inner.result(&app, Duration::from_secs(1)).await {
+        Err(RustvelloError::TaskExecution { error_type, .. }) => {
+            assert_eq!(error_type, "PriceUnavailable");
+        }
+        other => panic!("expected the member's error, got {other:?}"),
+    }
+
+    // The outer join fails on the chain's final step, without a sweep.
+    match outer.outcome(&app).await.unwrap() {
+        JoinOutcome::Failed { member, status } => {
+            assert_eq!(&member, inner.invocation_id());
+            assert_eq!(status, Some(InvocationStatus::Failed));
+        }
+        other => panic!("expected a failed join, got {other:?}"),
+    }
+    match outer.result(&app, Duration::from_secs(1)).await {
+        Err(RustvelloError::TaskExecution { error_type, .. }) => {
+            assert_eq!(error_type, "JoinMemberFailed");
+        }
+        other => panic!("expected the chain's error, got {other:?}"),
+    }
+    assert_never_ran(&app, outer.invocation_id()).await;
+    assert_eq!(app.sweep_joins().await.unwrap(), 0, "nothing left open");
+}
+
+#[tokio::test]
+async fn call_join_waiting_on_a_failed_chain_gets_an_error_description() {
+    let app = app();
+    let first = submit(&app, "fetch_price").await;
+    let inner = app
+        .chain(first.clone())
+        .then(&task("double"))
+        .then(&task("send_receipt"))
+        .submit()
+        .await
+        .unwrap();
+    let ok = submit(&app, "fetch_price").await;
+    let outer = app
+        .group([inner.invocation_id().clone(), ok.clone()])
+        .then(&task("total"))
+        .on_member_failure(JoinFailurePolicy::Call)
+        .submit()
+        .await
+        .unwrap();
+
+    succeed(&app, &ok, "1").await;
+    fail(&app, &first).await;
+
+    assert_eq!(
+        outer.outcome(&app).await.unwrap(),
+        JoinOutcome::Submitted(outer.invocation_id().clone())
+    );
+    let results = argument(&app, outer.invocation_id(), "results").await;
+    let error = &results[0][rustvello::orchestration::JOIN_ERROR_KEY];
+    assert_eq!(error["invocation_id"], inner.invocation_id().as_str());
+    assert_eq!(error["status"], "FAILED");
+    assert_eq!(error["error_type"], "JoinMemberFailed");
+    assert_eq!(results[1], 1);
+}
+
+#[tokio::test]
+async fn chain_failing_at_the_second_step_fails_every_later_step() {
+    let app = app();
+    let first = submit(&app, "fetch_price").await;
+    let handle = app
+        .chain(first.clone())
+        .then(&task("double"))
+        .then(&task("total"))
+        .then(&task("send_receipt"))
+        .submit()
+        .await
+        .unwrap();
+    succeed(&app, &first, "2").await;
+    let second = callbacks(&app, "double").await.remove(0);
+    assert_eq!(second, handle.join_id().callback_invocation_id());
+    fail(&app, &second).await;
+
+    let third = handle.join_id().nth_in_chain(1).callback_invocation_id();
+    let fourth = handle.join_id().nth_in_chain(2).callback_invocation_id();
+    assert_eq!(&fourth, handle.invocation_id());
+    for step in [&third, &fourth] {
+        let message = assert_never_ran(&app, step).await;
+        assert!(message.contains(second.as_str()), "{message}");
+    }
+    assert_eq!(callbacks(&app, "total").await, vec![third]);
+    assert!(matches!(
+        handle.outcome(&app).await.unwrap(),
+        JoinOutcome::Failed { member, .. } if member == second
+    ));
+    assert_eq!(handle.status(&app).await.unwrap(), InvocationStatus::Failed);
 }

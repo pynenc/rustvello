@@ -202,3 +202,65 @@ def test_invalid_arguments_are_rejected(tmp_path) -> None:
         app.chain(member)
     with pytest.raises(ValueError):
         app.chord([member], total, results=[1])
+
+
+def test_join_waiting_on_a_failed_chain_fails(tmp_path) -> None:
+    app = _app(tmp_path, "joinnested")
+    called: list[str] = []
+
+    @app.task
+    def failing() -> int:
+        raise ValueError("no price")
+
+    @app.task
+    def ok() -> int:
+        return 1
+
+    @app.task
+    def step(result: int) -> int:
+        called.append("step")
+        return result
+
+    @app.task
+    def total(results: list[int]) -> int:
+        called.append("total")
+        return sum(results)
+
+    inner = app.chain(failing(), step)
+    outer = app.group([inner.invocation, ok()]).then(total)
+    assert _drain(app) == 2, "only the members run"
+    with pytest.raises(RuntimeError, match="ValueError"):
+        inner.result(timeout=5)
+    with pytest.raises(RuntimeError, match="JoinMemberFailed"):
+        outer.result(timeout=5)
+    assert str(outer.status) == "FAILED"
+    assert str(inner.invocation.status) == "FAILED", "the chain's step exists as FAILED"
+    assert called == []
+
+
+def test_call_join_waiting_on_a_failed_chain_gets_an_error(tmp_path) -> None:
+    app = _app(tmp_path, "joinnestedcall")
+
+    @app.task
+    def failing() -> int:
+        raise ValueError("no price")
+
+    @app.task
+    def ok() -> int:
+        return 1
+
+    @app.task
+    def step(result: int) -> int:
+        return result
+
+    @app.task
+    def summarize(results: list) -> dict:
+        return {
+            "total": sum(r for r in results if not is_member_error(r)),
+            "errors": [r["rustvello_error"]["error_type"] for r in results if is_member_error(r)],
+        }
+
+    inner = app.chain(failing(), step)
+    outer = app.group([inner.invocation, ok()]).then(summarize, on_member_failure="call")
+    assert _drain(app) == 3, "two members, then the callback"
+    assert outer.result(timeout=5) == {"total": 1, "errors": ["JoinMemberFailed"]}

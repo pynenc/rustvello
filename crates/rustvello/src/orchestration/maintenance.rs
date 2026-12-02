@@ -216,6 +216,11 @@ impl Orchestrator {
             current,
             InvocationStatus::PendingRecovery | InvocationStatus::RunningRecovery
         );
+        // A step of a failed join, cut short on its way to FAILED: the join
+        // sweep finishes it; it must never be queued.
+        if self.is_unrun_join_step(invocation_id).await {
+            return Ok(RecoveryOutcome::Skipped);
+        }
 
         // The recovery limit does not need the route: a task no runner knows
         // still ends as FAILED instead of waiting forever.

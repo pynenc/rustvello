@@ -6,6 +6,10 @@
 //! is exactly one callback, under the id derived from the join, with the
 //! members' results in member order: never zero, never two.
 //!
+//! A second table kills the worker while it fails a join: the callback and
+//! the later chain steps must end FAILED (never run) and a join waiting on
+//! the chain must fail too.
+//!
 //! SQLite runs with `--features sqlite-fault-injection` (`make test-fault`).
 #![cfg(feature = "sqlite-fault-injection")]
 
@@ -67,6 +71,19 @@ async fn app(dir: &Path, app_id: &str) -> RustvelloApp {
         task("total"),
         TaskConfig::default(),
         Arc::new(|_| Ok("null".into())),
+    )
+    .unwrap();
+    app.register_task(
+        task("broken"),
+        TaskConfig::default(),
+        Arc::new(|_| {
+            Err(RustvelloError::TaskExecution {
+                error_type: "PriceUnavailable".into(),
+                message: "no price".into(),
+                traceback: None,
+                error_types: Vec::new(),
+            })
+        }),
     )
     .unwrap();
     app
@@ -155,6 +172,36 @@ fn join_child() {
                         .await
                         .unwrap();
                     std::fs::write(dir.join("join_id"), handle.join_id().as_str()).unwrap();
+                }
+                // A chain of three whose first member fails, and a join
+                // that waits on the chain's final step.
+                "fail_seed" => {
+                    let client = app(&dir, &app_id).await;
+                    let ok = client
+                        .submit(&task("fetch_price"), price("1"))
+                        .await
+                        .unwrap();
+                    let worker = app(&dir, &app_id).await.into_runner();
+                    assert!(worker.run_one().await.unwrap());
+                    let broken = client
+                        .submit(&task("broken"), SerializedArguments::new())
+                        .await
+                        .unwrap();
+                    let inner = client
+                        .chain(broken)
+                        .then(&task("total"))
+                        .then(&task("total"))
+                        .submit()
+                        .await
+                        .unwrap();
+                    let outer = client
+                        .group([inner.invocation_id().clone(), ok])
+                        .then(&task("total"))
+                        .submit()
+                        .await
+                        .unwrap();
+                    std::fs::write(dir.join("inner_join"), inner.join_id().as_str()).unwrap();
+                    std::fs::write(dir.join("outer_join"), outer.join_id().as_str()).unwrap();
                 }
                 // Runs the last member and parks at the armed boundary.
                 "work" => {
@@ -279,4 +326,123 @@ async fn sqlite_join_without_faults_needs_no_sweep() {
     f.spawn("seed", "").finish();
     f.spawn("work", "").finish();
     assert_exactly_one_callback(&f, "no fault").await;
+}
+
+async fn assert_steps_failed_once(f: &Fixture, point: &str) {
+    let application = app(f.path(), &f.app_id).await;
+    let read =
+        |name: &str| JoinId::from_string(std::fs::read_to_string(f.path().join(name)).unwrap());
+    let inner = read("inner_join");
+    let outer = read("outer_join");
+    let chain_end = inner.nth_in_chain(1).callback_invocation_id();
+    let mut expected = vec![
+        inner.callback_invocation_id().to_string(),
+        chain_end.to_string(),
+        outer.callback_invocation_id().to_string(),
+    ];
+    expected.sort();
+    let mut stored: Vec<String> = application
+        .orchestrator()
+        .get_existing_invocations(&task("total"), None, ALL_STATUSES)
+        .await
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    stored.sort();
+    assert_eq!(
+        stored, expected,
+        "{point}: one record per step, derived ids"
+    );
+    for step in &expected {
+        let step = InvocationId::from_string(step.clone());
+        assert_eq!(
+            application.get_status(&step).await.unwrap(),
+            InvocationStatus::Failed,
+            "{point}: {step} failed"
+        );
+        let error = application
+            .state_backend()
+            .get_error(&step)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(error.error_type, "JoinMemberFailed", "{point}");
+        let history = application
+            .state_backend()
+            .get_history(&step)
+            .await
+            .unwrap();
+        let count = |status| {
+            history
+                .iter()
+                .filter(|h| h.status_record.status == status)
+                .count()
+        };
+        assert_eq!(
+            count(InvocationStatus::Registered),
+            1,
+            "{point}: one registration"
+        );
+        assert_eq!(count(InvocationStatus::Running), 0, "{point}: never ran");
+        assert_eq!(count(InvocationStatus::Failed), 1, "{point}: failed once");
+    }
+    let inner_join = application
+        .state_backend()
+        .get_join(&inner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inner_join.state, JoinState::Failed, "{point}: chain failed");
+    let outer_join = application
+        .state_backend()
+        .get_join(&outer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outer_join.state,
+        JoinState::Failed,
+        "{point}: outer join failed"
+    );
+    assert_eq!(outer_join.failed_member, Some(chain_end), "{point}");
+}
+
+/// Boundaries while a join fails: before the join update, before and after
+/// the claim, inside the walk of the first step to FAILED (the status
+/// transactions of the SQLite publication), and after every step failed but
+/// before the join was marked failed.
+const FAIL_KILL_POINTS: &[&str] = &[
+    "join.member_final",
+    "join.complete.before_claim",
+    "join.complete.claimed",
+    "status.PENDING_RECOVERY.after_commit",
+    "status.FAILED.before_commit",
+    "join.complete.steps_failed",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_failed_join_steps_survive_worker_kill() {
+    for point in FAIL_KILL_POINTS {
+        let f = Fixture::new();
+        f.spawn("fail_seed", "").finish();
+
+        let mut worker = f.spawn("work", point);
+        wait_for_barrier(&f.path().join("barrier"), &mut worker, point).await;
+        worker.kill();
+        let _ = std::fs::remove_file(f.path().join("barrier"));
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        f.spawn("sweep", "").finish();
+        f.spawn("sweep", "").finish();
+        assert_steps_failed_once(&f, point).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_failed_join_without_faults_needs_no_sweep() {
+    let f = Fixture::new();
+    f.spawn("fail_seed", "").finish();
+    f.spawn("work", "").finish();
+    assert_steps_failed_once(&f, "no fault").await;
 }

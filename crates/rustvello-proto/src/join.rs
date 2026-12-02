@@ -151,7 +151,8 @@ pub enum JoinState {
     Claimed,
     /// The callback was submitted.
     Completed,
-    /// A member failed under [`JoinFailurePolicy::Fail`]; no callback.
+    /// A member failed under [`JoinFailurePolicy::Fail`]. The callback and
+    /// any later chain steps are stored as FAILED and never run.
     Failed,
 }
 

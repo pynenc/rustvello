@@ -101,14 +101,10 @@ __all__ = [
     "CurrentInvocation",
     "ForeignTaskHandle",
     "Invocation",
-    "SoftTimeLimitExceeded",
     "TaskHandle",
     "TaskLanguage",
     "TaskTimeoutError",
 ]
-
-#: Celery's name for the exception a task body gets at its ``timeout``.
-SoftTimeLimitExceeded = TaskTimeoutError
 
 
 _SENTINEL = object()  # marks "no pre-computed result"
@@ -805,8 +801,7 @@ class App:
             retry_jitter: ``"equal"`` (default: half the delay plus a random half),
                 ``"full"`` (random in ``[0, delay]``) or ``"none"``.
             timeout: Execution deadline of one attempt in seconds (``None`` = none).
-                At the deadline ``rustvello.TaskTimeoutError`` (alias
-                ``SoftTimeLimitExceeded``) is raised inside the body, so ``finally``
+                At the deadline ``rustvello.TaskTimeoutError`` is raised inside the body, so ``finally``
                 blocks and ``except`` handlers run. In a worker process
                 (``num_processes``) it interrupts ``time.sleep`` and blocking reads;
                 in a worker thread it lands between Python bytecodes, so not inside

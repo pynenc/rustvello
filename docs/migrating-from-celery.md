@@ -99,11 +99,11 @@ def fetch_price(sku: str) -> int: ...
 
 ## Time limits
 
-| Celery                                      | Rustvello                                                                                                                                            |
-| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `soft_time_limit` + `SoftTimeLimitExceeded` | `timeout`: `TaskTimeoutError` is raised inside the body first; `rustvello.SoftTimeLimitExceeded` is an alias, so ported `except` blocks keep working |
-| `time_limit`                                | `timeout` + `timeout_grace` (default 10 s): when the body ignores the exception, the attempt is abandoned (threads) or its process killed            |
-| Retry after a time limit                    | `retry_on_timeout=True` (the default)                                                                                                                |
+| Celery                                      | Rustvello                                                                                                                                   |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `soft_time_limit` + `SoftTimeLimitExceeded` | `timeout`: `TaskTimeoutError` is raised inside the body first; rename `except SoftTimeLimitExceeded` to `except rustvello.TaskTimeoutError` |
+| `time_limit`                                | `timeout` + `timeout_grace` (default 10 s): when the body ignores the exception, the attempt is abandoned (threads) or its process killed   |
+| Retry after a time limit                    | `retry_on_timeout=True` (the default)                                                                                                       |
 
 Raising inside the body is reliable with `--processes`. In worker threads it
 cannot interrupt a blocking C call (a socket read, a C extension); the grace
