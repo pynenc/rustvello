@@ -1026,4 +1026,8 @@ impl rustvello_core::join::StateBackendJoin for MemStateBackend {
     ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
         Ok(self.joins.lock().await.open(limit))
     }
+
+    async fn remove_finished_joins_of(&self, member: &InvocationId) -> RustvelloResult<usize> {
+        Ok(self.joins.lock().await.remove_finished_of(member))
+    }
 }

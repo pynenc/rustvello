@@ -233,4 +233,36 @@ impl StateBackendJoin for SqliteStateBackend {
         })
         .await
     }
+
+    async fn remove_finished_joins_of(&self, member: &InvocationId) -> RustvelloResult<usize> {
+        let db = Arc::clone(&self.db);
+        let member = member.as_str().to_owned();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let finished: Vec<String> = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT j.join_id FROM join_members m JOIN joins j ON j.join_id = m.join_id
+                         WHERE m.member_id = ?1 AND j.state IN ('completed', 'failed')",
+                    )
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map([&member], |row| row.get::<_, String>(0))
+                    .map_err(sql_err)?;
+                let ids: Result<Vec<String>, _> = rows.collect();
+                ids.map_err(sql_err)?
+            };
+            for join_id in &finished {
+                tx.execute("DELETE FROM join_members WHERE join_id = ?1", [join_id])
+                    .map_err(sql_err)?;
+                tx.execute("DELETE FROM joins WHERE join_id = ?1", [join_id])
+                    .map_err(sql_err)?;
+            }
+            tx.commit().map_err(sql_err)?;
+            Ok(finished.len())
+        })
+        .await
+    }
 }

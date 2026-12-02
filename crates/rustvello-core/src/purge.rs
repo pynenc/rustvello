@@ -11,7 +11,9 @@
 //! 2. An invocation is kept (and checked again one retention period later)
 //!    when it is not final, when another invocation waits on it, or when its
 //!    parent or workflow root is not final.
-//! 3. [`StateBackendCore::purge_invocation`] removes the state records.
+//! 3. [`StateBackendCore::purge_invocation`] removes the state records, and
+//!    [`StateBackendJoin::remove_finished_joins_of`] the finished joins the
+//!    invocation was a member of (open joins stay).
 //! 4. [`OrchestratorStatus::remove_invocation`] removes the control records,
 //!    the purge-schedule entry last, so an interrupted purge is retried.
 //! 5. Client data that only the purged invocation held, and runner contexts
@@ -24,6 +26,7 @@
 //! [`OrchestratorStatus::due_for_purge`]: crate::orchestrator::OrchestratorStatus::due_for_purge
 //! [`OrchestratorStatus::remove_invocation`]: crate::orchestrator::OrchestratorStatus::remove_invocation
 //! [`StateBackendCore::purge_invocation`]: crate::state_backend::StateBackendCore::purge_invocation
+//! [`StateBackendJoin::remove_finished_joins_of`]: crate::join::StateBackendJoin::remove_finished_joins_of
 
 use chrono::{DateTime, Utc};
 

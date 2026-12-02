@@ -587,6 +587,9 @@ mod tests {
         ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
             Ok(Vec::new())
         }
+        async fn remove_finished_joins_of(&self, _member: &InvocationId) -> RustvelloResult<usize> {
+            Ok(0)
+        }
     }
 
     fn make_executor() -> (DeterministicExecutor, InvocationId) {

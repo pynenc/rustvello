@@ -229,4 +229,23 @@ impl StateBackendJoin for Mongo3StateBackend {
         )
         .await
     }
+
+    async fn remove_finished_joins_of(&self, member: &InvocationId) -> RustvelloResult<usize> {
+        // The member index is the join document's `members` field, so one
+        // delete removes each finished join with its index entries; an open
+        // join does not match the filter.
+        let db = self.pool.db().await?;
+        let result = db
+            .collection::<Document>(JOIN_COL)
+            .delete_many(
+                doc! {
+                    "members": member.to_string(),
+                    "state": { "$in": ["completed", "failed"] },
+                },
+                None,
+            )
+            .await
+            .map_err(mongo_err)?;
+        Ok(usize::try_from(result.deleted_count).unwrap_or(usize::MAX))
+    }
 }

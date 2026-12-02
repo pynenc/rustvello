@@ -194,4 +194,26 @@ impl StateBackendJoin for PostgresStateBackend {
             .map(|row| JoinId::from_string(row.get::<_, String>(0)))
             .collect())
     }
+
+    async fn remove_finished_joins_of(&self, member: &InvocationId) -> RustvelloResult<usize> {
+        // One statement, so one transaction: the joins and their member rows
+        // go together, and a join still open is never touched.
+        let client = self.db.conn().await?;
+        let row = client
+            .query_one(
+                "WITH gone AS (
+                     DELETE FROM joins j USING join_members m
+                     WHERE m.member_id = $1 AND m.join_id = j.join_id
+                       AND j.state IN ('completed', 'failed')
+                     RETURNING j.join_id
+                 ), members AS (
+                     DELETE FROM join_members WHERE join_id IN (SELECT join_id FROM gone)
+                 )
+                 SELECT COUNT(*) FROM gone",
+                &[&member.as_str()],
+            )
+            .await?;
+        let removed: i64 = row.get(0);
+        Ok(usize::try_from(removed).unwrap_or(0))
+    }
 }

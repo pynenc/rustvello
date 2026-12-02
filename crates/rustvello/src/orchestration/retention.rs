@@ -2,8 +2,9 @@
 //!
 //! One pass reads the oldest finished invocations from the purge schedule,
 //! a bounded number per batch, and removes every stored record of each one:
-//! state first, then control records (the schedule entry last), then client
-//! data and runner contexts nothing refers to any more. See
+//! state first (with the finished joins it was a member of), then control
+//! records (the schedule entry last), then client data and runner contexts
+//! nothing refers to any more. See
 //! [`rustvello_core::purge`] for the rules and the per-backend record lists.
 //!
 //! An invocation is kept, and checked again one retention period later, when
@@ -113,6 +114,10 @@ impl Orchestrator {
         // pass keeps them until the store can tell; `ClientDataStore::
         // remove_unused` exists for that day.
         let _removed = state.purge_invocation(invocation_id).await?;
+        // Finished joins it belonged to; open ones still need their members.
+        if let Err(error) = state.remove_finished_joins_of(invocation_id).await {
+            tracing::warn!(%invocation_id, %error, "purge of finished joins failed");
+        }
         control.remove_invocation(invocation_id).await?;
         Ok(PurgeOutcome::Purged)
     }
