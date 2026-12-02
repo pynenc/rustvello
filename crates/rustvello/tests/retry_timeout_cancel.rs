@@ -127,6 +127,7 @@ async fn blocking_task_past_its_deadline_fails_with_timeout_error() {
     let mut config = TaskConfig::default();
     config.blocking = true;
     config.timeout_ms = Some(150);
+    config.timeout_grace_ms = 100;
     let (worker, client) = apps(config, sleeping(&calls, Duration::from_millis(1_500)));
     let id = client
         .submit(&task_id(), SerializedArguments::new())
@@ -165,6 +166,7 @@ async fn timeout_retries_per_policy_unless_disabled() {
         config.blocking = true;
         config.max_retries = 1;
         config.timeout_ms = Some(50);
+        config.timeout_grace_ms = 0;
         config.retry_on_timeout = retry_on_timeout;
         let (worker, client) = apps(config, sleeping(&calls, Duration::from_millis(300)));
         let id = client
@@ -196,6 +198,7 @@ async fn abandoned_blocking_body_overlaps_its_retry_with_the_same_invocation_id(
     config.blocking = true;
     config.max_retries = 1;
     config.timeout_ms = Some(50);
+    config.timeout_grace_ms = 0;
     let (worker, client) = apps(config, body);
     let id = client
         .submit(&task_id(), SerializedArguments::new())
@@ -222,11 +225,12 @@ async fn abandoned_blocking_body_overlaps_its_retry_with_the_same_invocation_id(
 
 #[tokio::test]
 async fn inline_sync_task_result_past_deadline_is_discarded() {
-    // Non-blocking sync bodies cannot be preempted; the deadline is checked
-    // when they return.
+    // Non-blocking sync bodies cannot be preempted; the deadline and grace
+    // are checked when they return.
     let calls = Arc::new(AtomicUsize::new(0));
     let mut config = TaskConfig::default();
     config.timeout_ms = Some(20);
+    config.timeout_grace_ms = 0;
     let (worker, client) = apps(config, sleeping(&calls, Duration::from_millis(100)));
     let id = client
         .submit(&task_id(), SerializedArguments::new())
@@ -400,7 +404,12 @@ static SQLITE_TIMEOUT: Probes = Probes::new();
 #[cfg(feature = "sqlite")]
 static SQLITE_CANCEL: Probes = Probes::new();
 
-#[rustvello::task(module = "m2_async", timeout_ms = 100, max_retries = 1)]
+#[rustvello::task(
+    module = "m2_async",
+    timeout_ms = 100,
+    max_retries = 1,
+    timeout_grace_ms = 0
+)]
 async fn mem_timeout_ticker() -> u32 {
     MEM_TIMEOUT.tick_forever().await
 }
@@ -411,9 +420,129 @@ async fn mem_cancel_ticker() -> u32 {
 }
 
 #[cfg(feature = "sqlite")]
-#[rustvello::task(module = "m2_async", timeout_ms = 100, max_retries = 1)]
+#[rustvello::task(
+    module = "m2_async",
+    timeout_ms = 100,
+    max_retries = 1,
+    timeout_grace_ms = 0
+)]
 async fn sqlite_timeout_ticker() -> u32 {
     SQLITE_TIMEOUT.tick_forever().await
+}
+
+// ---------------------------------------------------------------------------
+// Deadline first, then grace: a body that cleans up and returns keeps its result
+// ---------------------------------------------------------------------------
+
+static GRACE_CLEANUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits for its deadline, cleans up and returns within the grace period.
+#[rustvello::task(module = "m2_async", timeout_ms = 50, timeout_grace_ms = 2_000)]
+async fn cleans_up_at_deadline() -> String {
+    let signal = current_attempt_signal().expect("runner attempt signal");
+    assert!(signal.deadline().is_some());
+    tokio::select! {
+        () = signal.deadline_reached() => {
+            GRACE_CLEANUPS.fetch_add(1, Ordering::SeqCst);
+            "cleaned up".to_owned()
+        }
+        () = tokio::time::sleep(Duration::from_secs(10)) => "late".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn async_body_that_returns_within_the_grace_succeeds() {
+    let (worker, client) = typed_mem_apps(CleansUpAtDeadlineTask::new);
+    let id = client
+        .submit_call(&CleansUpAtDeadlineTask::new(), ())
+        .await
+        .unwrap()
+        .invocation_id()
+        .clone();
+    let started = Instant::now();
+    assert!(worker.into_runner().run_one().await.unwrap());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(status(&client, &id).await, InvocationStatus::Success);
+    assert_eq!(
+        client.get_result(&id).await.unwrap().as_deref(),
+        Some("\"cleaned up\"")
+    );
+    assert_eq!(GRACE_CLEANUPS.load(Ordering::SeqCst), 1);
+}
+
+/// A blocking body that polls `is_past_deadline()` stops and returns within
+/// the grace: its result is kept.
+#[tokio::test]
+async fn blocking_body_that_stops_at_its_deadline_keeps_its_result() {
+    let mut config = TaskConfig::default();
+    config.blocking = true;
+    config.timeout_ms = Some(50);
+    config.timeout_grace_ms = 2_000;
+    let body: TaskFn = Arc::new(|_| {
+        let signal = current_attempt_signal().expect("runner attempt signal");
+        let started = Instant::now();
+        while !signal.is_past_deadline() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok("\"partial\"".into())
+    });
+    let (worker, client) = apps(config, body);
+    let id = client
+        .submit(&task_id(), SerializedArguments::new())
+        .await
+        .unwrap();
+    assert!(worker.into_runner().run_one().await.unwrap());
+    assert_eq!(status(&client, &id).await, InvocationStatus::Success);
+    assert_eq!(
+        client.get_result(&id).await.unwrap().as_deref(),
+        Some("\"partial\"")
+    );
+}
+
+/// A body that raises `TaskTimeoutError` after the deadline fails with it, and
+/// `retry_on_timeout = false` makes that final.
+#[tokio::test]
+async fn body_raising_the_timeout_follows_retry_on_timeout() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut config = TaskConfig::default();
+    config.blocking = true;
+    config.max_retries = 2;
+    config.timeout_ms = Some(30);
+    config.timeout_grace_ms = 2_000;
+    config.retry_on_timeout = false;
+    let body: TaskFn = Arc::new({
+        let calls = Arc::clone(&calls);
+        move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let signal = current_attempt_signal().expect("runner attempt signal");
+            while !signal.is_timed_out() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(RustvelloError::TaskExecution {
+                error_type: TASK_TIMEOUT_ERROR.into(),
+                message: "stopped at the deadline".into(),
+                traceback: None,
+            })
+        }
+    });
+    let (worker, client) = apps(config, body);
+    let id = client
+        .submit(&task_id(), SerializedArguments::new())
+        .await
+        .unwrap();
+    let runner = worker.into_runner();
+    while runner.run_one().await.unwrap() {}
+    assert_eq!(status(&client, &id).await, InvocationStatus::Failed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry after a timeout");
+    let error = client
+        .state_backend()
+        .get_error(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(error.error_type, TASK_TIMEOUT_ERROR);
+    assert_eq!(error.message, "stopped at the deadline");
 }
 
 #[cfg(feature = "sqlite")]
@@ -582,6 +711,7 @@ async fn blocking_body_can_stop_cooperatively_on_its_attempt_signal() {
     let mut config = TaskConfig::default();
     config.blocking = true;
     config.timeout_ms = Some(100);
+    config.timeout_grace_ms = 0;
     let body: TaskFn = Arc::new({
         let stopped = Arc::clone(&stopped);
         move |_| {

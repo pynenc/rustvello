@@ -179,6 +179,9 @@ impl std::fmt::Display for RetryJitter {
 /// Error type recorded when an attempt exceeds its execution deadline.
 pub const TASK_TIMEOUT_ERROR: &str = "TaskTimeoutError";
 
+/// Default grace period after the execution deadline (10 seconds).
+pub const DEFAULT_TIMEOUT_GRACE_MS: u64 = 10_000;
+
 /// Default cap of the exponential retry delay (5 minutes).
 pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 300_000;
 
@@ -191,6 +194,10 @@ fn default_retry_max_delay_ms() -> u64 {
 
 fn default_retry_backoff() -> f64 {
     DEFAULT_RETRY_BACKOFF
+}
+
+fn default_timeout_grace_ms() -> u64 {
+    DEFAULT_TIMEOUT_GRACE_MS
 }
 
 fn default_true() -> bool {
@@ -253,13 +260,20 @@ pub struct TaskConfig {
     #[serde(default)]
     pub retry_jitter: RetryJitter,
     /// Execution deadline of one attempt, in milliseconds. `None` (default)
-    /// means no deadline. An expired attempt fails with [`TASK_TIMEOUT_ERROR`].
+    /// means no deadline. At the deadline the timeout is raised inside the
+    /// body; see `timeout_grace_ms` for what happens if it keeps running.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// Whether a timed-out attempt may be retried (subject to `max_retries`
     /// and `retry_for_errors`). `false` makes a timeout terminal.
     #[serde(default = "default_true")]
     pub retry_on_timeout: bool,
+    /// How long a body may keep running after the timeout was raised inside
+    /// it, in milliseconds (default 10 000). A body still running then is
+    /// abandoned (thread), dropped (async) or killed (worker process), and the
+    /// attempt fails with [`TASK_TIMEOUT_ERROR`]. `0` abandons it at once.
+    #[serde(default = "default_timeout_grace_ms")]
+    pub timeout_grace_ms: u64,
 }
 
 impl TaskConfig {
@@ -300,6 +314,11 @@ impl TaskConfig {
             .filter(|ms| *ms > 0)
             .map(std::time::Duration::from_millis)
     }
+
+    /// The grace period after the deadline before the attempt is abandoned.
+    pub fn timeout_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_grace_ms)
+    }
 }
 
 impl Default for TaskConfig {
@@ -326,6 +345,7 @@ impl Default for TaskConfig {
             retry_jitter: RetryJitter::Equal,
             timeout_ms: None,
             retry_on_timeout: true,
+            timeout_grace_ms: DEFAULT_TIMEOUT_GRACE_MS,
         }
     }
 }
@@ -582,6 +602,7 @@ mod tests {
             retry_jitter: RetryJitter::Full,
             timeout_ms: Some(1_500),
             retry_on_timeout: false,
+            timeout_grace_ms: 250,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let back: TaskConfig = serde_json::from_str(&json).unwrap();
@@ -605,6 +626,7 @@ mod tests {
         assert_eq!(back.retry_jitter, RetryJitter::Full);
         assert_eq!(back.timeout_ms, Some(1_500));
         assert!(!back.retry_on_timeout);
+        assert_eq!(back.timeout_grace_ms, 250);
     }
 
     /// Configs serialized before retry backoff and deadlines existed keep
@@ -620,6 +642,7 @@ mod tests {
             "retry_jitter",
             "timeout_ms",
             "retry_on_timeout",
+            "timeout_grace_ms",
         ] {
             object.remove(key).unwrap();
         }
@@ -628,6 +651,7 @@ mod tests {
         assert_eq!(back.retry_delay(0, 0.5), std::time::Duration::ZERO);
         assert_eq!(back.timeout(), None);
         assert!(back.retry_on_timeout);
+        assert_eq!(back.timeout_grace_ms, DEFAULT_TIMEOUT_GRACE_MS);
         assert_eq!(back.retry_jitter, RetryJitter::Equal);
     }
 

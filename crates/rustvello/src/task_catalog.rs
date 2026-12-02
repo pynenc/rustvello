@@ -223,6 +223,8 @@ impl TaskCatalog {
             timeout_ms: (config.timeout_ms != base.timeout_ms).then_some(config.timeout_ms),
             retry_on_timeout: (config.retry_on_timeout != base.retry_on_timeout)
                 .then_some(config.retry_on_timeout),
+            timeout_grace_ms: (config.timeout_grace_ms != base.timeout_grace_ms)
+                .then_some(config.timeout_grace_ms),
         });
         cache.insert(task_name.to_owned(), Arc::clone(&env_override));
         env_override

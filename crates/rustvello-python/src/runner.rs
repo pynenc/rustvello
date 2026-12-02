@@ -349,6 +349,7 @@ impl PyTaskRunnerBuilder {
         retry_jitter = "equal",
         timeout = None,
         retry_on_timeout = true,
+        timeout_grace = 10.0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn register_task(
@@ -377,6 +378,7 @@ impl PyTaskRunnerBuilder {
         retry_jitter: &str,
         timeout: Option<f64>,
         retry_on_timeout: bool,
+        timeout_grace: f64,
     ) -> PyResult<()> {
         validate_routing(queue, priority)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
@@ -437,6 +439,7 @@ impl PyTaskRunnerBuilder {
             retry_jitter,
             timeout,
             retry_on_timeout,
+            timeout_grace,
         )?;
 
         self.task_registry

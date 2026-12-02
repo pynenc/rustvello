@@ -10,9 +10,15 @@
 //! - request: `{"protocol": 1, "invocation_id", "task_id", "language", "module",
 //!   "name", "args": {key: json}, "num_retries", "parent_invocation_id",
 //!   "traceparent", "tracestate", "workflow": {...} | null,
-//!   "is_workflow_defining"}`;
+//!   "is_workflow_defining", "deadline_ms": <ms> | null}`;
 //! - response: `{"ok": true, "result": "<json>"}` or
 //!   `{"ok": false, "error_type", "message", "traceback"}`.
+//!
+//! `deadline_ms` is the time left until the attempt's execution deadline when
+//! the request is sent (at least 1), or `null` without a deadline. The worker
+//! raises the timeout inside the body when it expires (the Python worker arms
+//! `SIGALRM`), so cleanup code runs. If the body is still running after the
+//! task's grace period, the runner drops the worker, which kills it.
 //!
 //! A worker that exits or breaks the protocol is dropped and replaced on the
 //! next request; the in-flight invocation fails with error type
@@ -25,7 +31,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, Semaphore};
 
-use rustvello_core::context::{InvocationContext, RunnerContext};
+use rustvello_core::context::{current_attempt_signal, InvocationContext, RunnerContext};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::task::DynTask;
 use rustvello_proto::call::SerializedArguments;
@@ -196,6 +202,7 @@ impl SubprocessExecutor {
         task: &dyn DynTask,
         args: &SerializedArguments,
         invocation: &InvocationContext,
+        deadline_ms: Option<u64>,
     ) -> String {
         let task_id = task.task_id();
         let args: serde_json::Map<String, serde_json::Value> = args
@@ -224,6 +231,7 @@ impl SubprocessExecutor {
             "tracestate": invocation.trace_context.tracestate,
             "workflow": workflow,
             "is_workflow_defining": invocation.is_workflow_defining,
+            "deadline_ms": deadline_ms,
         })
         .to_string()
     }
@@ -308,7 +316,14 @@ impl TaskExecutor for SubprocessExecutor {
                 message: format!("subprocess executor closed: {error}"),
             })?;
         let mut worker = self.checkout().await?;
-        let request = Self::request_json(task.as_ref(), &args, &invocation_context);
+        // Measured after checkout: starting a worker may take a while.
+        let deadline_ms = current_attempt_signal()
+            .and_then(|signal| signal.deadline())
+            .map(|at| {
+                let left = at.saturating_duration_since(std::time::Instant::now());
+                u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)
+            });
+        let request = Self::request_json(task.as_ref(), &args, &invocation_context, deadline_ms);
         let outcome = Self::round_trip(&mut worker, &request).await;
         match &outcome {
             // Protocol or process failures leave the worker unusable: drop it (kill_on_drop).
@@ -422,6 +437,34 @@ mod tests {
         assert_eq!(executor.kind(), ExecutorKind::Python);
         // the worker went back to the pool
         assert_eq!(executor.idle.lock().await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_carries_the_time_left_until_the_deadline() {
+        use rustvello_core::context::{AttemptSignal, ATTEMPT_SIGNAL};
+        use std::time::{Duration, Instant};
+
+        let Some(command) = python_worker(
+            "for line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({'ok': True, 'result': json.dumps(req['deadline_ms'])}), flush=True)",
+        ) else {
+            return;
+        };
+        let executor = SubprocessExecutor::new(spec(command), 1);
+        let without = executor
+            .execute(task(), SerializedArguments::new(), invocation(0), runner())
+            .await
+            .unwrap();
+        assert_eq!(without, "null");
+        let signal = AttemptSignal::with_deadline(Some(Instant::now() + Duration::from_secs(30)));
+        let left = ATTEMPT_SIGNAL
+            .scope(
+                signal,
+                executor.execute(task(), SerializedArguments::new(), invocation(0), runner()),
+            )
+            .await
+            .unwrap();
+        let left: u64 = left.parse().unwrap();
+        assert!((20_000..=30_000).contains(&left), "deadline_ms = {left}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -108,29 +108,30 @@ under `retention` (`"purge": "off"` when it is `0`).
 Per-task settings. Apply globally via `[task_defaults]` or per-task via `[tasks.<name>]`
 in a TOML file, or via env vars.
 
-| Field                        | Type                     | Default            | Description                                                             |
-| ---------------------------- | ------------------------ | ------------------ | ----------------------------------------------------------------------- |
-| `max_retries`                | `u32`                    | `0`                | Maximum retry attempts on failure                                       |
-| `queue`                      | `String`                 | `"default"`        | Logical queue used for this task                                        |
-| `priority`                   | `f64`                    | `0.0`              | Priority within the queue, from `-100.0` through `100.0`                |
-| `concurrency_control`        | `ConcurrencyControlType` | `Unlimited`        | Execution-time concurrency mode                                         |
-| `running_concurrency`        | `Option<u32>`            | `None` (unlimited) | Max simultaneous running instances                                      |
-| `registration_concurrency`   | `ConcurrencyControlType` | `Unlimited`        | Registration-time dedup mode                                            |
-| `key_arguments`              | `Vec<String>`            | `[]`               | Arg names used as the concurrency key for `Keys` mode                   |
-| `cache_results`              | `bool`                   | `false`            | Cache and return previous result for identical args                     |
-| `disable_cache_args`         | `Vec<String>`            | `[]`               | Args excluded from cache key computation                                |
-| `retry_for_errors`           | `Vec<String>`            | `[]`               | Error type names that trigger a retry                                   |
-| `on_diff_non_key_args_raise` | `bool`                   | `false`            | Raise if a duplicate is found with different non-key args               |
-| `is_workflow_task`           | `bool`                   | `false`            | Internal marker set by `#[rustvello::workflow]` or language adapters    |
-| `reroute_on_cc`              | `bool`                   | `false`            | Reroute to the existing invocation when hitting concurrency limits      |
-| `parallel_batch_size`        | `usize`                  | `100`              | Batch size used by `parallelize()`                                      |
-| `blocking`                   | `bool`                   | `false`            | Run on a blocking (OS) thread rather than Tokio                         |
-| `retry_delay_ms`             | `u64`                    | `0`                | First retry delay; `0` retries immediately (previous behaviour)         |
-| `retry_max_delay_ms`         | `u64`                    | `300000`           | Cap of the exponential retry delay, before jitter                       |
-| `retry_backoff`              | `f64`                    | `2.0`              | Delay growth factor per retry (values below `1.0` act as `1.0`)         |
-| `retry_jitter`               | `RetryJitter`            | `equal`            | `equal`, `full` or `none`                                               |
-| `timeout_ms`                 | `Option<u64>`            | `None`             | Execution deadline of one attempt; expiry fails with `TaskTimeoutError` |
-| `retry_on_timeout`           | `bool`                   | `true`             | Whether a timed-out attempt may be retried                              |
+| Field                        | Type                     | Default            | Description                                                                 |
+| ---------------------------- | ------------------------ | ------------------ | --------------------------------------------------------------------------- |
+| `max_retries`                | `u32`                    | `0`                | Maximum retry attempts on failure                                           |
+| `queue`                      | `String`                 | `"default"`        | Logical queue used for this task                                            |
+| `priority`                   | `f64`                    | `0.0`              | Priority within the queue, from `-100.0` through `100.0`                    |
+| `concurrency_control`        | `ConcurrencyControlType` | `Unlimited`        | Execution-time concurrency mode                                             |
+| `running_concurrency`        | `Option<u32>`            | `None` (unlimited) | Max simultaneous running instances                                          |
+| `registration_concurrency`   | `ConcurrencyControlType` | `Unlimited`        | Registration-time dedup mode                                                |
+| `key_arguments`              | `Vec<String>`            | `[]`               | Arg names used as the concurrency key for `Keys` mode                       |
+| `cache_results`              | `bool`                   | `false`            | Cache and return previous result for identical args                         |
+| `disable_cache_args`         | `Vec<String>`            | `[]`               | Args excluded from cache key computation                                    |
+| `retry_for_errors`           | `Vec<String>`            | `[]`               | Error type names that trigger a retry                                       |
+| `on_diff_non_key_args_raise` | `bool`                   | `false`            | Raise if a duplicate is found with different non-key args                   |
+| `is_workflow_task`           | `bool`                   | `false`            | Internal marker set by `#[rustvello::workflow]` or language adapters        |
+| `reroute_on_cc`              | `bool`                   | `false`            | Reroute to the existing invocation when hitting concurrency limits          |
+| `parallel_batch_size`        | `usize`                  | `100`              | Batch size used by `parallelize()`                                          |
+| `blocking`                   | `bool`                   | `false`            | Run on a blocking (OS) thread rather than Tokio                             |
+| `retry_delay_ms`             | `u64`                    | `0`                | First retry delay; `0` retries immediately (previous behaviour)             |
+| `retry_max_delay_ms`         | `u64`                    | `300000`           | Cap of the exponential retry delay, before jitter                           |
+| `retry_backoff`              | `f64`                    | `2.0`              | Delay growth factor per retry (values below `1.0` act as `1.0`)             |
+| `retry_jitter`               | `RetryJitter`            | `equal`            | `equal`, `full` or `none`                                                   |
+| `timeout_ms`                 | `Option<u64>`            | `None`             | Execution deadline of one attempt; `TaskTimeoutError` is raised in the body |
+| `retry_on_timeout`           | `bool`                   | `true`             | Whether a timed-out attempt may be retried                                  |
+| `timeout_grace_ms`           | `u64`                    | `10000`            | Time a body may run after its deadline before it is abandoned or killed     |
 
 Retry delays are stored in the backend, not slept in a worker; see
 {doc}`../retries-timeouts-cancellation` for the backoff formula, per-backend

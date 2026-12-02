@@ -24,6 +24,9 @@ create_exception!(rustvello, TaskNotRegisteredError, TaskError);
 create_exception!(rustvello, CycleDetectedError, TaskError);
 create_exception!(rustvello, RunnerNotExecutableError, TaskError);
 create_exception!(rustvello, TaskClassNotFoundError, TaskError);
+// Raised inside a task body when its execution deadline passes (Celery users:
+// `SoftTimeLimitExceeded` is an alias).
+create_exception!(rustvello, TaskTimeoutError, TaskError);
 
 // Invocation hierarchy
 create_exception!(rustvello, InvocationError, RustvelloError);
@@ -266,6 +269,7 @@ pub fn register_exceptions(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<
         "TaskClassNotFoundError",
         py.get_type::<TaskClassNotFoundError>(),
     )?;
+    m.add("TaskTimeoutError", py.get_type::<TaskTimeoutError>())?;
 
     // Invocation
     m.add("InvocationError", py.get_type::<InvocationError>())?;
