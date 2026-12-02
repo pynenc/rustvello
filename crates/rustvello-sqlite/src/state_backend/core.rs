@@ -461,6 +461,7 @@ impl StateBackendCore for SqliteStateBackend {
                  DELETE FROM runner_contexts;",
             )
             .map_err(sql_err)?;
+            tx.execute_batch(super::JOIN_PURGE).map_err(sql_err)?;
             tx.commit().map_err(sql_err)?;
             Ok(())
         })

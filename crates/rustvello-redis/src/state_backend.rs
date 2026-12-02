@@ -27,7 +27,7 @@ fn prefixed_key(prefix: &str, suffix: &str) -> String {
 /// in Redis keys with structured prefixes.
 #[non_exhaustive]
 pub struct RedisStateBackend {
-    pool: Arc<RedisPool>,
+    pub(crate) pool: Arc<RedisPool>,
     inv_prefix: String,
     call_prefix: String,
     result_prefix: String,
@@ -305,6 +305,7 @@ impl StateBackendCore for RedisStateBackend {
         ] {
             conn.del::<_, ()>(key).await.map_err(redis_err)?;
         }
+        self.purge_joins().await?;
         Ok(())
     }
 }

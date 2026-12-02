@@ -791,6 +791,10 @@ impl Database {
             .await
             .map_err(pg_err)?;
         client
+            .batch_execute(crate::join::JOIN_DDL)
+            .await
+            .map_err(pg_err)?;
+        client
             .execute(
                 "INSERT INTO rustvello_schema_version (version) VALUES ($1)
                  ON CONFLICT (singleton) DO UPDATE SET version = EXCLUDED.version",
@@ -802,7 +806,7 @@ impl Database {
 }
 
 /// Version of the DDL batch in `apply_schema_ddl`; bump it whenever that batch changes.
-const SCHEMA_DDL_VERSION: i32 = 2;
+const SCHEMA_DDL_VERSION: i32 = 3;
 
 pub(crate) fn pg_err(e: RustvelloError) -> RustvelloError {
     e

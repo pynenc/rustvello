@@ -25,6 +25,12 @@ mod state_backend_suite {
     rustvello_test_suite::state_backend_suite!(SqliteStateBackend::new(make_db()));
 }
 
+mod join_suite {
+    use super::*;
+    use rustvello_sqlite::state_backend::SqliteStateBackend;
+    rustvello_test_suite::join_suite!(SqliteStateBackend::new(make_db()));
+}
+
 mod trigger_suite {
     use super::*;
     use rustvello_sqlite::trigger::SqliteTriggerStore;

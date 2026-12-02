@@ -506,6 +506,8 @@ impl Database {
              WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL",
         )
         .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
+        conn.execute_batch(crate::state_backend::JOIN_SCHEMA)
+            .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
 
         Ok(())
     }

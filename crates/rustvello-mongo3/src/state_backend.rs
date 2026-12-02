@@ -31,7 +31,7 @@ const RUNNER_CTX_COL: &str = "state_runner_contexts";
 /// BSON documents keyed by their IDs.
 #[non_exhaustive]
 pub struct Mongo3StateBackend {
-    pool: Arc<MongoPool>,
+    pub(crate) pool: Arc<MongoPool>,
 }
 
 impl Mongo3StateBackend {
@@ -287,6 +287,7 @@ impl StateBackendCore for Mongo3StateBackend {
             let col = db.collection::<mongodb::bson::Document>(col_name);
             col.delete_many(doc! {}, None).await.map_err(mongo_err)?;
         }
+        self.purge_joins().await?;
         Ok(())
     }
 }

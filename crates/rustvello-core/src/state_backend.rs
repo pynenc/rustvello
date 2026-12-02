@@ -127,16 +127,25 @@ const fn default_runner_language() -> TaskLanguage {
 
 /// State backend interface — persistence of invocations and results.
 ///
-/// Mirrors pynenc's `BaseStateBackend`. This is a composite trait combining three sub-traits:
+/// Mirrors pynenc's `BaseStateBackend`. This is a composite trait combining four sub-traits:
 /// - [`StateBackendCore`] — invocation/result/history storage, cleanup, introspection
 /// - [`StateBackendQuery`] — workflow queries, workflow discovery, workflow data
 /// - [`StateBackendRunner`] — runner context, runner analytics, time-range queries
+/// - [`StateBackendJoin`] — stored joins (group, chain, chord)
 ///
 /// Implementations should implement the sub-traits directly.
 /// This supertrait is auto-implemented via a blanket impl.
-pub trait StateBackend: StateBackendCore + StateBackendQuery + StateBackendRunner {}
+pub trait StateBackend:
+    StateBackendCore + StateBackendQuery + StateBackendRunner + StateBackendJoin
+{
+}
 
-impl<T: StateBackendCore + StateBackendQuery + StateBackendRunner> StateBackend for T {}
+impl<T: StateBackendCore + StateBackendQuery + StateBackendRunner + StateBackendJoin> StateBackend
+    for T
+{
+}
+
+pub use crate::join::StateBackendJoin;
 
 // ===========================================================================
 // Sub-trait: StateBackendCore

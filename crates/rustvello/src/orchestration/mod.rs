@@ -11,6 +11,7 @@
 mod backends;
 mod control;
 mod dispatch;
+mod joins;
 mod maintenance;
 mod retrieval;
 mod routing;
@@ -19,6 +20,7 @@ mod triggers;
 
 pub use control::CancelOutcome;
 pub(crate) use dispatch::queue_names_for_retrieval;
+pub use joins::{JoinOutcome, JOIN_ERROR_KEY};
 pub use routing::RouteCallResult;
 
 use std::collections::BTreeMap;
@@ -347,6 +349,9 @@ impl Orchestrator {
                 .expect("ordinary status publication always returns a record");
             self.report_published_status(invocation_id, runner_id, status, task_id, arguments)
                 .await?;
+            if status.is_terminal() {
+                self.report_join_member_final(invocation_id).await;
+            }
             return Ok(record);
         }
         // 1. Atomic status transition
@@ -384,6 +389,11 @@ impl Orchestrator {
                 arguments,
             };
             tm.report_status_change(&ctx).await?;
+        }
+
+        // 5. Joins waiting on this invocation
+        if status.is_terminal() {
+            self.report_join_member_final(invocation_id).await;
         }
 
         Ok(record)
@@ -541,6 +551,7 @@ impl Orchestrator {
                 arguments.clone(),
             )
             .await?;
+            self.report_join_member_final(invocation_id).await;
         } else {
             self.backends
                 .state_backend
@@ -643,6 +654,7 @@ impl Orchestrator {
                 arguments.clone(),
             )
             .await?;
+            self.report_join_member_final(invocation_id).await;
         } else {
             self.backends
                 .state_backend

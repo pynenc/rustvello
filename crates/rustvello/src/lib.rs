@@ -76,9 +76,10 @@ pub use rustvello_rabbitmq as rabbitmq;
 
 #[allow(unused_imports)]
 pub mod prelude {
+    pub use crate::app::{JoinHandle, JoinStepSpec};
     pub use crate::app::{RustvelloApp, TaskEntry};
     pub use crate::builder::Rustvello;
-    pub use crate::orchestration::CancelOutcome;
+    pub use crate::orchestration::{CancelOutcome, JoinOutcome};
     #[cfg(feature = "rayon")]
     pub use crate::runner::RayonRunner;
     pub use crate::runner::{PersistentTokioRunner, TaskRunner};
@@ -90,6 +91,7 @@ pub mod prelude {
     pub use rustvello_proto::config::*;
     pub use rustvello_proto::identifiers::*;
     pub use rustvello_proto::invocation::*;
+    pub use rustvello_proto::join::{JoinFailurePolicy, JoinId};
     pub use rustvello_proto::status::*;
     pub use rustvello_proto::trigger::*;
 }

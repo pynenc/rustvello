@@ -175,7 +175,7 @@ impl Orchestrator {
                         )
                         .await
                     {
-                        Ok(_) => {}
+                        Ok(_) => self.report_join_member_final(&inv_id).await,
                         Err(RustvelloError::InvalidStatusTransition { .. }) => {}
                         Err(e) => return Err(e),
                     }

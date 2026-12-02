@@ -1,5 +1,10 @@
 mod delegation;
+mod joins;
 mod submission;
+
+pub use joins::{
+    Chain, Group, JoinBuilder, JoinHandle, JoinStepSpec, DEFAULT_RESULTS_ARG, DEFAULT_RESULT_ARG,
+};
 
 use std::sync::Arc;
 

@@ -23,6 +23,7 @@ pub mod client_data_store;
 pub mod concurrency;
 pub mod helpers;
 pub mod isolation;
+pub mod join;
 pub mod lifecycle;
 pub mod orchestrator;
 pub mod state_backend;

@@ -1,0 +1,372 @@
+//! Stored joins: group, chain and chord without a waiting worker.
+//!
+//! A join waits for a fixed list of member invocations. When every member has
+//! reached a final status, the join submits its callback once, with the
+//! members' results in member order. A chain is a join of one member whose
+//! callback, when submitted, continues with the remaining steps.
+//!
+//! The join keeps the *set* of finished members, not a counter: reporting the
+//! same member twice changes nothing. The callback's invocation id is derived
+//! from the join id, so a repeated completion never submits a second callback.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::identifiers::{InvocationId, TaskId};
+
+/// Namespace of ids derived from a join id (UUID v5).
+/// Changing it changes every derived id: never do that.
+const JOIN_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
+    0x4d, 0x1e, 0x8a, 0x27, 0xc3, 0x90, 0x4f, 0x5b, 0x9e, 0x62, 0x0b, 0x7d, 0x31, 0xa4, 0xe8, 0x15,
+]);
+
+/// Identifies one stored join (UUID).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JoinId(Arc<str>);
+
+impl JoinId {
+    /// A fresh random join id.
+    pub fn new() -> Self {
+        Self(Arc::from(uuid::Uuid::new_v4().to_string()))
+    }
+
+    pub fn from_string(id: impl Into<Arc<str>>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn derive(&self, suffix: &str) -> String {
+        let name = format!("{}\n{suffix}", self.0);
+        uuid::Uuid::new_v5(&JOIN_NAMESPACE, name.as_bytes()).to_string()
+    }
+
+    /// Invocation id of the callback this join submits.
+    pub fn callback_invocation_id(&self) -> InvocationId {
+        InvocationId::from_string(self.derive("callback"))
+    }
+
+    /// Id of the join that continues a chain after this one.
+    pub fn next_in_chain(&self) -> JoinId {
+        JoinId(Arc::from(self.derive("next")))
+    }
+
+    /// Id of the join `steps` links further down a chain (`0` is this join).
+    pub fn nth_in_chain(&self, steps: usize) -> JoinId {
+        let mut id = self.clone();
+        for _ in 0..steps {
+            id = id.next_in_chain();
+        }
+        id
+    }
+}
+
+impl Default for JoinId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for JoinId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for JoinId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What a join does when a member ends in a status other than `Success`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinFailurePolicy {
+    /// The join fails and the callback never runs (Celery's default).
+    #[default]
+    Fail,
+    /// The callback runs and receives an error description for that member.
+    Call,
+}
+
+impl JoinFailurePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fail => "fail",
+            Self::Call => "call",
+        }
+    }
+}
+
+impl FromStr for JoinFailurePolicy {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "fail" => Ok(Self::Fail),
+            "call" => Ok(Self::Call),
+            other => Err(format!(
+                "on_member_failure must be \"fail\" or \"call\", not {other:?}"
+            )),
+        }
+    }
+}
+
+/// The task a join submits, with its fixed arguments and route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinStep {
+    pub task_id: TaskId,
+    /// Extra keyword arguments; each value is JSON, like `SerializedArguments`.
+    #[serde(default)]
+    pub kwargs: BTreeMap<String, String>,
+    /// Parameter that receives the joined results.
+    pub arg_name: String,
+    pub queue: String,
+    pub priority: f64,
+    /// Whether the callback task is a workflow root.
+    #[serde(default)]
+    pub workflow_root: bool,
+}
+
+/// Lifecycle of a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinState {
+    /// Some members are not final yet, or nobody started the completion.
+    Waiting,
+    /// A process is completing the join. A claim older than the stale
+    /// threshold belongs to a dead process and may be taken over.
+    Claimed,
+    /// The callback was submitted.
+    Completed,
+    /// A member failed under [`JoinFailurePolicy::Fail`]; no callback.
+    Failed,
+}
+
+impl JoinState {
+    /// Whether the join still has to submit its callback or fail.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Waiting | Self::Claimed)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Claimed => "claimed",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl FromStr for JoinState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "waiting" => Ok(Self::Waiting),
+            "claimed" => Ok(Self::Claimed),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("unknown join state {other:?}")),
+        }
+    }
+}
+
+/// One stored join.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinRecord {
+    pub join_id: JoinId,
+    /// Member invocations, in the order their results are passed.
+    pub members: Vec<InvocationId>,
+    /// Members already seen in a final status (a set, in member order).
+    #[serde(default)]
+    pub finished: Vec<InvocationId>,
+    pub callback: JoinStep,
+    #[serde(default)]
+    pub on_member_failure: JoinFailurePolicy,
+    /// Chain steps that follow the callback, in order.
+    #[serde(default)]
+    pub remaining_steps: Vec<JoinStep>,
+    pub state: JoinState,
+    #[serde(default)]
+    pub claimed_at: Option<DateTime<Utc>>,
+    /// The member that failed the join, when `state` is `Failed`.
+    #[serde(default)]
+    pub failed_member: Option<InvocationId>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl JoinRecord {
+    /// A new waiting join.
+    pub fn new(
+        join_id: JoinId,
+        members: Vec<InvocationId>,
+        callback: JoinStep,
+        on_member_failure: JoinFailurePolicy,
+        remaining_steps: Vec<JoinStep>,
+    ) -> Self {
+        Self {
+            join_id,
+            members,
+            finished: Vec::new(),
+            callback,
+            on_member_failure,
+            remaining_steps,
+            state: JoinState::Waiting,
+            claimed_at: None,
+            failed_member: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    /// Invocation id of the callback this join submits.
+    pub fn callback_invocation_id(&self) -> InvocationId {
+        self.join_id.callback_invocation_id()
+    }
+
+    /// Whether every member has been seen in a final status.
+    pub fn all_finished(&self) -> bool {
+        self.members.iter().all(|m| self.finished.contains(m))
+    }
+
+    /// Record a member as finished; returns whether this changed anything.
+    ///
+    /// Unknown invocations and repeated reports are ignored.
+    pub fn mark_finished(&mut self, member: &InvocationId) -> bool {
+        if !self.members.contains(member) || self.finished.contains(member) {
+            return false;
+        }
+        self.finished.push(member.clone());
+        self.order_finished();
+        true
+    }
+
+    /// Replace the finished set, keeping only members, in member order.
+    pub fn set_finished(&mut self, finished: impl IntoIterator<Item = InvocationId>) {
+        let seen: Vec<InvocationId> = finished.into_iter().collect();
+        self.finished = self
+            .members
+            .iter()
+            .filter(|m| seen.contains(m))
+            .cloned()
+            .collect();
+        self.finished.dedup();
+    }
+
+    fn order_finished(&mut self) {
+        let seen = std::mem::take(&mut self.finished);
+        self.set_finished(seen);
+    }
+
+    /// Whether a process may claim the completion now.
+    pub fn is_claimable(&self, now: DateTime<Utc>, stale_after_seconds: u64) -> bool {
+        match self.state {
+            JoinState::Waiting => true,
+            JoinState::Claimed => self.claimed_at.is_none_or(|at| {
+                let stale =
+                    chrono::Duration::seconds(stale_after_seconds.min(i64::MAX as u64) as i64);
+                now.signed_duration_since(at) >= stale
+            }),
+            JoinState::Completed | JoinState::Failed => false,
+        }
+    }
+
+    /// Claim the completion at `now`.
+    pub fn claim(&mut self, now: DateTime<Utc>) {
+        self.state = JoinState::Claimed;
+        self.claimed_at = Some(now);
+    }
+
+    /// Move an open join to a final state; a finished join keeps its outcome.
+    pub fn finish(&mut self, state: JoinState, failed_member: Option<InvocationId>) -> bool {
+        if !self.state.is_open() || state.is_open() {
+            return false;
+        }
+        self.state = state;
+        self.failed_member = failed_member;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step() -> JoinStep {
+        JoinStep {
+            task_id: TaskId::new("shop", "total"),
+            kwargs: BTreeMap::new(),
+            arg_name: "results".into(),
+            queue: "default".into(),
+            priority: 0.0,
+            workflow_root: false,
+        }
+    }
+
+    #[test]
+    fn derived_ids_are_stable_and_distinct() {
+        let join = JoinId::from_string("6c0e8f4a-1d2b-4c3d-9e8f-0a1b2c3d4e5f");
+        assert_eq!(join.callback_invocation_id(), join.callback_invocation_id());
+        assert_ne!(
+            join.callback_invocation_id().as_str(),
+            join.next_in_chain().as_str()
+        );
+        assert_eq!(join.nth_in_chain(2), join.next_in_chain().next_in_chain());
+        assert_eq!(join.nth_in_chain(0), join);
+    }
+
+    #[test]
+    fn finished_is_a_set_in_member_order() {
+        let a = InvocationId::new();
+        let b = InvocationId::new();
+        let mut join = JoinRecord::new(
+            JoinId::new(),
+            vec![a.clone(), b.clone()],
+            step(),
+            JoinFailurePolicy::Fail,
+            Vec::new(),
+        );
+        assert!(join.mark_finished(&b));
+        assert!(!join.mark_finished(&b), "a repeated report changes nothing");
+        assert!(!join.mark_finished(&InvocationId::new()), "not a member");
+        assert!(!join.all_finished());
+        assert!(join.mark_finished(&a));
+        assert_eq!(join.finished, vec![a, b]);
+        assert!(join.all_finished());
+    }
+
+    #[test]
+    fn claims_go_stale_and_final_states_stay() {
+        let mut join = JoinRecord::new(
+            JoinId::new(),
+            vec![InvocationId::new()],
+            step(),
+            JoinFailurePolicy::Call,
+            Vec::new(),
+        );
+        let now = Utc::now();
+        assert!(join.is_claimable(now, 60));
+        join.claim(now);
+        assert!(!join.is_claimable(now, 60));
+        assert!(join.is_claimable(now + chrono::Duration::seconds(61), 60));
+        assert!(join.finish(JoinState::Completed, None));
+        assert!(!join.finish(JoinState::Failed, None));
+        assert_eq!(join.state, JoinState::Completed);
+        assert!(!join.is_claimable(now + chrono::Duration::days(1), 0));
+    }
+
+    #[test]
+    fn policy_parses() {
+        assert_eq!("call".parse(), Ok(JoinFailurePolicy::Call));
+        assert!("sometimes".parse::<JoinFailurePolicy>().is_err());
+    }
+}

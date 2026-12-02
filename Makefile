@@ -53,12 +53,12 @@ test-rust: ## Run Rust tests
 	@cargo test --workspace --exclude py-rustvello
 
 .PHONY: test-fault
-test-fault: ## Run the fault-injection suites (SQLite process kills at every publication, trigger and delayed-retry boundary, a worker killed after its side effects, in-process trigger faults)
+test-fault: ## Run the fault-injection suites (SQLite process kills at every publication, trigger, join and delayed-retry boundary, a worker killed after its side effects, in-process trigger faults)
 	@echo "🚀 Testing Rust: SQLite process kills, trigger outbox faults and durable retries"
 	@cargo test -p rustvello --features sqlite-fault-injection \
 		--test publication_crash_acceptance --test trigger_crash_acceptance \
 		--test stale_owner_concurrency --test trigger_fallback_faults \
-		--test durable_retry_kill --test idempotency_kill -- --test-threads=1
+		--test durable_retry_kill --test idempotency_kill --test join_kill -- --test-threads=1
 	@echo "🚀 Testing Rust: SQLite backend with failpoints compiled in"
 	@cargo test -p rustvello-sqlite --features fault-injection -- --test-threads=1
 

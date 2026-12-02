@@ -517,6 +517,59 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
+    impl crate::join::StateBackendJoin for TestStateBackend {
+        async fn create_join(
+            &self,
+            _join: &rustvello_proto::join::JoinRecord,
+        ) -> RustvelloResult<bool> {
+            Err(crate::error::RustvelloError::NotSupported {
+                backend: "TestStateBackend".into(),
+                method: "create_join".into(),
+            })
+        }
+        async fn get_join(
+            &self,
+            _join_id: &rustvello_proto::join::JoinId,
+        ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+            Ok(None)
+        }
+        async fn get_member_joins(
+            &self,
+            _member: &InvocationId,
+        ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
+            Ok(Vec::new())
+        }
+        async fn record_join_member_final(
+            &self,
+            _join_id: &rustvello_proto::join::JoinId,
+            _member: &InvocationId,
+        ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+            Ok(None)
+        }
+        async fn claim_join(
+            &self,
+            _join_id: &rustvello_proto::join::JoinId,
+            _stale_after_seconds: u64,
+        ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+            Ok(None)
+        }
+        async fn finish_join(
+            &self,
+            _join_id: &rustvello_proto::join::JoinId,
+            _state: rustvello_proto::join::JoinState,
+            _failed_member: Option<&InvocationId>,
+        ) -> RustvelloResult<()> {
+            Ok(())
+        }
+        async fn get_open_joins(
+            &self,
+            _limit: usize,
+        ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
+            Ok(Vec::new())
+        }
+    }
+
     fn make_executor() -> (DeterministicExecutor, InvocationId) {
         let wf_id = InvocationId::from_string("test-workflow-001".to_string());
         let backend = Arc::new(TestStateBackend::new());

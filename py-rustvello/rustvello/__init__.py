@@ -72,6 +72,7 @@ from rustvello.rustvello import (
 __version__: str = get_version()
 
 from rustvello.app import App, CurrentInvocation, ForeignTaskHandle, Invocation, TaskHandle, TaskLanguage
+from rustvello.canvas import JOIN_ERROR_KEY, Group, JoinHandle, is_member_error
 
 __all__ = [
     # Standalone DX layer
@@ -81,6 +82,11 @@ __all__ = [
     "Invocation",
     "TaskHandle",
     "TaskLanguage",
+    # Group, chain and chord
+    "Group",
+    "JOIN_ERROR_KEY",
+    "JoinHandle",
+    "is_member_error",
     # Public API — types and configuration
     "AppConfig",
     "ConcurrencyControlType",

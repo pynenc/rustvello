@@ -12,6 +12,9 @@
 //!
 //! An invocation recovered `max_invocation_recoveries` times fails with
 //! `RecoveryLimitExceeded` instead of being re-queued forever.
+//!
+//! Each pass also sweeps stored joins (see `joins.rs`): an open join whose
+//! members are all final gets its callback submitted exactly once.
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_proto::config::AppConfig;
@@ -105,6 +108,11 @@ impl Orchestrator {
                     ""
                 }
             );
+        }
+        // Joins whose last member's report was lost (a crash between the
+        // member's final status and the join update, or a dead claimer).
+        if let Err(error) = self.sweep_joins(app_config).await {
+            tracing::error!("recovery: join sweep failed: {error}");
         }
         Ok(recovered)
     }
