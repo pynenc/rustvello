@@ -20,6 +20,7 @@ use rustvello_proto::invocation::{InvocationDTO, TraceContextCarrier};
 use rustvello_proto::status::InvocationStatus;
 use rustvello_redis::prelude::*;
 use rustvello_test_suite::lifecycle::BackendTriple;
+use rustvello_test_suite::purge::PurgeBackends;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{
     core::{IntoContainerPort, WaitFor},
@@ -195,6 +196,22 @@ async fn make_triple() -> (testcontainers::ContainerAsync<Redis>, BackendTriple)
         state_backend: Arc::new(RedisStateBackend::new(pool)),
     };
     (container, triple)
+}
+
+async fn make_purge_backends() -> (testcontainers::ContainerAsync<Redis>, PurgeBackends) {
+    let (container, uri) = redis_uri().await;
+    let pool = make_pool(&uri);
+    let backends = PurgeBackends {
+        orchestrator: Arc::new(RedisOrchestrator::new(Arc::clone(&pool))),
+        state_backend: Arc::new(RedisStateBackend::new(Arc::clone(&pool))),
+        client_data_store: Arc::new(RedisClientDataStore::new(pool)),
+    };
+    (container, backends)
+}
+
+mod purge_suite {
+    use super::*;
+    rustvello_test_suite::async_purge_suite!(make_purge_backends());
 }
 
 mod broker_suite {

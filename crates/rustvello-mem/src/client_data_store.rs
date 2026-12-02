@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use tokio::sync::Mutex;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 use rustvello_core::client_data_store::ClientDataStore;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
@@ -13,7 +14,8 @@ use rustvello_core::error::{RustvelloError, RustvelloResult};
 /// All data lives in process memory and is lost on restart.
 /// Suitable for tests and development.
 pub struct MemClientDataStore {
-    data: Mutex<HashMap<String, String>>,
+    /// key → (value, last stored at)
+    data: Mutex<HashMap<String, (String, DateTime<Utc>)>>,
 }
 
 impl MemClientDataStore {
@@ -36,7 +38,7 @@ impl ClientDataStore for MemClientDataStore {
         self.data
             .lock()
             .await
-            .insert(key.to_owned(), value.to_owned());
+            .insert(key.to_owned(), (value.to_owned(), Utc::now()));
         Ok(())
     }
 
@@ -45,13 +47,29 @@ impl ClientDataStore for MemClientDataStore {
             .lock()
             .await
             .get(key)
-            .cloned()
+            .map(|(value, _)| value.clone())
             .ok_or_else(|| RustvelloError::state_backend(format!("key not found: {key}")))
     }
 
     async fn purge(&self) -> RustvelloResult<()> {
         self.data.lock().await.clear();
         Ok(())
+    }
+
+    async fn remove_unused(
+        &self,
+        keys: &[String],
+        stored_before: DateTime<Utc>,
+    ) -> RustvelloResult<usize> {
+        let mut data = self.data.lock().await;
+        let mut removed = 0;
+        for key in keys {
+            if data.get(key).is_some_and(|(_, at)| *at < stored_before) {
+                data.remove(key);
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     fn backend_name(&self) -> &'static str {

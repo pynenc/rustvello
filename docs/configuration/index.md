@@ -101,6 +101,23 @@ From Python: `config.auto_final_invocation_purge_hours = 24`. `App.health()`,
 `/health`, `/api/config` and `python -m rustvello.doctor` show the setting
 under `retention` (`"purge": "off"` when it is `0`).
 
+**What a purge removes.** Every stored record of the invocation, on every
+backend: its status, history, result and error, its task and call index
+entries, retries, concurrency and waiting records, its submission record and
+the workflow data it owns. Its call (the arguments) goes too when no other
+invocation shares it, and so does client data that only it held and that was
+not stored again within the retention. A runner's stored context goes once no
+invocation refers to that runner.
+
+**What it keeps.** An invocation that is not finished, one another invocation
+waits on, and one whose parent or workflow root is still running. These are
+checked again one retention period later.
+
+**How often and how much.** A worker purges in its maintenance slot (every
+`atomic_service_interval_minutes`, 5 minutes by default), at most 10 batches
+of 500 invocations per pass, oldest first. Each pass reads an index of
+finished invocations by time, so its cost does not grow with history.
+
 ---
 
 ## TaskConfig

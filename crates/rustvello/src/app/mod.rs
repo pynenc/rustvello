@@ -277,6 +277,7 @@ impl RustvelloApp {
     pub fn into_runner(self) -> crate::runner::TaskRunner {
         let crate::orchestration::RunnerPorts {
             broker,
+            client_data_store,
             invocation_control,
             state_backend,
             trigger_manager,
@@ -292,6 +293,7 @@ impl RustvelloApp {
             trigger_manager,
         )
         .with_shared_event_emitter(event_emitter)
+        .with_client_data_store(client_data_store)
     }
 }
 

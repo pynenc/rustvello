@@ -66,6 +66,7 @@ fn all_shared_tests_are_consumed() {
         "trigger.rs",
         "client_data_store.rs",
         "lifecycle.rs",
+        "purge.rs",
     ];
     for module in &modules {
         let path = suite_dir.join(module);

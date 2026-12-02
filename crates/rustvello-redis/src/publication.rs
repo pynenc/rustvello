@@ -262,6 +262,9 @@ impl RuntimePublication for RedisPublication {
             redis.call('SET', status_key, ARGV[7])
             redis.call('SADD', p .. 'orch:task_inv:' .. ARGV[10], id)
             redis.call('SADD', p .. 'orch:call_inv:' .. ARGV[5], id)
+            redis.call('SADD', p .. 'orch:inv_idx:' .. id,
+                p .. 'orch:task_inv:' .. ARGV[10], p .. 'orch:call_inv:' .. ARGV[5])
+            redis.call('SADD', p .. 'state:call_inv:' .. ARGV[5], id)
             redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[8])
             redis.call('ZADD', p .. 'state:history_ts', ARGV[9], ARGV[8])
             if ARGV[15] ~= '' then redis.call('SADD', p .. 'state:wf:' .. ARGV[15], id) end
@@ -552,7 +555,7 @@ impl RuntimePublication for RedisPublication {
                     local reverse = p .. 'orch:cc_rev:' .. id
                     for _, key in ipairs(redis.call('SMEMBERS', reverse)) do redis.call('SREM', key, id) end
                     redis.call('DEL', reverse)
-                    if ARGV[14] == '1' then redis.call('SET', p .. 'orch:auto_purge:' .. id, ARGV[15]) end
+                    if ARGV[14] == '1' then redis.call('ZADD', p .. 'orch:auto_purge', ARGV[15], id) end
                 end
                 return 1
                 "#,
@@ -587,7 +590,7 @@ impl RuntimePublication for RedisPublication {
                     "0"
                 })
                 .arg(if auto_purge { "1" } else { "0" })
-                .arg(final_record.timestamp.to_rfc3339())
+                .arg(final_record.timestamp.timestamp_millis())
                 .arg(task)
                 .arg(if route.is_some() { "1" } else { "0" })
                 .arg(route_queue)

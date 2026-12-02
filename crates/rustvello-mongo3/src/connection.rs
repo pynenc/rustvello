@@ -278,6 +278,24 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         )
         .await?;
 
+    // Retention purge lookups: call users and records owned by an invocation.
+    for (collection, field) in [
+        ("state_invocations", "call_id"),
+        ("state_workflow_data", "workflow_id"),
+        ("state_workflow_sub_invocations", "workflow_id"),
+        ("state_workflow_sub_invocations", "sub_invocation_id"),
+        ("client_data_store", "stored_at"),
+    ] {
+        db.collection::<mongodb::bson::Document>(collection)
+            .create_index(
+                IndexModel::builder()
+                    .keys(mongodb::bson::doc! { field: 1 })
+                    .build(),
+                None,
+            )
+            .await?;
+    }
+
     // Cover membership filtering and stable page order without a collection scan.
     db.collection::<mongodb::bson::Document>("state_invocations")
         .create_index(

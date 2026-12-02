@@ -262,6 +262,16 @@ impl PersistentTokioRunner {
         self
     }
 
+    /// Client data store whose entries the retention purge removes once no
+    /// finished invocation holds them. Without it, client data is kept.
+    pub fn with_client_data_store(
+        mut self,
+        client_data_store: Arc<rustvello_core::client_data_store::ClientDataStoreManager>,
+    ) -> Self {
+        self.control_plane.client_data_store = Some(client_data_store);
+        self
+    }
+
     /// Get a snapshot of the current worker state for a specific worker.
     pub fn worker_state(&self) -> HashMap<RunnerId, WorkerState> {
         self.worker_states

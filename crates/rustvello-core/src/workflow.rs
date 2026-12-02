@@ -333,6 +333,12 @@ mod tests {
             self.data.lock().unwrap().clear();
             Ok(())
         }
+        async fn purge_invocation(
+            &self,
+            _id: &InvocationId,
+        ) -> RustvelloResult<crate::purge::PurgedState> {
+            Ok(crate::purge::PurgedState::default())
+        }
     }
 
     #[async_trait::async_trait]
@@ -467,6 +473,9 @@ mod tests {
                 backend: "TestStateBackend".into(),
                 method: "get_runner_context".into(),
             })
+        }
+        async fn remove_runner_context(&self, _runner_id: &str) -> RustvelloResult<()> {
+            Ok(())
         }
         async fn get_runner_contexts_by_parent(
             &self,

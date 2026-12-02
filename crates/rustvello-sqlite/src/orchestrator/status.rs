@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::OrchestratorStatus;
@@ -12,6 +12,21 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err};
 
 use super::SqliteOrchestrator;
+
+/// PURGE RECORDS (control, SQLite): every table holding one invocation's
+/// control records, as `(table, invocation column)`. Deleted in this order in
+/// one transaction; the purge-schedule entry is last.
+const CONTROL_RECORDS: &[(&str, &str)] = &[
+    ("submission_publications", "invocation_id"),
+    ("broker_queue", "invocation_id"),
+    ("status_records", "invocation_id"),
+    ("cc_arg_pairs", "invocation_id"),
+    ("waiting_for", "waiter_id"),
+    ("waiting_for", "waited_on_id"),
+    ("retries", "invocation_id"),
+    ("invocations", "invocation_id"),
+    ("auto_purge_schedule", "invocation_id"),
+];
 
 #[async_trait]
 impl OrchestratorStatus for SqliteOrchestrator {
@@ -145,34 +160,13 @@ impl OrchestratorStatus for SqliteOrchestrator {
         blocking(move || {
             let conn = db.conn.lock().map_err(lock_err)?;
             let tx = conn.unchecked_transaction().map_err(sql_err)?;
-            let id = invocation_id.as_str();
-            tx.execute(
-                "INSERT INTO submission_publications (invocation_id, identity_json)
-                 SELECT invocation_id, '' FROM invocations WHERE invocation_id = ?1
-                 ON CONFLICT(invocation_id) DO UPDATE SET identity_json = ''",
-                [id],
-            )
-            .map_err(sql_err)?;
-            tx.execute("DELETE FROM broker_queue WHERE invocation_id = ?1", [id])
+            for (table, column) in CONTROL_RECORDS {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE {column} = ?1"),
+                    [invocation_id.as_str()],
+                )
                 .map_err(sql_err)?;
-            tx.execute("DELETE FROM status_records WHERE invocation_id = ?1", [id])
-                .map_err(sql_err)?;
-            tx.execute("DELETE FROM cc_arg_pairs WHERE invocation_id = ?1", [id])
-                .map_err(sql_err)?;
-            tx.execute(
-                "DELETE FROM waiting_for WHERE waiter_id = ?1 OR waited_on_id = ?1",
-                [id],
-            )
-            .map_err(sql_err)?;
-            tx.execute("DELETE FROM retries WHERE invocation_id = ?1", [id])
-                .map_err(sql_err)?;
-            tx.execute("DELETE FROM invocations WHERE invocation_id = ?1", [id])
-                .map_err(sql_err)?;
-            tx.execute(
-                "DELETE FROM auto_purge_schedule WHERE invocation_id = ?1",
-                [id],
-            )
-            .map_err(sql_err)?;
+            }
             tx.commit().map_err(sql_err)?;
             Ok(())
         })
@@ -333,41 +327,33 @@ impl OrchestratorStatus for SqliteOrchestrator {
         .await
     }
 
-    async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>> {
+    async fn due_for_purge(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: usize,
+    ) -> RustvelloResult<Vec<InvocationId>> {
         let db = Arc::clone(&self.db);
-        let expired: Vec<String> = blocking(move || {
-            let threshold = Utc::now()
-                - chrono::Duration::seconds(i64::try_from(max_age_secs).unwrap_or(i64::MAX));
-            let threshold_str = threshold.to_rfc3339();
-
+        blocking(move || {
             let conn = db.conn.lock().map_err(lock_err)?;
-            let tx = conn.unchecked_transaction().map_err(sql_err)?;
-            let mut stmt = tx
-                .prepare("SELECT invocation_id FROM auto_purge_schedule WHERE scheduled_at <= ?1")
+            let mut stmt = conn
+                .prepare(
+                    "SELECT invocation_id FROM auto_purge_schedule
+                     WHERE scheduled_at <= ?1 ORDER BY scheduled_at LIMIT ?2",
+                )
                 .map_err(sql_err)?;
-            let rows: Vec<String> = stmt
-                .query_map([&threshold_str], |row| row.get(0))
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![
+                        older_than.to_rfc3339(),
+                        i64::try_from(limit).unwrap_or(i64::MAX)
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
                 .map_err(sql_err)?
                 .collect::<Result<Vec<String>, _>>()
                 .map_err(sql_err)?;
-            drop(stmt);
-            tx.execute(
-                "DELETE FROM auto_purge_schedule WHERE scheduled_at <= ?1",
-                [&threshold_str],
-            )
-            .map_err(sql_err)?;
-            tx.commit().map_err(sql_err)?;
-            Ok(rows)
+            Ok(rows.into_iter().map(InvocationId::from_string).collect())
         })
-        .await?;
-
-        let mut purged = Vec::new();
-        for id_str in expired {
-            let inv_id = InvocationId::from_string(id_str);
-            if self.remove_invocation(&inv_id).await.is_ok() {
-                purged.push(inv_id);
-            }
-        }
-        Ok(purged)
+        .await
     }
 }

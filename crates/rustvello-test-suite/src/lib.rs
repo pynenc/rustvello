@@ -25,5 +25,6 @@ pub mod helpers;
 pub mod isolation;
 pub mod lifecycle;
 pub mod orchestrator;
+pub mod purge;
 pub mod state_backend;
 pub mod trigger;

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use rustvello_postgres::prelude::*;
 use rustvello_test_suite::lifecycle::BackendTriple;
+use rustvello_test_suite::purge::PurgeBackends;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 
@@ -85,6 +86,21 @@ async fn make_triple() -> (Guard, BackendTriple) {
         state_backend: Arc::new(PostgresStateBackend::new(db)),
     };
     (container, triple)
+}
+
+async fn make_purge_backends() -> (Guard, PurgeBackends) {
+    let (container, db) = postgres_db().await;
+    let backends = PurgeBackends {
+        orchestrator: Arc::new(PostgresOrchestrator::new(Arc::clone(&db))),
+        state_backend: Arc::new(PostgresStateBackend::new(Arc::clone(&db))),
+        client_data_store: Arc::new(PostgresClientDataStore::new(db)),
+    };
+    (container, backends)
+}
+
+mod purge_suite {
+    use super::*;
+    rustvello_test_suite::async_purge_suite!(make_purge_backends());
 }
 
 mod broker_suite {
