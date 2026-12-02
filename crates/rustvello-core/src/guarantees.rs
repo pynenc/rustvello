@@ -97,11 +97,17 @@ const ORDERING_SUITE: &[&str] = &[
 const FALLBACK_TRIGGER_FAULTS: &[&str] = &[
     "crates/rustvello/tests/trigger_fallback_faults.rs::fallback_trigger_publication_is_exactly_once_after_failure_at_every_boundary",
 ];
-const DELAYED_DELIVERY_REFUSAL: &[&str] =
-    &["crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability"];
-const NO_DELAYED_RETRY_NOTE: &str =
-    "no durable delayed delivery: the backend refuses it and the runner retries immediately, \
-     logging a warning";
+const DELAYED_DELIVERY_SUITE: &[&str] = &[
+    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability",
+    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_invisible_until_due",
+    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_language_routing",
+    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_counts_exclude_delayed",
+    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_purge_removes_delayed",
+    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority",
+];
+const MONGO_DELAYED_RETRY_NOTE: &str =
+    "queue document with a not-before time on the routing worker's clock; clock skew between \
+     workers shifts the delivery time; no kill test yet";
 const OUTBOX_NOTE: &str =
     "trigger outbox: claim, run record and condition clear are separate writes \
      that the next evaluator repairs; publication is idempotent by the run-derived invocation id; \
@@ -202,7 +208,11 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 "depends on Redis persistence (AOF with appendfsync)",
                 &[],
             ),
-            delayed_retry: g(NotSupported, NO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_REFUSAL),
+            delayed_retry: g(
+                BestEffort,
+                "not-before time stored in Redis with the queued entry; depends on Redis persistence; no kill test yet",
+                DELAYED_DELIVERY_SUITE,
+            ),
         },
         BackendGuarantees {
             backend: "mongodb",
@@ -215,7 +225,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             stale_owner_recovery: g(BestEffort, "heartbeat-based recovery; not kill-tested", &[]),
             ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
             durability: g(BestEffort, "depends on the write concern", &[]),
-            delayed_retry: g(NotSupported, NO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_REFUSAL),
+            delayed_retry: g(BestEffort, MONGO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_SUITE),
         },
         BackendGuarantees {
             backend: "mongodb3",
@@ -228,7 +238,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             stale_owner_recovery: g(BestEffort, "heartbeat-based recovery; not kill-tested", &[]),
             ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
             durability: g(BestEffort, "depends on the write concern", &[]),
-            delayed_retry: g(NotSupported, NO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_REFUSAL),
+            delayed_retry: g(BestEffort, MONGO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_SUITE),
         },
         BackendGuarantees {
             backend: "rabbitmq",
@@ -241,7 +251,11 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             stale_owner_recovery: g(NotApplicable, "broker only; recovery lives in the paired control backend", &[]),
             ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
             durability: g(BestEffort, "durable queues; depends on the broker configuration", &[]),
-            delayed_retry: g(NotSupported, NO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_REFUSAL),
+            delayed_retry: g(
+                BestEffort,
+                "durable wait queue per delay bucket whose message TTL dead-letters into the target queue; delays are rounded up to the next bucket (at most about 41 % late); no kill test yet",
+                DELAYED_DELIVERY_SUITE,
+            ),
         },
         BackendGuarantees {
             backend: "memory",

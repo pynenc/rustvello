@@ -1,7 +1,8 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use mongodb::bson::{doc, Bson, Document};
+use mongodb::bson::{doc, Bson, DateTime, Document};
 use mongodb::options::FindOneAndDeleteOptions;
 
 use rustvello_core::broker::{validate_routing, Broker, DEFAULT_QUEUE};
@@ -12,6 +13,24 @@ use crate::connection::{mongo_err, MongoPool};
 
 const COLLECTION: &str = "broker_queue";
 
+/// Not-before time of an entry that is due at once: the Unix epoch, so a
+/// worker whose clock runs behind the producer's never hides ready work.
+fn due_at_once() -> DateTime {
+    DateTime::from_millis(0)
+}
+
+/// Not-before time of a delayed entry, on this worker's clock, rounded up to
+/// the next millisecond so the entry is never delivered early.
+fn due_after(delay: Duration) -> DateTime {
+    let delay_ms = i64::try_from(delay.as_micros().div_ceil(1000)).unwrap_or(i64::MAX);
+    DateTime::from_millis(DateTime::now().timestamp_millis().saturating_add(delay_ms))
+}
+
+/// Matches entries whose not-before time has passed.
+fn due_now() -> Document {
+    doc! { "$lte": DateTime::now() }
+}
+
 #[non_exhaustive]
 pub struct Mongo3Broker {
     pool: Arc<MongoPool>,
@@ -20,6 +39,33 @@ pub struct Mongo3Broker {
 impl Mongo3Broker {
     pub fn new(pool: Arc<MongoPool>) -> Self {
         Self { pool }
+    }
+
+    async fn insert_entry(
+        &self,
+        invocation_id: &InvocationId,
+        task_id: Option<&TaskId>,
+        queue_name: &str,
+        priority: f64,
+        not_before: DateTime,
+    ) -> RustvelloResult<()> {
+        validate_routing(queue_name, priority)?;
+        let db = self.pool.db().await?;
+        let task_id = task_id.map_or(Bson::Null, |task| Bson::String(task.to_string()));
+        db.collection::<Document>(COLLECTION)
+            .insert_one(
+                doc! {
+                    "invocation_id": invocation_id.to_string(),
+                    "task_id": task_id,
+                    "queue_name": queue_name,
+                    "priority": priority,
+                    "not_before": not_before,
+                },
+                None,
+            )
+            .await
+            .map_err(mongo_err)?;
+        Ok(())
     }
 
     fn invocation_id(document: &Document) -> RustvelloResult<InvocationId> {
@@ -49,22 +95,34 @@ impl Broker for Mongo3Broker {
         queue_name: &str,
         priority: f64,
     ) -> RustvelloResult<()> {
-        validate_routing(queue_name, priority)?;
-        let db = self.pool.db().await?;
-        let task_id = task_id.map_or(Bson::Null, |task| Bson::String(task.to_string()));
-        db.collection::<Document>(COLLECTION)
-            .insert_one(
-                doc! {
-                    "invocation_id": invocation_id.to_string(),
-                    "task_id": task_id,
-                    "queue_name": queue_name,
-                    "priority": priority,
-                },
-                None,
-            )
+        self.insert_entry(invocation_id, task_id, queue_name, priority, due_at_once())
             .await
-            .map_err(mongo_err)?;
-        Ok(())
+    }
+
+    fn supports_delayed_delivery(&self) -> bool {
+        true
+    }
+
+    /// Stores the entry with a `not_before` time on this worker's clock
+    /// (there is no server clock to read in a plain insert). Retrieval and
+    /// counts skip it until then; it survives any worker restart. Clock skew
+    /// between workers shifts the delivery time by that skew.
+    async fn route_invocation_after(
+        &self,
+        invocation_id: &InvocationId,
+        task_id: Option<&TaskId>,
+        queue_name: &str,
+        priority: f64,
+        delay: Duration,
+    ) -> RustvelloResult<()> {
+        self.insert_entry(
+            invocation_id,
+            task_id,
+            queue_name,
+            priority,
+            due_after(delay),
+        )
+        .await
     }
 
     async fn route_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
@@ -87,7 +145,7 @@ impl Broker for Mongo3Broker {
         task_id: Option<&TaskId>,
     ) -> RustvelloResult<Option<InvocationId>> {
         validate_routing(queue_name, 0.0)?;
-        let mut filter = doc! { "queue_name": queue_name };
+        let mut filter = doc! { "queue_name": queue_name, "not_before": due_now() };
         if let Some(task_id) = task_id {
             filter.insert("task_id", task_id.to_string());
         }
@@ -123,7 +181,11 @@ impl Broker for Mongo3Broker {
         } else {
             doc! { "task_id": { "$regex": format!("^{language}::") } }
         };
-        let filter = doc! { "queue_name": queue_name, "$and": [language_filter] };
+        let filter = doc! {
+            "queue_name": queue_name,
+            "not_before": due_now(),
+            "$and": [language_filter],
+        };
         let db = self.pool.db().await?;
         db.collection::<Document>(COLLECTION)
             .find_one_and_delete(filter, Some(Self::priority_options()))
@@ -150,7 +212,7 @@ impl Broker for Mongo3Broker {
         for queue_name in queue_names {
             validate_routing(queue_name, 0.0)?;
         }
-        let mut filter = Document::new();
+        let mut filter = doc! { "not_before": due_now() };
         if !queue_names.is_empty() {
             filter.insert("queue_name", doc! { "$in": queue_names });
         }
@@ -170,6 +232,7 @@ impl Broker for Mongo3Broker {
         self.count_invocations_in_queues(&[], task_id).await
     }
 
+    /// Removes due and delayed entries alike.
     async fn purge(&self, task_id: Option<&TaskId>) -> RustvelloResult<()> {
         let filter = task_id.map_or_else(Document::new, |task_id| {
             doc! { "task_id": task_id.to_string() }
