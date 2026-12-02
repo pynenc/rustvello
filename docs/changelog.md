@@ -4,6 +4,22 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-02
+
+### Upgrading from 0.10
+
+- `rustvello.SoftTimeLimitExceeded` is removed: catch
+  `rustvello.TaskTimeoutError`. Rustvello names its own exceptions; the
+  Celery page maps the Celery names.
+
+### Changes
+
+- Fix: a join waiting on another join's final step waited forever when that
+  join failed (for example a group whose member is a chain that fails
+  partway). The failed join now marks its callback, and every later step of
+  its chain, as `FAILED` with a `JoinMemberFailed` error. The joins waiting
+  on them then fail (`on_member_failure="fail"`) or pass the error to
+  their callback (`"call"`), so nested canvases always end.
 - CI: a release now creates the `v<version>` tag and a GitHub release whose
   text is that version's changelog section (before, versions reached PyPI
   only; the last tag was `v0.1.6`). `scripts/changelog_section.py` cuts the

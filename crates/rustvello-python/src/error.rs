@@ -24,8 +24,7 @@ create_exception!(rustvello, TaskNotRegisteredError, TaskError);
 create_exception!(rustvello, CycleDetectedError, TaskError);
 create_exception!(rustvello, RunnerNotExecutableError, TaskError);
 create_exception!(rustvello, TaskClassNotFoundError, TaskError);
-// Raised inside a task body when its execution deadline passes (Celery users:
-// `SoftTimeLimitExceeded` is an alias).
+// Raised inside a task body when its execution deadline passes.
 create_exception!(rustvello, TaskTimeoutError, TaskError);
 
 // Invocation hierarchy

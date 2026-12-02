@@ -94,7 +94,7 @@ submitted with other arguments or lineage ("different content or lineage"),
 and when the backend cannot submit durably ("does not support crash-consistent
 ..."; use SQLite or PostgreSQL). See {doc}`idempotency`.
 
-Inside a task body, `TaskTimeoutError` (alias `SoftTimeLimitExceeded`) is
+Inside a task body, `TaskTimeoutError` is
 raised when the attempt reaches its `timeout`; catch it only to clean up.
 `raise rustvello.Retry(delay=..., carry=...)` asks for a retry of this call;
 the arguments stay the same and the next attempt reads

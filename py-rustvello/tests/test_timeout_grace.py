@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 import rustvello
-from rustvello import App, SoftTimeLimitExceeded, TaskTimeoutError
+from rustvello import App, TaskTimeoutError
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -28,9 +28,9 @@ def _run_one(app: App) -> float:
     return time.monotonic() - started
 
 
-def test_exception_is_exported_with_its_celery_alias() -> None:
+def test_exception_is_exported_under_its_own_name_only() -> None:
     assert rustvello.TaskTimeoutError is TaskTimeoutError
-    assert SoftTimeLimitExceeded is TaskTimeoutError
+    assert not hasattr(rustvello, "SoftTimeLimitExceeded")
     assert issubclass(TaskTimeoutError, rustvello.rustvello.TaskError)
 
 
@@ -65,7 +65,7 @@ def test_thread_body_that_catches_the_exception_and_returns_succeeds() -> None:
         try:
             while True:
                 pass
-        except SoftTimeLimitExceeded:
+        except TaskTimeoutError:
             return "cleaned up"
 
     invocation = spins()

@@ -77,7 +77,6 @@ from rustvello.app import (
     CurrentInvocation,
     ForeignTaskHandle,
     Invocation,
-    SoftTimeLimitExceeded,
     TaskHandle,
     TaskLanguage,
 )
@@ -110,7 +109,6 @@ __all__ = [
     "TaskConfig",
     "TaskId",
     "TaskTimeoutError",
-    "SoftTimeLimitExceeded",
     "WorkflowRoot",
     "get_version",
     "init_logging",

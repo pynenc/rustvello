@@ -148,7 +148,7 @@ how failures surface to the producer.
 - The backoff wait is stored in the backend, not slept in a worker, on every
   built-in backend. On RabbitMQ a delay rounds up to the next step of a √2
   scale (never early, at most about 41 % late).
-- On timeout `TaskTimeoutError` (alias `SoftTimeLimitExceeded`) is raised
+- On timeout `TaskTimeoutError` is raised
   inside the body, so it can clean up. After `timeout_grace` the attempt is
   abandoned, or its process killed with `--processes N`. In threads the
   exception cannot interrupt a blocking C call: use `--processes N` for work

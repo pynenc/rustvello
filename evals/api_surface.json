@@ -103,7 +103,6 @@
     "RustTaskRunner",
     "RustTaskRunnerBuilder",
     "Rustvello",
-    "SoftTimeLimitExceeded",
     "TaskConfig",
     "TaskHandle",
     "TaskId",
@@ -236,5 +235,5 @@
       "skip_if_running"
     ]
   },
-  "version": "0.10.0"
+  "version": "0.11.0"
 }
