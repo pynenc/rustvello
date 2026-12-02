@@ -209,6 +209,31 @@ time do it, and each firing publishes one invocation even across crashes
 Native joins are stored in the backend: no worker slot waits for the members,
 and a worker crash loses nothing. Use them for fan-out and fan-in.
 
+```python
+# Celery
+chord(
+    group(fetch_price.s(sku) for sku in skus), total.s(order_id=order_id)
+).apply_async()
+chain(
+    fetch_price.s(sku), apply_discount.s(), send_receipt.s(order_id=order_id)
+).apply_async()
+
+
+# Rustvello: members are submitted invocations; the callback gets their
+# results, in member order, in its `results` argument.
+@app.task
+def total(results: list[int], order_id: str) -> int: ...
+
+
+job = app.chord([fetch_price(sku) for sku in skus], total, order_id=order_id)
+amount = job.result(timeout=60)
+
+# Each step gets the previous result in its `result` argument.
+job = app.chain(
+    fetch_price(sku), apply_discount, (send_receipt, {"order_id": order_id})
+)
+```
+
 A workflow body (`@app.workflow`) is still the better fit when the next step
 depends on the results in ways a fixed shape cannot express (branches, loops,
 a variable number of rounds):

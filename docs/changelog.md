@@ -31,6 +31,13 @@ options were renamed or removed. There is no migration code.
    - Redis, MongoDB, MongoDB 3.6 and RabbitMQ no longer retry at once when a
      delay is asked for: they wait. A runner refuses to start on a broker
      without delayed delivery (a custom broker must implement it).
+6. RabbitMQ queues are now durable and their messages persistent. Delete the
+   0.9 queues before starting: RabbitMQ refuses to redeclare a non-durable
+   queue as durable.
+7. Redis 5 or later (delayed delivery reads the server clock inside a
+   script).
+8. Task code that runs in worker processes (`--processes`) must not use
+   `SIGALRM` itself: the worker uses it to raise the timeout inside the body.
 
 ### Changes
 
@@ -65,6 +72,25 @@ options were renamed or removed. There is no migration code.
   a stored join, the last member to finish submits the callback, and no
   worker slot is held while waiting. `on_member_failure="fail" | "call"`;
   members see `app.current_invocation().group_id`.
+- A retry is subject to the concurrency limit like any other run: a refused
+  retry is parked or dropped according to `on_concurrency_limit`.
+- The retry decision and concurrency admission use the resolved task
+  configuration, so TOML and environment overrides of `max_retries`,
+  `retry_for_errors` and the limit now apply to them.
+- A body that catches the timeout and returns within `timeout_grace` now
+  succeeds with its result.
+- Monitoring: the investigation JSON shows `retry_carry` and
+  `member_of_joins`.
+- Rust API: `rustvello::Retry` (builder with `delay`, `max_retries`, `carry`,
+  `failure`) and `InvocationContext::retry_carry()`; `AttemptSignal`
+  `deadline()`, `is_past_deadline()`, `deadline_reached()`; `app.group`,
+  `app.chain` and `JoinHandle`; `TriggerBuilder::skip_if_running`;
+  `TaskConfig` fields `on_concurrency_limit`, `timeout_grace_ms`,
+  `max_recoveries`. Breaking: `RustvelloError::TaskExecution` has
+  `error_types`; `RustvelloError::Retry` carries a `Retry` request;
+  `StateBackend` requires `StateBackendJoin`; `OrchestratorConcurrency` has
+  the parked-run methods; `PublicationChange::ConcurrencyReroute` is replaced
+  by `Park`.
 - Finished invocations are purged after 7 days by default
   (`auto_final_invocation_purge_hours=0` keeps them). Workers now run the
   purge in their maintenance slot (before, the purge was scheduled but never

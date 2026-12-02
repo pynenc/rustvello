@@ -9,5 +9,8 @@ Increase the timeout above the real duration, and allow a retry:
 def build_report(day: str) -> str: ...
 ```
 
-A sync body is abandoned, not stopped, on timeout (its thread keeps running);
-use `async def` or `--processes N` if it must really stop.
+At the timeout, `TaskTimeoutError` is raised inside the body so cleanup can
+run; after `timeout_grace` (default 10 s) a body that is still running is
+abandoned (thread) or killed (`--processes N`). In a thread the exception
+cannot interrupt a blocking C call; use `--processes N` if it must really
+stop.
