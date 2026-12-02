@@ -308,6 +308,8 @@ pub async fn test_due_for_purge_is_ordered_and_bounded(b: &PurgeBackends) {
         b.orchestrator.due_for_purge(now, 2).await.unwrap(),
         ids[..2].to_vec()
     );
+    // The bound is inclusive and in milliseconds: reschedule after `now`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
     b.orchestrator.schedule_auto_purge(&ids[0]).await.unwrap();
     let later = chrono::Utc::now();
     assert_eq!(
