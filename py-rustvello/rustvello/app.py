@@ -333,6 +333,8 @@ class CurrentInvocation:
     task_key: str
     num_retries: int
     arguments: dict[str, Any]
+    carry: Any = None
+    """What the last :class:`rustvello.Retry` handed to this attempt (``None`` when never set)."""
 
 
 class Invocation:
@@ -752,6 +754,7 @@ class App:
         timeout: float | None = None,
         retry_on_timeout: bool = True,
         timeout_grace: float = 10.0,
+        max_recoveries: int | None = None,
         _is_workflow_task: bool = False,
     ) -> Any:
         """Register a function as a distributed task.
@@ -784,9 +787,11 @@ class App:
                 when concurrency-controlled (instead of failing).
             queue: Broker queue shared by initial submission, recovery and retries.
             priority: Larger values are claimed first within a queue.
-            retry_for: Exception classes that trigger a retry (matched by class name,
-                as ``retry_for_errors``). Empty means every exception retries while
-                ``max_retries`` allows.
+            retry_for: Exception classes that trigger a retry. An exception matches
+                when its class or one of its parent classes is listed (exact
+                ``__qualname__``, stored as ``retry_for_errors``). Empty means every
+                exception retries while ``max_retries`` allows. Raising
+                :class:`rustvello.Retry` always asks for a retry.
             replace: Re-register a task already known under the same ``module.name``
                 (module reloads, tests redefining a task) instead of raising.
             retry_delay: Seconds before the first retry (default 0: retry at once).
@@ -812,6 +817,10 @@ class App:
                 ``TaskTimeoutError``: the worker process is killed, a coroutine is
                 dropped, a thread is abandoned (it keeps running; its result is
                 discarded). ``0`` does this right at the deadline.
+            max_recoveries: Times an invocation may be recovered after its worker
+                died, instead of ``AppConfig.max_invocation_recoveries``. ``0`` never
+                recovers: the run fails with ``RecoveryLimitExceeded``, so the body
+                runs at most once. ``None`` uses the app value.
 
         Returns:
             A :class:`TaskHandle` that submits the task when called.
@@ -828,7 +837,7 @@ class App:
             "is_workflow_task": _is_workflow_task,
             "queue": queue,
             "priority": priority,
-            "retry_for_errors": [cls.__name__ for cls in retry_for],
+            "retry_for_errors": [cls.__qualname__ for cls in retry_for],
             "retry_delay": retry_delay,
             "retry_max_delay": retry_max_delay,
             "retry_backoff": retry_backoff,
@@ -836,6 +845,7 @@ class App:
             "timeout": timeout,
             "retry_on_timeout": retry_on_timeout,
             "timeout_grace": timeout_grace,
+            "max_recoveries": max_recoveries,
         }
 
         def decorator(fn: Callable[..., Any]) -> TaskHandle:
@@ -852,7 +862,8 @@ class App:
                 is_workflow_task=_is_workflow_task,
                 queue=queue,
                 priority=priority,
-                retry_for_errors=[cls.__name__ for cls in retry_for],
+                retry_for_errors=[cls.__qualname__ for cls in retry_for],
+                max_recoveries=max_recoveries,
             ).with_retry_policy(
                 retry_delay=retry_delay,
                 retry_max_delay=retry_max_delay,
@@ -901,6 +912,7 @@ class App:
         timeout: float | None = None,
         retry_on_timeout: bool = True,
         timeout_grace: float = 10.0,
+        max_recoveries: int | None = None,
     ) -> Any:
         """Register a function as an explicit workflow root.
 
@@ -930,6 +942,7 @@ class App:
             timeout=timeout,
             retry_on_timeout=retry_on_timeout,
             timeout_grace=timeout_grace,
+            max_recoveries=max_recoveries,
             _is_workflow_task=True,
         )
 
@@ -1142,6 +1155,7 @@ class App:
                 timeout=extra.get("timeout"),
                 retry_on_timeout=extra.get("retry_on_timeout", True),
                 timeout_grace=extra.get("timeout_grace", 10.0),
+                max_recoveries=extra.get("max_recoveries"),
             )
 
         for handle in self._foreign_tasks.values():
@@ -1322,15 +1336,21 @@ class App:
         return Invocation(self, inv_id)
 
     def current_invocation(self) -> CurrentInvocation | None:
-        """Identity, retry count and arguments of the task attempt running in this thread."""
+        """Identity, retry count, arguments and retry carry of the task attempt running in this thread."""
         invocation_id = get_current_invocation_id()
         if invocation_id is None:
             return None
         num_retries = get_current_num_retries() or 0
         task_key = ""
         arguments: dict[str, Any] = {}
+        carry: Any = None
         assert self._backend_objects is not None
         state_backend = self._backend_objects["state_backend"]
+        # The carry is not best effort: a task that relies on it must not
+        # silently start over, so a read error propagates.
+        carry_json = state_backend.get_retry_carry(invocation_id)
+        if carry_json is not None:
+            carry = json.loads(carry_json)
         try:
             invocation = json.loads(state_backend.get_invocation(invocation_id))
             task = invocation["task_id"]
@@ -1341,7 +1361,7 @@ class App:
             arguments = {k: json.loads(v) for k, v in call.get("serialized_arguments", {}).items()}
         except Exception:  # noqa: BLE001 - metadata is best effort; the id and retries are authoritative
             pass
-        return CurrentInvocation(invocation_id, task_key, num_retries, arguments)
+        return CurrentInvocation(invocation_id, task_key, num_retries, arguments, carry)
 
     def wait_results(
         self, invocations: Sequence["Invocation"], timeout: float = 60.0, poll_interval: float = 0.05

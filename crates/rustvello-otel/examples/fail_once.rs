@@ -180,6 +180,7 @@ async fn make_app(
                     error_type: "RuntimeError".to_owned(),
                     message: "password=must-not-leave-rustvello".to_owned(),
                     traceback: None,
+                    error_types: Vec::new(),
                 });
             }
             // The blocking task thread retains the real active execution carrier

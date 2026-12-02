@@ -50,3 +50,16 @@ def who_am_i(x: int) -> dict:
 @app.task(queue="cpu")
 def crash_process() -> None:
     os._exit(3)
+
+
+@app.task(queue="cpu", max_retries=3)
+def paged() -> list:
+    """Two retries through the worker protocol, each handing a cursor to the next attempt."""
+    from rustvello import Retry
+
+    current = app.current_invocation()
+    assert current is not None
+    seen = (current.carry or {}).get("seen", []) + [current.num_retries]
+    if len(seen) < 3:
+        raise Retry(carry={"seen": seen})
+    return seen

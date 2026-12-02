@@ -47,6 +47,7 @@ fn fail_first(calls: &Arc<AtomicUsize>) -> TaskFn {
                 error_type: "Flaky".into(),
                 message: "first attempt fails".into(),
                 traceback: None,
+                error_types: Vec::new(),
             })
         } else {
             Ok("\"done\"".into())
@@ -523,6 +524,7 @@ async fn body_raising_the_timeout_follows_retry_on_timeout() {
                 error_type: TASK_TIMEOUT_ERROR.into(),
                 message: "stopped at the deadline".into(),
                 traceback: None,
+                error_types: vec![TASK_TIMEOUT_ERROR.into()],
             })
         }
     });

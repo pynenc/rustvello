@@ -101,6 +101,7 @@ use syn::{
 /// | `timeout_ms`    | `u64`      | Execution deadline of one attempt                |
 /// | `retry_on_timeout` | `bool`  | Whether timed-out attempts may retry (default true) |
 /// | `timeout_grace_ms` | `u64`   | Time a body may run after its deadline before it is abandoned (default 10000) |
+/// | `max_recoveries` | `u32`     | Recoveries after a dead worker; 0 runs at most once |
 #[proc_macro_attribute]
 pub fn task(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attrs = parse_macro_input!(attr as TaskAttrs);
@@ -162,6 +163,7 @@ struct RetryAttrs {
     timeout_ms: Option<u64>,
     retry_on_timeout: Option<bool>,
     timeout_grace_ms: Option<u64>,
+    max_recoveries: Option<u32>,
 }
 
 impl Parse for TaskAttrs {
@@ -361,6 +363,11 @@ impl Parse for TaskAttrs {
                     let lit: LitInt = input.parse()?;
                     retry.timeout_grace_ms = Some(lit.base10_parse()?);
                 }
+                "max_recoveries" => {
+                    check_dup!(retry.max_recoveries);
+                    let lit: LitInt = input.parse()?;
+                    retry.max_recoveries = Some(lit.base10_parse()?);
+                }
                 other => {
                     let known = [
                         "max_retries",
@@ -384,6 +391,7 @@ impl Parse for TaskAttrs {
                         "timeout_ms",
                         "retry_on_timeout",
                         "timeout_grace_ms",
+                        "max_recoveries",
                     ];
                     let suggestion = known
                         .iter()
@@ -980,6 +988,9 @@ fn build_config(
     }
     if let Some(ms) = retry.timeout_grace_ms {
         setters.push(quote! { config.timeout_grace_ms = #ms; });
+    }
+    if let Some(limit) = retry.max_recoveries {
+        setters.push(quote! { config.max_recoveries = ::core::option::Option::Some(#limit); });
     }
 
     quote! {

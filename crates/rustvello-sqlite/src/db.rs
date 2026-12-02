@@ -318,6 +318,12 @@ impl Database {
                 retry_count INTEGER NOT NULL DEFAULT 0
             );
 
+            -- Retry carries (value handed to the next attempt)
+            CREATE TABLE IF NOT EXISTS retry_carries (
+                invocation_id TEXT PRIMARY KEY,
+                carry TEXT NOT NULL
+            );
+
             -- Trigger conditions
             CREATE TABLE IF NOT EXISTS trg_conditions (
                 condition_id TEXT PRIMARY KEY,

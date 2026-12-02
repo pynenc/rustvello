@@ -608,6 +608,12 @@ impl Database {
                 count INTEGER NOT NULL DEFAULT 0
             );
 
+            -- Retry carries (value handed to the next attempt)
+            CREATE TABLE IF NOT EXISTS retry_carries (
+                invocation_id TEXT PRIMARY KEY,
+                carry TEXT NOT NULL
+            );
+
             -- Trigger conditions
             CREATE TABLE IF NOT EXISTS trg_conditions (
                 condition_id TEXT PRIMARY KEY,
@@ -802,7 +808,7 @@ impl Database {
 }
 
 /// Version of the DDL batch in `apply_schema_ddl`; bump it whenever that batch changes.
-const SCHEMA_DDL_VERSION: i32 = 2;
+const SCHEMA_DDL_VERSION: i32 = 3;
 
 pub(crate) fn pg_err(e: RustvelloError) -> RustvelloError {
     e

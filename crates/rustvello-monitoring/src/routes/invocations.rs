@@ -1688,6 +1688,17 @@ async fn invocation_investigation_json(
                 "traceback": traceback,
             })
         });
+    // Value the last `Retry` handed to the next attempt (JSON), if any.
+    let retry_carry = app
+        .state_backend
+        .get_retry_carry(&invocation_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|carry| {
+            serde_json::from_str::<serde_json::Value>(&carry)
+                .unwrap_or(serde_json::Value::String(carry))
+        });
     let mut timeline_scope = MonitoringScope::default().with_invocation(inv_id.clone());
     if let Some(timestamp) = registration_time {
         timeline_scope = timeline_scope.with_time(TimeWindow::fit_default(timestamp, timestamp));
@@ -1711,6 +1722,7 @@ async fn invocation_investigation_json(
             })),
         },
         "error": error,
+        "retry_carry": retry_carry,
         "registration": {
             "timestamp": registration_time.map(|time| time.to_rfc3339()),
             "runner_id": registration_runner_id,

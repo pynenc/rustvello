@@ -12,8 +12,9 @@ existed behaves the same: failed attempts retry immediately (when
 ## Retry backoff
 
 A task retries a failed attempt when `max_retries` allows it and the error
-matches `retry_for_errors` (an empty list matches every error). The retry
-policy decides **when** the retry runs:
+matches `retry_for_errors` (an empty list matches every error; see
+[Which errors retry](#which-errors-retry)). The retry policy decides **when**
+the retry runs:
 
 | Option (Rust `TaskConfig` / macro) | Python `@app.task` | Default   | Meaning                                                   |
 | ---------------------------------- | ------------------ | --------- | --------------------------------------------------------- |
@@ -73,6 +74,85 @@ The same fields can be set in TOML (`[tasks.<name>]`, `[task_defaults]`) and
 through environment variables such as `RUSTVELLO__TASK__FETCH__RETRY_DELAY_MS`,
 `RETRY_MAX_DELAY_MS`, `RETRY_BACKOFF`, `RETRY_JITTER`, `TIMEOUT_MS`,
 `RETRY_ON_TIMEOUT` and `TIMEOUT_GRACE_MS`.
+`RETRY_ON_TIMEOUT` and `MAX_RECOVERIES`.
+
+### Which errors retry
+
+Names in `retry_for_errors` match **exactly**; `Error` does not match
+`ValueError`.
+
+- Python: `retry_for=(ValueError,)` stores each class's `__qualname__`. An
+  exception matches when its class or one of its parent classes is listed, so
+  a subclass of `ValueError` retries and an unrelated `MyValueErrorish` does
+  not. In TOML or environment variables, write the same names (`ValueError`,
+  `Outer.Inner` for a nested class).
+- Rust: the error's type name (`error_type` of `RustvelloError::TaskExecution`)
+  must equal a listed name. A timeout's type is `TaskTimeoutError`.
+
+### Asking for a retry from the task: `Retry`
+
+A task body can ask for a retry itself, with its own delay, budget and a
+value for the next attempt. Raising `Retry` always asks for a retry, whatever
+`retry_for` says.
+
+````{tab} Python
+```python
+from rustvello import Retry
+
+@app.task(max_retries=10)
+def sync_account(account: str) -> int:
+    cursor = (app.current_invocation().carry or {}).get("cursor", 0)
+    try:
+        cursor = fetch_pages(account, cursor)
+    except RateLimited as exc:
+        raise Retry(delay=exc.retry_after, carry={"cursor": cursor}, exc=exc) from exc
+    return cursor
+```
+````
+
+````{tab} Rust
+```rust
+use rustvello::prelude::*;
+use rustvello::Retry;
+
+#[rustvello::task(max_retries = 10)]
+async fn sync_account(account: String) -> RustvelloResult<u64> {
+    let ctx = get_invocation_context().expect("runs in a worker");
+    let cursor = ctx.retry_carry().await?.and_then(|c| c["cursor"].as_u64()).unwrap_or(0);
+    match fetch_pages(&account, cursor).await {
+        Ok(done) => Ok(done),
+        Err(Paused { cursor, retry_after }) => Err(Retry::new()
+            .delay(retry_after)
+            .carry(serde_json::json!({ "cursor": cursor }))
+            .into()),
+    }
+}
+```
+````
+
+| Python `Retry(...)` | Rust `Retry::new()...` | Meaning                                                                                 |
+| ------------------- | ---------------------- | --------------------------------------------------------------------------------------- |
+| `delay` (s)         | `.delay(Duration)`     | Wait before the next attempt, instead of the task's backoff                             |
+| `max_retries`       | `.max_retries(n)`      | Retry budget for this decision, compared with the retries already made                  |
+| `carry`             | `.carry(json)`         | JSON value the next attempt reads                                                       |
+| `exc`               | `.failure(type, msg)`  | Error stored when the budget is used up; without it the error is `RetryBudgetExhausted` |
+
+The budget is the task's `max_retries` unless the `Retry` gives its own, so
+with the default `max_retries = 0` a `Retry` without `max_retries` fails at
+once with `RetryBudgetExhausted`.
+
+**The carry.** The next attempt reads it as `app.current_invocation().carry`
+(Python) or `ctx.retry_carry().await` (Rust); it is `None` until a `Retry`
+sets one. Each `Retry` replaces it (a `Retry` without carry clears it); an
+ordinary failure that retries leaves it as it is. It is stored in the state
+backend (all backends) before the retry is recorded, so it survives a crash of
+the next attempt's worker. If the worker dies between the two writes, the
+recovered run already sees the new carry
+(`crates/rustvello/tests/retry_carry_kill.rs`). The monitor's
+`/invocations/{id}/investigation` shows it as `retry_carry`.
+
+The arguments of a retry never change: they are the invocation's identity
+(call id, concurrency and idempotency keys). Pass progress through the carry.
 
 ### Durable delayed retries
 
@@ -309,6 +389,26 @@ The behaviour above is covered by `crates/rustvello/tests/retry_timeout_cancel.r
 `py-rustvello/tests/test_timeout_grace.py` (threads, coroutines and worker
 processes).
 
+## Recovery after a dead worker
+
+When a worker dies while running an invocation, a recovery pass on another
+runner queues it again (see [Guarantees](guarantees.md)). The app option
+`max_invocation_recoveries` (default 3, `0` = no limit) caps how often. A task
+can set its own limit with `max_recoveries`:
+
+| Rust `TaskConfig` / macro | Python `@app.task` | Default | Meaning                                                  |
+| ------------------------- | ------------------ | ------- | -------------------------------------------------------- |
+| `max_recoveries`          | `max_recoveries`   | none    | Recoveries allowed; replaces the app value for this task |
+
+`max_recoveries = 0` never recovers: a run whose worker died fails with
+`RecoveryLimitExceeded` instead of running again, so the body runs **at most
+once** (like Celery's `acks_late=False`). Use it for work that must not repeat
+and cannot be made idempotent. The recovering runner reads the value from its
+task catalog (also for tasks it only declares as foreign tasks), with TOML
+(`[tasks.<name>] max_recoveries = 0`) and environment
+(`RUSTVELLO__TASK__<NAME>__MAX_RECOVERIES`) overrides; for a task it does not
+know, the app value applies.
+
 ## Side effects and idempotency
 
 Rustvello runs each invocation **at least once**:
@@ -316,6 +416,10 @@ Rustvello runs each invocation **at least once**:
 - a retry re-runs the whole task body;
 - a synchronous body in a thread that ignores its timeout, or is cancelled, may
   keep running after the invocation is already `FAILED`, `RETRY` or `CANCELLED`. It can finish its side effects
+- a retry re-runs the whole task body (unless the task sets
+  `max_recoveries = 0`, a run whose worker died is run again too);
+- a timed-out or cancelled synchronous body may keep running after the invocation
+  is already `FAILED`, `RETRY` or `CANCELLED`. It can finish its side effects
   (write a row, send an email) after the status says it stopped. It can even
   overlap a retry of the same invocation;
 - cancelling or timing out an async body (Rust or Python) stops it at an

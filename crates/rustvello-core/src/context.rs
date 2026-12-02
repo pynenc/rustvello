@@ -75,6 +75,32 @@ pub struct InvocationContext {
     pub trace_context: TraceContextCarrier,
 }
 
+impl InvocationContext {
+    /// The value the previous attempt handed over with
+    /// [`Retry::carry`](crate::error::Retry::carry), or `None` when no
+    /// `Retry` set one. Read from the state backend, so it survives a crash
+    /// of the worker; a synchronous task can read it with
+    /// `tokio::runtime::Handle::current().block_on(ctx.retry_carry())`.
+    pub async fn retry_carry(&self) -> crate::error::RustvelloResult<Option<serde_json::Value>> {
+        let Some(state_backend) = &self.state_backend else {
+            return Ok(None);
+        };
+        crate::state_backend::StateBackendCore::get_retry_carry(
+            state_backend.as_ref(),
+            &self.invocation_id,
+        )
+        .await?
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|error| {
+                crate::error::RustvelloError::Serialization {
+                    message: format!("stored retry carry is not JSON: {error}"),
+                }
+            })
+        })
+        .transpose()
+    }
+}
+
 impl std::fmt::Debug for InvocationContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InvocationContext")

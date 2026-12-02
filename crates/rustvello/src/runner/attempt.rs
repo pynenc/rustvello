@@ -89,6 +89,7 @@ pub(crate) fn timeout_error(timeout: Duration) -> RustvelloError {
             timeout.as_millis()
         ),
         traceback: None,
+        error_types: Vec::new(),
     }
 }
 
@@ -313,6 +314,7 @@ mod tests {
                     error_type: TASK_TIMEOUT_ERROR.to_owned(),
                     message: "raised in the body".into(),
                     traceback: None,
+                    error_types: vec![TASK_TIMEOUT_ERROR.to_owned()],
                 })
             }
         };
@@ -339,6 +341,7 @@ mod tests {
                     error_type: "CleanupFailed".into(),
                     message: "cleanup broke".into(),
                     traceback: None,
+                    error_types: vec!["CleanupFailed".into()],
                 })
             }
         };

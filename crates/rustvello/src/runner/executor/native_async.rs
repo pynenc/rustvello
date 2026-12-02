@@ -76,6 +76,7 @@ async fn join_task_body(
                 "async task body for invocation {invocation_id} was cancelled: {error}"
             ),
             traceback: None,
+            error_types: Vec::new(),
         }),
     }
 }

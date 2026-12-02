@@ -86,7 +86,7 @@ impl MongoPool {
                 if let Err(e) = ensure_indexes(&c.database(&self.db_name)).await {
                     tracing::warn!("MongoDB index creation failed (non-fatal): {e}");
                 }
-                Ok(c)
+                Ok::<_, RustvelloError>(c)
             })
             .await?;
         Ok(client.database(&self.db_name))

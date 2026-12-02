@@ -11,8 +11,10 @@
 //!   "name", "args": {key: json}, "num_retries", "parent_invocation_id",
 //!   "traceparent", "tracestate", "workflow": {...} | null,
 //!   "is_workflow_defining", "deadline_ms": <ms> | null}`;
-//! - response: `{"ok": true, "result": "<json>"}` or
-//!   `{"ok": false, "error_type", "message", "traceback"}`.
+//! - response: `{"ok": true, "result": "<json>"}` or `{"ok": false, ...}`
+//!   with the error report read by
+//!   [`task_error_from_report`](rustvello_core::error::task_error_from_report)
+//!   (`error_type`, `message`, `traceback`, `error_types`, `retry`).
 //!
 //! `deadline_ms` is the time left until the attempt's execution deadline when
 //! the request is sent (at least 1), or `null` without a deadline. The worker
@@ -83,6 +85,7 @@ fn worker_crash(message: impl Into<String>) -> RustvelloError {
         error_type: "WorkerProcessCrashed".to_owned(),
         message: message.into(),
         traceback: None,
+        error_types: Vec::new(),
     }
 }
 
@@ -273,17 +276,7 @@ impl SubprocessExecutor {
                 .unwrap_or("null")
                 .to_owned());
         }
-        let field = |key: &str| {
-            response
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-        };
-        Err(RustvelloError::TaskExecution {
-            error_type: field("error_type").unwrap_or_else(|| "TaskExecutionError".to_owned()),
-            message: field("message").unwrap_or_default(),
-            traceback: field("traceback"),
-        })
+        Err(rustvello_core::error::task_error_from_report(&response))
     }
 }
 
@@ -484,6 +477,7 @@ mod tests {
                 error_type,
                 message,
                 traceback,
+                ..
             } => {
                 assert_eq!(error_type, "ValueError");
                 assert_eq!(message, "bad input");

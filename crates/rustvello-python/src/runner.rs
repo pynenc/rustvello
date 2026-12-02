@@ -350,6 +350,7 @@ impl PyTaskRunnerBuilder {
         timeout = None,
         retry_on_timeout = true,
         timeout_grace = 10.0,
+        max_recoveries = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn register_task(
@@ -379,6 +380,7 @@ impl PyTaskRunnerBuilder {
         timeout: Option<f64>,
         retry_on_timeout: bool,
         timeout_grace: f64,
+        max_recoveries: Option<u32>,
     ) -> PyResult<()> {
         validate_routing(queue, priority)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
@@ -397,21 +399,7 @@ impl PyTaskRunnerBuilder {
                             message: e.to_string(),
                         })
                 }
-                Err(py_err) => {
-                    let error_type = py_err
-                        .get_type(py)
-                        .name()
-                        .map_or_else(|_| "UnknownError".to_string(), |n| n.to_string());
-                    let message = py_err.to_string();
-                    let traceback = py_err
-                        .traceback(py)
-                        .map(|tb| tb.format().unwrap_or_default());
-                    Err(RustvelloError::TaskExecution {
-                        error_type,
-                        message,
-                        traceback,
-                    })
-                }
+                Err(py_err) => Err(crate::utils::task_error_from_py(py, &py_err)),
             })
         });
 
@@ -431,6 +419,7 @@ impl PyTaskRunnerBuilder {
         config.is_workflow_task = is_workflow_task;
         config.queue = queue.to_owned();
         config.priority = priority;
+        config.max_recoveries = max_recoveries;
         crate::config::apply_retry_policy(
             &mut config,
             retry_delay,

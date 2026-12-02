@@ -42,6 +42,9 @@ pub struct TaskConfigOverride {
     pub retry_on_timeout: Option<bool>,
     #[serde(default)]
     pub timeout_grace_ms: Option<u64>,
+    /// `Some(None)` returns to the app's `max_invocation_recoveries`.
+    #[serde(default)]
+    pub max_recoveries: Option<Option<u32>>,
 }
 
 pub(crate) fn concurrency_arguments(
@@ -136,6 +139,9 @@ impl TaskConfigOverride {
         if let Some(v) = self.timeout_grace_ms {
             config.timeout_grace_ms = v;
         }
+        if let Some(v) = self.max_recoveries {
+            config.max_recoveries = v;
+        }
     }
 }
 
@@ -226,6 +232,14 @@ pub(crate) fn apply_task_env_overrides(prefix: &str, config: &mut TaskConfig) {
     if let Some(val) = env(prefix, "TIMEOUT_GRACE_MS") {
         if let Ok(ms) = val.parse::<u64>() {
             config.timeout_grace_ms = ms;
+        }
+    }
+    if let Some(val) = env(prefix, "MAX_RECOVERIES") {
+        // An empty value returns to the app's `max_invocation_recoveries`.
+        if val.trim().is_empty() {
+            config.max_recoveries = None;
+        } else if let Ok(n) = val.parse::<u32>() {
+            config.max_recoveries = Some(n);
         }
     }
 }

@@ -168,6 +168,26 @@ impl TaskCatalog {
         })
     }
 
+    /// Recoveries allowed for an invocation of `task_id` after its worker
+    /// died, or `None` for no limit.
+    ///
+    /// The task's `max_recoveries` (with TOML and environment overrides)
+    /// wins, also for a task this runner only declares (a foreign task);
+    /// otherwise the app's `max_invocation_recoveries` applies, where `0`
+    /// means no limit. A task unknown here still gets its TOML and
+    /// environment overrides, then the app value.
+    pub fn recovery_limit(&self, app_config: &AppConfig, task_id: &TaskId) -> Option<u32> {
+        let config = match self.get(task_id) {
+            Some(task) => self.resolve_config(app_config, task_id, task.config()),
+            None => self.resolve_config(app_config, task_id, &TaskConfig::default()),
+        };
+        match config.max_recoveries {
+            Some(limit) => Some(limit),
+            None if app_config.max_invocation_recoveries == 0 => None,
+            None => Some(app_config.max_invocation_recoveries),
+        }
+    }
+
     pub fn all_routing(&self, app_config: &AppConfig) -> HashMap<TaskId, (String, f64)> {
         self.registry
             .task_ids()
@@ -225,8 +245,75 @@ impl TaskCatalog {
                 .then_some(config.retry_on_timeout),
             timeout_grace_ms: (config.timeout_grace_ms != base.timeout_grace_ms)
                 .then_some(config.timeout_grace_ms),
+            max_recoveries: (config.max_recoveries != base.max_recoveries)
+                .then_some(config.max_recoveries),
         });
         cache.insert(task_name.to_owned(), Arc::clone(&env_override));
         env_override
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustvello_proto::identifiers::TaskLanguage;
+
+    fn app(max_invocation_recoveries: u32) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.max_invocation_recoveries = max_invocation_recoveries;
+        config
+    }
+
+    #[test]
+    fn recovery_limit_prefers_the_task_value() {
+        let mut catalog = TaskCatalog::new();
+        let mut config = TaskConfig::default();
+        config.max_recoveries = Some(0);
+        let task_id = TaskId::new("jobs", "charge");
+        catalog
+            .register_task(
+                task_id.clone(),
+                config,
+                Arc::new(|_args: String| Ok("1".to_owned())),
+            )
+            .unwrap();
+        assert_eq!(catalog.recovery_limit(&app(3), &task_id), Some(0));
+        assert_eq!(catalog.recovery_limit(&app(0), &task_id), Some(0));
+    }
+
+    #[test]
+    fn recovery_limit_reads_foreign_task_declarations() {
+        let mut catalog = TaskCatalog::new();
+        let mut config = TaskConfig::default();
+        config.max_recoveries = Some(2);
+        let task_id = TaskId::try_for_language(TaskLanguage::Python, "jobs", "py_charge").unwrap();
+        catalog
+            .register_foreign_task(task_id.clone(), config)
+            .unwrap();
+        assert_eq!(catalog.recovery_limit(&app(7), &task_id), Some(2));
+    }
+
+    #[test]
+    fn recovery_limit_falls_back_to_the_app_value() {
+        let catalog = TaskCatalog::new();
+        let unknown = TaskId::new("jobs", "unknown");
+        assert_eq!(catalog.recovery_limit(&app(3), &unknown), Some(3));
+        assert_eq!(catalog.recovery_limit(&app(0), &unknown), None);
+    }
+
+    #[test]
+    fn recovery_limit_applies_overrides_to_unknown_tasks() {
+        let mut catalog = TaskCatalog::new();
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "unknown_elsewhere".to_owned(),
+            TaskConfigOverride {
+                max_recoveries: Some(Some(1)),
+                ..Default::default()
+            },
+        );
+        catalog.set_config_overrides(overrides, TaskConfigOverride::default());
+        let task_id = TaskId::new("jobs", "unknown_elsewhere");
+        assert_eq!(catalog.recovery_limit(&app(5), &task_id), Some(1));
     }
 }

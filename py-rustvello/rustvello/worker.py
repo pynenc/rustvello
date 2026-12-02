@@ -59,12 +59,9 @@ def load_app(import_path: str) -> App:
 
 
 def _error_response(exc: BaseException) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "error_type": type(exc).__name__,
-        "message": str(exc),
-        "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
-    }
+    from rustvello.retry import task_error_report
+
+    return {"ok": False, **json.loads(task_error_report(exc))}
 
 
 def _arm_deadline(deadline_ms: Any) -> bool:

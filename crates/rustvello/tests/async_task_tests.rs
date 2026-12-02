@@ -107,6 +107,7 @@ async fn flaky_async(addr: String) -> RustvelloResult<u32> {
             error_type: "TransientNetworkError".into(),
             message: "first attempt fails".into(),
             traceback: None,
+            error_types: Vec::new(),
         });
     }
     Ok(retries)
@@ -119,6 +120,7 @@ async fn always_fails() -> RustvelloResult<()> {
         error_type: "UpstreamUnavailable".into(),
         message: "no upstream".into(),
         traceback: None,
+        error_types: Vec::new(),
     })
 }
 

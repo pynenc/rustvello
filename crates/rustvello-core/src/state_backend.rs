@@ -219,6 +219,23 @@ pub trait StateBackendCore: Send + Sync {
         invocation_id: &InvocationId,
     ) -> RustvelloResult<Vec<InvocationHistory>>;
 
+    // --- Retry carry ---
+
+    /// Store the value a task hands to its next attempt when it raises
+    /// `Retry` with a carry (JSON text). `None` removes it. Each call
+    /// replaces the previous value. [`Self::purge`] removes every carry.
+    async fn set_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+        carry: Option<&str>,
+    ) -> RustvelloResult<()>;
+
+    /// The carry stored by [`Self::set_retry_carry`], if any.
+    async fn get_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<Option<String>>;
+
     // --- Cleanup ---
 
     /// Purge all stored data.

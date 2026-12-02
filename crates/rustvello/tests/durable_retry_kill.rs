@@ -84,6 +84,7 @@ async fn app(target: &Target, attempts: Option<PathBuf>) -> RustvelloApp {
                 error_type: "Flaky".into(),
                 message: "first attempt fails".into(),
                 traceback: None,
+                error_types: Vec::new(),
             })
         } else {
             Ok("\"recovered\"".into())

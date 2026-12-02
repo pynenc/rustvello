@@ -217,8 +217,9 @@ pub struct TaskConfig {
     pub priority: f64,
     /// Maximum number of retry attempts (0 = no retries)
     pub max_retries: u32,
-    /// Error type names that should trigger a retry.
-    /// Empty means only explicit `RetryError` triggers retries.
+    /// Error type names that trigger a retry, matched exactly against the
+    /// error's type (and, for a Python exception, its parent classes).
+    /// Empty means every error retries while `max_retries` allows.
     pub retry_for_errors: Vec<String>,
     /// Concurrency control strategy for running invocations
     pub concurrency_control: ConcurrencyControlType,
@@ -274,6 +275,12 @@ pub struct TaskConfig {
     /// attempt fails with [`TASK_TIMEOUT_ERROR`]. `0` abandons it at once.
     #[serde(default = "default_timeout_grace_ms")]
     pub timeout_grace_ms: u64,
+    /// How many times an invocation of this task may be recovered after its
+    /// worker died, replacing the app's `max_invocation_recoveries`. `Some(0)`
+    /// never recovers: the run fails with `RecoveryLimitExceeded`, so the body
+    /// runs at most once. `None` (default) uses the app value.
+    #[serde(default)]
+    pub max_recoveries: Option<u32>,
 }
 
 impl TaskConfig {
@@ -346,6 +353,7 @@ impl Default for TaskConfig {
             timeout_ms: None,
             retry_on_timeout: true,
             timeout_grace_ms: DEFAULT_TIMEOUT_GRACE_MS,
+            max_recoveries: None,
         }
     }
 }
@@ -603,6 +611,7 @@ mod tests {
             timeout_ms: Some(1_500),
             retry_on_timeout: false,
             timeout_grace_ms: 250,
+            max_recoveries: Some(0),
         };
         let json = serde_json::to_string(&tc).unwrap();
         let back: TaskConfig = serde_json::from_str(&json).unwrap();

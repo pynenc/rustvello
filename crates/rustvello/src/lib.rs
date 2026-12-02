@@ -35,6 +35,9 @@ pub use rustvello_proto as proto;
 // Re-export the task proc macro so users can write `#[rustvello::task]`
 pub use rustvello_macros::{task, workflow};
 
+/// Return `Err(Retry::new()...into())` from a task body to ask for a retry.
+pub use rustvello_core::error::Retry;
+
 /// Internal re-exports used by the `#[rustvello::task]` proc macro.
 /// Not part of the public API.
 #[doc(hidden)]
