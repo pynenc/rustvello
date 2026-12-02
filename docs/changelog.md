@@ -4,6 +4,11 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+- CI: a release now creates the `v<version>` tag and a GitHub release whose
+  text is that version's changelog section (before, versions reached PyPI
+  only; the last tag was `v0.1.6`). `scripts/changelog_section.py` cuts the
+  section.
+
 ## 0.10.0 - 2026-12-02
 
 Breaking release: the stored layout changed on every backend and several task

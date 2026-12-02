@@ -300,6 +300,37 @@ jobs:
           echo "### 📦 Published to PyPI" >> "$GITHUB_STEP_SUMMARY"
           echo "Version: \`${{ needs.check-version.outputs.version }}\`" >> "$GITHUB_STEP_SUMMARY"
 
+  # ── Tag and GitHub release (after the files are on PyPI) ──
+  # The tag `v<version>` points at the published commit and the release text is
+  # the changelog section of that version. A version that already has a release
+  # is left alone, so a re-run changes nothing.
+  github-release:
+    name: Tag and GitHub release
+    needs: [publish-to-pypi]
+    if: always() && needs.publish-to-pypi.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the published commit
+        uses: actions/checkout@v7
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Cargo.toml, not the check-version output: a manual run adds -dev.
+          VERSION=$(grep '^version = ' Cargo.toml | head -1 | cut -d '"' -f 2)
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG already has a release."
+            exit 0
+          fi
+          python3 scripts/changelog_section.py "$VERSION" > release-notes.md
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+            --notes-file release-notes.md --latest
+          echo "### 🏷️ Release $TAG" >> "$GITHUB_STEP_SUMMARY"
+
   # ── Publish to TestPyPI (PRs, non-release main pushes, or manual) ──
   # A pull request build reaches TestPyPI only once Main CI passed on the same
   # commit. A newer push cancels this run (concurrency), so superseded pushes
