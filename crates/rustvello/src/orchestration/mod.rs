@@ -12,6 +12,7 @@ mod backends;
 mod control;
 mod dispatch;
 mod maintenance;
+mod parking;
 mod retrieval;
 mod routing;
 mod submission;
@@ -253,19 +254,27 @@ impl Orchestrator {
             .await
     }
 
+    /// Release the run's concurrency place and wake the oldest parked run
+    /// of its task that can take it.
     pub(crate) async fn release_nontransactional_concurrency_slot(
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<()> {
         // Transactional publication releases slots under the ownership fence.
         // An executor-side delete could remove a replacement owner's slot.
-        if self.publication()?.is_some() {
-            return Ok(());
+        if self.publication()?.is_none() {
+            self.backends
+                .invocation_control
+                .remove_from_concurrency_index(invocation_id)
+                .await?;
         }
-        self.backends
-            .invocation_control
-            .remove_from_concurrency_index(invocation_id)
-            .await
+        // Publications that wake in their transaction already did; the others
+        // (and plain backends) wake right after the release. A failed wake is
+        // repaired by the maintenance sweep; it never fails the release.
+        if let Err(error) = self.wake_after_release(invocation_id).await {
+            tracing::warn!(%invocation_id, "waking parked runs failed (the sweep retries): {error}");
+        }
+        Ok(())
     }
 
     pub(crate) async fn retry_invocation(

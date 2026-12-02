@@ -652,6 +652,7 @@ impl TriggerManager {
             triggered_invocation_id: None,
             atomic_service_run_id: None,
             atomic_service_runner_id: None,
+            skipped_reason: None,
         };
         let execution = TriggerExecution {
             run_id,
@@ -670,6 +671,24 @@ impl TriggerManager {
         limit: usize,
     ) -> RustvelloResult<Vec<TriggerRunRecord>> {
         self.store.get_pending_trigger_runs(limit).await
+    }
+
+    /// Record that a claimed trigger run published nothing (`reason`), for
+    /// example because `skip_if_running` found the task busy. The run leaves
+    /// the outbox: it is executed, has no planned invocation and keeps the
+    /// reason for monitoring.
+    pub async fn skip_trigger_run(
+        &self,
+        run_id: &TriggerRunId,
+        reason: &str,
+    ) -> RustvelloResult<()> {
+        let Some(mut run) = self.store.get_trigger_run(run_id).await? else {
+            return Ok(());
+        };
+        run.planned_invocation_id = None;
+        run.executed_at = Some(Utc::now());
+        run.skipped_reason = Some(reason.to_owned());
+        self.store.store_trigger_run(&run).await
     }
 
     /// Attach the invocation created for a previously claimed trigger run.

@@ -4,7 +4,7 @@
 //! lifecycle management and task registration.
 
 use rustvello_proto::call::SerializedArguments;
-use rustvello_proto::config::{RetryJitter, TaskConfig};
+use rustvello_proto::config::{OnConcurrencyLimit, RetryJitter, TaskConfig};
 use rustvello_proto::status::ConcurrencyControlType;
 
 /// Partial task config overrides (each field is optional).
@@ -25,7 +25,6 @@ pub struct TaskConfigOverride {
     pub on_diff_non_key_args_raise: Option<bool>,
     pub parallel_batch_size: Option<usize>,
     pub is_workflow_task: Option<bool>,
-    pub reroute_on_cc: Option<bool>,
     pub blocking: Option<bool>,
     #[serde(default)]
     pub retry_delay_ms: Option<u64>,
@@ -40,6 +39,8 @@ pub struct TaskConfigOverride {
     pub timeout_ms: Option<Option<u64>>,
     #[serde(default)]
     pub retry_on_timeout: Option<bool>,
+    #[serde(default)]
+    pub on_concurrency_limit: Option<OnConcurrencyLimit>,
 }
 
 pub(crate) fn concurrency_arguments(
@@ -107,9 +108,6 @@ impl TaskConfigOverride {
         if let Some(v) = self.is_workflow_task {
             config.is_workflow_task = v;
         }
-        if let Some(v) = self.reroute_on_cc {
-            config.reroute_on_cc = v;
-        }
         if let Some(v) = self.blocking {
             config.blocking = v;
         }
@@ -130,6 +128,9 @@ impl TaskConfigOverride {
         }
         if let Some(v) = self.retry_on_timeout {
             config.retry_on_timeout = v;
+        }
+        if let Some(v) = self.on_concurrency_limit {
+            config.on_concurrency_limit = v;
         }
     }
 }
@@ -184,11 +185,6 @@ pub(crate) fn apply_task_env_overrides(prefix: &str, config: &mut TaskConfig) {
             config.is_workflow_task = b;
         }
     }
-    if let Some(val) = env(prefix, "REROUTE_ON_CC") {
-        if let Ok(b) = val.parse::<bool>() {
-            config.reroute_on_cc = b;
-        }
-    }
     if let Some(val) = env(prefix, "RETRY_DELAY_MS") {
         if let Ok(ms) = val.parse::<u64>() {
             config.retry_delay_ms = ms;
@@ -216,6 +212,11 @@ pub(crate) fn apply_task_env_overrides(prefix: &str, config: &mut TaskConfig) {
     if let Some(val) = env(prefix, "RETRY_ON_TIMEOUT") {
         if let Ok(b) = val.parse::<bool>() {
             config.retry_on_timeout = b;
+        }
+    }
+    if let Some(val) = env(prefix, "ON_CONCURRENCY_LIMIT") {
+        if let Ok(mode) = val.parse::<OnConcurrencyLimit>() {
+            config.on_concurrency_limit = mode;
         }
     }
 }

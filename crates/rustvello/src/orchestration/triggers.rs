@@ -8,7 +8,7 @@ use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 use rustvello_proto::trigger::TriggerRunRecord;
 
 use crate::task_catalog::TaskCatalog;
@@ -18,6 +18,9 @@ use super::Orchestrator;
 /// Pending trigger runs published per iteration; the rest wait for the next one.
 const PENDING_TRIGGER_RUN_BATCH: usize = 1000;
 
+/// `skipped_reason` of a trigger run skipped by `skip_if_running`.
+pub(crate) const SKIPPED_TASK_RUNNING: &str = "skip_if_running: task still running";
+
 impl Orchestrator {
     pub(crate) async fn run_trigger_iteration(
         &self,
@@ -25,7 +28,7 @@ impl Orchestrator {
         task_catalog: &TaskCatalog,
         runner_id: &RunnerId,
     ) -> RustvelloResult<Vec<InvocationId>> {
-        self.trigger_loop_iteration(runner_id, &task_catalog.all_routing(app_config))
+        self.trigger_loop_iteration(runner_id, app_config, task_catalog)
             .await
     }
 
@@ -43,7 +46,8 @@ impl Orchestrator {
             service_interval_minutes,
             spread_margin_minutes,
             runner_timeout_seconds,
-            &task_catalog.all_routing(app_config),
+            app_config,
+            task_catalog,
         )
         .await
     }
@@ -60,12 +64,17 @@ impl Orchestrator {
     /// the deterministic invocation id makes re-publication idempotent: each
     /// firing yields exactly one logical invocation.
     ///
+    /// A run of a trigger with `skip_if_running` whose task's concurrency
+    /// check refuses its arguments publishes nothing and is recorded as skipped.
+    ///
     /// Returns the invocation IDs published by this iteration.
     pub async fn trigger_loop_iteration(
         &self,
         runner_id: &RunnerId,
-        routes: &std::collections::HashMap<rustvello_proto::identifiers::TaskId, (String, f64)>,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
     ) -> RustvelloResult<Vec<InvocationId>> {
+        let routes = task_catalog.all_routing(app_config);
         let tm = match self.backends.trigger_manager {
             Some(ref tm) => tm,
             None => return Ok(Vec::new()),
@@ -92,6 +101,19 @@ impl Orchestrator {
                 );
                 continue;
             };
+            if self
+                .trigger_run_is_skipped(&run, &invocation_id, app_config, task_catalog)
+                .await?
+            {
+                tracing::info!(
+                    trigger_run_id = %run.trigger_run_id,
+                    task_id = %run.task_id,
+                    "trigger run skipped: the task is still running (skip_if_running)"
+                );
+                tm.skip_trigger_run(&run.trigger_run_id, SKIPPED_TASK_RUNNING)
+                    .await?;
+                continue;
+            }
             let route = rustvello_core::publication::PublicationRoute {
                 queue: queue_name.clone(),
                 priority: *priority,
@@ -106,6 +128,58 @@ impl Orchestrator {
         }
 
         Ok(created_ids)
+    }
+
+    /// Whether a pending trigger run must publish nothing: its trigger has
+    /// `skip_if_running`, its invocation was not published by an earlier
+    /// attempt, and the task's concurrency check refuses the run's arguments.
+    /// A task without a concurrency limit counts as limited to one run.
+    async fn trigger_run_is_skipped(
+        &self,
+        run: &TriggerRunRecord,
+        invocation_id: &InvocationId,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
+    ) -> RustvelloResult<bool> {
+        let Some(tm) = &self.backends.trigger_manager else {
+            return Ok(false);
+        };
+        let Some(trigger) = tm.store().get_trigger(&run.trigger_id).await? else {
+            return Ok(false);
+        };
+        if !trigger.skip_if_running {
+            return Ok(false);
+        }
+        match self
+            .backends
+            .invocation_control
+            .get_invocation_status(invocation_id)
+            .await
+        {
+            // Already published before a crash: finish it, never skip it.
+            Ok(_) => return Ok(false),
+            Err(RustvelloError::InvocationNotFound { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        let Some(task) = task_catalog.get(&run.task_id) else {
+            return Ok(false);
+        };
+        let mut config = task_catalog.resolve_config(app_config, &run.task_id, task.config());
+        if config.concurrency_control == ConcurrencyControlType::Unlimited {
+            config.concurrency_control = ConcurrencyControlType::Task;
+            config.running_concurrency = Some(1);
+        }
+        let arguments = json_value_to_serialized_args(&run.arguments);
+        let cc_args = crate::task_config::concurrency_arguments(
+            config.concurrency_control,
+            &config.key_arguments,
+            &arguments,
+        );
+        Ok(!self
+            .backends
+            .invocation_control
+            .check_running_concurrency(&run.task_id, &config, cc_args.as_ref())
+            .await?)
     }
 
     /// Publish one claimed trigger run; a no-op when an earlier attempt did.
@@ -219,7 +293,8 @@ impl Orchestrator {
         service_interval_minutes: f64,
         spread_margin_minutes: f64,
         runner_timeout_seconds: f64,
-        routes: &std::collections::HashMap<rustvello_proto::identifiers::TaskId, (String, f64)>,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
     ) -> RustvelloResult<Option<Vec<InvocationId>>> {
         self.backends
             .invocation_control
@@ -246,7 +321,9 @@ impl Orchestrator {
         }
 
         let start = Utc::now();
-        let created_ids = self.trigger_loop_iteration(runner_id, routes).await?;
+        let created_ids = self
+            .trigger_loop_iteration(runner_id, app_config, task_catalog)
+            .await?;
         let end = Utc::now();
 
         self.backends

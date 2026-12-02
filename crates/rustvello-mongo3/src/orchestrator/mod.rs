@@ -20,6 +20,7 @@ pub(crate) const CC_COL: &str = "orch_concurrency";
 pub(crate) const HEARTBEAT_COL: &str = "orch_heartbeat";
 pub(crate) const ATOMIC_TIMELINE_COL: &str = "orch_atomic_service_timeline";
 pub(crate) const AUTO_PURGE_COL: &str = "orch_auto_purge";
+pub(crate) const PARKED_COL: &str = "orch_parked";
 
 /// Build the per-pair `_id` for the `orch_concurrency` collection.
 pub(crate) fn cc_pair_mongo_key(task_id: &TaskId, arg_key: &str, arg_value: &str) -> String {

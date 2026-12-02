@@ -268,6 +268,11 @@ impl OrchestratorStatus for PostgresOrchestrator {
         .await
         .map_err(pg_err)?;
         tx.execute(
+            "DELETE FROM parked_invocations WHERE invocation_id = $1",
+            &[&invocation_id.as_str()],
+        )
+        .await?;
+        tx.execute(
             "DELETE FROM waiting_for WHERE waiter_id = $1 OR waited_on_id = $1",
             &[&invocation_id.as_str()],
         )
@@ -304,6 +309,7 @@ impl OrchestratorStatus for PostgresOrchestrator {
         tx.execute("DELETE FROM cc_arg_pairs", &[])
             .await
             .map_err(pg_err)?;
+        tx.execute("DELETE FROM parked_invocations", &[]).await?;
         tx.execute("DELETE FROM waiting_for", &[])
             .await
             .map_err(pg_err)?;

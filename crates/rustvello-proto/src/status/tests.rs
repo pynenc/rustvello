@@ -92,6 +92,8 @@ fn status_transitions() {
     assert!(!Killed.can_transition_to(Running));
 
     assert!(Retry.can_transition_to(Pending));
+    assert!(Retry.can_transition_to(ConcurrencyControlled));
+    assert!(Retry.can_transition_to(ConcurrencyControlledFinal));
 
     assert!(ConcurrencyControlled.can_transition_to(Rerouted));
     assert!(!ConcurrencyControlled.can_transition_to(Pending));

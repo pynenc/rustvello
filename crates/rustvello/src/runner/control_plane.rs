@@ -123,10 +123,6 @@ impl RunnerControlPlane {
         super::dispatcher::claim_next(self).await
     }
 
-    pub(crate) fn task_registry(&self) -> &TaskRegistry {
-        self.task_catalog.registry()
-    }
-
     /// Check at start-up that every backend accepts this runner's reads and
     /// writes, then store the runner context and the first heartbeat.
     ///

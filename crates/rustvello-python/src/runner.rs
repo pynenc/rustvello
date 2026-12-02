@@ -332,7 +332,6 @@ impl PyTaskRunnerBuilder {
         concurrency_control = "Unlimited",
         running_concurrency = None,
         key_arguments = vec![],
-        reroute_on_cc = false,
         max_retries = 0,
         retry_for_errors = vec![],
         registration_concurrency = "Unlimited",
@@ -349,6 +348,7 @@ impl PyTaskRunnerBuilder {
         retry_jitter = "equal",
         timeout = None,
         retry_on_timeout = true,
+        on_concurrency_limit = "skip",
     ))]
     #[allow(clippy::too_many_arguments)]
     fn register_task(
@@ -360,7 +360,6 @@ impl PyTaskRunnerBuilder {
         concurrency_control: &str,
         running_concurrency: Option<u32>,
         key_arguments: Vec<String>,
-        reroute_on_cc: bool,
         max_retries: u32,
         retry_for_errors: Vec<String>,
         registration_concurrency: &str,
@@ -377,6 +376,7 @@ impl PyTaskRunnerBuilder {
         retry_jitter: &str,
         timeout: Option<f64>,
         retry_on_timeout: bool,
+        on_concurrency_limit: &str,
     ) -> PyResult<()> {
         validate_routing(queue, priority)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
@@ -418,7 +418,6 @@ impl PyTaskRunnerBuilder {
         config.concurrency_control = parse_cc_type(concurrency_control)?;
         config.running_concurrency = running_concurrency;
         config.key_arguments = key_arguments;
-        config.reroute_on_cc = reroute_on_cc;
         config.max_retries = max_retries;
         config.retry_for_errors = retry_for_errors;
         config.registration_concurrency = parse_cc_type(registration_concurrency)?;
@@ -438,6 +437,9 @@ impl PyTaskRunnerBuilder {
             timeout,
             retry_on_timeout,
         )?;
+        config.on_concurrency_limit = on_concurrency_limit
+            .parse::<rustvello_proto::config::OnConcurrencyLimit>()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
 
         self.task_registry
             .register(TaskDefinition::new(task_id, config, task_fn))

@@ -176,6 +176,45 @@ impl std::fmt::Display for RetryJitter {
     }
 }
 
+/// What a run does when the task's concurrency limit refuses it.
+///
+/// The limit counts the task's own `PENDING` and `RUNNING` runs (per
+/// concurrency key when `concurrency_control` is `Argument`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OnConcurrencyLimit {
+    /// Drop the run: it ends as `ConcurrencyControlledFinal`.
+    #[default]
+    Skip,
+    /// Park the run (`ConcurrencyControlled`) and queue it again, in arrival
+    /// order, when a run of the same key frees its place.
+    Wait,
+}
+
+impl std::str::FromStr for OnConcurrencyLimit {
+    type Err = ConfigParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "skip" => Ok(Self::Skip),
+            "wait" => Ok(Self::Wait),
+            _ => Err(ConfigParseError(format!(
+                "invalid OnConcurrencyLimit: {value}; expected skip or wait"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for OnConcurrencyLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Skip => "skip",
+            Self::Wait => "wait",
+        })
+    }
+}
+
 /// Error type recorded when an attempt exceeds its execution deadline.
 pub const TASK_TIMEOUT_ERROR: &str = "TaskTimeoutError";
 
@@ -233,8 +272,6 @@ pub struct TaskConfig {
     /// Whether this task explicitly defines a workflow or sub-workflow root.
     #[serde(default, alias = "force_new_workflow")]
     pub is_workflow_task: bool,
-    /// Reroute an invocation when it hits concurrency control limits
-    pub reroute_on_cc: bool,
     /// Whether to run this task on a blocking thread (`tokio::task::spawn_blocking`).
     /// Use for CPU-bound or synchronous I/O tasks that could starve the async executor.
     pub blocking: bool,
@@ -260,6 +297,11 @@ pub struct TaskConfig {
     /// and `retry_for_errors`). `false` makes a timeout terminal.
     #[serde(default = "default_true")]
     pub retry_on_timeout: bool,
+    /// What a run refused by the concurrency limit does: [`OnConcurrencyLimit::Skip`]
+    /// (default) drops it as `ConcurrencyControlledFinal`;
+    /// [`OnConcurrencyLimit::Wait`] parks it until a place frees up.
+    #[serde(default)]
+    pub on_concurrency_limit: OnConcurrencyLimit,
 }
 
 impl TaskConfig {
@@ -318,7 +360,6 @@ impl Default for TaskConfig {
             on_diff_non_key_args_raise: false,
             parallel_batch_size: 100,
             is_workflow_task: false,
-            reroute_on_cc: false,
             blocking: false,
             retry_delay_ms: 0,
             retry_max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MS,
@@ -326,6 +367,7 @@ impl Default for TaskConfig {
             retry_jitter: RetryJitter::Equal,
             timeout_ms: None,
             retry_on_timeout: true,
+            on_concurrency_limit: OnConcurrencyLimit::Skip,
         }
     }
 }
@@ -538,7 +580,7 @@ mod tests {
         assert!(!tc.cache_results);
         assert!(tc.key_arguments.is_empty());
         assert!(!tc.is_workflow_task);
-        assert!(!tc.reroute_on_cc);
+        assert_eq!(tc.on_concurrency_limit, OnConcurrencyLimit::Skip);
     }
 
     #[test]
@@ -573,7 +615,6 @@ mod tests {
             on_diff_non_key_args_raise: true,
             parallel_batch_size: 50,
             is_workflow_task: true,
-            reroute_on_cc: true,
             blocking: false,
             retry_delay_ms: 250,
             retry_max_delay_ms: 10_000,
@@ -581,6 +622,7 @@ mod tests {
             retry_jitter: RetryJitter::Full,
             timeout_ms: Some(1_500),
             retry_on_timeout: false,
+            on_concurrency_limit: OnConcurrencyLimit::Wait,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let back: TaskConfig = serde_json::from_str(&json).unwrap();
@@ -596,7 +638,7 @@ mod tests {
         assert!(back.cache_results);
         assert_eq!(back.key_arguments, vec!["order_id"]);
         assert!(back.is_workflow_task);
-        assert!(back.reroute_on_cc);
+        assert_eq!(back.on_concurrency_limit, OnConcurrencyLimit::Wait);
         assert!(!back.blocking);
         assert_eq!(back.retry_delay_ms, 250);
         assert_eq!(back.retry_max_delay_ms, 10_000);
@@ -628,6 +670,24 @@ mod tests {
         assert_eq!(back.timeout(), None);
         assert!(back.retry_on_timeout);
         assert_eq!(back.retry_jitter, RetryJitter::Equal);
+    }
+
+    #[test]
+    fn on_concurrency_limit_parses_and_defaults_to_skip() {
+        assert_eq!(
+            "wait".parse::<OnConcurrencyLimit>().unwrap(),
+            OnConcurrencyLimit::Wait
+        );
+        assert_eq!(
+            "SKIP".parse::<OnConcurrencyLimit>().unwrap(),
+            OnConcurrencyLimit::Skip
+        );
+        assert!("reroute".parse::<OnConcurrencyLimit>().is_err());
+        assert_eq!(OnConcurrencyLimit::Wait.to_string(), "wait");
+        let mut json = serde_json::to_value(TaskConfig::default()).unwrap();
+        json.as_object_mut().unwrap().remove("on_concurrency_limit");
+        let back: TaskConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.on_concurrency_limit, OnConcurrencyLimit::Skip);
     }
 
     #[test]

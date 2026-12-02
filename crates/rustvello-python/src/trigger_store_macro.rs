@@ -616,7 +616,8 @@ macro_rules! impl_py_trigger_store {
             }
 
             /// Register a trigger definition with typed fields.
-            #[pyo3(signature = (task_module, task_name, condition_ids, logic="All", argument_template_json=None))]
+            #[pyo3(signature = (task_module, task_name, condition_ids, logic="All", argument_template_json=None, skip_if_running=false))]
+            #[allow(clippy::too_many_arguments)]
             fn register_trigger_typed(
                 &self, py: pyo3::Python<'_>,
                 task_module: &str,
@@ -624,6 +625,7 @@ macro_rules! impl_py_trigger_store {
                 condition_ids: Vec<String>,
                 logic: &str,
                 argument_template_json: Option<&str>,
+                skip_if_running: bool,
             ) -> pyo3::PyResult<()> {
                 use rustvello_core::trigger::TriggerStore;
                 let task_id =
@@ -667,6 +669,7 @@ macro_rules! impl_py_trigger_store {
                     condition_ids: cids,
                     logic: trigger_logic,
                     argument_template: arg_template,
+                    skip_if_running,
                 };
                 let store = std::sync::Arc::clone(&self.store)
                     as std::sync::Arc<dyn TriggerStore>;

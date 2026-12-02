@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::orchestrator::OrchestratorConcurrency;
+use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
@@ -11,7 +11,7 @@ use rustvello_proto::status::ConcurrencyControlType;
 
 use crate::db::{blocking, lock_err, sql_err};
 
-use super::SqliteOrchestrator;
+use super::{parking, SqliteOrchestrator};
 
 #[async_trait]
 impl OrchestratorConcurrency for SqliteOrchestrator {
@@ -212,6 +212,79 @@ impl OrchestratorConcurrency for SqliteOrchestrator {
             .map_err(sql_err)?;
 
             Ok(())
+        })
+        .await
+    }
+
+    async fn park_invocation(&self, parked: &ParkedInvocation) -> RustvelloResult<()> {
+        let db = Arc::clone(&self.db);
+        let parked = parked.clone();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            parking::park(&conn, &parked)
+        })
+        .await
+    }
+
+    async fn wake_next_parked(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Option<ParkedInvocation>> {
+        let db = Arc::clone(&self.db);
+        let task = task_id.to_string();
+        let cc_key = cc_key.to_owned();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = rusqlite::Transaction::new_unchecked(
+                &conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(sql_err)?;
+            let woken = parking::reserve_next(&tx, &task, &cc_key)?;
+            tx.commit().map_err(sql_err)?;
+            Ok(woken)
+        })
+        .await
+    }
+
+    async fn get_parked_keys(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> RustvelloResult<Vec<(TaskId, String)>> {
+        let db = Arc::clone(&self.db);
+        let task_id = task_id.cloned();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            parking::keys(&conn, task_id.as_ref())
+        })
+        .await
+    }
+
+    async fn get_parked_invocations(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Vec<ParkedInvocation>> {
+        let db = Arc::clone(&self.db);
+        let task = task_id.to_string();
+        let cc_key = cc_key.to_owned();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            parking::list(&conn, &task, &cc_key)
+        })
+        .await
+    }
+
+    async fn remove_parked_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        let db = Arc::clone(&self.db);
+        let invocation_id = invocation_id.clone();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            parking::unpark(&conn, invocation_id.as_str())
         })
         .await
     }

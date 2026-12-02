@@ -1,5 +1,7 @@
 """Tests for NB_09 features: backend selection, runner, extended config, triggers."""
 
+import json
+
 import pytest
 
 from rustvello import App
@@ -167,13 +169,20 @@ class TestExtendedTaskConfig:
         key = f"{batchy._language}::{batchy._module}.{batchy._name}"
         assert sync_app._task_configs[key]["parallel_batch_size"] == 50
 
-    def test_reroute_on_cc(self, sync_app: App) -> None:
-        @sync_app.task(reroute_on_cc=True)
-        def rerouter(x: int) -> int:
+    def test_on_concurrency_limit_wait(self, sync_app: App) -> None:
+        @sync_app.task(on_concurrency_limit="wait")
+        def waiter(x: int) -> int:
             return x
 
-        key = f"{rerouter._language}::{rerouter._module}.{rerouter._name}"
-        assert sync_app._task_configs[key]["reroute_on_cc"] is True
+        key = f"{waiter._language}::{waiter._module}.{waiter._name}"
+        assert sync_app._task_configs[key]["on_concurrency_limit"] == "wait"
+
+    def test_on_concurrency_limit_rejects_unknown_mode(self, sync_app: App) -> None:
+        with pytest.raises(ValueError, match="on_concurrency_limit"):
+
+            @sync_app.task(on_concurrency_limit="reroute")
+            def bouncer(x: int) -> int:
+                return x
 
     def test_default_config_values(self, sync_app: App) -> None:
         @sync_app.task
@@ -186,12 +195,12 @@ class TestExtendedTaskConfig:
         assert cfg["key_arguments"] == []
         assert cfg["blocking"] is False
         assert cfg["parallel_batch_size"] == 100
-        assert cfg["reroute_on_cc"] is False
+        assert cfg["on_concurrency_limit"] == "skip"
 
     def test_extended_config_tasks_still_work(self, sync_app: App) -> None:
         """Tasks with extended config params still execute correctly."""
 
-        @sync_app.task(concurrency="task", reroute_on_cc=True, blocking=True)
+        @sync_app.task(concurrency="task", on_concurrency_limit="wait", blocking=True)
         def fancy(x: int) -> int:
             return x * 3
 
@@ -234,6 +243,23 @@ class TestTriggerBuilder:
         assert tdef.kind == "interval"
         assert tdef.schedule == "30"
         assert tdef.task_key == f"python::{heartbeat._module}.{heartbeat._name}"
+
+    def test_skip_if_running_is_stored_on_the_trigger(self, sync_app: App) -> None:
+        @sync_app.task
+        def nightly() -> str:
+            return "done"
+
+        @sync_app.task
+        def hourly() -> str:
+            return "done"
+
+        store = sync_app._backend_objects["trigger"]
+        skipping = sync_app.trigger(nightly).on_cron("0 0 * * *", skip_if_running=True).register()
+        plain = sync_app.trigger(hourly).on_interval(60).register()
+        stored = [json.loads(t) for t in store.get_triggers_for_condition(skipping.condition_id)]
+        assert [t["skip_if_running"] for t in stored if t["task_id"]["name"] == "nightly"] == [True]
+        stored = [json.loads(t) for t in store.get_triggers_for_condition(plain.condition_id)]
+        assert [t["skip_if_running"] for t in stored if t["task_id"]["name"] == "hourly"] == [False]
 
     def test_with_args(self, sync_app: App) -> None:
         @sync_app.task

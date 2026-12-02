@@ -4,9 +4,11 @@ use crate::{
     bounded::Transaction,
     db::{parse_status, Database},
     failpoints::boundary,
+    orchestrator::parking,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use rustvello_core::orchestrator::MAX_WAKES_PER_KEY;
 use rustvello_core::{
     error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult},
     publication::{
@@ -15,7 +17,7 @@ use rustvello_core::{
     },
 };
 use rustvello_proto::{
-    identifiers::{InvocationId, RunnerId},
+    identifiers::{InvocationId, RunnerId, TaskId},
     status::{status_record_transition, InvocationStatus, InvocationStatusRecord},
 };
 use std::sync::Arc;
@@ -143,6 +145,47 @@ async fn transition(
     Ok(record)
 }
 
+/// Wake parked runs of `task` whose key has a free place: reserve the place,
+/// record `Rerouted` and queue the run, inside the caller's transaction.
+async fn wake_task(
+    tx: &Transaction<'_>,
+    task: &str,
+    runner: &RunnerId,
+    max_queue: u32,
+) -> RustvelloResult<Vec<InvocationId>> {
+    let mut woken = Vec::new();
+    for key in parking::keys_of_task(tx, task).await? {
+        for _ in 0..MAX_WAKES_PER_KEY {
+            let Some(parked) = parking::reserve_next(tx, task, &key).await? else {
+                break;
+            };
+            let old = current(tx, &parked.invocation_id).await?;
+            transition(
+                tx,
+                &parked.invocation_id,
+                runner,
+                &old,
+                InvocationStatus::Rerouted,
+            )
+            .await?;
+            let route = PublicationRoute {
+                queue: parked.queue.clone(),
+                priority: parked.priority,
+            };
+            publish(
+                tx,
+                parked.invocation_id.as_str(),
+                Some(task),
+                &route,
+                max_queue,
+            )
+            .await?;
+            woken.push(parked.invocation_id);
+        }
+    }
+    Ok(woken)
+}
+
 #[async_trait]
 impl RuntimePublication for PostgresPublication {
     fn domain(&self) -> PublicationDomain {
@@ -151,6 +194,28 @@ impl RuntimePublication for PostgresPublication {
 
     fn supports_delayed_retry(&self) -> bool {
         true
+    }
+
+    fn wakes_parked_in_transaction(&self) -> bool {
+        true
+    }
+
+    async fn wake_parked(
+        &self,
+        task_id: &TaskId,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<Vec<InvocationId>> {
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        let woken = wake_task(
+            &tx,
+            &task_id.to_string(),
+            runner_id,
+            self.db.options.max_queue_rows,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(woken)
     }
 
     async fn begin_execution(
@@ -307,9 +372,8 @@ impl RuntimePublication for PostgresPublication {
         let operation = match &change {
             PublicationChange::Recover { .. } => "recover".into(),
             PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => "retry".into(),
-            PublicationChange::Reroute(_) | PublicationChange::ConcurrencyReroute(_) => {
-                "reroute".into()
-            }
+            PublicationChange::Reroute(_) => "reroute".into(),
+            PublicationChange::Park(_) => "park".into(),
             PublicationChange::Success(_) | PublicationChange::Failure(_) => "complete".into(),
             PublicationChange::Status(status) => format!("status.{status}"),
         };
@@ -317,6 +381,37 @@ impl RuntimePublication for PostgresPublication {
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
         let mut old = current(&tx, id).await?;
+        let was_parked = old.status == InvocationStatus::ConcurrencyControlled;
+        if let PublicationChange::Park(parked) = &change {
+            let record = transition(
+                &tx,
+                id,
+                runner,
+                &old,
+                InvocationStatus::ConcurrencyControlled,
+            )
+            .await?;
+            boundary("park.status_history", id.as_str()).await?;
+            tx.execute(
+                "DELETE FROM broker_queue WHERE invocation_id=$1",
+                &[&id.as_str()],
+            )
+            .await?;
+            parking::park(&tx, parked).await?;
+            boundary("park.parked", id.as_str()).await?;
+            // A place freed between the refusal and this park wakes nobody else.
+            wake_task(
+                &tx,
+                &parked.task_id.to_string(),
+                runner,
+                self.db.options.max_queue_rows,
+            )
+            .await?;
+            boundary("park.before_commit", id.as_str()).await?;
+            tx.commit().await?;
+            boundary("park.after_commit", id.as_str()).await?;
+            return Ok(Some(record));
+        }
         let route = match &change {
             PublicationChange::Recover {
                 status,
@@ -353,18 +448,6 @@ impl RuntimePublication for PostgresPublication {
                 }
                 old = transition(&tx, id, runner, &old, *status).await?;
                 boundary("recover.recovery_status", id.as_str()).await?;
-                Some(route)
-            }
-            PublicationChange::ConcurrencyReroute(route) => {
-                old = transition(
-                    &tx,
-                    id,
-                    runner,
-                    &old,
-                    InvocationStatus::ConcurrencyControlled,
-                )
-                .await?;
-                boundary("reroute.concurrency_status", id.as_str()).await?;
                 Some(route)
             }
             PublicationChange::Retry(route)
@@ -426,6 +509,7 @@ impl RuntimePublication for PostgresPublication {
             }
             _ => {}
         }
+        let mut released = false;
         if let Some(route) = route {
             let task: String = tx
                 .query_one(
@@ -445,12 +529,17 @@ impl RuntimePublication for PostgresPublication {
             if let PublicationChange::DelayedRetry { delay, .. } = &change {
                 delay_delivery(&tx, id.as_str(), *delay).await?;
             }
-            tx.execute(
-                "DELETE FROM cc_arg_pairs WHERE invocation_id=$1",
-                &[&id.as_str()],
-            )
-            .await?;
+            released |= tx
+                .execute(
+                    "DELETE FROM cc_arg_pairs WHERE invocation_id=$1",
+                    &[&id.as_str()],
+                )
+                .await?
+                > 0;
             boundary(&format!("{operation}.queue"), id.as_str()).await?;
+        }
+        if was_parked {
+            parking::unpark(&tx, id.as_str()).await?;
         }
         if status.is_terminal() {
             tx.execute(
@@ -458,15 +547,30 @@ impl RuntimePublication for PostgresPublication {
                 &[&id.as_str()],
             )
             .await?;
-            tx.execute(
-                "DELETE FROM cc_arg_pairs WHERE invocation_id=$1",
-                &[&id.as_str()],
-            )
-            .await?;
+            released |= tx
+                .execute(
+                    "DELETE FROM cc_arg_pairs WHERE invocation_id=$1",
+                    &[&id.as_str()],
+                )
+                .await?
+                > 0;
             if auto_purge {
                 tx.execute("INSERT INTO auto_purge_schedule (invocation_id,scheduled_at) VALUES ($1,$2) ON CONFLICT (invocation_id) DO UPDATE SET scheduled_at=$2", &[&id.as_str(),&record.timestamp]).await?;
             }
             boundary("complete.terminal_effects", id.as_str()).await?;
+        }
+        if released {
+            // The freed place goes to the oldest parked run of the task, in
+            // this transaction: no window where it is lost.
+            boundary(&format!("{operation}.wake"), id.as_str()).await?;
+            let task: String = tx
+                .query_one(
+                    "SELECT task_id FROM invocations WHERE invocation_id=$1",
+                    &[&id.as_str()],
+                )
+                .await?
+                .get(0);
+            wake_task(&tx, &task, runner, self.db.options.max_queue_rows).await?;
         }
         boundary(&format!("{operation}.before_commit"), id.as_str()).await?;
         tx.commit().await?;

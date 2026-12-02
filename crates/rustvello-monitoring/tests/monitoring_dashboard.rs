@@ -111,6 +111,7 @@ async fn test_event_and_trigger_run_monitoring_views() {
         triggered_invocation_id: Some(InvocationId::from_string("triggered-invocation")),
         atomic_service_run_id: None,
         atomic_service_runner_id: None,
+        skipped_reason: None,
     };
     store.store_trigger_run(&run).await.unwrap();
 
@@ -268,6 +269,7 @@ async fn test_event_timeline_link_fits_generated_invocation_history() {
             triggered_invocation_id: Some(generated_id.clone()),
             atomic_service_run_id: None,
             atomic_service_runner_id: None,
+            skipped_reason: None,
         })
         .await
         .unwrap();

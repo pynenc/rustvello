@@ -93,6 +93,14 @@ impl Orchestrator {
                 app_config.max_invocation_recoveries
             );
         }
+        // Parked runs: repair a park or a wake lost in a crash. No time
+        // threshold: a key with a free place and a parked run is never right.
+        if let Err(error) = self
+            .sweep_parked_invocations(app_config, task_catalog, runner_id)
+            .await
+        {
+            tracing::error!("recovery: parked-run sweep failed: {error}");
+        }
         if !errors.is_empty() {
             let shown: Vec<&str> = errors.iter().take(5).map(String::as_str).collect();
             tracing::error!(
@@ -330,6 +338,10 @@ impl Orchestrator {
             .await?;
         self.set_invocation_status(invocation_id, InvocationStatus::Failed, runner_id)
             .await?;
+        // The failed run held a concurrency place: hand it to a parked run.
+        if let Err(error) = self.wake_after_release(invocation_id).await {
+            tracing::warn!(%invocation_id, "waking parked runs failed (the sweep retries): {error}");
+        }
         Ok(RecoveryOutcome::Failed)
     }
 }

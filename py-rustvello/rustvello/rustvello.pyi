@@ -165,6 +165,8 @@ class TaskConfig:
     def timeout(self) -> float | None: ...
     @property
     def retry_on_timeout(self) -> bool: ...
+    @property
+    def on_concurrency_limit(self) -> str: ...
     def __repr__(self) -> str: ...
 
 class WorkflowRoot:
@@ -367,7 +369,6 @@ class RustTaskRunnerBuilder:
         concurrency_control: str = "Unlimited",
         running_concurrency: int | None = None,
         key_arguments: list[str] = ...,
-        reroute_on_cc: bool = False,
         max_retries: int = 0,
         retry_for_errors: list[str] = ...,
         registration_concurrency: str = "Unlimited",
@@ -384,6 +385,7 @@ class RustTaskRunnerBuilder:
         retry_jitter: str = "equal",
         timeout: float | None = None,
         retry_on_timeout: bool = True,
+        on_concurrency_limit: str = "skip",
     ) -> None: ...
     def register_foreign_task(
         self,

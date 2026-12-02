@@ -2,13 +2,13 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::task::TaskRegistry;
+use rustvello_core::error::RustvelloResult;
 use rustvello_proto::config::{AppConfig, QueueSelectionStrategy};
 use rustvello_proto::identifiers::{InvocationId, TaskLanguage};
-use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
+use rustvello_proto::status::ConcurrencyControlType;
 
 use super::Orchestrator;
+use crate::task_catalog::TaskCatalog;
 
 const MAX_BLOCKING_CANDIDATES: usize = 8;
 const MAX_CC_RETRIES: usize = 8;
@@ -23,7 +23,7 @@ impl Orchestrator {
     pub(crate) async fn claim_next(
         &self,
         config: &AppConfig,
-        task_registry: &TaskRegistry,
+        task_catalog: &TaskCatalog,
         runner_language: TaskLanguage,
     ) -> RustvelloResult<Option<InvocationId>> {
         match self
@@ -40,7 +40,10 @@ impl Orchestrator {
                     {
                         continue;
                     }
-                    if self.admit_candidate(task_registry, invocation_id).await? {
+                    if self
+                        .admit_candidate(config, task_catalog, invocation_id)
+                        .await?
+                    {
                         tracing::debug!(%invocation_id, "prioritizing invocation with waiters");
                         return Ok(Some(invocation_id.clone()));
                     }
@@ -68,7 +71,10 @@ impl Orchestrator {
             let Some(invocation_id) = candidate else {
                 return Ok(None);
             };
-            if self.admit_candidate(task_registry, &invocation_id).await? {
+            if self
+                .admit_candidate(config, task_catalog, &invocation_id)
+                .await?
+            {
                 return Ok(Some(invocation_id));
             }
         }
@@ -95,7 +101,8 @@ impl Orchestrator {
 
     async fn admit_candidate(
         &self,
-        task_registry: &TaskRegistry,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<bool> {
         let invocation = match self
@@ -107,11 +114,12 @@ impl Orchestrator {
             Ok(invocation) => invocation,
             Err(_) => return Ok(true),
         };
-        let task = match task_registry.get_dyn(&invocation.task_id) {
+        let task = match task_catalog.get(&invocation.task_id) {
             Some(task) => task,
             None => return Ok(true),
         };
-        let config = task.config();
+        // Resolved: TOML and environment overrides apply to admission too.
+        let config = task_catalog.resolve_config(app_config, &invocation.task_id, task.config());
         if config.concurrency_control == ConcurrencyControlType::Unlimited {
             return Ok(true);
         }
@@ -136,7 +144,7 @@ impl Orchestrator {
             .try_acquire_concurrency_slot(
                 invocation_id,
                 &invocation.task_id,
-                config,
+                &config,
                 cc_arguments.as_ref(),
             )
             .await?
@@ -144,68 +152,14 @@ impl Orchestrator {
             return Ok(true);
         }
 
-        if config.reroute_on_cc {
-            if let Some(publication) = self.publication()? {
-                let runner = rustvello_core::context::get_or_create_runner_context().runner_id;
-                match publication
-                    .change(
-                        invocation_id,
-                        &runner,
-                        rustvello_core::publication::PublicationChange::ConcurrencyReroute(
-                            rustvello_core::publication::PublicationRoute {
-                                queue: config.queue.clone(),
-                                priority: config.priority,
-                            },
-                        ),
-                        false,
-                    )
-                    .await
-                {
-                    Ok(_) | Err(RustvelloError::InvalidStatusTransition { .. }) => {}
-                    Err(error) => return Err(error),
-                }
-                return Ok(false);
-            }
-            match self
-                .backends
-                .invocation_control
-                .set_invocation_status(invocation_id, InvocationStatus::ConcurrencyControlled, None)
-                .await
-            {
-                Ok(_) => {
-                    self.backends
-                        .invocation_control
-                        .set_invocation_status(invocation_id, InvocationStatus::Rerouted, None)
-                        .await?;
-                    self.backends
-                        .broker
-                        .route_invocation_with_options(
-                            invocation_id,
-                            Some(&invocation.task_id),
-                            &config.queue,
-                            config.priority,
-                        )
-                        .await?;
-                }
-                Err(RustvelloError::InvalidStatusTransition { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        } else {
-            match self
-                .backends
-                .invocation_control
-                .set_invocation_status(
-                    invocation_id,
-                    InvocationStatus::ConcurrencyControlledFinal,
-                    None,
-                )
-                .await
-            {
-                Ok(_) | Err(RustvelloError::InvalidStatusTransition { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-
+        self.refuse_for_concurrency(
+            invocation_id,
+            &invocation.task_id,
+            &config,
+            cc_arguments.as_ref(),
+            None,
+        )
+        .await?;
         Ok(false)
     }
 }

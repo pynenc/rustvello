@@ -6,7 +6,7 @@ use tracing::instrument;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
-use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
+use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
 
 use crate::error::RustvelloResult;
 
@@ -196,6 +196,54 @@ pub trait OrchestratorStatus: Send + Sync {
 // OrchestratorConcurrency — concurrency control indexing and slot acquisition
 // ===========================================================================
 
+/// Most parked runs one wake call routes for one concurrency key.
+pub const MAX_WAKES_PER_KEY: usize = 256;
+
+/// A run refused by its task's concurrency limit and parked until a run of
+/// the same concurrency key frees its place (`on_concurrency_limit = wait`).
+///
+/// The record carries what a wake needs without the task's code: the
+/// arguments the limit counts, the limit, and the route back to the queue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParkedInvocation {
+    pub invocation_id: InvocationId,
+    pub task_id: TaskId,
+    /// [`SerializedArguments::cc_key`] of `cc_args`: empty for task-level control.
+    pub cc_key: String,
+    /// Arguments the concurrency check counts (empty for task-level control).
+    pub cc_args: SerializedArguments,
+    /// The task's `running_concurrency` when the run was parked.
+    pub limit: u32,
+    pub queue: String,
+    pub priority: f64,
+    /// Arrival order: parked runs of one key wake oldest first.
+    pub parked_at: DateTime<Utc>,
+}
+
+impl ParkedInvocation {
+    /// Build a parked record stamped now.
+    pub fn new(
+        invocation_id: InvocationId,
+        task_id: TaskId,
+        cc_args: Option<&SerializedArguments>,
+        limit: u32,
+        queue: impl Into<String>,
+        priority: f64,
+    ) -> Self {
+        let cc_args = cc_args.cloned().unwrap_or_default();
+        Self {
+            invocation_id,
+            task_id,
+            cc_key: SerializedArguments::cc_key(Some(&cc_args)),
+            cc_args,
+            limit,
+            queue: queue.into(),
+            priority,
+            parked_at: Utc::now(),
+        }
+    }
+}
+
 /// Concurrency control operations.
 ///
 /// Manages the concurrency index that tracks which invocations are currently
@@ -262,6 +310,101 @@ pub trait OrchestratorConcurrency: Send + Sync {
             Ok(false)
         }
     }
+
+    /// Park a refused run until a place of its key frees up.
+    ///
+    /// Idempotent: a run already parked keeps its place in the order. The
+    /// caller has already set the run to `ConcurrencyControlled` and removed
+    /// it from the broker queue.
+    async fn park_invocation(&self, parked: &ParkedInvocation) -> RustvelloResult<()>;
+
+    /// Reserve a free place of `(task_id, cc_key)` for its oldest parked run.
+    ///
+    /// Drops parked entries whose run is no longer `ConcurrencyControlled`
+    /// (cancelled, purged, already woken). When the reservations of the key,
+    /// not counting the candidate's own, are under the parked limit, indexes
+    /// the candidate (as [`Self::try_acquire_concurrency_slot`] does), removes
+    /// it from the parked set and returns it; the caller then sets it to
+    /// `Rerouted` and queues it. Returns `None` when nothing is parked or the
+    /// key is full.
+    async fn wake_next_parked(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Option<ParkedInvocation>>;
+
+    /// Keys `(task_id, cc_key)` that have parked runs, optionally for one task.
+    async fn get_parked_keys(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> RustvelloResult<Vec<(TaskId, String)>>;
+
+    /// Parked runs of one key, oldest first.
+    async fn get_parked_invocations(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Vec<ParkedInvocation>>;
+
+    /// Remove a run from the parked set (cancellation). Returns whether it was parked.
+    async fn remove_parked_invocation(&self, invocation_id: &InvocationId)
+        -> RustvelloResult<bool>;
+}
+
+/// [`OrchestratorConcurrency::wake_next_parked`] for backends without one
+/// atomic wake operation: the reservation itself is the backend's atomic
+/// [`OrchestratorConcurrency::try_acquire_concurrency_slot`].
+///
+/// Two wakers may reserve for the same candidate; only one of them moves it
+/// out of `ConcurrencyControlled`, so the run is still queued once.
+#[allow(clippy::field_reassign_with_default)]
+pub async fn reserve_oldest_parked<O>(
+    orchestrator: &O,
+    task_id: &TaskId,
+    cc_key: &str,
+) -> RustvelloResult<Option<ParkedInvocation>>
+where
+    O: OrchestratorConcurrency + OrchestratorStatus + ?Sized,
+{
+    for _ in 0..MAX_WAKES_PER_KEY {
+        let Some(candidate) = orchestrator
+            .get_parked_invocations(task_id, cc_key)
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let waiting = matches!(
+            orchestrator.get_invocation_status(&candidate.invocation_id).await,
+            Ok(record) if record.status == InvocationStatus::ConcurrencyControlled
+        );
+        if !waiting {
+            orchestrator
+                .remove_parked_invocation(&candidate.invocation_id)
+                .await?;
+            continue;
+        }
+        let mut config = TaskConfig::default();
+        config.concurrency_control = ConcurrencyControlType::Task;
+        config.running_concurrency = Some(candidate.limit);
+        if !orchestrator
+            .try_acquire_concurrency_slot(
+                &candidate.invocation_id,
+                task_id,
+                &config,
+                Some(&candidate.cc_args),
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        orchestrator
+            .remove_parked_invocation(&candidate.invocation_id)
+            .await?;
+        return Ok(Some(candidate));
+    }
+    Ok(None)
 }
 
 // ===========================================================================

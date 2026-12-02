@@ -55,7 +55,7 @@ pub mod prelude {
     };
     pub use crate::orchestrator::{
         InvocationControlBackend, OrchestratorBlocking, OrchestratorConcurrency, OrchestratorQuery,
-        OrchestratorRecovery, OrchestratorStatus,
+        OrchestratorRecovery, OrchestratorStatus, ParkedInvocation,
     };
     pub use crate::runner::Runner;
     pub use crate::serializer::{SerdeSerializer, Serializer};

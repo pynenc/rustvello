@@ -6,15 +6,17 @@ use async_trait::async_trait;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, Transaction};
 use rustvello_core::error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult};
+use rustvello_core::orchestrator::MAX_WAKES_PER_KEY;
 use rustvello_core::publication::{
     PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
     SubmissionPublication,
 };
-use rustvello_proto::identifiers::{InvocationId, RunnerId};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::{status_record_transition, InvocationStatus, InvocationStatusRecord};
 
 use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err, Database};
 use crate::failpoints::boundary;
+use crate::orchestrator::parking;
 
 pub(crate) struct SqlitePublication {
     db: Arc<Database>,
@@ -141,6 +143,38 @@ fn transition(
     Ok(record)
 }
 
+/// Wake parked runs of `task` whose key has a free place: reserve the place,
+/// record `Rerouted` and queue the run, inside the caller's transaction.
+fn wake_task(
+    tx: &Transaction<'_>,
+    task: &str,
+    runner: &RunnerId,
+) -> RustvelloResult<Vec<InvocationId>> {
+    let mut woken = Vec::new();
+    for key in parking::keys_of_task(tx, task)? {
+        for _ in 0..MAX_WAKES_PER_KEY {
+            let Some(parked) = parking::reserve_next(tx, task, &key)? else {
+                break;
+            };
+            let old = current(tx, &parked.invocation_id)?;
+            transition(
+                tx,
+                &parked.invocation_id,
+                runner,
+                &old,
+                InvocationStatus::Rerouted,
+            )?;
+            let route = PublicationRoute {
+                queue: parked.queue.clone(),
+                priority: parked.priority,
+            };
+            publish(tx, parked.invocation_id.as_str(), task, &route)?;
+            woken.push(parked.invocation_id);
+        }
+    }
+    Ok(woken)
+}
+
 #[async_trait]
 impl RuntimePublication for SqlitePublication {
     fn domain(&self) -> PublicationDomain {
@@ -149,6 +183,29 @@ impl RuntimePublication for SqlitePublication {
 
     fn supports_delayed_retry(&self) -> bool {
         true
+    }
+
+    fn wakes_parked_in_transaction(&self) -> bool {
+        true
+    }
+
+    async fn wake_parked(
+        &self,
+        task_id: &TaskId,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<Vec<InvocationId>> {
+        let db = Arc::clone(&self.db);
+        let task = task_id.to_string();
+        let runner = runner_id.clone();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let woken = wake_task(&tx, &task, &runner)?;
+            tx.commit().map_err(sql_err)?;
+            Ok(woken)
+        })
+        .await
     }
 
     async fn begin_execution(
@@ -258,7 +315,8 @@ impl RuntimePublication for SqlitePublication {
             let operation = match &change {
                 PublicationChange::Recover { .. } => "recover",
                 PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => "retry",
-                PublicationChange::Reroute(_) | PublicationChange::ConcurrencyReroute(_) => "reroute",
+                PublicationChange::Reroute(_) => "reroute",
+                PublicationChange::Park(_) => "park",
                 PublicationChange::Success(_) | PublicationChange::Failure(_) => "complete",
                 PublicationChange::Status(status) => {
                     status_operation = format!("status.{status}");
@@ -270,6 +328,20 @@ impl RuntimePublication for SqlitePublication {
             let conn = db.conn.lock().map_err(lock_err)?;
             let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(sql_err)?;
             let mut old = current(&tx, &id)?;
+            let was_parked = old.status == InvocationStatus::ConcurrencyControlled;
+            if let PublicationChange::Park(parked) = &change {
+                let record = transition(&tx, &id, &runner, &old, InvocationStatus::ConcurrencyControlled)?;
+                point("status_history")?;
+                tx.execute("DELETE FROM broker_queue WHERE invocation_id=?1", [id.as_str()]).map_err(sql_err)?;
+                parking::park(&tx, parked)?;
+                point("parked")?;
+                // A place freed between the refusal and this park wakes nobody else.
+                wake_task(&tx, &parked.task_id.to_string(), &runner)?;
+                point("before_commit")?;
+                tx.commit().map_err(sql_err)?;
+                point("after_commit")?;
+                return Ok(Some(record));
+            }
             let route = match &change {
                 PublicationChange::Recover { status, stale_after_seconds, route } => {
                     let expected = match status {
@@ -285,11 +357,6 @@ impl RuntimePublication for SqlitePublication {
                     if last_seen.is_some_and(|t| t >= cutoff) { return Ok(None); }
                     old = transition(&tx, &id, &runner, &old, *status)?;
                     point("recovery_status")?;
-                    Some(route)
-                }
-                PublicationChange::ConcurrencyReroute(route) => {
-                    old = transition(&tx, &id, &runner, &old, InvocationStatus::ConcurrencyControlled)?;
-                    point("concurrency_status")?;
                     Some(route)
                 }
                 PublicationChange::Retry(route) | PublicationChange::Reroute(route)
@@ -329,22 +396,33 @@ impl RuntimePublication for SqlitePublication {
                 }
                 _ => {}
             }
+            let mut released = false;
             if let Some(route) = route {
                 let task: String = tx.query_row("SELECT task_id FROM invocations WHERE invocation_id=?1", [id.as_str()], |r| r.get(0)).map_err(sql_err)?;
                 publish(&tx, id.as_str(), &task, route)?;
                 if let PublicationChange::DelayedRetry { delay, .. } = &change {
                     delay_delivery(&tx, id.as_str(), *delay)?;
                 }
-                tx.execute("DELETE FROM cc_arg_pairs WHERE invocation_id=?1", [id.as_str()]).map_err(sql_err)?;
+                released |= tx.execute("DELETE FROM cc_arg_pairs WHERE invocation_id=?1", [id.as_str()]).map_err(sql_err)? > 0;
                 point("queue")?;
+            }
+            if was_parked {
+                parking::unpark(&tx, id.as_str())?;
             }
             if status.is_terminal() {
                 tx.execute("DELETE FROM waiting_for WHERE waited_on_id=?1", [id.as_str()]).map_err(sql_err)?;
-                tx.execute("DELETE FROM cc_arg_pairs WHERE invocation_id=?1", [id.as_str()]).map_err(sql_err)?;
+                released |= tx.execute("DELETE FROM cc_arg_pairs WHERE invocation_id=?1", [id.as_str()]).map_err(sql_err)? > 0;
                 if auto_purge {
                     tx.execute("INSERT OR REPLACE INTO auto_purge_schedule (invocation_id,scheduled_at) VALUES (?1,?2)", params![id.as_str(),record.timestamp.to_rfc3339()]).map_err(sql_err)?;
                 }
                 point("terminal_effects")?;
+            }
+            if released {
+                // The freed place goes to the oldest parked run of the task,
+                // in this transaction: no window where it is lost.
+                point("wake")?;
+                let task: String = tx.query_row("SELECT task_id FROM invocations WHERE invocation_id=?1", [id.as_str()], |r| r.get(0)).map_err(sql_err)?;
+                wake_task(&tx, &task, &runner)?;
             }
             point("before_commit")?;
             tx.commit().map_err(sql_err)?;
