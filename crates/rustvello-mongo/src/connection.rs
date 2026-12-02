@@ -97,6 +97,9 @@ impl MongoPool {
 async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
     use mongodb::IndexModel;
 
+    // Claims sort by priority, then arrival, within one queue. `not_before`
+    // comes last so the scan skips delayed entries on the index keys alone,
+    // without fetching their documents.
     let broker_col = db.collection::<mongodb::bson::Document>("broker_queue");
     broker_col
         .create_index(
@@ -105,6 +108,7 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
                     "queue_name": 1,
                     "priority": -1,
                     "_id": 1,
+                    "not_before": 1,
                 })
                 .build(),
         )
@@ -117,6 +121,7 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
                     "task_id": 1,
                     "priority": -1,
                     "_id": 1,
+                    "not_before": 1,
                 })
                 .build(),
         )

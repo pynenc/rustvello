@@ -91,21 +91,49 @@ worker during a 2-second backoff and starts two competing replacement workers.
 It then asserts that exactly one retry ran, and that it ran no earlier than
 2 seconds after the failure.
 
-| Backend                  | Delayed retry                   | Where the not-before time lives                                                                     |
-| ------------------------ | ------------------------------- | --------------------------------------------------------------------------------------------------- |
-| SQLite                   | Durable                         | Queue row plus an unheld delivery lease, committed in the same transaction as `RETRY` (local clock) |
-| PostgreSQL               | Durable                         | Queue row `reserved_until`, set on the **database clock** in the `RETRY` transaction                |
-| Memory                   | Process-local                   | The in-memory queue: survives a runner restart in the same process, not a process exit              |
-| Redis, MongoDB, RabbitMQ | Not supported (immediate retry) | —                                                                                                   |
+Every built-in backend stores the delay. They differ in where the
+not-before time lives and in how strongly the delay is proven:
 
-Brokers report this through `Broker::supports_delayed_delivery()`, and
-transactional publications through `RuntimePublication::supports_delayed_retry()`.
-A backend without support refuses delayed delivery; it never pretends to
-accept it. The runner then routes the retry immediately, as in earlier
-releases, and logs one warning per process. Use SQLite or PostgreSQL when you
-need the backoff to hold. The _Delayed retry_ column of the
-[guarantee matrix](guarantees.md) lists the same levels with their proving
-tests.
+| Backend    | Delayed retry | Where the not-before time lives                                                                     |
+| ---------- | ------------- | --------------------------------------------------------------------------------------------------- |
+| SQLite     | Durable       | Queue row plus an unheld delivery lease, committed in the same transaction as `RETRY` (local clock) |
+| PostgreSQL | Durable       | Queue row `reserved_until`, set on the **database clock** in the `RETRY` transaction                |
+| Redis      | Durable       | Stored in Redis with the queued entry; survives a restart as far as Redis persistence allows        |
+| MongoDB    | Durable       | Queue document field `not_before`, on the clock of the worker that queued the retry                 |
+| RabbitMQ   | Durable       | A durable wait queue whose message TTL (time to live) is the delay, rounded up (see below)          |
+| Memory     | Process-local | The in-memory queue: survives a runner restart in the same process, not a process exit              |
+
+Notes per backend:
+
+- **MongoDB** (both the current and the 3.6 backend): MongoDB 3.6 has no
+  server clock to read in a plain insert, so the not-before time comes from
+  the worker's clock. Keep worker clocks in sync with NTP (Network Time
+  Protocol): when the worker that claims the retry has a clock ahead of the
+  one that queued it, the retry runs early by the difference, and late when
+  it is behind.
+- **RabbitMQ** needs no plugin. Each target queue gets durable wait queues,
+  one per delay bucket, created on first use. A wait queue's message TTL is
+  its bucket; an expired message moves into the target queue and keeps its
+  priority. All messages in one wait queue live equally long, so a long
+  delay never holds back a shorter one.
+- **Redis**: see the [guarantee matrix](guarantees.md) for its proving tests.
+
+**RabbitMQ rounds delays up.** Buckets are 2^(k/2) seconds, rounded to
+milliseconds, for k = 0 to 40: 1 s, 1.414 s, 2 s, 2.828 s, 4 s, ... up to
+2^20 s (about 12 days). A delay waits for the next bucket at or above it, so
+a retry is never early and at most about 41 % late; a delay under one second
+waits one second. A delay above about 12 days is refused with an error. Keep
+`retry_max_delay` under that (the default is 5 minutes).
+
+Brokers report support through `Broker::supports_delayed_delivery()`, and
+transactional publications through
+`RuntimePublication::supports_delayed_retry()`. A retry delay is never made
+immediate in silence. A custom broker that keeps the default
+`route_invocation_after` (which refuses) cannot store a delay, so Rustvello's
+runners refuse to start with it, naming the broker. The _Delayed retry_
+column of the [guarantee matrix](guarantees.md) lists the levels with their
+proving tests: SQLite and PostgreSQL are kill-tested; the others are tested
+by the shared broker suites but not yet under a process kill.
 
 A worker that picks up a retry early from a blocking-priority shortcut (a
 parent waiting on the child) would bypass the delay, so that shortcut skips

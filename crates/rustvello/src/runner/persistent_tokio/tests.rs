@@ -1253,6 +1253,30 @@ impl Broker for NeverWakesBroker {
     }
 }
 
+/// `NeverWakesBroker` keeps the trait's default delayed delivery (refused),
+/// like a custom broker that does not implement it.
+#[tokio::test]
+async fn runner_refuses_to_start_without_durable_delayed_delivery() {
+    let runner = PersistentTokioRunner::new(
+        "test-app".to_string(),
+        AppConfig::default(),
+        Arc::new(NeverWakesBroker(rustvello_mem::broker::MemBroker::new())),
+        Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new()),
+        Arc::new(rustvello_mem::state_backend::MemStateBackend::new()),
+        Arc::new(TaskRegistry::new()),
+        None,
+    );
+    let error = tokio::time::timeout(Duration::from_secs(10), runner.run())
+        .await
+        .expect("the start-up check must fail at once, not run")
+        .expect_err("a broker without durable delayed delivery must stop the runner");
+    let message = error.to_string();
+    assert!(
+        message.contains("durable delayed delivery") && message.contains("broker (Unknown)"),
+        "unexpected start-up error: {message}"
+    );
+}
+
 #[tokio::test]
 async fn idle_wait_is_capped_by_idle_sleep_ms() {
     let runner = PersistentTokioRunner::new(

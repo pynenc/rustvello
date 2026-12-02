@@ -6,8 +6,9 @@ use lapin::options::{
     BasicAckOptions, BasicGetOptions, BasicNackOptions, BasicPublishOptions, QueueDeclareOptions,
     QueuePurgeOptions,
 };
+use lapin::protocol::{AMQPErrorKind, AMQPSoftError};
 use lapin::types::{AMQPValue, FieldTable, ShortString};
-use lapin::BasicProperties;
+use lapin::{BasicProperties, ErrorKind};
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, Duration};
 
@@ -20,8 +21,37 @@ use crate::connection::AmqpConnection;
 
 const MAX_RABBITMQ_PRIORITY: u8 = 255;
 
+/// AMQP delivery mode of messages written to disk.
+const PERSISTENT: u8 = 2;
+
+/// Number of delay buckets: 2^(k/2) seconds for k = 0..=40.
+const DELAY_BUCKETS: u32 = 41;
+
+/// Length of delay bucket `k` in milliseconds: 2^(k/2) seconds, rounded to
+/// the millisecond.
+fn bucket_ms(k: u32) -> u64 {
+    (2_f64.powf(f64::from(k) / 2.0) * 1000.0).round() as u64
+}
+
+/// The bucket a delay is rounded up to, in milliseconds; `None` above the
+/// largest bucket.
+fn delay_bucket_ms(delay: Duration) -> Option<u64> {
+    let delay_ms = delay.as_micros().div_ceil(1000);
+    (0..DELAY_BUCKETS)
+        .map(bucket_ms)
+        .find(|&bucket| u128::from(bucket) >= delay_ms)
+}
+
 fn broker_err(error: lapin::Error) -> RustvelloError {
     RustvelloError::broker_err(format!("RabbitMQ error: {error}"))
+}
+
+fn is_not_found(error: &lapin::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ProtocolError(amqp)
+            if *amqp.kind() == AMQPErrorKind::Soft(AMQPSoftError::NOTFOUND)
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,7 +66,24 @@ struct MessageEnvelope {
 /// Pynenc/Rustvello float priorities are normalized into RabbitMQ's 256
 /// integer levels. Language routing happens when publishing, so a worker reads
 /// directly from its own physical queue without scanning or requeueing work
-/// owned by another runtime.
+/// owned by another runtime. Queues are durable and messages persistent.
+///
+/// ## Delayed delivery
+///
+/// Delays need no plugin. Each target queue gets durable *wait queues*,
+/// declared when first used, one per delay bucket. A wait queue has a
+/// queue-level message TTL (time to live) equal to its bucket and dead-letters
+/// expired messages into the target queue. Every message in one wait queue
+/// lives equally long, so messages expire in arrival order and a long delay
+/// never holds back a shorter one. The message keeps its priority.
+///
+/// Buckets are 2^(k/2) seconds, rounded to milliseconds, for k = 0..=40:
+/// 1 s, 1.414 s, 2 s, 2.828 s, ... up to 2^20 s (about 12 days). A delay is
+/// rounded **up** to the next bucket ([`RabbitMqBroker::delay_bucket`]): a
+/// message is never delivered early and at most about 41 % late, a delay
+/// under one second waits one second, and a delay above the largest bucket
+/// is refused with an error. Waiting messages are invisible to retrieval and
+/// counts; [`Broker::purge`] clears them too.
 #[non_exhaustive]
 pub struct RabbitMqBroker {
     conn: AmqpConnection,
@@ -60,6 +107,20 @@ impl RabbitMqBroker {
         )
     }
 
+    /// The delay bucket a delay is rounded up to, or `None` when the delay
+    /// is above the largest bucket (2^20 seconds, about 12 days).
+    ///
+    /// Buckets are 2^(k/2) seconds for k = 0..=40, rounded to milliseconds.
+    /// Rounding up means a delayed message is never delivered early, and at
+    /// most about 41 % late; a delay under one second uses the 1 s bucket.
+    pub fn delay_bucket(delay: Duration) -> Option<Duration> {
+        delay_bucket_ms(delay).map(Duration::from_millis)
+    }
+
+    fn wait_queue_name(target: &str, bucket_ms: u64) -> String {
+        format!("{target}_delay_{bucket_ms}ms")
+    }
+
     fn priority_rank(priority: f64) -> u8 {
         let normalized = (priority - MIN_PRIORITY) / (MAX_PRIORITY - MIN_PRIORITY);
         (normalized * f64::from(MAX_RABBITMQ_PRIORITY)).round() as u8
@@ -80,7 +141,10 @@ impl RabbitMqBroker {
         let state = channel
             .queue_declare(
                 queue_name.as_str().into(),
-                QueueDeclareOptions::default(),
+                QueueDeclareOptions {
+                    durable: true,
+                    ..QueueDeclareOptions::default()
+                },
                 arguments,
             )
             .await
@@ -90,6 +154,133 @@ impl RabbitMqBroker {
             .await
             .insert(logical_queue.to_owned());
         Ok(state.message_count())
+    }
+
+    /// Declare the wait queue of one delay bucket for a target queue and
+    /// return its name. Expired messages are dead-lettered, through the
+    /// default exchange, into the target queue.
+    async fn ensure_wait_queue(&self, target: &str, bucket_ms: u64) -> RustvelloResult<String> {
+        let wait_queue = Self::wait_queue_name(target, bucket_ms);
+        let mut arguments = FieldTable::default();
+        arguments.insert(
+            ShortString::from("x-message-ttl"),
+            AMQPValue::LongLongInt(i64::try_from(bucket_ms).unwrap_or(i64::MAX)),
+        );
+        arguments.insert(
+            ShortString::from("x-dead-letter-exchange"),
+            AMQPValue::LongString("".into()),
+        );
+        arguments.insert(
+            ShortString::from("x-dead-letter-routing-key"),
+            AMQPValue::LongString(target.into()),
+        );
+        let channel = self.conn.channel().await.map_err(broker_err)?;
+        channel
+            .queue_declare(
+                wait_queue.as_str().into(),
+                QueueDeclareOptions {
+                    durable: true,
+                    ..QueueDeclareOptions::default()
+                },
+                arguments,
+            )
+            .await
+            .map_err(broker_err)?;
+        Ok(wait_queue)
+    }
+
+    /// Publish one persistent message through the default exchange.
+    async fn publish(
+        &self,
+        routing_key: &str,
+        invocation_id: &InvocationId,
+        task_id: Option<&TaskId>,
+        priority: f64,
+    ) -> RustvelloResult<()> {
+        let envelope = serde_json::to_vec(&MessageEnvelope {
+            invocation_id: invocation_id.to_string(),
+            task_id: task_id.map(ToString::to_string),
+            priority,
+        })
+        .map_err(|error| RustvelloError::broker_err(error.to_string()))?;
+        let channel = self.conn.channel().await.map_err(broker_err)?;
+        channel
+            .basic_publish(
+                "".into(),
+                routing_key.into(),
+                BasicPublishOptions::default(),
+                &envelope,
+                BasicProperties::default()
+                    .with_priority(Self::priority_rank(priority))
+                    .with_delivery_mode(PERSISTENT),
+            )
+            .await
+            .map_err(broker_err)?
+            .await
+            .map_err(broker_err)?;
+        Ok(())
+    }
+
+    /// Clear the wait queues of one target queue: every delayed message, or
+    /// only those of one task.
+    ///
+    /// Wait queues are declared on first use, possibly by another process,
+    /// so each bucket is probed with a passive declare. That closes the
+    /// channel when the queue is missing, hence one scratch channel per probe.
+    async fn purge_wait_queues(&self, target: &str, task_id: Option<&str>) -> RustvelloResult<()> {
+        for k in 0..DELAY_BUCKETS {
+            let wait_queue = Self::wait_queue_name(target, bucket_ms(k));
+            let channel = self.conn.scratch_channel().await.map_err(broker_err)?;
+            let state = match channel
+                .queue_declare(
+                    wait_queue.as_str().into(),
+                    QueueDeclareOptions {
+                        passive: true,
+                        ..QueueDeclareOptions::default()
+                    },
+                    FieldTable::default(),
+                )
+                .await
+            {
+                Ok(state) => state,
+                Err(error) if is_not_found(&error) => continue,
+                Err(error) => return Err(broker_err(error)),
+            };
+            let Some(task_id) = task_id else {
+                channel
+                    .queue_purge(wait_queue.as_str().into(), QueuePurgeOptions::default())
+                    .await
+                    .map_err(broker_err)?;
+                continue;
+            };
+            let mut held = Vec::new();
+            for _ in 0..state.message_count() {
+                let Some(message) = channel
+                    .basic_get(
+                        wait_queue.as_str().into(),
+                        BasicGetOptions { no_ack: false },
+                    )
+                    .await
+                    .map_err(broker_err)?
+                else {
+                    break;
+                };
+                let delivery = message.delivery;
+                let matches = serde_json::from_slice::<MessageEnvelope>(&delivery.data)
+                    .is_ok_and(|envelope| envelope.task_id.as_deref() == Some(task_id));
+                if matches {
+                    delivery
+                        .ack(BasicAckOptions::default())
+                        .await
+                        .map_err(broker_err)?;
+                } else {
+                    held.push(delivery);
+                }
+            }
+            // Requeued messages keep their original expiry time.
+            Self::requeue(held).await?;
+        }
+        Ok(())
     }
 
     async fn requeue(deliveries: Vec<Delivery>) -> RustvelloResult<()> {
@@ -252,26 +443,52 @@ impl Broker for RabbitMqBroker {
         // on the Rust lane; normal application submission always supplies a task.
         let language = task_id.map_or(TaskLanguage::Rust, TaskId::language);
         self.ensure_queue(queue_name, language).await?;
-        let envelope = serde_json::to_vec(&MessageEnvelope {
-            invocation_id: invocation_id.to_string(),
-            task_id: task_id.map(ToString::to_string),
+        self.publish(
+            &self.queue_name(queue_name, language),
+            invocation_id,
+            task_id,
             priority,
-        })
-        .map_err(|error| RustvelloError::broker_err(error.to_string()))?;
-        let channel = self.conn.channel().await.map_err(broker_err)?;
-        channel
-            .basic_publish(
-                "".into(),
-                self.queue_name(queue_name, language).into(),
-                BasicPublishOptions::default(),
-                &envelope,
-                BasicProperties::default().with_priority(Self::priority_rank(priority)),
-            )
+        )
+        .await
+    }
+
+    fn supports_delayed_delivery(&self) -> bool {
+        true
+    }
+
+    /// Publishes to the wait queue of the delay's bucket (the delay rounded
+    /// up, see [`RabbitMqBroker::delay_bucket`]). When the bucket's TTL
+    /// expires, RabbitMQ moves the message into the target queue. Both queues
+    /// are durable and the message is persistent, so a worker restart during
+    /// the delay neither loses nor duplicates it.
+    async fn route_invocation_after(
+        &self,
+        invocation_id: &InvocationId,
+        task_id: Option<&TaskId>,
+        queue_name: &str,
+        priority: f64,
+        delay: Duration,
+    ) -> RustvelloResult<()> {
+        validate_routing(queue_name, priority)?;
+        if delay.is_zero() {
+            return self
+                .route_invocation_with_options(invocation_id, task_id, queue_name, priority)
+                .await;
+        }
+        let bucket = delay_bucket_ms(delay).ok_or_else(|| RustvelloError::Configuration {
+            message: format!(
+                "RabbitMQ delayed delivery supports delays up to {} ms; got {} ms",
+                bucket_ms(DELAY_BUCKETS - 1),
+                delay.as_millis()
+            ),
+        })?;
+        let language = task_id.map_or(TaskLanguage::Rust, TaskId::language);
+        // The target must exist when the first message expires into it.
+        self.ensure_queue(queue_name, language).await?;
+        let target = self.queue_name(queue_name, language);
+        let wait_queue = self.ensure_wait_queue(&target, bucket).await?;
+        self.publish(&wait_queue, invocation_id, task_id, priority)
             .await
-            .map_err(broker_err)?
-            .await
-            .map_err(broker_err)?;
-        Ok(())
     }
 
     async fn route_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
@@ -373,10 +590,18 @@ impl Broker for RabbitMqBroker {
         self.count_invocations_in_queues(&[], task_id).await
     }
 
+    /// Removes ready and delayed messages alike. Wait queues are cleared
+    /// first, so a message that expires meanwhile is caught in its target.
     async fn purge(&self, task_id: Option<&TaskId>) -> RustvelloResult<()> {
         let queues: Vec<String> = self.logical_queues.lock().await.iter().cloned().collect();
         if let Some(task_id) = task_id {
+            let task = task_id.to_string();
             for queue_name in queues {
+                self.purge_wait_queues(
+                    &self.queue_name(&queue_name, task_id.language()),
+                    Some(&task),
+                )
+                .await?;
                 while self
                     .retrieve_invocation_from_queue(&queue_name, Some(task_id))
                     .await?
@@ -389,6 +614,8 @@ impl Broker for RabbitMqBroker {
         for queue_name in queues {
             for language in TaskLanguage::ALL {
                 self.ensure_queue(&queue_name, language).await?;
+                self.purge_wait_queues(&self.queue_name(&queue_name, language), None)
+                    .await?;
                 channel
                     .queue_purge(
                         self.queue_name(&queue_name, language).into(),
@@ -411,6 +638,68 @@ mod tests {
         assert_eq!(RabbitMqBroker::priority_rank(-100.0), 0);
         assert_eq!(RabbitMqBroker::priority_rank(0.0), 128);
         assert_eq!(RabbitMqBroker::priority_rank(100.0), 255);
+    }
+
+    #[test]
+    fn delay_buckets_grow_by_square_root_of_two_from_one_second() {
+        assert_eq!(bucket_ms(0), 1_000);
+        assert_eq!(bucket_ms(1), 1_414);
+        assert_eq!(bucket_ms(2), 2_000);
+        assert_eq!(bucket_ms(3), 2_828);
+        assert_eq!(bucket_ms(40), 1_048_576_000);
+        for k in 1..DELAY_BUCKETS {
+            assert!(bucket_ms(k) > bucket_ms(k - 1));
+        }
+    }
+
+    #[test]
+    fn delay_is_rounded_up_to_the_next_bucket() {
+        let bucket = |ms| RabbitMqBroker::delay_bucket(Duration::from_millis(ms));
+        // Under one second waits one second.
+        assert_eq!(
+            RabbitMqBroker::delay_bucket(Duration::from_micros(1)),
+            Some(Duration::from_millis(1_000))
+        );
+        assert_eq!(bucket(500), Some(Duration::from_millis(1_000)));
+        // Exact bucket lengths are kept.
+        assert_eq!(bucket(1_000), Some(Duration::from_millis(1_000)));
+        assert_eq!(bucket(1_414), Some(Duration::from_millis(1_414)));
+        assert_eq!(bucket(2_000), Some(Duration::from_millis(2_000)));
+        // Anything above a bucket goes to the next one, never below the delay.
+        assert_eq!(bucket(1_001), Some(Duration::from_millis(1_414)));
+        assert_eq!(bucket(1_415), Some(Duration::from_millis(2_000)));
+        assert_eq!(
+            RabbitMqBroker::delay_bucket(Duration::from_micros(1_000_001)),
+            Some(Duration::from_millis(1_414))
+        );
+        assert_eq!(bucket(60_000), Some(Duration::from_millis(64_000)));
+        // The largest bucket is accepted; anything above it is refused.
+        assert_eq!(
+            bucket(1_048_576_000),
+            Some(Duration::from_millis(1_048_576_000))
+        );
+        assert_eq!(bucket(1_048_576_001), None);
+    }
+
+    #[test]
+    fn rounding_is_never_early_and_at_most_41_percent_late() {
+        for ms in (1_000..2_000_000).step_by(997) {
+            let delay = Duration::from_millis(ms);
+            let bucket = RabbitMqBroker::delay_bucket(delay).unwrap();
+            assert!(bucket >= delay, "{delay:?} rounded down to {bucket:?}");
+            assert!(
+                bucket.as_secs_f64() <= delay.as_secs_f64() * 1.415,
+                "{delay:?} rounded up too far, to {bucket:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wait_queue_name_names_target_and_bucket() {
+        assert_eq!(
+            RabbitMqBroker::wait_queue_name("test_rustvello_broker_rust_default", 1_414),
+            "test_rustvello_broker_rust_default_delay_1414ms"
+        );
     }
 
     #[test]

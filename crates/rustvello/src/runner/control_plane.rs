@@ -133,7 +133,8 @@ impl RunnerControlPlane {
     /// A backend that refuses the runner's credentials (for example MongoDB
     /// "not authorized on <db>") makes the runner exit with the backend name,
     /// the refused action and the backend's own error, instead of starting
-    /// and silently failing every heartbeat.
+    /// and silently failing every heartbeat. It also refuses to start when
+    /// the backends cannot store a retry delay durably.
     pub(crate) async fn startup_check(
         &self,
         runner_id: &RunnerId,
@@ -197,6 +198,19 @@ impl RunnerControlPlane {
             .count_invocations_in_queues(&queues, None)
             .await
             .map_err(|e| refused("broker", broker, "the queue depth read", &e))?;
+        // Retry backoff is stored in the backend, never slept through in a
+        // worker. Refuse to start rather than fail the first delayed retry.
+        if !self.lifecycle().supports_durable_retry_delay()? {
+            return Err(rustvello_core::error::RustvelloError::Configuration {
+                message: format!(
+                    "broker ({broker}) has no durable delayed delivery, so retry backoff \
+                     delays cannot be stored for app '{}'. Every built-in broker provides it; \
+                     a custom broker must implement Broker::supports_delayed_delivery and \
+                     Broker::route_invocation_after",
+                    self.app_id
+                ),
+            });
+        }
         tracing::info!(
             "backend check passed: broker={broker}, orchestrator={orchestrator}, state_backend={state_backend}"
         );
