@@ -20,6 +20,7 @@ use rustvello_proto::{
     status::{status_record_transition, InvocationStatus, InvocationStatusRecord},
 };
 
+use crate::broker::{broker_script, delay_millis};
 use crate::connection::{redis_err, RedisPool};
 
 pub(crate) struct RedisPublication {
@@ -103,6 +104,13 @@ fn queue_member(sequence: u64, id: &InvocationId) -> String {
 impl RuntimePublication for RedisPublication {
     fn domain(&self) -> PublicationDomain {
         Arc::clone(&self.pool.domain)
+    }
+
+    /// A delayed retry is written to the queue's delayed set in the same
+    /// script as the Retry status, history and retry counter; the due time is
+    /// taken from the Redis server clock.
+    fn supports_delayed_retry(&self) -> bool {
+        true
     }
 
     async fn begin_execution(
@@ -337,14 +345,6 @@ impl RuntimePublication for RedisPublication {
         change: PublicationChange,
         auto_purge: bool,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
-        if matches!(change, PublicationChange::DelayedRetry { .. }) {
-            // Not declared via supports_delayed_retry(); never publish it by mistake
-            // as an immediate reroute.
-            return Err(RustvelloError::NotSupported {
-                backend: "redis".to_owned(),
-                method: "durable delayed retry publication".to_owned(),
-            });
-        }
         for _ in 0..8 {
             let (old_json, old, _, mut invocation) = self.current(id).await?;
             let mut heartbeat_key = String::new();
@@ -428,19 +428,22 @@ impl RuntimePublication for RedisPublication {
                     );
                     Some(route)
                 }
-                PublicationChange::Retry(route) | PublicationChange::Reroute(route) => Some(route),
+                PublicationChange::Retry(route)
+                | PublicationChange::Reroute(route)
+                | PublicationChange::DelayedRetry { route, .. } => Some(route),
                 _ => None,
             };
             let target = match &change {
                 PublicationChange::Status(status) => *status,
-                PublicationChange::Retry(_) => InvocationStatus::Retry,
+                PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => {
+                    InvocationStatus::Retry
+                }
                 PublicationChange::Success(_) => InvocationStatus::Success,
                 PublicationChange::Failure(_) => InvocationStatus::Failed,
                 PublicationChange::Recover { .. } | PublicationChange::ConcurrencyReroute(_) => {
                     InvocationStatus::Rerouted
                 }
                 PublicationChange::Reroute(_) => InvocationStatus::Rerouted,
-                PublicationChange::DelayedRetry { .. } => unreachable!("rejected above"),
             };
             if matches!(
                 change,
@@ -500,7 +503,11 @@ impl RuntimePublication for RedisPublication {
             let member = queue_member(sequence, id);
             let route_queue = route.map(|value| value.queue.as_str()).unwrap_or_default();
             let route_priority = route.map_or(0.0, |value| value.priority);
-            let script = redis::Script::new(
+            let delay_ms = match &change {
+                PublicationChange::DelayedRetry { delay, .. } => delay_millis(*delay).to_string(),
+                _ => String::new(),
+            };
+            let script = broker_script(
                 r#"
                 local p, id = ARGV[1], ARGV[2]
                 if redis.call('GET', KEYS[1]) ~= ARGV[3] then return 0 end
@@ -510,24 +517,11 @@ impl RuntimePublication for RedisPublication {
                         if heartbeat then return -2 end
                     elseif heartbeat ~= ARGV[23] then return -2 end
                 end
-                local queued = redis.call('HGET', p .. 'broker:queued_by_inv', id)
-                local leased = redis.call('HGET', p .. 'broker:leased_by_inv', id)
-                local had = queued or leased
+                local had = has_entry(p, id)
                 local count_key = p .. 'broker:count'
                 local count = tonumber(redis.call('GET', count_key) or '0')
                 if ARGV[17] == '1' and not had and count >= tonumber(ARGV[20]) then return -4 end
-                if queued then
-                    local split = string.find(queued, '\31', 1, true)
-                    local queue, member = string.sub(queued, 1, split - 1), string.sub(queued, split + 1)
-                    redis.call('ZREM', p .. 'broker:queue:' .. queue, member)
-                    redis.call('HDEL', p .. 'broker:metadata:' .. queue, member)
-                    redis.call('HDEL', p .. 'broker:queued_by_inv', id)
-                end
-                if leased then
-                    redis.call('ZREM', p .. 'broker:leases', leased)
-                    redis.call('HDEL', p .. 'broker:lease_payload', leased)
-                    redis.call('HDEL', p .. 'broker:leased_by_inv', id)
-                end
+                forget_entry(p, id)
                 if had and ARGV[17] ~= '1' then count = math.max(0, count - 1) end
                 redis.call('SET', KEYS[1], ARGV[4])
                 redis.call('SET', p .. 'state:inv:' .. id, ARGV[5])
@@ -541,9 +535,11 @@ impl RuntimePublication for RedisPublication {
                 if ARGV[10] == 'error' then redis.call('SET', p .. 'state:error:' .. id, ARGV[11]) end
                 if ARGV[12] == '1' then redis.call('INCR', p .. 'orch:retries:' .. id) end
                 if ARGV[17] == '1' then
-                    redis.call('ZADD', p .. 'broker:queue:' .. ARGV[18], ARGV[19], ARGV[21])
-                    redis.call('HSET', p .. 'broker:metadata:' .. ARGV[18], ARGV[21], ARGV[16])
-                    redis.call('HSET', p .. 'broker:queued_by_inv', id, ARGV[18] .. '\31' .. ARGV[21])
+                    if ARGV[24] == '' then
+                        enqueue(p, id, ARGV[18], ARGV[21], ARGV[19], ARGV[16])
+                    else
+                        enqueue_delayed(p, id, ARGV[18], ARGV[21], ARGV[19], ARGV[16], ARGV[24])
+                    end
                     if not had then count = count + 1 end
                 end
                 redis.call('SET', count_key, count)
@@ -576,11 +572,16 @@ impl RuntimePublication for RedisPublication {
                 )
                 .arg(payload_mode)
                 .arg(payload)
-                .arg(if matches!(change, PublicationChange::Retry(_)) {
-                    "1"
-                } else {
-                    "0"
-                })
+                .arg(
+                    if matches!(
+                        change,
+                        PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. }
+                    ) {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                )
                 .arg(if final_record.status.is_terminal() {
                     "1"
                 } else {
@@ -596,6 +597,7 @@ impl RuntimePublication for RedisPublication {
                 .arg(member)
                 .arg(heartbeat_key)
                 .arg(heartbeat_value)
+                .arg(delay_ms)
                 .invoke_async(&mut conn)
                 .await
                 .map_err(redis_err)?;
