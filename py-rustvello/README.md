@@ -14,10 +14,10 @@ Rust and Python tasks can call each other through the same backend.
 
 Guides:
 
-- [When to use Rustvello](https://rustvello.readthedocs.io/en/latest/when-to-use.html): fit, non-goals and alternatives
-- [Migrating from Celery](https://rustvello.readthedocs.io/en/latest/migrating-from-celery.html): every Celery feature and its Rustvello equivalent
-- [Retries, timeouts and cancellation](https://rustvello.readthedocs.io/en/latest/retries-timeouts-cancellation.html): backoff, `Retry(...)` from a task, deadlines, cancellation
-- [Workflows](https://rustvello.readthedocs.io/en/latest/workflows.html): workflow bodies and `group` / `chord` / `chain` joins
+- [When to use Rustvello](https://github.com/pynenc/rustvello/blob/main/docs/when-to-use.md): fit, non-goals and alternatives
+- [Migrating from Celery](https://github.com/pynenc/rustvello/blob/main/docs/migrating-from-celery.md): every Celery feature and its Rustvello equivalent
+- [Retries, timeouts and cancellation](https://github.com/pynenc/rustvello/blob/main/docs/retries-timeouts-cancellation.md): backoff, `Retry(...)` from a task, deadlines, cancellation
+- [Workflows](https://github.com/pynenc/rustvello/blob/main/docs/workflows.md): workflow bodies and `group` / `chord` / `chain` joins
 
 ## Install
 
