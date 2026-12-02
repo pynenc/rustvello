@@ -352,7 +352,7 @@ class Rustvello:
     def create_join(
         self,
         members: list[str],
-        steps: list[tuple[str, str, str, dict[str, str], str]],
+        steps: list[tuple[str, str, str, dict[str, str], str, bool]],
         on_member_failure: str = "fail",
     ) -> tuple[str, InvocationId]: ...
     def join_outcome(self, join_id: str) -> tuple[str, str | None, str | None]: ...

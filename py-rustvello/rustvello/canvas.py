@@ -99,19 +99,27 @@ class JoinHandle:
         """The final callback's status; ``PENDING`` until it is submitted, ``FAILED`` when a member failed the join."""
         if self._sync_invocation is not None:
             return self._sync_invocation.status
-        state, _, _ = self._app._engine.join_outcome(self._join_id)
+        state, _, _ = self._app._engine.join_outcome(self._stored_join_id())
         if state == "failed":
             return InvocationStatus.failed()
         if state == "submitted":
             return self._app._engine.get_status(self._invocation_id)
         return InvocationStatus.pending()
 
+    def _stored_join_id(self) -> str:
+        """The stored join's id; only synchronous dev mode has none."""
+        if self._join_id is None:
+            raise RuntimeError("this join ran synchronously and has no stored join")
+        return self._join_id
+
     def _check(self) -> bool:
         """``True`` once the final callback is submitted; raises when the join failed."""
-        state, member, member_status = self._app._engine.join_outcome(self._join_id)
+        state, member, member_status = self._app._engine.join_outcome(self._stored_join_id())
         if state == "failed":
             if member_status == "CANCELLED":
                 raise InvocationCancelledError(f"member {member} of join {self._join_id} was cancelled")
+            if member is None:
+                raise RuntimeError(f"join {self._join_id} failed")
             message = self._app._failure_message(InvocationId.from_string(member))
             raise RuntimeError(f"Task failed: {message}")
         return state == "submitted"

@@ -230,6 +230,40 @@ pub fn compute_args_id(serialized_args: BTreeMap<String, String>) -> String {
     args.compute_args_id()
 }
 
+/// The error of a failed Python task attempt.
+///
+/// `rustvello.retry.task_error_report` describes the exception (its type
+/// names for `retry_for`, and the request of a `rustvello.Retry`); the
+/// report is read by [`rustvello_core::error::task_error_from_report`], the
+/// same reader the worker-process executor uses. If the report cannot be
+/// built, the exception's type name and message are kept.
+pub(crate) fn task_error_from_py(
+    py: Python<'_>,
+    py_err: &PyErr,
+) -> rustvello_core::error::RustvelloError {
+    let report = py
+        .import("rustvello.retry")
+        .and_then(|module| module.getattr("task_error_report"))
+        .and_then(|describe| describe.call1((py_err.value(py),)))
+        .and_then(|report| report.extract::<String>())
+        .ok()
+        .and_then(|report| serde_json::from_str::<serde_json::Value>(&report).ok());
+    if let Some(report) = report {
+        return rustvello_core::error::task_error_from_report(&report);
+    }
+    rustvello_core::error::RustvelloError::TaskExecution {
+        error_type: py_err
+            .get_type(py)
+            .name()
+            .map_or_else(|_| "UnknownError".to_string(), |n| n.to_string()),
+        message: py_err.to_string(),
+        traceback: py_err
+            .traceback(py)
+            .map(|tb| tb.format().unwrap_or_default()),
+        error_types: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,39 +306,5 @@ mod tests {
             assert!(result.is_ok());
             assert_eq!(result.unwrap().as_str(), "my-task-id-123");
         });
-    }
-}
-
-/// The error of a failed Python task attempt.
-///
-/// `rustvello.retry.task_error_report` describes the exception (its type
-/// names for `retry_for`, and the request of a `rustvello.Retry`); the
-/// report is read by [`rustvello_core::error::task_error_from_report`], the
-/// same reader the worker-process executor uses. If the report cannot be
-/// built, the exception's type name and message are kept.
-pub(crate) fn task_error_from_py(
-    py: Python<'_>,
-    py_err: &PyErr,
-) -> rustvello_core::error::RustvelloError {
-    let report = py
-        .import("rustvello.retry")
-        .and_then(|module| module.getattr("task_error_report"))
-        .and_then(|describe| describe.call1((py_err.value(py),)))
-        .and_then(|report| report.extract::<String>())
-        .ok()
-        .and_then(|report| serde_json::from_str::<serde_json::Value>(&report).ok());
-    if let Some(report) = report {
-        return rustvello_core::error::task_error_from_report(&report);
-    }
-    rustvello_core::error::RustvelloError::TaskExecution {
-        error_type: py_err
-            .get_type(py)
-            .name()
-            .map_or_else(|_| "UnknownError".to_string(), |n| n.to_string()),
-        message: py_err.to_string(),
-        traceback: py_err
-            .traceback(py)
-            .map(|tb| tb.format().unwrap_or_default()),
-        error_types: Vec::new(),
     }
 }

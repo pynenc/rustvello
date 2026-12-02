@@ -692,6 +692,67 @@ impl StateBackendRunner for MemStateBackend {
     }
 }
 
+#[async_trait]
+impl rustvello_core::join::StateBackendJoin for MemStateBackend {
+    async fn create_join(&self, join: &rustvello_proto::join::JoinRecord) -> RustvelloResult<bool> {
+        Ok(self.joins.lock().await.create(join))
+    }
+
+    async fn get_join(
+        &self,
+        join_id: &rustvello_proto::join::JoinId,
+    ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+        Ok(self.joins.lock().await.get(join_id))
+    }
+
+    async fn get_member_joins(
+        &self,
+        member: &InvocationId,
+    ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
+        Ok(self.joins.lock().await.member_joins(member))
+    }
+
+    async fn record_join_member_final(
+        &self,
+        join_id: &rustvello_proto::join::JoinId,
+        member: &InvocationId,
+    ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+        Ok(self.joins.lock().await.record_final(join_id, member))
+    }
+
+    async fn claim_join(
+        &self,
+        join_id: &rustvello_proto::join::JoinId,
+        stale_after_seconds: u64,
+    ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+        Ok(self.joins.lock().await.claim(join_id, stale_after_seconds))
+    }
+
+    async fn finish_join(
+        &self,
+        join_id: &rustvello_proto::join::JoinId,
+        state: rustvello_proto::join::JoinState,
+        failed_member: Option<&InvocationId>,
+    ) -> RustvelloResult<()> {
+        self.joins
+            .lock()
+            .await
+            .finish(join_id, state, failed_member);
+        Ok(())
+    }
+
+    async fn get_open_joins(
+        &self,
+        limit: usize,
+    ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
+        Ok(self.joins.lock().await.open(limit))
+    }
+
+    async fn remove_finished_joins_of(&self, member: &InvocationId) -> RustvelloResult<usize> {
+        Ok(self.joins.lock().await.remove_finished_of(member))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,66 +1029,5 @@ mod tests {
 
         let val = backend.get_workflow_data(&wf_id, "key").await.unwrap();
         assert!(val.is_none());
-    }
-}
-
-#[async_trait]
-impl rustvello_core::join::StateBackendJoin for MemStateBackend {
-    async fn create_join(&self, join: &rustvello_proto::join::JoinRecord) -> RustvelloResult<bool> {
-        Ok(self.joins.lock().await.create(join))
-    }
-
-    async fn get_join(
-        &self,
-        join_id: &rustvello_proto::join::JoinId,
-    ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
-        Ok(self.joins.lock().await.get(join_id))
-    }
-
-    async fn get_member_joins(
-        &self,
-        member: &InvocationId,
-    ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
-        Ok(self.joins.lock().await.member_joins(member))
-    }
-
-    async fn record_join_member_final(
-        &self,
-        join_id: &rustvello_proto::join::JoinId,
-        member: &InvocationId,
-    ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
-        Ok(self.joins.lock().await.record_final(join_id, member))
-    }
-
-    async fn claim_join(
-        &self,
-        join_id: &rustvello_proto::join::JoinId,
-        stale_after_seconds: u64,
-    ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
-        Ok(self.joins.lock().await.claim(join_id, stale_after_seconds))
-    }
-
-    async fn finish_join(
-        &self,
-        join_id: &rustvello_proto::join::JoinId,
-        state: rustvello_proto::join::JoinState,
-        failed_member: Option<&InvocationId>,
-    ) -> RustvelloResult<()> {
-        self.joins
-            .lock()
-            .await
-            .finish(join_id, state, failed_member);
-        Ok(())
-    }
-
-    async fn get_open_joins(
-        &self,
-        limit: usize,
-    ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
-        Ok(self.joins.lock().await.open(limit))
-    }
-
-    async fn remove_finished_joins_of(&self, member: &InvocationId) -> RustvelloResult<usize> {
-        Ok(self.joins.lock().await.remove_finished_of(member))
     }
 }

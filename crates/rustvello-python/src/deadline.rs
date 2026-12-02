@@ -107,7 +107,7 @@ pub fn call_task_body(
         // The body may have returned before the exception fired: drop it.
         set_async_exc(py, thread_id, None);
     }
-    outcome.map(Bound::unbind).map_err(|error| {
+    outcome.map(Bound::unbind).inspect_err(|error| {
         if error.is_instance_of::<TaskTimeoutError>(py) {
             let value = error.value(py);
             let bare = value
@@ -118,7 +118,6 @@ pub fn call_task_body(
                 let _ = value.setattr("args", (TIMEOUT_MESSAGE,));
             }
         }
-        error
     })
 }
 
