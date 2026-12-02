@@ -554,3 +554,268 @@ async fn tls_authentication_and_transport_rejections() {
     .unwrap();
     assert!(plaintext.conn().await.is_err());
 }
+
+fn delayed_pool(uri: &str, max_queue_rows: u32) -> Arc<RedisPool> {
+    Arc::new(
+        RedisPool::new_with_options(
+            uri,
+            "delay_test",
+            RedisOptions {
+                max_queue_rows,
+                ..RedisOptions::default()
+            },
+        )
+        .unwrap(),
+    )
+}
+
+const SHORT_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+const PAST_SHORT_DELAY: std::time::Duration = std::time::Duration::from_millis(550);
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn delayed_entry_is_hidden_until_due_then_delivered_once_in_priority_order() {
+    let (_container, uri) = redis_uri().await;
+    let broker = RedisBroker::new(delayed_pool(&uri, 100));
+    assert!(broker.supports_delayed_delivery());
+    let task = TaskId::new("test", "delayed");
+    let (low, high, immediate) = (
+        InvocationId::new(),
+        InvocationId::new(),
+        InvocationId::new(),
+    );
+
+    broker
+        .route_invocation_after(&low, Some(&task), "default", 0.0, SHORT_DELAY)
+        .await
+        .unwrap();
+    broker
+        .route_invocation_after(&high, Some(&task), "default", 1.0, SHORT_DELAY)
+        .await
+        .unwrap();
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
+    assert_eq!(
+        broker
+            .count_invocations_in_queues(&["default".to_owned()], Some(&task))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+
+    // Routed during the delay: delivered after the due entries of equal or
+    // higher priority, which keep the order they were routed in.
+    broker
+        .route_invocation_with_options(&immediate, Some(&task), "default", 0.0)
+        .await
+        .unwrap();
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 1);
+
+    tokio::time::sleep(PAST_SHORT_DELAY).await;
+    assert_eq!(broker.count_invocations(Some(&task)).await.unwrap(), 3);
+    for expected in [&high, &low, &immediate] {
+        assert_eq!(
+            broker
+                .retrieve_invocation_from_queue("default", Some(&task))
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+
+    // Routing again replaces the delayed entry: delivered now, and only once.
+    let replaced = InvocationId::new();
+    broker
+        .route_invocation_after(
+            &replaced,
+            Some(&task),
+            "default",
+            0.0,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    broker
+        .route_invocation_with_options(&replaced, Some(&task), "default", 0.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.retrieve_invocation(None).await.unwrap(),
+        Some(replaced)
+    );
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn purge_clears_delayed_entries_and_their_admission() {
+    let (_container, uri) = redis_uri().await;
+    let broker = RedisBroker::new(delayed_pool(&uri, 2));
+    let (task_a, task_b) = (TaskId::new("test", "a"), TaskId::new("test", "b"));
+    let (a, b) = (InvocationId::new(), InvocationId::new());
+
+    broker
+        .route_invocation_after(&a, Some(&task_a), "slow", 0.0, SHORT_DELAY)
+        .await
+        .unwrap();
+    broker
+        .route_invocation_after(&b, Some(&task_b), "slow", 0.0, SHORT_DELAY)
+        .await
+        .unwrap();
+    // Delayed entries count towards the queue admission limit.
+    assert!(broker
+        .route_invocation_after(&InvocationId::new(), None, "slow", 0.0, SHORT_DELAY)
+        .await
+        .is_err());
+
+    broker.purge(Some(&task_a)).await.unwrap();
+    tokio::time::sleep(PAST_SHORT_DELAY).await;
+    assert_eq!(
+        broker
+            .retrieve_invocation_from_queue("slow", None)
+            .await
+            .unwrap(),
+        Some(b)
+    );
+    assert_eq!(
+        broker
+            .retrieve_invocation_from_queue("slow", None)
+            .await
+            .unwrap(),
+        None
+    );
+
+    broker.purge(None).await.unwrap();
+    for _ in 0..2 {
+        broker
+            .route_invocation_after(&InvocationId::new(), None, "slow", 0.0, SHORT_DELAY)
+            .await
+            .unwrap();
+    }
+    broker.purge(None).await.unwrap();
+    tokio::time::sleep(PAST_SHORT_DELAY).await;
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
+    assert_eq!(
+        broker
+            .retrieve_invocation_from_queue("slow", None)
+            .await
+            .unwrap(),
+        None
+    );
+    for _ in 0..2 {
+        broker
+            .route_invocation_with_options(&InvocationId::new(), None, "slow", 0.0)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn publication_delayed_retry_commits_status_counter_and_delayed_entry() {
+    let (_container, uri) = redis_uri().await;
+    let pool = delayed_pool(&uri, 100);
+    let broker = RedisBroker::new(Arc::clone(&pool));
+    let orchestrator = RedisOrchestrator::new(Arc::clone(&pool));
+    let state = RedisStateBackend::new(Arc::clone(&pool));
+    let publication = orchestrator.runtime_publication().unwrap();
+    assert!(publication.supports_delayed_retry());
+
+    let call = CallDTO::new(TaskId::new("test", "flaky"), SerializedArguments::new());
+    let invocation_id = InvocationId::new();
+    let runner = RunnerId::from_string("submitter");
+    assert!(publication
+        .submit(SubmissionPublication {
+            invocation: InvocationDTO::new(
+                invocation_id.clone(),
+                call.task_id.clone(),
+                call.call_id.clone(),
+            ),
+            call,
+            runner_id: runner,
+            runner_context: None,
+            workflow_root: false,
+            cc_arguments: None,
+            route: PublicationRoute {
+                queue: "default".into(),
+                priority: 0.0,
+            },
+        })
+        .await
+        .unwrap());
+    assert_eq!(
+        broker.retrieve_invocation(None).await.unwrap(),
+        Some(invocation_id.clone())
+    );
+    let worker = RunnerId::from_string("worker-a");
+    for status in [InvocationStatus::Pending, InvocationStatus::Running] {
+        publication
+            .change(
+                &invocation_id,
+                &worker,
+                PublicationChange::Status(status),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let record = publication
+        .change(
+            &invocation_id,
+            &worker,
+            PublicationChange::DelayedRetry {
+                route: PublicationRoute {
+                    queue: "default".into(),
+                    priority: 0.0,
+                },
+                delay: SHORT_DELAY,
+            },
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("the delayed retry is committed");
+    assert_eq!(record.status, InvocationStatus::Retry);
+    assert_eq!(
+        orchestrator
+            .get_invocation_status(&invocation_id)
+            .await
+            .unwrap()
+            .status,
+        InvocationStatus::Retry
+    );
+    assert_eq!(
+        orchestrator
+            .get_invocation_retries(&invocation_id)
+            .await
+            .unwrap(),
+        1
+    );
+    let history = state.get_history(&invocation_id).await.unwrap();
+    assert_eq!(
+        history.last().map(|entry| entry.status_record.status),
+        Some(InvocationStatus::Retry)
+    );
+
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+    tokio::time::sleep(PAST_SHORT_DELAY).await;
+    assert_eq!(
+        broker.retrieve_invocation(None).await.unwrap(),
+        Some(invocation_id.clone())
+    );
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+    publication
+        .change(
+            &invocation_id,
+            &worker,
+            PublicationChange::Status(InvocationStatus::Pending),
+            false,
+        )
+        .await
+        .unwrap();
+}
