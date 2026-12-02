@@ -295,6 +295,7 @@ fn trigger_run_round_trip_preserves_participant_mapping() {
         triggered_invocation_id: None,
         atomic_service_run_id: None,
         atomic_service_runner_id: None,
+        skipped_reason: None,
     };
 
     let json = serde_json::to_string(&record).unwrap();
@@ -350,6 +351,7 @@ fn trigger_definition_serde_round_trip() {
         condition_ids: cond_ids,
         logic: TriggerLogic::Or,
         argument_template: Some(serde_json::json!({"key": "value"})),
+        skip_if_running: false,
     };
     let json = serde_json::to_string(&trigger).unwrap();
     let back: TriggerDefinitionDTO = serde_json::from_str(&json).unwrap();

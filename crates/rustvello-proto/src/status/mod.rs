@@ -30,7 +30,8 @@ pub use machine::{
 pub enum InvocationStatus {
     /// Invocation created and registered
     Registered,
-    /// Paused due to concurrency control (transient — will be rerouted)
+    /// Refused by the concurrency limit and parked until a place frees up
+    /// (`on_concurrency_limit = wait`); woken as `Rerouted`
     ConcurrencyControlled,
     /// Permanently blocked by concurrency control
     ConcurrencyControlledFinal,
@@ -357,7 +358,14 @@ fn build_config() -> StatusConfiguration {
         (
             Retry,
             StatusDefinition {
-                allowed_transitions: vec![Pending, Cancelled],
+                // A retry is admitted again, so the concurrency limit may
+                // refuse it like a first attempt.
+                allowed_transitions: vec![
+                    Pending,
+                    ConcurrencyControlled,
+                    ConcurrencyControlledFinal,
+                    Cancelled,
+                ],
                 available_for_run: true,
                 releases_ownership: true,
                 ..StatusDefinition::new()

@@ -168,11 +168,11 @@
       "func",
       "key_arguments",
       "max_retries",
+      "on_concurrency_limit",
       "parallel_batch_size",
       "priority",
       "queue",
       "replace",
-      "reroute_on_cc",
       "retry_backoff",
       "retry_delay",
       "retry_for",
@@ -188,11 +188,11 @@
       "func",
       "key_arguments",
       "max_retries",
+      "on_concurrency_limit",
       "parallel_batch_size",
       "priority",
       "queue",
       "replace",
-      "reroute_on_cc",
       "retry_backoff",
       "retry_delay",
       "retry_for",
@@ -212,10 +212,12 @@
     ],
     "TriggerBuilder.on_cron": [
       "expression",
-      "min_interval_seconds"
+      "min_interval_seconds",
+      "skip_if_running"
     ],
     "TriggerBuilder.on_interval": [
-      "seconds"
+      "seconds",
+      "skip_if_running"
     ]
   },
   "version": "0.10.0"

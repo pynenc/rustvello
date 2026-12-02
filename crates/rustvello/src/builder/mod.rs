@@ -554,9 +554,6 @@ pub(super) fn parse_task_config_override(
     if let Some(toml::Value::Boolean(v)) = table.get("is_workflow_task") {
         o.is_workflow_task = Some(*v);
     }
-    if let Some(toml::Value::Boolean(v)) = table.get("reroute_on_cc") {
-        o.reroute_on_cc = Some(*v);
-    }
     if let Some(toml::Value::Boolean(v)) = table.get("blocking") {
         o.blocking = Some(*v);
     }
@@ -614,9 +611,13 @@ pub(super) fn parse_task_config_override(
             o.max_recoveries = Some(Some(n));
         }
     }
+    if let Some(toml::Value::String(v)) = table.get("on_concurrency_limit") {
+        o.on_concurrency_limit = v.parse().ok();
+    }
 
     o
 }
+
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod tests {

@@ -160,6 +160,11 @@ impl OrchestratorStatus for SqliteOrchestrator {
             tx.execute("DELETE FROM cc_arg_pairs WHERE invocation_id = ?1", [id])
                 .map_err(sql_err)?;
             tx.execute(
+                "DELETE FROM parked_invocations WHERE invocation_id = ?1",
+                [id],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
                 "DELETE FROM waiting_for WHERE waiter_id = ?1 OR waited_on_id = ?1",
                 [id],
             )
@@ -301,6 +306,7 @@ impl OrchestratorStatus for SqliteOrchestrator {
                  SELECT invocation_id, '' FROM invocations;
                  UPDATE submission_publications SET identity_json = '';
                  DELETE FROM cc_arg_pairs;
+                 DELETE FROM parked_invocations;
                  DELETE FROM waiting_for;
                  DELETE FROM status_records;
                  DELETE FROM retries;

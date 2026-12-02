@@ -532,6 +532,7 @@ mod tests {
             condition_ids: cond_ids,
             logic: TriggerLogic::Or,
             argument_template: None,
+            skip_if_running: false,
         };
         store.register_trigger(&trigger).await.unwrap();
 
@@ -554,6 +555,7 @@ mod tests {
             condition_ids: vec![cond_id.clone()],
             logic: TriggerLogic::And,
             argument_template: None,
+            skip_if_running: false,
         };
         store.register_trigger(&trigger).await.unwrap();
         store.register_trigger(&trigger).await.unwrap();
@@ -582,6 +584,7 @@ mod tests {
             condition_ids: vec![cond_id.clone()],
             logic: TriggerLogic::Or,
             argument_template: None,
+            skip_if_running: false,
         };
         store.register_trigger(&trigger).await.unwrap();
 
@@ -599,6 +602,7 @@ mod tests {
             condition_ids: vec![],
             logic: TriggerLogic::And,
             argument_template: None,
+            skip_if_running: false,
         };
         store.register_trigger(&trigger).await.unwrap();
 

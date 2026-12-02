@@ -181,6 +181,18 @@ impl Orchestrator {
             }
             Err(error) => return Err(error),
         }
+        if current == InvocationStatus::ConcurrencyControlled {
+            // A parked run leaves the parked set (transactional publications
+            // already removed it with the status).
+            if let Err(error) = self
+                .backends
+                .invocation_control
+                .remove_parked_invocation(invocation_id)
+                .await
+            {
+                tracing::warn!(%invocation_id, "failed to unpark cancelled invocation: {error}");
+            }
+        }
         if let Err(error) = self
             .release_nontransactional_concurrency_slot(invocation_id)
             .await

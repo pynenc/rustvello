@@ -110,6 +110,7 @@ impl OrchestratorStatus for MemOrchestrator {
         }
         state.waiting_for.remove(inv_key);
         state.waiters.remove(inv_key);
+        state.unpark(inv_key);
         Ok(())
     }
 
@@ -236,6 +237,8 @@ impl OrchestratorStatus for MemOrchestrator {
         state.waiters.clear();
         state.cc_index.clear();
         state.cc_reverse.clear();
+        state.parked.clear();
+        state.parked_by_id.clear();
         state.retries.clear();
         // Intentionally keep heartbeats — runners are still alive
         // Intentionally keep atomic_timeline — monitoring history, capped at 200 entries

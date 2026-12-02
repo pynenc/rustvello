@@ -208,6 +208,7 @@ impl OrchestratorStatus for RedisOrchestrator {
             .map_err(redis_err)?;
         // Remove from CC index
         self.remove_from_concurrency_index(invocation_id).await?;
+        self.remove_parked_invocation(invocation_id).await?;
         // Remove retries
         conn.del::<_, ()>(prefixed_key(&self.retries_prefix, invocation_id.as_str()))
             .await
@@ -231,6 +232,7 @@ impl OrchestratorStatus for RedisOrchestrator {
             format!("{}*", self.heartbeat_prefix),
             format!("{}*", self.retries_prefix),
             format!("{}*", self.auto_purge_prefix),
+            format!("{}orch:parked*", self.pool.prefix()),
         ];
         for pattern in &patterns {
             let keys = crate::connection::scan_keys(&mut conn, pattern).await?;

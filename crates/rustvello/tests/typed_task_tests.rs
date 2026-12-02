@@ -415,7 +415,7 @@ async fn full_typed_lifecycle_greet() {
     registration_concurrency = "argument",
     key_arguments = ["order_id"],
     cache_results = true,
-    reroute_on_cc = true,
+    on_concurrency_limit = "wait",
     max_retries = 5,
 )]
 fn fully_configured(order_id: String, data: String) -> String {
@@ -440,7 +440,10 @@ fn macro_all_config_attributes() {
     assert_eq!(config.key_arguments, vec!["order_id"]);
     assert!(config.cache_results);
     assert!(!config.is_workflow_task);
-    assert!(config.reroute_on_cc);
+    assert_eq!(
+        config.on_concurrency_limit,
+        rustvello_proto::config::OnConcurrencyLimit::Wait
+    );
 }
 
 #[test]
@@ -453,7 +456,10 @@ fn macro_concurrency_none() {
     assert!(!config.cache_results);
     assert!(config.key_arguments.is_empty());
     assert!(!config.is_workflow_task);
-    assert!(!config.reroute_on_cc);
+    assert_eq!(
+        config.on_concurrency_limit,
+        rustvello_proto::config::OnConcurrencyLimit::Skip
+    );
 }
 
 #[test]

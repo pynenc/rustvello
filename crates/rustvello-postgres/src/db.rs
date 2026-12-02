@@ -578,6 +578,18 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_cc_arg_lookup
                 ON cc_arg_pairs(task_id, arg_key, arg_value);
 
+            -- Runs parked by their concurrency limit (on_concurrency_limit = wait)
+            CREATE TABLE IF NOT EXISTS parked_invocations (
+                seq BIGSERIAL PRIMARY KEY,
+                invocation_id TEXT NOT NULL UNIQUE,
+                task_id TEXT NOT NULL,
+                cc_key TEXT NOT NULL,
+                parked_at TIMESTAMPTZ NOT NULL,
+                record_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_parked_order
+                ON parked_invocations(task_id, cc_key, parked_at, seq);
+
             -- Client data store
             CREATE TABLE IF NOT EXISTS client_data (
                 data_key TEXT PRIMARY KEY,
@@ -775,6 +787,7 @@ impl Database {
             ALTER TABLE broker_queue ADD COLUMN IF NOT EXISTS reserved_until TIMESTAMPTZ;
             -- Trigger outbox: pre-0.6 runs keep NULL and are never re-published.
             ALTER TABLE trg_trigger_runs ADD COLUMN IF NOT EXISTS planned_invocation_id TEXT;
+            ALTER TABLE trg_triggers ADD COLUMN IF NOT EXISTS skip_if_running BOOLEAN NOT NULL DEFAULT FALSE;
             CREATE INDEX IF NOT EXISTS idx_trg_runs_pending ON trg_trigger_runs(claimed_at)
                 WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS submission_publications (

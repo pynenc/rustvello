@@ -408,26 +408,6 @@ impl RuntimePublication for RedisPublication {
                     );
                     Some(route)
                 }
-                PublicationChange::ConcurrencyReroute(route) => {
-                    let controlled = status_record_transition(
-                        Some(&old),
-                        InvocationStatus::ConcurrencyControlled,
-                        Some(runner),
-                    )
-                    .map_err(|error| status_machine_error_to_rustvello(error, id, old.status))?;
-                    records.push(controlled.clone());
-                    records.push(
-                        status_record_transition(
-                            Some(&controlled),
-                            InvocationStatus::Rerouted,
-                            Some(runner),
-                        )
-                        .map_err(|error| {
-                            status_machine_error_to_rustvello(error, id, controlled.status)
-                        })?,
-                    );
-                    Some(route)
-                }
                 PublicationChange::Retry(route)
                 | PublicationChange::Reroute(route)
                 | PublicationChange::DelayedRetry { route, .. } => Some(route),
@@ -440,9 +420,10 @@ impl RuntimePublication for RedisPublication {
                 }
                 PublicationChange::Success(_) => InvocationStatus::Success,
                 PublicationChange::Failure(_) => InvocationStatus::Failed,
-                PublicationChange::Recover { .. } | PublicationChange::ConcurrencyReroute(_) => {
-                    InvocationStatus::Rerouted
-                }
+                PublicationChange::Recover { .. } => InvocationStatus::Rerouted,
+                // The script drops the queued or leased entry; the run is
+                // parked right after the status commits.
+                PublicationChange::Park(_) => InvocationStatus::ConcurrencyControlled,
                 PublicationChange::Reroute(_) => InvocationStatus::Rerouted,
             };
             if matches!(
@@ -602,7 +583,14 @@ impl RuntimePublication for RedisPublication {
                 .await
                 .map_err(redis_err)?;
             match code {
-                1 => return Ok(Some(final_record)),
+                1 => {
+                    if let PublicationChange::Park(parked) = &change {
+                        // Not atomic with the status: a crash here leaves a
+                        // ConcurrencyControlled run the maintenance sweep parks.
+                        crate::orchestrator::parking::park(&self.pool, parked).await?;
+                    }
+                    return Ok(Some(final_record));
+                }
                 0 if matches!(change, PublicationChange::Recover { .. }) => return Ok(None),
                 0 => continue,
                 -2 => return Ok(None),

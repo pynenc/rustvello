@@ -239,12 +239,13 @@ impl TriggerStore for SqliteTriggerStore {
             let arg_tmpl = trigger.argument_template.as_ref().map(ToString::to_string);
 
             tx.execute(
-                "INSERT OR REPLACE INTO trg_triggers (trigger_id, task_id, logic, argument_template) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO trg_triggers (trigger_id, task_id, logic, argument_template, skip_if_running) VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
                     &trigger.trigger_id.as_str(),
                     &trigger.task_id.to_string(),
                     &trigger.logic.to_string(),
                     &arg_tmpl,
+                    trigger.skip_if_running,
                 ],
             )
             .map_err(sql_err)?;
@@ -275,7 +276,7 @@ impl TriggerStore for SqliteTriggerStore {
             let conn = db.conn.lock().map_err(lock_err)?;
             let mut stmt = conn
                 .prepare(
-                    "SELECT task_id, logic, argument_template FROM trg_triggers WHERE trigger_id = ?1",
+                    "SELECT task_id, logic, argument_template, skip_if_running FROM trg_triggers WHERE trigger_id = ?1",
                 )
                 .map_err(sql_err)?;
 
@@ -284,13 +285,14 @@ impl TriggerStore for SqliteTriggerStore {
                     let task_id_str: String = row.get(0)?;
                     let logic_str: String = row.get(1)?;
                     let arg_tmpl: Option<String> = row.get(2)?;
-                    Ok((task_id_str, logic_str, arg_tmpl))
+                    let skip_if_running: bool = row.get(3)?;
+                    Ok((task_id_str, logic_str, arg_tmpl, skip_if_running))
                 })
                 .optional()
                 .map_err(sql_err)?;
 
             match result {
-                Some((task_id_str, logic_str, arg_tmpl)) => {
+                Some((task_id_str, logic_str, arg_tmpl, skip_if_running)) => {
                     let task_id: TaskId =
                         task_id_str
                             .parse()
@@ -311,6 +313,7 @@ impl TriggerStore for SqliteTriggerStore {
                         condition_ids,
                         logic,
                         argument_template,
+                        skip_if_running,
                     }))
                 }
                 None => Ok(None),
@@ -330,7 +333,7 @@ impl TriggerStore for SqliteTriggerStore {
             let conn = db.conn.lock().map_err(lock_err)?;
             let mut stmt = conn
                 .prepare(
-                    "SELECT t.trigger_id, t.task_id, t.logic, t.argument_template
+                    "SELECT t.trigger_id, t.task_id, t.logic, t.argument_template, t.skip_if_running
                      FROM trg_triggers t
                      INNER JOIN trg_condition_triggers ct ON t.trigger_id = ct.trigger_id
                      WHERE ct.condition_id = ?1",
@@ -343,13 +346,21 @@ impl TriggerStore for SqliteTriggerStore {
                     let task_id_str: String = row.get(1)?;
                     let logic_str: String = row.get(2)?;
                     let arg_tmpl: Option<String> = row.get(3)?;
-                    Ok((trigger_id, task_id_str, logic_str, arg_tmpl))
+                    let skip_if_running: bool = row.get(4)?;
+                    Ok((
+                        trigger_id,
+                        task_id_str,
+                        logic_str,
+                        arg_tmpl,
+                        skip_if_running,
+                    ))
                 })
                 .map_err(sql_err)?;
 
             let mut result = Vec::new();
             for row in rows {
-                let (trigger_id, task_id_str, logic_str, arg_tmpl) = row.map_err(sql_err)?;
+                let (trigger_id, task_id_str, logic_str, arg_tmpl, skip_if_running) =
+                    row.map_err(sql_err)?;
                 let task_id: TaskId = task_id_str.parse().map_err(|e| {
                     RustvelloError::state_backend(format!("invalid task_id in database: {e}"))
                 })?;
@@ -368,6 +379,7 @@ impl TriggerStore for SqliteTriggerStore {
                     condition_ids,
                     logic,
                     argument_template,
+                    skip_if_running,
                 });
             }
             Ok(result)

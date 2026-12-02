@@ -230,8 +230,6 @@ impl TaskCatalog {
             parallel_batch_size: None,
             is_workflow_task: (config.is_workflow_task != base.is_workflow_task)
                 .then_some(config.is_workflow_task),
-            reroute_on_cc: (config.reroute_on_cc != base.reroute_on_cc)
-                .then_some(config.reroute_on_cc),
             blocking: (config.blocking != base.blocking).then_some(config.blocking),
             retry_delay_ms: (config.retry_delay_ms != base.retry_delay_ms)
                 .then_some(config.retry_delay_ms),
@@ -247,6 +245,8 @@ impl TaskCatalog {
                 .then_some(config.timeout_grace_ms),
             max_recoveries: (config.max_recoveries != base.max_recoveries)
                 .then_some(config.max_recoveries),
+            on_concurrency_limit: (config.on_concurrency_limit != base.on_concurrency_limit)
+                .then_some(config.on_concurrency_limit),
         });
         cache.insert(task_name.to_owned(), Arc::clone(&env_override));
         env_override

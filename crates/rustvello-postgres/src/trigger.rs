@@ -211,13 +211,14 @@ impl TriggerStore for PostgresTriggerStore {
 
         tx
             .execute(
-                "INSERT INTO trg_triggers (trigger_id, task_id, logic, argument_template) VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (trigger_id) DO UPDATE SET task_id = $2, logic = $3, argument_template = $4",
+                "INSERT INTO trg_triggers (trigger_id, task_id, logic, argument_template, skip_if_running) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (trigger_id) DO UPDATE SET task_id = $2, logic = $3, argument_template = $4, skip_if_running = $5",
                 &[
                     &trigger.trigger_id.as_str(),
                     &trigger.task_id.to_string(),
                     &trigger.logic.to_string(),
                     &arg_tmpl as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &trigger.skip_if_running,
                 ],
             )
             .await
@@ -246,7 +247,7 @@ impl TriggerStore for PostgresTriggerStore {
 
         let row = client
             .query_opt(
-                "SELECT task_id, logic, argument_template FROM trg_triggers WHERE trigger_id = $1",
+                "SELECT task_id, logic, argument_template, skip_if_running FROM trg_triggers WHERE trigger_id = $1",
                 &[&id.as_str()],
             )
             .await
@@ -257,6 +258,7 @@ impl TriggerStore for PostgresTriggerStore {
                 let task_id_str: String = r.get(0);
                 let logic_str: String = r.get(1);
                 let arg_tmpl: Option<String> = r.get(2);
+                let skip_if_running: bool = r.get(3);
 
                 let task_id: TaskId = task_id_str.parse().map_err(|e| {
                     RustvelloError::state_backend(format!("invalid task_id in database: {e}"))
@@ -279,6 +281,7 @@ impl TriggerStore for PostgresTriggerStore {
                     condition_ids,
                     logic,
                     argument_template,
+                    skip_if_running,
                 }))
             }
             None => Ok(None),
@@ -293,7 +296,7 @@ impl TriggerStore for PostgresTriggerStore {
 
         let rows = client
             .query(
-                "SELECT t.trigger_id, t.task_id, t.logic, t.argument_template
+                "SELECT t.trigger_id, t.task_id, t.logic, t.argument_template, t.skip_if_running
                  FROM trg_triggers t
                  INNER JOIN trg_condition_triggers ct ON t.trigger_id = ct.trigger_id
                  WHERE ct.condition_id = $1",
@@ -314,6 +317,7 @@ impl TriggerStore for PostgresTriggerStore {
             let task_id_str: String = row.get(1);
             let logic_str: String = row.get(2);
             let arg_tmpl: Option<String> = row.get(3);
+            let skip_if_running: bool = row.get(4);
 
             let task_id: TaskId = task_id_str.parse().map_err(|e| {
                 RustvelloError::state_backend(format!("invalid task_id in database: {e}"))
@@ -333,6 +337,7 @@ impl TriggerStore for PostgresTriggerStore {
                 condition_ids,
                 logic,
                 argument_template,
+                skip_if_running,
             });
         }
         Ok(result)

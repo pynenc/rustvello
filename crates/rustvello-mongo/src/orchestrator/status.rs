@@ -179,6 +179,7 @@ impl OrchestratorStatus for MongoOrchestrator {
             .map_err(mongo_err)?;
         // Remove from CC
         self.remove_from_concurrency_index(invocation_id).await?;
+        self.remove_parked_invocation(invocation_id).await?;
         // Remove waiters
         db.collection::<mongodb::bson::Document>(super::WAITERS_COL)
             .delete_one(doc! { "_id": &inv_str })
@@ -201,6 +202,7 @@ impl OrchestratorStatus for MongoOrchestrator {
             super::HEARTBEAT_COL,
             "orch_retries",
             AUTO_PURGE_COL,
+            super::PARKED_COL,
         ] {
             db.collection::<mongodb::bson::Document>(col_name)
                 .delete_many(doc! {})

@@ -332,7 +332,6 @@ impl PyTaskRunnerBuilder {
         concurrency_control = "Unlimited",
         running_concurrency = None,
         key_arguments = vec![],
-        reroute_on_cc = false,
         max_retries = 0,
         retry_for_errors = vec![],
         registration_concurrency = "Unlimited",
@@ -351,6 +350,7 @@ impl PyTaskRunnerBuilder {
         retry_on_timeout = true,
         timeout_grace = 10.0,
         max_recoveries = None,
+        on_concurrency_limit = "skip",
     ))]
     #[allow(clippy::too_many_arguments)]
     fn register_task(
@@ -362,7 +362,6 @@ impl PyTaskRunnerBuilder {
         concurrency_control: &str,
         running_concurrency: Option<u32>,
         key_arguments: Vec<String>,
-        reroute_on_cc: bool,
         max_retries: u32,
         retry_for_errors: Vec<String>,
         registration_concurrency: &str,
@@ -381,6 +380,7 @@ impl PyTaskRunnerBuilder {
         retry_on_timeout: bool,
         timeout_grace: f64,
         max_recoveries: Option<u32>,
+        on_concurrency_limit: &str,
     ) -> PyResult<()> {
         validate_routing(queue, priority)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
@@ -408,7 +408,6 @@ impl PyTaskRunnerBuilder {
         config.concurrency_control = parse_cc_type(concurrency_control)?;
         config.running_concurrency = running_concurrency;
         config.key_arguments = key_arguments;
-        config.reroute_on_cc = reroute_on_cc;
         config.max_retries = max_retries;
         config.retry_for_errors = retry_for_errors;
         config.registration_concurrency = parse_cc_type(registration_concurrency)?;
@@ -430,6 +429,9 @@ impl PyTaskRunnerBuilder {
             retry_on_timeout,
             timeout_grace,
         )?;
+        config.on_concurrency_limit = on_concurrency_limit
+            .parse::<rustvello_proto::config::OnConcurrencyLimit>()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
 
         self.task_registry
             .register(TaskDefinition::new(task_id, config, task_fn))

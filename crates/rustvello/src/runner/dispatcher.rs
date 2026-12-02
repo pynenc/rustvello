@@ -11,7 +11,7 @@ pub(crate) async fn claim_next(
         .lifecycle()
         .claim_next(
             &control_plane.config,
-            control_plane.task_registry(),
+            &control_plane.task_catalog,
             control_plane.runner_language,
         )
         .await

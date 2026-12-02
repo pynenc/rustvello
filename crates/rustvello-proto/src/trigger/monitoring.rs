@@ -65,6 +65,10 @@ pub struct TriggerRunRecord {
     pub triggered_invocation_id: Option<InvocationId>,
     pub atomic_service_run_id: Option<String>,
     pub atomic_service_runner_id: Option<RunnerId>,
+    /// Why the run published nothing (for example `skip_if_running`). A
+    /// skipped run is executed, has no planned invocation and is not pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
 }
 
 impl TriggerRunRecord {

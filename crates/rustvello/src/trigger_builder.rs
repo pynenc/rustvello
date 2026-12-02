@@ -31,6 +31,7 @@ pub struct TriggerBuilder {
     conditions: Vec<TriggerCondition>,
     logic: TriggerLogic,
     argument_template: Option<serde_json::Value>,
+    skip_if_running: bool,
 }
 
 impl TriggerBuilder {
@@ -39,6 +40,7 @@ impl TriggerBuilder {
             conditions: Vec::new(),
             logic: TriggerLogic::And,
             argument_template: None,
+            skip_if_running: false,
         }
     }
 
@@ -126,6 +128,16 @@ impl TriggerBuilder {
         self
     }
 
+    /// Skip a firing while the task's concurrency check refuses a new run
+    /// with the firing's arguments: nothing is published and the trigger run
+    /// is recorded as skipped. Meant for cron (and interval) triggers. A task
+    /// without a concurrency limit counts as limited to one pending or
+    /// running run.
+    pub fn skip_if_running(mut self, skip: bool) -> Self {
+        self.skip_if_running = skip;
+        self
+    }
+
     /// Set static arguments to pass to the triggered task.
     pub fn with_static_args(mut self, args: serde_json::Value) -> Self {
         self.argument_template = Some(args);
@@ -157,6 +169,7 @@ impl TriggerBuilder {
             condition_ids,
             logic: self.logic,
             argument_template: self.argument_template,
+            skip_if_running: self.skip_if_running,
         })
     }
 
@@ -188,6 +201,7 @@ impl TriggerBuilder {
             condition_ids,
             logic: self.logic,
             argument_template: self.argument_template,
+            skip_if_running: self.skip_if_running,
         };
 
         store.register_trigger(&definition).await?;
@@ -258,6 +272,24 @@ mod tests {
             .unwrap();
 
         assert_eq!(trigger.condition_ids.len(), 1);
+    }
+
+    #[test]
+    fn builder_skip_if_running_reaches_definition() {
+        let task = TaskId::new("test", "nightly");
+        let plain = TriggerBuilder::new()
+            .on_cron("0 * * * *")
+            .unwrap()
+            .build(&task)
+            .unwrap();
+        assert!(!plain.skip_if_running);
+        let skipping = TriggerBuilder::new()
+            .on_cron("0 * * * *")
+            .unwrap()
+            .skip_if_running(true)
+            .build(&task)
+            .unwrap();
+        assert!(skipping.skip_if_running);
     }
 
     #[test]

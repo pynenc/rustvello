@@ -181,6 +181,7 @@ class TaskConfig:
     @property
     def timeout_grace(self) -> float:
         """Seconds a body may keep running after the timeout was raised inside it."""
+    def on_concurrency_limit(self) -> str: ...
     def __repr__(self) -> str: ...
 
 class WorkflowRoot:
@@ -398,7 +399,6 @@ class RustTaskRunnerBuilder:
         concurrency_control: str = "Unlimited",
         running_concurrency: int | None = None,
         key_arguments: list[str] = ...,
-        reroute_on_cc: bool = False,
         max_retries: int = 0,
         retry_for_errors: list[str] = ...,
         registration_concurrency: str = "Unlimited",
@@ -417,6 +417,7 @@ class RustTaskRunnerBuilder:
         retry_on_timeout: bool = True,
         timeout_grace: float = 10.0,
         max_recoveries: int | None = None,
+        on_concurrency_limit: str = "skip",
     ) -> None: ...
     def register_foreign_task(
         self,

@@ -747,7 +747,6 @@ class App:
         key_arguments: list[str] | None = None,
         blocking: bool = False,
         parallel_batch_size: int = 100,
-        reroute_on_cc: bool = False,
         queue: str = "default",
         priority: float = 0.0,
         retry_for: tuple[type[BaseException], ...] = (),
@@ -761,6 +760,7 @@ class App:
         timeout_grace: float = 10.0,
         max_recoveries: int | None = None,
         _is_workflow_task: bool = False,
+        on_concurrency_limit: str = "skip",
     ) -> Any:
         """Register a function as a distributed task.
 
@@ -788,8 +788,6 @@ class App:
             blocking: If ``True``, the task will block a runner slot while
                 waiting for sub-task results.
             parallel_batch_size: How many invocations to retrieve per batch.
-            reroute_on_cc: If ``True``, reroute invocations back to the broker
-                when concurrency-controlled (instead of failing).
             queue: Broker queue shared by initial submission, recovery and retries.
             priority: Larger values are claimed first within a queue.
             retry_for: Exception classes that trigger a retry. An exception matches
@@ -826,10 +824,17 @@ class App:
                 died, instead of ``AppConfig.max_invocation_recoveries``. ``0`` never
                 recovers: the run fails with ``RecoveryLimitExceeded``, so the body
                 runs at most once. ``None`` uses the app value.
+            on_concurrency_limit: What a run refused by ``running_concurrency``
+                does. ``"skip"`` (default) drops it as
+                ``CONCURRENCY_CONTROLLED_FINAL``. ``"wait"`` parks it once
+                (``CONCURRENCY_CONTROLLED``) and queues it again, in arrival
+                order, when a run of the same key frees its place.
 
         Returns:
             A :class:`TaskHandle` that submits the task when called.
         """
+        if on_concurrency_limit not in ("skip", "wait"):
+            raise ValueError(f"on_concurrency_limit must be 'skip' or 'wait', not {on_concurrency_limit!r}")
         extra_config = {
             "max_retries": max_retries,
             "cache_results": cache_results,
@@ -838,7 +843,6 @@ class App:
             "key_arguments": key_arguments or [],
             "blocking": blocking,
             "parallel_batch_size": parallel_batch_size,
-            "reroute_on_cc": reroute_on_cc,
             "is_workflow_task": _is_workflow_task,
             "queue": queue,
             "priority": priority,
@@ -851,6 +855,7 @@ class App:
             "retry_on_timeout": retry_on_timeout,
             "timeout_grace": timeout_grace,
             "max_recoveries": max_recoveries,
+            "on_concurrency_limit": on_concurrency_limit,
         }
 
         def decorator(fn: Callable[..., Any]) -> TaskHandle:
@@ -905,7 +910,6 @@ class App:
         concurrency: str = "unlimited",
         key_arguments: list[str] | None = None,
         parallel_batch_size: int = 100,
-        reroute_on_cc: bool = False,
         queue: str = "default",
         priority: float = 0.0,
         retry_for: tuple[type[BaseException], ...] = (),
@@ -918,6 +922,7 @@ class App:
         retry_on_timeout: bool = True,
         timeout_grace: float = 10.0,
         max_recoveries: int | None = None,
+        on_concurrency_limit: str = "skip",
     ) -> Any:
         """Register a function as an explicit workflow root.
 
@@ -935,7 +940,6 @@ class App:
             key_arguments=key_arguments,
             blocking=True,
             parallel_batch_size=parallel_batch_size,
-            reroute_on_cc=reroute_on_cc,
             queue=queue,
             priority=priority,
             retry_for=retry_for,
@@ -949,6 +953,7 @@ class App:
             timeout_grace=timeout_grace,
             max_recoveries=max_recoveries,
             _is_workflow_task=True,
+            on_concurrency_limit=on_concurrency_limit,
         )
 
     def foreign_task(
@@ -1141,7 +1146,6 @@ class App:
                 handle._make_rust_wrapper(),
                 concurrency_control=extra.get("concurrency", "unlimited"),
                 key_arguments=extra.get("key_arguments", []),
-                reroute_on_cc=extra.get("reroute_on_cc", False),
                 running_concurrency=extra.get("running_concurrency"),
                 max_retries=extra.get("max_retries", 0),
                 retry_for_errors=extra.get("retry_for_errors", []),
@@ -1161,6 +1165,7 @@ class App:
                 retry_on_timeout=extra.get("retry_on_timeout", True),
                 timeout_grace=extra.get("timeout_grace", 10.0),
                 max_recoveries=extra.get("max_recoveries"),
+                on_concurrency_limit=extra.get("on_concurrency_limit", "skip"),
             )
 
         for handle in self._foreign_tasks.values():
@@ -1604,8 +1609,15 @@ class _TriggerBuilder:
         self._cron: str = ""
         self._min_interval_seconds = 0
         self._kwargs: dict[str, Any] = {}
+        self._skip_if_running = False
 
-    def on_cron(self, expression: str, *, min_interval_seconds: int | None = None) -> "_TriggerBuilder":
+    def on_cron(
+        self,
+        expression: str,
+        *,
+        min_interval_seconds: int | None = None,
+        skip_if_running: bool = False,
+    ) -> "_TriggerBuilder":
         """Fire the task on a cron schedule.
 
         Args:
@@ -1614,6 +1626,10 @@ class _TriggerBuilder:
             min_interval_seconds: Minimum time between two firings. Defaults to 50
                 for a 5-field expression (as the Rust ``TriggerBuilder::on_cron``),
                 so a minute slot fires once, and to 0 for a 6-field expression.
+            skip_if_running: Skip a firing (publish nothing; the trigger run is
+                recorded as skipped) while the task's concurrency limit refuses a
+                new run with the trigger's arguments. A task without a limit counts
+                as limited to one pending or running run.
         """
         if min_interval_seconds is None:
             min_interval_seconds = 50 if len(expression.split()) == 5 else 0
@@ -1623,9 +1639,10 @@ class _TriggerBuilder:
         self._schedule = expression
         self._cron = expression
         self._min_interval_seconds = min_interval_seconds
+        self._skip_if_running = skip_if_running
         return self
 
-    def on_interval(self, seconds: float) -> "_TriggerBuilder":
+    def on_interval(self, seconds: float, *, skip_if_running: bool = False) -> "_TriggerBuilder":
         """Fire the task at a fixed interval.
 
         The interval is enforced on whole seconds, and triggers are evaluated every
@@ -1634,6 +1651,8 @@ class _TriggerBuilder:
 
         Args:
             seconds: Interval in seconds between trigger firings (at least 1).
+            skip_if_running: Skip a firing while the task is still running (see
+                :meth:`on_cron`).
         """
         if seconds < 1:
             raise ValueError("on_interval needs at least 1 second")
@@ -1641,6 +1660,7 @@ class _TriggerBuilder:
         self._schedule = str(seconds)
         self._cron = "* * * * * *"
         self._min_interval_seconds = math.ceil(seconds)
+        self._skip_if_running = skip_if_running
         return self
 
     def with_args(self, **kwargs: Any) -> "_TriggerBuilder":
@@ -1672,7 +1692,14 @@ class _TriggerBuilder:
             raise RuntimeError(f"backend {self._app.backend!r} has no trigger store")
         arguments = json.dumps(self._kwargs) if self._kwargs else None
         condition_id = store.register_cron_condition(self._cron, self._min_interval_seconds)
-        store.register_trigger_typed(handle._module, handle._name, [condition_id], "All", arguments)
+        store.register_trigger_typed(
+            handle._module,
+            handle._name,
+            [condition_id],
+            "All",
+            arguments,
+            skip_if_running=self._skip_if_running,
+        )
         key = f"{handle._language}::{handle._module}.{handle._name}"
         tdef = _TriggerDef(key, self._kind, self._schedule, self._kwargs)
         tdef.condition_id = condition_id

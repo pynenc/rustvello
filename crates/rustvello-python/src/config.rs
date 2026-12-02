@@ -223,6 +223,12 @@ impl PyTaskConfig {
         self.inner.timeout_grace_ms as f64 / 1000.0
     }
 
+    /// What a run refused by the concurrency limit does: ``"skip"`` or ``"wait"``.
+    #[getter]
+    fn on_concurrency_limit(&self) -> String {
+        self.inner.on_concurrency_limit.to_string()
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "TaskConfig(max_retries={}, cache_results={}, queue='{}', priority={}, is_workflow_task={})",

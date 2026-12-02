@@ -157,10 +157,10 @@ graph TD
     Start(( )) -->|init| Registered
 
     Registered -->|schedule| Pending
-    Registered -->|concurrency check| CC[ConcurrencyControlled]
-    Registered -->|limit reached| CCFinal[ConcurrencyControlledFinal]
+    Registered -->|limit reached, wait| CC[ConcurrencyControlled]
+    Registered -->|limit reached, skip| CCFinal[ConcurrencyControlledFinal]
 
-    CC -->|re-queue| Rerouted
+    CC -->|place freed: woken| Rerouted
     Rerouted -->|schedule| Pending
     Rerouted -->|still controlled| CC
 
@@ -186,6 +186,8 @@ graph TD
     Killed -->|re-queue| Rerouted
 
     Retry -->|schedule when due| Pending
+    Retry -->|limit reached, wait| CC
+    Retry -->|limit reached, skip| CCFinal
 
     Live[any non-final status] -->|user cancel| Cancelled
 
@@ -229,11 +231,11 @@ Mermaid source: [`_static/invocation-status-fsm.mmd`](_static/invocation-status-
 
 ### Configuration
 
-| Struct                  | Key Fields                                                                                                                                                     |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AppConfig`             | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`           |
-| `TaskConfig`            | `max_retries`, `concurrency_control`, `running_concurrency`, `registration_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `reroute_on_cc` |
-| `ClientDataStoreConfig` | `disabled`, `min_size_to_cache`, `max_size_to_cache`, `local_cache_size`, `warn_threshold`                                                                     |
+| Struct                  | Key Fields                                                                                                                                                            |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AppConfig`             | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`                  |
+| `TaskConfig`            | `max_retries`, `concurrency_control`, `running_concurrency`, `registration_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `on_concurrency_limit` |
+| `ClientDataStoreConfig` | `disabled`, `min_size_to_cache`, `max_size_to_cache`, `local_cache_size`, `warn_threshold`                                                                            |
 
 ---
 
@@ -435,8 +437,8 @@ Supported attributes:
 | `key_arguments`            | `[&str]` | Argument names used as concurrency key                               |
 | `cache_results`            | `bool`   | Cache results for identical args                                     |
 | `is_workflow_task`         | `bool`   | Workflow marker set by the workflow macro or adapters                |
-| `reroute_on_cc`            | `bool`   | Reroute when hitting concurrency limits                              |
 | `blocking`                 | `bool`   | Move potentially blocking synchronous work off Tokio runtime threads |
+| `on_concurrency_limit`     | `&str`   | `"skip"` (default) or `"wait"`; see {doc}`configuration/index`       |
 
 ### Runner Control Plane and Executors
 

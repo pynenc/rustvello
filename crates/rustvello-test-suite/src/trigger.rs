@@ -86,6 +86,7 @@ pub async fn test_register_and_get_trigger(store: &dyn TriggerStore) {
         condition_ids: cond_ids,
         logic: TriggerLogic::Or,
         argument_template: Some(serde_json::json!({"key": "value"})),
+        skip_if_running: false,
     };
     store.register_trigger(&trigger).await.unwrap();
 
@@ -110,6 +111,7 @@ pub async fn test_get_triggers_for_condition(store: &dyn TriggerStore) {
         condition_ids: vec![cond_id.clone()],
         logic: TriggerLogic::Or,
         argument_template: None,
+        skip_if_running: false,
     };
     store.register_trigger(&trigger).await.unwrap();
 
@@ -126,6 +128,7 @@ pub async fn test_remove_triggers_for_task(store: &dyn TriggerStore) {
         condition_ids: vec![],
         logic: TriggerLogic::And,
         argument_template: None,
+        skip_if_running: false,
     };
     store.register_trigger(&trigger).await.unwrap();
 
@@ -318,6 +321,7 @@ pub async fn test_trigger_and_logic(store: &dyn TriggerStore) {
         condition_ids: vec![id1.clone(), id2.clone()],
         logic: TriggerLogic::And,
         argument_template: None,
+        skip_if_running: false,
     };
     store.register_trigger(&trigger).await.unwrap();
 
@@ -431,6 +435,7 @@ pub async fn test_monitoring_records(store: &dyn TriggerStore) {
         triggered_invocation_id: None,
         atomic_service_run_id: None,
         atomic_service_runner_id: None,
+        skipped_reason: None,
     };
     store.store_trigger_run(&run).await.unwrap();
 
@@ -494,6 +499,7 @@ pub async fn test_trigger_run_outbox(store: &dyn TriggerStore) {
         triggered_invocation_id: None,
         atomic_service_run_id: None,
         atomic_service_runner_id: None,
+        skipped_reason: None,
     };
     let consumed = [vc.valid_condition_id.clone()];
 

@@ -6,10 +6,12 @@
 //! - Unlimited CC type passthrough
 //! - Sentinel empty-args behavior
 //! - Slot release re-enables acquisition
+//! - Parked runs (`on_concurrency_limit = wait`): park, wake-next, listing, removal
 
-use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::orchestrator::{InvocationControlBackend, ParkedInvocation};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::TaskConfig;
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
 use crate::helpers::test_task_id;
@@ -300,6 +302,238 @@ pub async fn test_atomic_sentinel_empty_args(orch: &dyn InvocationControlBackend
         .unwrap());
 }
 
+// ---------------------------------------------------------------------------
+// Parked runs
+// ---------------------------------------------------------------------------
+
+fn limited(limit: u32, mode: ConcurrencyControlType) -> TaskConfig {
+    let mut config = TaskConfig::default();
+    config.concurrency_control = mode;
+    config.running_concurrency = Some(limit);
+    config
+}
+
+/// Register a run and set it `ConcurrencyControlled`, as a refusal does.
+async fn refused_run(
+    orch: &dyn InvocationControlBackend,
+    task_id: &TaskId,
+    args: &SerializedArguments,
+) -> InvocationId {
+    let id = orch
+        .register_invocation(&CallDTO::new(task_id.clone(), args.clone()))
+        .await
+        .unwrap();
+    orch.set_invocation_status(
+        &id,
+        InvocationStatus::ConcurrencyControlled,
+        Some(&RunnerId::from_string("park-runner")),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+fn parked(
+    id: &InvocationId,
+    task_id: &TaskId,
+    args: &SerializedArguments,
+    limit: u32,
+    offset_ms: i64,
+) -> ParkedInvocation {
+    let mut record = ParkedInvocation::new(
+        id.clone(),
+        task_id.clone(),
+        Some(args),
+        limit,
+        "default",
+        0.0,
+    );
+    record.parked_at =
+        chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + offset_ms).unwrap();
+    record
+}
+
+/// Parked runs wake oldest first, only while the key has a free place, and
+/// a woken run holds the place it was given.
+pub async fn test_park_and_wake_next_in_arrival_order(orch: &dyn InvocationControlBackend) {
+    let task_id = test_task_id("cc_park_order");
+    let config = limited(1, ConcurrencyControlType::Task);
+    let args = SerializedArguments::new();
+    let holder = orch
+        .register_invocation(&CallDTO::new(task_id.clone(), args.clone()))
+        .await
+        .unwrap();
+    assert!(orch
+        .try_acquire_concurrency_slot(&holder, &task_id, &config, Some(&args))
+        .await
+        .unwrap());
+
+    let first = refused_run(orch, &task_id, &args).await;
+    let second = refused_run(orch, &task_id, &args).await;
+    // Parked out of order in time; arrival time decides.
+    orch.park_invocation(&parked(&second, &task_id, &args, 1, 10))
+        .await
+        .unwrap();
+    orch.park_invocation(&parked(&first, &task_id, &args, 1, 0))
+        .await
+        .unwrap();
+    // Parking again keeps the original place.
+    orch.park_invocation(&parked(&first, &task_id, &args, 1, 99))
+        .await
+        .unwrap();
+
+    let key = SerializedArguments::cc_key(Some(&args));
+    assert_eq!(
+        orch.get_parked_keys(Some(&task_id)).await.unwrap(),
+        vec![(task_id.clone(), key.clone())]
+    );
+    let order: Vec<InvocationId> = orch
+        .get_parked_invocations(&task_id, &key)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.invocation_id)
+        .collect();
+    assert_eq!(order, vec![first.clone(), second.clone()]);
+
+    assert!(
+        orch.wake_next_parked(&task_id, &key)
+            .await
+            .unwrap()
+            .is_none(),
+        "the holder keeps the only place"
+    );
+    orch.remove_from_concurrency_index(&holder).await.unwrap();
+
+    let woken = orch
+        .wake_next_parked(&task_id, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(woken.invocation_id, first);
+    assert_eq!(woken.limit, 1);
+    assert!(
+        orch.wake_next_parked(&task_id, &key)
+            .await
+            .unwrap()
+            .is_none(),
+        "the woken run holds the place"
+    );
+    assert!(
+        orch.try_acquire_concurrency_slot(&first, &task_id, &config, Some(&args))
+            .await
+            .unwrap(),
+        "the woken run is admitted on its own reservation"
+    );
+    let left: Vec<InvocationId> = orch
+        .get_parked_invocations(&task_id, &key)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.invocation_id)
+        .collect();
+    assert_eq!(left, vec![second.clone()]);
+
+    orch.remove_from_concurrency_index(&first).await.unwrap();
+    let woken = orch
+        .wake_next_parked(&task_id, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(woken.invocation_id, second);
+    assert!(orch.get_parked_keys(None).await.unwrap().is_empty());
+}
+
+/// A parked run that is no longer `ConcurrencyControlled` (cancelled) is
+/// dropped instead of woken.
+pub async fn test_wake_drops_runs_no_longer_waiting(orch: &dyn InvocationControlBackend) {
+    let task_id = test_task_id("cc_park_cancelled");
+    let args = SerializedArguments::new();
+    let cancelled = refused_run(orch, &task_id, &args).await;
+    orch.park_invocation(&parked(&cancelled, &task_id, &args, 1, 0))
+        .await
+        .unwrap();
+    orch.set_invocation_status(
+        &cancelled,
+        InvocationStatus::Cancelled,
+        Some(&RunnerId::from_string("client")),
+    )
+    .await
+    .unwrap();
+    let key = SerializedArguments::cc_key(Some(&args));
+    assert!(orch
+        .wake_next_parked(&task_id, &key)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(orch
+        .get_parked_keys(Some(&task_id))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// Removing a parked run (cancellation) takes it out of the parked set once.
+pub async fn test_remove_parked_invocation(orch: &dyn InvocationControlBackend) {
+    let task_id = test_task_id("cc_park_remove");
+    let args = SerializedArguments::new();
+    let run = refused_run(orch, &task_id, &args).await;
+    orch.park_invocation(&parked(&run, &task_id, &args, 1, 0))
+        .await
+        .unwrap();
+    assert!(orch.remove_parked_invocation(&run).await.unwrap());
+    assert!(!orch.remove_parked_invocation(&run).await.unwrap());
+    assert!(orch.get_parked_keys(None).await.unwrap().is_empty());
+}
+
+/// Argument-level control parks per key: a full key does not hold back a
+/// run parked under another key.
+pub async fn test_parked_keys_are_independent(orch: &dyn InvocationControlBackend) {
+    let task_id = test_task_id("cc_park_keys");
+    let config = limited(1, ConcurrencyControlType::Argument);
+    let mut busy = SerializedArguments::new();
+    busy.insert("account", "\"a\"");
+    let mut free = SerializedArguments::new();
+    free.insert("account", "\"b\"");
+
+    let holder = orch
+        .register_invocation(&CallDTO::new(task_id.clone(), busy.clone()))
+        .await
+        .unwrap();
+    assert!(orch
+        .try_acquire_concurrency_slot(&holder, &task_id, &config, Some(&busy))
+        .await
+        .unwrap());
+    let waiting_busy = refused_run(orch, &task_id, &busy).await;
+    let waiting_free = refused_run(orch, &task_id, &free).await;
+    let busy_record = parked(&waiting_busy, &task_id, &busy, 1, 0);
+    let free_record = parked(&waiting_free, &task_id, &free, 1, 1);
+    orch.park_invocation(&busy_record).await.unwrap();
+    orch.park_invocation(&free_record).await.unwrap();
+
+    let mut keys = orch.get_parked_keys(Some(&task_id)).await.unwrap();
+    keys.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut expected = vec![
+        (task_id.clone(), busy_record.cc_key.clone()),
+        (task_id.clone(), free_record.cc_key.clone()),
+    ];
+    expected.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(keys, expected);
+
+    assert!(orch
+        .wake_next_parked(&task_id, &busy_record.cc_key)
+        .await
+        .unwrap()
+        .is_none());
+    let woken = orch
+        .wake_next_parked(&task_id, &free_record.cc_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(woken.invocation_id, waiting_free);
+    assert_eq!(woken.cc_args, free);
+}
+
 /// Macro to generate all concurrency control suite tests.
 ///
 /// # Example
@@ -359,6 +593,30 @@ macro_rules! concurrency_suite {
         async fn suite_cc_atomic_sentinel_empty_args() {
             let orch = $setup;
             $crate::concurrency::test_atomic_sentinel_empty_args(&orch).await;
+        }
+
+        #[tokio::test]
+        async fn suite_cc_park_and_wake_next_in_arrival_order() {
+            let orch = $setup;
+            $crate::concurrency::test_park_and_wake_next_in_arrival_order(&orch).await;
+        }
+
+        #[tokio::test]
+        async fn suite_cc_wake_drops_runs_no_longer_waiting() {
+            let orch = $setup;
+            $crate::concurrency::test_wake_drops_runs_no_longer_waiting(&orch).await;
+        }
+
+        #[tokio::test]
+        async fn suite_cc_remove_parked_invocation() {
+            let orch = $setup;
+            $crate::concurrency::test_remove_parked_invocation(&orch).await;
+        }
+
+        #[tokio::test]
+        async fn suite_cc_parked_keys_are_independent() {
+            let orch = $setup;
+            $crate::concurrency::test_parked_keys_are_independent(&orch).await;
         }
     };
 }
@@ -421,6 +679,34 @@ macro_rules! async_concurrency_suite {
         async fn suite_cc_atomic_sentinel_empty_args() {
             let (_c, orch) = $setup.await;
             $crate::concurrency::test_atomic_sentinel_empty_args(&orch).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_cc_park_and_wake_next_in_arrival_order() {
+            let (_c, orch) = $setup.await;
+            $crate::concurrency::test_park_and_wake_next_in_arrival_order(&orch).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_cc_wake_drops_runs_no_longer_waiting() {
+            let (_c, orch) = $setup.await;
+            $crate::concurrency::test_wake_drops_runs_no_longer_waiting(&orch).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_cc_remove_parked_invocation() {
+            let (_c, orch) = $setup.await;
+            $crate::concurrency::test_remove_parked_invocation(&orch).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_cc_parked_keys_are_independent() {
+            let (_c, orch) = $setup.await;
+            $crate::concurrency::test_parked_keys_are_independent(&orch).await;
         }
     };
 }

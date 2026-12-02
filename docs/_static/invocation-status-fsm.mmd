@@ -13,10 +13,10 @@ graph TD
     Start(( )) -->|init| Registered
 
     Registered -->|schedule| Pending
-    Registered -->|concurrency check| CC[ConcurrencyControlled]
-    Registered -->|limit reached| CCFinal[ConcurrencyControlledFinal]
+    Registered -->|limit reached, wait| CC[ConcurrencyControlled]
+    Registered -->|limit reached, skip| CCFinal[ConcurrencyControlledFinal]
 
-    CC -->|re-queue| Rerouted
+    CC -->|place freed: woken| Rerouted
     Rerouted -->|schedule| Pending
     Rerouted -->|still controlled| CC
 
@@ -42,6 +42,8 @@ graph TD
     Killed -->|re-queue| Rerouted
 
     Retry -->|schedule| Pending
+    Retry -->|limit reached, wait| CC
+    Retry -->|limit reached, skip| CCFinal
 
     Success --> End(( ))
     Failed --> End
