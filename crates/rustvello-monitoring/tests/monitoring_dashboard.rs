@@ -1811,6 +1811,8 @@ async fn test_health_reports_every_component() {
         "In-Memory"
     );
     assert_eq!(body["runners"]["active"], 0);
+    assert_eq!(body["retention"]["purge_hours"], 168.0);
+    assert_eq!(body["retention"]["purge"], "after 168 h");
     let problems = body["problems"].as_array().expect("problems");
     assert!(
         problems
@@ -1879,6 +1881,8 @@ async fn test_json_api_routes() {
     assert_eq!(config["implementations"]["state_backend"], "In-Memory");
     assert_eq!(config["implementations"]["broker"], "In-Memory");
     assert_eq!(config["config"]["app_id"], "test-json-api");
+    assert_eq!(config["retention"]["purge_hours"], 168.0);
+    assert_eq!(config["config"]["auto_final_invocation_purge_hours"], 168.0);
 
     let resp = client
         .get(format!(

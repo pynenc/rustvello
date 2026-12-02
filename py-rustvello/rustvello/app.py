@@ -1352,7 +1352,9 @@ class App:
 
         Keys: ``status`` (``"ok"`` when every backend answered, else ``"error"``),
         ``components`` (per backend: ``status``, ``implementation``, ``error``),
-        ``runners.active``, ``queues`` (depth per declared queue) and ``problems``
+        ``runners.active``, ``queues`` (depth per declared queue), ``retention``
+        (``purge_hours`` and ``purge``: ``"after 168 h"``, or ``"off"`` when finished
+        invocations are kept forever) and ``problems``
         (component errors, then warnings such as "no active runners"). Used by
         ``python -m rustvello.doctor`` as a readiness check.
         """

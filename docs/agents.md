@@ -23,9 +23,11 @@ the machine-facing monitoring API.
 with `name` and `description`, then instructions), with small examples and
 helper scripts. It needs no MCP server: everything runs through Python, the
 `rustvello` wheel and HTTP. It covers setting up an app on SQLite, sync and
-async tasks with retries, backoff, timeouts and cancellation, running workers,
-submitting and waiting, idempotent (keyed) submission, cron triggers, choosing
-a backend from the guarantee matrix, and investigating a failed invocation.
+async tasks with retries, backoff, timeouts and cancellation, concurrency
+limits (`running_concurrency`, `on_concurrency_limit`), group/chord/chain
+joins, running workers, submitting and waiting, idempotent (keyed) submission,
+cron triggers, choosing a backend from the guarantee matrix, and investigating
+a failed invocation.
 
 Install it where your agent looks for skills. For Claude Code:
 
@@ -91,6 +93,16 @@ On the producer side, `Invocation.result()` raises:
 submitted with other arguments or lineage ("different content or lineage"),
 and when the backend cannot submit durably ("does not support crash-consistent
 ..."; use SQLite or PostgreSQL). See {doc}`idempotency`.
+
+Inside a task body, `TaskTimeoutError` (alias `SoftTimeLimitExceeded`) is
+raised when the attempt reaches its `timeout`; catch it only to clean up.
+`raise rustvello.Retry(delay=..., carry=...)` asks for a retry of this call;
+the arguments stay the same and the next attempt reads
+`app.current_invocation().carry`.
+
+Finished invocations are purged after 7 days by default
+(`auto_final_invocation_purge_hours`; `0` keeps them). An investigation of an
+older id finds nothing: check `retention` in `App.health()` or `/api/config`.
 
 `App.trigger(...).register()` raises `ValueError` for an invalid cron
 expression and for a trigger on a foreign (Rust) task, and `RuntimeError`

@@ -190,6 +190,22 @@ impl Orchestrator {
         }
     }
 
+    /// Remove the finished invocations older than the retention
+    /// (`auto_final_invocation_purge_hours`); does nothing when it is 0.
+    ///
+    /// Returns how many invocations were removed.
+    pub(crate) async fn run_auto_purge(&self) -> RustvelloResult<usize> {
+        if self.auto_purge_delay_secs == 0 {
+            return Ok(0);
+        }
+        let purged = self
+            .backends
+            .invocation_control
+            .run_auto_purge(self.auto_purge_delay_secs)
+            .await?;
+        Ok(purged.len())
+    }
+
     pub(crate) fn broker(&self) -> Arc<dyn Broker> {
         Arc::clone(&self.backends.broker)
     }

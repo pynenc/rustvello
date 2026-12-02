@@ -451,6 +451,24 @@ impl PyAppConfig {
         Ok(())
     }
 
+    /// Hours after which finished invocations are purged (default 168 = 7 days;
+    /// `0` keeps them forever).
+    #[getter]
+    fn auto_final_invocation_purge_hours(&self) -> f64 {
+        self.inner.auto_final_invocation_purge_hours
+    }
+
+    #[setter]
+    fn set_auto_final_invocation_purge_hours(&mut self, value: f64) -> PyResult<()> {
+        if !value.is_finite() || value < 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "auto_final_invocation_purge_hours must be finite and >= 0",
+            ));
+        }
+        self.inner.auto_final_invocation_purge_hours = value;
+        Ok(())
+    }
+
     #[getter]
     fn max_pending_seconds(&self) -> u64 {
         self.inner.max_pending_seconds

@@ -1,8 +1,8 @@
 """``python -m rustvello.doctor package.module:app``: probe the app's backends and exit non-zero on problems.
 
 Prints the same report as the monitor's ``/health`` (:meth:`rustvello.App.health`):
-every backend's status and implementation, active runners, queue depths and the
-list of problems. Exit codes:
+every backend's status and implementation, active runners, queue depths, how long
+finished invocations are kept and the list of problems. Exit codes:
 
 * ``0``: every backend answered and at least one runner is alive;
 * ``1``: a backend refused a read (wrong credentials, missing permission, unreachable);
@@ -68,6 +68,11 @@ def format_text(report: dict[str, Any]) -> str:
     if queues:
         depths = ", ".join(f"{queue}={depth}" for queue, depth in sorted(queues.items()))
         lines.append(f"  queues             {depths}")
+    retention = report.get("retention")
+    if retention:
+        purge = retention.get("purge")
+        kept = "kept forever (purge off)" if purge == "off" else f"purged {purge}"
+        lines.append(f"  retention          finished invocations {kept}")
     for problem in report.get("problems", []):
         lines.append(f"  problem: {problem}")
     return "\n".join(lines)

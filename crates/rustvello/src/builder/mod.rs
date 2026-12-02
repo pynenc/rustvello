@@ -312,7 +312,7 @@ impl RustvelloBuilder {
         self
     }
 
-    /// Set hours after which final invocations can be auto-purged (0 = disabled).
+    /// Set hours after which finished invocations are purged (default 168 = 7 days; 0 keeps them).
     pub fn auto_final_invocation_purge_hours(mut self, hours: f64) -> Self {
         self.programmatic.insert(
             "auto_final_invocation_purge_hours",
@@ -949,7 +949,7 @@ heartbeat_interval_seconds = 11
         assert!(cfg.log_use_colors.is_none());
         assert!(cfg.compact_log_context);
         assert!(cfg.blocking_control);
-        assert_eq!(cfg.auto_final_invocation_purge_hours, 0.0);
+        assert_eq!(cfg.auto_final_invocation_purge_hours, 168.0);
         assert_eq!(cfg.scheduler_interval_seconds, 60);
         assert!(cfg.enable_scheduler);
     }

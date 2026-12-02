@@ -81,8 +81,25 @@ Application-level settings that apply to the entire `RustvelloApp`.
 | `logging_level`                       | `String`                  | `"info"`      | Log level for both Rust and Python runtimes (`trace`, `debug`, `info`, `warn`, `error`)                                              |
 | `log_format`                          | `LogFormat`               | `Text`        | Log output format: `Text` (human-readable) or `Json` (NDJSON)                                                                        |
 | `cancellation_check_interval_seconds` | `f64`                     | `1.0`         | How often a worker re-reads a running invocation's status to notice a cancel (0 = off)                                               |
+| `auto_final_invocation_purge_hours`   | `f64`                     | `168.0`       | Hours a finished invocation is kept before a worker purges it (7 days); `0` keeps finished invocations forever                       |
 
 See {doc}`../monitoring/logging` for details on the unified logging format.
+
+### Retention of finished invocations
+
+A worker purges finished invocations (success, failure, cancelled) older than
+`auto_final_invocation_purge_hours`, during its maintenance slot. The default
+is 168 hours (7 days); Celery's `result_expires` is 1 day. Set it to `0` to
+keep them forever:
+
+```bash
+RUSTVELLO__AUTO_FINAL_INVOCATION_PURGE_HOURS=0    # keep forever
+RUSTVELLO__AUTO_FINAL_INVOCATION_PURGE_HOURS=24   # one day
+```
+
+From Python: `config.auto_final_invocation_purge_hours = 24`. `App.health()`,
+`/health`, `/api/config` and `python -m rustvello.doctor` show the setting
+under `retention` (`"purge": "off"` when it is `0`).
 
 ---
 

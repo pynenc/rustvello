@@ -177,7 +177,8 @@ pub fn start_monitor(
 }
 
 /// Probe every backend once and return the `/health` report as a JSON string:
-/// `status`, per-component `components`, `runners.active`, `queues`, `problems`.
+/// `status`, per-component `components`, `runners.active`, `queues`, `retention`,
+/// `problems`.
 #[pyfunction]
 #[pyo3(signature = (app_id, broker, orchestrator, state_backend, client_data_store, trigger=None, config=None))]
 #[allow(clippy::too_many_arguments)]

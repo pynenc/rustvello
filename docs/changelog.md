@@ -4,6 +4,74 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-02
+
+Breaking release: the stored layout changed on every backend and several task
+options were renamed or removed. There is no migration code.
+
+### Upgrading from 0.9
+
+1. Stop the workers.
+2. Let the queues drain first, or accept that queued and retrying runs are
+   lost.
+3. Upgrade every process at once: producers, workers, the monitor and
+   scheduled jobs. A 0.9 process and a 0.10 process cannot share a backend.
+4. Start with empty Rustvello collections, tables or keys (drop them, or use a
+   new database, prefix or `app_id`). The stored layout changed on every
+   backend.
+5. Rename or remove these options:
+   - `reroute_on_cc=True` becomes `on_concurrency_limit="wait"`;
+     `reroute_on_cc=False` (the old default) is `on_concurrency_limit="skip"`,
+     still the default.
+   - `retry_for` now matches exception classes and their parents, not a
+     substring of the class name. Check that each listed class is the one
+     your code raises (or one of its parents).
+   - `auto_final_invocation_purge_hours` now defaults to `168` (7 days). Set
+     it to `0` to keep finished invocations forever, as before.
+   - Redis, MongoDB, MongoDB 3.6 and RabbitMQ no longer retry at once when a
+     delay is asked for: they wait. A runner refuses to start on a broker
+     without delayed delivery (a custom broker must implement it).
+
+### Changes
+
+- Delayed delivery on every built-in backend: MongoDB, MongoDB 3.6, Redis and
+  RabbitMQ join SQLite and PostgreSQL, so a retry delay is kept everywhere.
+  RabbitMQ uses wait queues with fixed lifetimes: a delay rounds up to the
+  next step of a √2 scale (never early, at most about 41 % late, from 1 s to
+  about 12 days). The immediate-retry fallback is gone, and the runner
+  refuses to start on a broker without delayed delivery.
+- Concurrency limits: `reroute_on_cc` is replaced by
+  `on_concurrency_limit="skip" | "wait"` (default `"skip"`, as before).
+  `"wait"` parks a refused run; the run that frees the place wakes the next
+  one. No repeated requeues, one history entry per wait, arrival order kept.
+  A maintenance sweep repairs a lost wake.
+- Triggers: `skip_if_running=True` on `on_cron(...)` and `on_interval(...)`
+  skips a firing while the previous run of the task is still pending or
+  running.
+- Timeouts: `timeout` now raises `TaskTimeoutError` inside the body first
+  (alias `SoftTimeLimitExceeded`, for code ported from Celery), then, after
+  `timeout_grace` (default 10 s), abandons or kills the attempt as before.
+  Reliable with worker processes; in threads it cannot interrupt a blocking
+  C call.
+- `raise rustvello.Retry(delay=..., max_retries=..., carry=..., exc=...)` from
+  a task body: a delay and a retry budget for this call, and a value carried
+  to the next attempt (`app.current_invocation().carry`). The arguments never
+  change.
+- `retry_for` matches exact exception classes and their parents (was a
+  substring match on the class name).
+- Per-task `max_recoveries`: how often an invocation is re-run after its
+  worker died. `0` never re-runs it (Celery's `acks_late=False`).
+- Native `app.group(...).then(...)`, `app.chord(...)` and `app.chain(...)`:
+  a stored join, the last member to finish submits the callback, and no
+  worker slot is held while waiting. `on_member_failure="fail" | "call"`;
+  members see `app.current_invocation().group_id`.
+- Finished invocations are purged after 7 days by default
+  (`auto_final_invocation_purge_hours=0` keeps them). Workers now run the
+  purge in their maintenance slot (before, the purge was scheduled but never
+  ran). `App.health()`, `/health`, `/api/health`, `/api/config` and
+  `python -m rustvello.doctor` show the retention (`retention.purge_hours`,
+  and `retention.purge` is `"off"` when it is `0`).
+
 ## 0.9.1 - 2026-10-26
 
 - Fix: a fresh worker's running invocation could be "recovered" within

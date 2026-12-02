@@ -64,6 +64,30 @@ pub struct RunnerSummary {
     pub dead_after_seconds: u64,
 }
 
+/// How long finished invocations are kept (`auto_final_invocation_purge_hours`).
+#[derive(Debug, Clone, Serialize)]
+pub struct Retention {
+    /// Hours after which finished invocations are purged; `0` keeps them.
+    pub purge_hours: f64,
+    /// `"after 168 h"`, or `"off"` when finished invocations are kept forever.
+    pub purge: String,
+}
+
+impl Retention {
+    pub fn from_config(config: &rustvello_proto::config::AppConfig) -> Self {
+        let hours = config.auto_final_invocation_purge_hours;
+        let purge = if hours.is_finite() && hours > 0.0 {
+            format!("after {hours} h")
+        } else {
+            "off".to_owned()
+        };
+        Self {
+            purge_hours: hours,
+            purge,
+        }
+    }
+}
+
 /// The whole report; `status` is `"ok"` only when every component answered.
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthReport {
@@ -73,6 +97,8 @@ pub struct HealthReport {
     pub runners: RunnerSummary,
     /// Queued invocations per declared broker queue (empty when the broker failed).
     pub queues: BTreeMap<String, usize>,
+    /// How long finished invocations are kept.
+    pub retention: Retention,
     /// Human-readable problems: component errors first, then warnings such as
     /// "no active runners".
     pub problems: Vec<String>,
@@ -190,6 +216,7 @@ pub async fn health_report(app: &AppInstance) -> HealthReport {
             dead_after_seconds,
         },
         queues,
+        retention: Retention::from_config(&app.config),
         problems,
     }
 }

@@ -44,6 +44,13 @@ class TestHealth:
         assert report["runners"]["active"] == 0
         assert any("no active runners" in problem for problem in report["problems"])
         assert report["queues"] == {"default": 0}
+        assert report["retention"] == {"purge_hours": 168.0, "purge": "after 168 h"}
+
+    def test_health_shows_retention_off(self) -> None:
+        app = App(app_id="health_keep")
+        app.config.auto_final_invocation_purge_hours = 0
+        report = app.health()
+        assert report["retention"] == {"purge_hours": 0.0, "purge": "off"}
 
     def test_health_counts_a_running_worker(self) -> None:
         app = App(app_id="health_runner")
@@ -85,7 +92,9 @@ class TestMonitorServer:
             status, body = _get(server.url + "/api/runners")
             assert status == 200 and json.loads(body)["count"] == 0
             status, body = _get(server.url + "/api/config")
-            assert status == 200 and json.loads(body)["config"]["app_id"] == "monitor_assets"
+            config = json.loads(body)
+            assert status == 200 and config["config"]["app_id"] == "monitor_assets"
+            assert config["retention"] == {"purge_hours": 168.0, "purge": "after 168 h"}
         finally:
             server.stop()
 
@@ -164,6 +173,7 @@ class TestDoctor:
         assert doctor_cli.main([importable_app, "--allow-no-runners"]) == 0
         text = capsys.readouterr().out
         assert "state_backend" in text and "In-Memory" in text
+        assert "retention          finished invocations purged after 168 h" in text
 
     def test_main_reports_import_errors_as_problems(self, capsys: pytest.CaptureFixture[str]) -> None:
         assert doctor_cli.main(["no_such_module:app", "--json"]) == doctor_cli.EXIT_BACKEND_ERROR

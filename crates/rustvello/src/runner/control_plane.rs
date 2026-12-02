@@ -222,6 +222,12 @@ impl RunnerControlPlane {
             .await
     }
 
+    /// Remove finished invocations past the retention; see
+    /// `auto_final_invocation_purge_hours`.
+    pub(crate) async fn run_auto_purge(&self) -> RustvelloResult<usize> {
+        self.lifecycle().run_auto_purge().await
+    }
+
     pub(crate) async fn evaluate_triggers(
         &self,
         runner_id: &RunnerId,

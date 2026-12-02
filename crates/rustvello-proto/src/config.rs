@@ -405,8 +405,9 @@ pub struct AppConfig {
     /// Blocking control — whether orchestrator uses blocking/waiting semantics
     #[config(default = true)]
     pub blocking_control: bool,
-    /// Hours after which final invocations can be auto-purged (0 = disabled)
-    #[config(default = 0.0f64)]
+    /// Hours after which finished invocations are purged (default 168 = 7 days;
+    /// 0 keeps them forever)
+    #[config(default = 168.0f64)]
     pub auto_final_invocation_purge_hours: f64,
     /// Scheduler evaluation interval in seconds (trigger scheduler)
     #[config(default = 60u64)]
@@ -463,7 +464,7 @@ impl Default for AppConfig {
             log_use_colors: None,
             compact_log_context: true,
             blocking_control: true,
-            auto_final_invocation_purge_hours: 0.0,
+            auto_final_invocation_purge_hours: 168.0,
             scheduler_interval_seconds: 60,
             enable_scheduler: true,
             atomic_service_interval_minutes: 5.0,
