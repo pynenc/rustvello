@@ -6,7 +6,7 @@ use tracing::instrument;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
-use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
+use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
 
 use crate::error::RustvelloResult;
 
@@ -131,8 +131,12 @@ pub trait OrchestratorStatus: Send + Sync {
     /// Get the current retry count for an invocation.
     async fn get_invocation_retries(&self, invocation_id: &InvocationId) -> RustvelloResult<u32>;
 
-    /// Remove an invocation from all indexes (status, task, call, retries, CC).
-    /// Used during auto-purge of terminal invocations.
+    /// Remove every control record of an invocation: status, task and call
+    /// indexes, retries, concurrency index, waiters, queued delivery and its
+    /// purge-schedule entry (removed last). Idempotent.
+    ///
+    /// Used by the retention purge (see [`crate::purge`]); the state records
+    /// are removed by [`crate::state_backend::StateBackendCore::purge_invocation`].
     async fn remove_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()>;
 
     // --- Status management ---
@@ -185,16 +189,92 @@ pub trait OrchestratorStatus: Send + Sync {
     /// `run_auto_purge`, which uses the *current* max-age configuration.
     async fn schedule_auto_purge(&self, invocation_id: &InvocationId) -> RustvelloResult<()>;
 
-    /// Execute scheduled auto-purges older than `max_age_secs`.
+    /// The oldest scheduled invocations whose schedule time is at or before
+    /// `older_than`, oldest first, at most `limit`. Read-only.
     ///
-    /// Purges invocations whose schedule timestamp is ≤ `now - max_age_secs`.
-    /// Returns the IDs of purged invocations.
-    async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>>;
+    /// Backends answer from an index of the schedule by time, so the cost
+    /// depends on `limit`, not on how many invocations are stored.
+    async fn due_for_purge(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: usize,
+    ) -> RustvelloResult<Vec<InvocationId>>;
+
+    /// Remove the control records of one batch of scheduled invocations older
+    /// than `max_age_secs`. Returns the IDs removed.
+    ///
+    /// Control records only, for callers that purge their own state (the
+    /// Pynenc bridge). Scheduling is the caller's statement that the
+    /// invocation is done (Pynenc schedules on a final status), so every due
+    /// entry is removed. Rustvello's own retention pass, which also removes
+    /// state, checks the status again and keeps unfinished invocations.
+    async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>> {
+        let Some(cutoff) = crate::purge::purge_cutoff(max_age_secs) else {
+            return Ok(Vec::new());
+        };
+        let mut purged = Vec::new();
+        for invocation_id in self
+            .due_for_purge(cutoff, crate::purge::PURGE_BATCH_SIZE)
+            .await?
+        {
+            self.remove_invocation(&invocation_id).await?;
+            purged.push(invocation_id);
+        }
+        Ok(purged)
+    }
 }
 
 // ===========================================================================
 // OrchestratorConcurrency — concurrency control indexing and slot acquisition
 // ===========================================================================
+
+/// Most parked runs one wake call routes for one concurrency key.
+pub const MAX_WAKES_PER_KEY: usize = 256;
+
+/// A run refused by its task's concurrency limit and parked until a run of
+/// the same concurrency key frees its place (`on_concurrency_limit = wait`).
+///
+/// The record carries what a wake needs without the task's code: the
+/// arguments the limit counts, the limit, and the route back to the queue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParkedInvocation {
+    pub invocation_id: InvocationId,
+    pub task_id: TaskId,
+    /// [`SerializedArguments::cc_key`] of `cc_args`: empty for task-level control.
+    pub cc_key: String,
+    /// Arguments the concurrency check counts (empty for task-level control).
+    pub cc_args: SerializedArguments,
+    /// The task's `running_concurrency` when the run was parked.
+    pub limit: u32,
+    pub queue: String,
+    pub priority: f64,
+    /// Arrival order: parked runs of one key wake oldest first.
+    pub parked_at: DateTime<Utc>,
+}
+
+impl ParkedInvocation {
+    /// Build a parked record stamped now.
+    pub fn new(
+        invocation_id: InvocationId,
+        task_id: TaskId,
+        cc_args: Option<&SerializedArguments>,
+        limit: u32,
+        queue: impl Into<String>,
+        priority: f64,
+    ) -> Self {
+        let cc_args = cc_args.cloned().unwrap_or_default();
+        Self {
+            invocation_id,
+            task_id,
+            cc_key: SerializedArguments::cc_key(Some(&cc_args)),
+            cc_args,
+            limit,
+            queue: queue.into(),
+            priority,
+            parked_at: Utc::now(),
+        }
+    }
+}
 
 /// Concurrency control operations.
 ///
@@ -262,6 +342,101 @@ pub trait OrchestratorConcurrency: Send + Sync {
             Ok(false)
         }
     }
+
+    /// Park a refused run until a place of its key frees up.
+    ///
+    /// Idempotent: a run already parked keeps its place in the order. The
+    /// caller has already set the run to `ConcurrencyControlled` and removed
+    /// it from the broker queue.
+    async fn park_invocation(&self, parked: &ParkedInvocation) -> RustvelloResult<()>;
+
+    /// Reserve a free place of `(task_id, cc_key)` for its oldest parked run.
+    ///
+    /// Drops parked entries whose run is no longer `ConcurrencyControlled`
+    /// (cancelled, purged, already woken). When the reservations of the key,
+    /// not counting the candidate's own, are under the parked limit, indexes
+    /// the candidate (as [`Self::try_acquire_concurrency_slot`] does), removes
+    /// it from the parked set and returns it; the caller then sets it to
+    /// `Rerouted` and queues it. Returns `None` when nothing is parked or the
+    /// key is full.
+    async fn wake_next_parked(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Option<ParkedInvocation>>;
+
+    /// Keys `(task_id, cc_key)` that have parked runs, optionally for one task.
+    async fn get_parked_keys(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> RustvelloResult<Vec<(TaskId, String)>>;
+
+    /// Parked runs of one key, oldest first.
+    async fn get_parked_invocations(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Vec<ParkedInvocation>>;
+
+    /// Remove a run from the parked set (cancellation). Returns whether it was parked.
+    async fn remove_parked_invocation(&self, invocation_id: &InvocationId)
+        -> RustvelloResult<bool>;
+}
+
+/// [`OrchestratorConcurrency::wake_next_parked`] for backends without one
+/// atomic wake operation: the reservation itself is the backend's atomic
+/// [`OrchestratorConcurrency::try_acquire_concurrency_slot`].
+///
+/// Two wakers may reserve for the same candidate; only one of them moves it
+/// out of `ConcurrencyControlled`, so the run is still queued once.
+#[allow(clippy::field_reassign_with_default)]
+pub async fn reserve_oldest_parked<O>(
+    orchestrator: &O,
+    task_id: &TaskId,
+    cc_key: &str,
+) -> RustvelloResult<Option<ParkedInvocation>>
+where
+    O: OrchestratorConcurrency + OrchestratorStatus + ?Sized,
+{
+    for _ in 0..MAX_WAKES_PER_KEY {
+        let Some(candidate) = orchestrator
+            .get_parked_invocations(task_id, cc_key)
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let waiting = matches!(
+            orchestrator.get_invocation_status(&candidate.invocation_id).await,
+            Ok(record) if record.status == InvocationStatus::ConcurrencyControlled
+        );
+        if !waiting {
+            orchestrator
+                .remove_parked_invocation(&candidate.invocation_id)
+                .await?;
+            continue;
+        }
+        let mut config = TaskConfig::default();
+        config.concurrency_control = ConcurrencyControlType::Task;
+        config.running_concurrency = Some(candidate.limit);
+        if !orchestrator
+            .try_acquire_concurrency_slot(
+                &candidate.invocation_id,
+                task_id,
+                &config,
+                Some(&candidate.cc_args),
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        orchestrator
+            .remove_parked_invocation(&candidate.invocation_id)
+            .await?;
+        return Ok(Some(candidate));
+    }
+    Ok(None)
 }
 
 // ===========================================================================

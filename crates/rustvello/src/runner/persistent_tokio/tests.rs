@@ -847,42 +847,325 @@ async fn test_cc_task_level_blocks_second_invocation() {
     assert_eq!(s2.status, InvocationStatus::Success);
 }
 
-#[tokio::test]
-async fn test_cc_reroute_on_cc_re_enqueues() {
+fn wait_config() -> TaskConfig {
     let mut config = TaskConfig::default();
     config.concurrency_control = ConcurrencyControlType::Task;
     config.running_concurrency = Some(1);
-    config.reroute_on_cc = true;
-    let (runner, orchestrator, state_backend, broker) = make_runner_with_config(config);
+    config.on_concurrency_limit = rustvello_proto::config::OnConcurrencyLimit::Wait;
+    config
+}
 
+/// A run indexed and `Running` on another runner: it holds the task's place.
+async fn hold_place_elsewhere(
+    orchestrator: &dyn InvocationControlBackend,
+    state_backend: &dyn StateBackend,
+    task_id: &TaskId,
+) -> InvocationId {
+    let mut args = SerializedArguments::new();
+    args.insert("x", "5");
+    let holder = register_running_elsewhere(orchestrator, state_backend, task_id, args).await;
+    let fake_runner = RunnerId::from_string("fake-runner");
+    orchestrator
+        .index_for_concurrency_control(&holder, task_id, Some(&SerializedArguments::new()))
+        .await
+        .unwrap();
+    for status in [InvocationStatus::Pending, InvocationStatus::Running] {
+        orchestrator
+            .set_invocation_status(&holder, status, Some(&fake_runner))
+            .await
+            .unwrap();
+    }
+    holder
+}
+
+async fn statuses_in_history(
+    state_backend: &dyn StateBackend,
+    invocation_id: &InvocationId,
+    status: InvocationStatus,
+) -> usize {
+    state_backend
+        .get_history(invocation_id)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.status_record.status == status)
+        .count()
+}
+
+#[tokio::test]
+async fn test_cc_wait_parks_then_wakes_on_release() {
+    let (runner, orchestrator, state_backend, broker) = make_runner_with_config(wait_config());
     let task_id = TaskId::new("test", "double");
-    let mut args1 = SerializedArguments::new();
-    args1.insert("x", "5");
-    let mut args2 = SerializedArguments::new();
-    args2.insert("x", "6");
+    let holder = hold_place_elsewhere(&*orchestrator, &*state_backend, &task_id).await;
+    let mut args = SerializedArguments::new();
+    args.insert("x", "6");
+    let waiting =
+        submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args).await;
 
-    let inv1 = register_running_elsewhere(&*orchestrator, &*state_backend, &task_id, args1).await;
-    let _inv2 = submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args2).await;
+    // Refused: parked once, out of the queue, nothing bounces.
+    assert!(!runner.run_one().await.unwrap());
+    assert!(!runner.run_one().await.unwrap());
+    let status = orchestrator.get_invocation_status(&waiting).await.unwrap();
+    assert_eq!(status.status, InvocationStatus::ConcurrencyControlled);
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
+    let parked = orchestrator
+        .get_parked_invocations(&task_id, "")
+        .await
+        .unwrap();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].invocation_id, waiting);
+
+    // The holder finishes: its release wakes the parked run.
+    let fake_runner = RunnerId::from_string("fake-runner");
+    orchestrator
+        .set_invocation_status(&holder, InvocationStatus::Success, Some(&fake_runner))
+        .await
+        .unwrap();
+    runner
+        .control_plane
+        .lifecycle()
+        .release_nontransactional_concurrency_slot(&holder)
+        .await
+        .unwrap();
+    let status = orchestrator.get_invocation_status(&waiting).await.unwrap();
+    assert_eq!(status.status, InvocationStatus::Rerouted);
+    assert!(orchestrator.get_parked_keys(None).await.unwrap().is_empty());
+
+    assert!(runner.run_one().await.unwrap());
+    let status = orchestrator.get_invocation_status(&waiting).await.unwrap();
+    assert_eq!(status.status, InvocationStatus::Success);
+    for (status, expected) in [
+        (InvocationStatus::ConcurrencyControlled, 1),
+        (InvocationStatus::Rerouted, 1),
+        (InvocationStatus::Running, 1),
+    ] {
+        assert_eq!(
+            statuses_in_history(&*state_backend, &waiting, status).await,
+            expected,
+            "{status} entries"
+        );
+    }
+}
+
+/// The worker dies right after releasing the place, before waking: the
+/// maintenance sweep wakes the parked run.
+#[tokio::test]
+async fn test_cc_wait_sweep_repairs_a_lost_wake() {
+    let (runner, orchestrator, state_backend, broker) = make_runner_with_config(wait_config());
+    let task_id = TaskId::new("test", "double");
+    let holder = hold_place_elsewhere(&*orchestrator, &*state_backend, &task_id).await;
+    let mut args = SerializedArguments::new();
+    args.insert("x", "7");
+    let waiting =
+        submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args).await;
+    assert!(!runner.run_one().await.unwrap());
+
+    // Release without the wake (what a crash between the two leaves).
+    let fake_runner = RunnerId::from_string("fake-runner");
+    orchestrator
+        .set_invocation_status(&holder, InvocationStatus::Success, Some(&fake_runner))
+        .await
+        .unwrap();
+    orchestrator
+        .remove_from_concurrency_index(&holder)
+        .await
+        .unwrap();
+    assert_eq!(
+        orchestrator
+            .get_invocation_status(&waiting)
+            .await
+            .unwrap()
+            .status,
+        InvocationStatus::ConcurrencyControlled
+    );
+
+    runner.recover_stale_invocations().await.unwrap();
+    assert_eq!(
+        orchestrator
+            .get_invocation_status(&waiting)
+            .await
+            .unwrap()
+            .status,
+        InvocationStatus::Rerouted
+    );
+    assert!(runner.run_one().await.unwrap());
+    assert_eq!(
+        orchestrator
+            .get_invocation_status(&waiting)
+            .await
+            .unwrap()
+            .status,
+        InvocationStatus::Success
+    );
+}
+
+/// A run left `ConcurrencyControlled` but never parked (a crash between the
+/// two writes) is parked again by the sweep and woken when there is room.
+#[tokio::test]
+async fn test_cc_wait_sweep_repairs_a_lost_park() {
+    let (runner, orchestrator, state_backend, broker) = make_runner_with_config(wait_config());
+    let task_id = TaskId::new("test", "double");
+    let holder = hold_place_elsewhere(&*orchestrator, &*state_backend, &task_id).await;
+    let mut args = SerializedArguments::new();
+    args.insert("x", "8");
+    let waiting =
+        submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args).await;
+    assert!(!runner.run_one().await.unwrap());
+    assert!(orchestrator
+        .remove_parked_invocation(&waiting)
+        .await
+        .unwrap());
+
+    // Still full: the sweep parks it again but does not wake it.
+    runner.recover_stale_invocations().await.unwrap();
+    assert_eq!(
+        orchestrator
+            .get_parked_invocations(&task_id, "")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        orchestrator
+            .get_invocation_status(&waiting)
+            .await
+            .unwrap()
+            .status,
+        InvocationStatus::ConcurrencyControlled
+    );
 
     let fake_runner = RunnerId::from_string("fake-runner");
     orchestrator
-        .index_for_concurrency_control(&inv1, &task_id, Some(&SerializedArguments::new()))
+        .set_invocation_status(&holder, InvocationStatus::Success, Some(&fake_runner))
         .await
         .unwrap();
-    orchestrator
-        .set_invocation_status(&inv1, InvocationStatus::Pending, Some(&fake_runner))
-        .await
-        .unwrap();
-    orchestrator
-        .set_invocation_status(&inv1, InvocationStatus::Running, Some(&fake_runner))
-        .await
-        .unwrap();
+    runner.recover_stale_invocations().await.unwrap();
+    assert!(runner.run_one().await.unwrap());
+    assert_eq!(
+        orchestrator
+            .get_invocation_status(&waiting)
+            .await
+            .unwrap()
+            .status,
+        InvocationStatus::Success
+    );
+}
 
-    let did_work = runner.run_one().await.unwrap();
-    assert!(!did_work);
+/// Cancelling a parked run removes it from the parked set.
+#[tokio::test]
+async fn test_cc_wait_cancel_unparks() {
+    let (runner, orchestrator, state_backend, broker) = make_runner_with_config(wait_config());
+    let task_id = TaskId::new("test", "double");
+    let _holder = hold_place_elsewhere(&*orchestrator, &*state_backend, &task_id).await;
+    let mut args = SerializedArguments::new();
+    args.insert("x", "9");
+    let waiting =
+        submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args).await;
+    assert!(!runner.run_one().await.unwrap());
 
-    let s2 = orchestrator.get_invocation_status(&_inv2).await.unwrap();
-    assert_eq!(s2.status, InvocationStatus::Rerouted);
+    let outcome = runner
+        .control_plane
+        .lifecycle()
+        .cancel_invocation(&waiting, &RunnerId::from_string("client"))
+        .await
+        .unwrap();
+    assert!(outcome.was_cancelled());
+    assert!(orchestrator
+        .get_parked_keys(Some(&task_id))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// One run holds the place for a while; many submissions wait. No bounces:
+/// each waiting run is parked once, woken once, and they run in arrival order.
+#[tokio::test]
+async fn test_cc_wait_many_waiters_run_in_arrival_order_without_bounces() {
+    let (runner, orchestrator, state_backend, broker) = make_runner_with_config(wait_config());
+    let runner = runner.with_num_workers(1).with_idle_sleep(5);
+    let task_id = TaskId::new("test", "double");
+    let holder = hold_place_elsewhere(&*orchestrator, &*state_backend, &task_id).await;
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let mut args = SerializedArguments::new();
+        args.insert("x", &i.to_string());
+        ids.push(
+            submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args).await,
+        );
+    }
+
+    let all_in = |status: InvocationStatus| {
+        let orchestrator = Arc::clone(&orchestrator);
+        let ids = ids.clone();
+        async move {
+            loop {
+                let mut all = true;
+                for id in &ids {
+                    all &= orchestrator.get_invocation_status(id).await.unwrap().status == status;
+                }
+                if all {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    let lifecycle = runner.control_plane.lifecycle();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let run = runner.with_graceful_shutdown(async {
+        let _ = done_rx.await;
+    });
+    let drive = async {
+        all_in(InvocationStatus::ConcurrencyControlled).await;
+        orchestrator
+            .set_invocation_status(
+                &holder,
+                InvocationStatus::Success,
+                Some(&RunnerId::from_string("fake-runner")),
+            )
+            .await
+            .unwrap();
+        lifecycle
+            .release_nontransactional_concurrency_slot(&holder)
+            .await
+            .unwrap();
+        all_in(InvocationStatus::Success).await;
+        let _ = done_tx.send(());
+    };
+    let (ran, ()) =
+        tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(run, drive) })
+            .await
+            .expect("every waiting run finishes");
+    ran.unwrap();
+
+    let mut started = Vec::new();
+    for (position, id) in ids.iter().enumerate() {
+        for status in [
+            InvocationStatus::ConcurrencyControlled,
+            InvocationStatus::Rerouted,
+            InvocationStatus::Running,
+        ] {
+            assert_eq!(
+                statuses_in_history(&*state_backend, id, status).await,
+                1,
+                "run {position}: {status} entries"
+            );
+        }
+        let history = state_backend.get_history(id).await.unwrap();
+        started.push(
+            history
+                .iter()
+                .find(|entry| entry.status_record.status == InvocationStatus::Running)
+                .expect("ran")
+                .status_record
+                .timestamp,
+        );
+    }
+    assert!(
+        started.windows(2).all(|pair| pair[0] <= pair[1]),
+        "runs started in arrival order: {started:?}"
+    );
 }
 
 #[tokio::test]
@@ -890,7 +1173,6 @@ async fn test_cc_final_rejection_without_reroute() {
     let mut config = TaskConfig::default();
     config.concurrency_control = ConcurrencyControlType::Task;
     config.running_concurrency = Some(1);
-    config.reroute_on_cc = false;
     let (runner, orchestrator, state_backend, broker) = make_runner_with_config(config);
 
     let task_id = TaskId::new("test", "double");
@@ -1253,6 +1535,30 @@ impl Broker for NeverWakesBroker {
     }
 }
 
+/// `NeverWakesBroker` keeps the trait's default delayed delivery (refused),
+/// like a custom broker that does not implement it.
+#[tokio::test]
+async fn runner_refuses_to_start_without_durable_delayed_delivery() {
+    let runner = PersistentTokioRunner::new(
+        "test-app".to_string(),
+        AppConfig::default(),
+        Arc::new(NeverWakesBroker(rustvello_mem::broker::MemBroker::new())),
+        Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new()),
+        Arc::new(rustvello_mem::state_backend::MemStateBackend::new()),
+        Arc::new(TaskRegistry::new()),
+        None,
+    );
+    let error = tokio::time::timeout(Duration::from_secs(10), runner.run())
+        .await
+        .expect("the start-up check must fail at once, not run")
+        .expect_err("a broker without durable delayed delivery must stop the runner");
+    let message = error.to_string();
+    assert!(
+        message.contains("durable delayed delivery") && message.contains("broker (Unknown)"),
+        "unexpected start-up error: {message}"
+    );
+}
+
 #[tokio::test]
 async fn idle_wait_is_capped_by_idle_sleep_ms() {
     let runner = PersistentTokioRunner::new(
@@ -1320,6 +1626,17 @@ fn recovery_fixture_with(
             Arc::new(|_args: String| Ok("1".to_owned())),
         ))
         .unwrap();
+    for (name, max_recoveries) in [("at_most_once", 0), ("generous", 5)] {
+        let mut task_config = TaskConfig::default();
+        task_config.max_recoveries = Some(max_recoveries);
+        registry
+            .register(TaskDefinition::new(
+                TaskId::new("test", name),
+                task_config,
+                Arc::new(|_args: String| Ok("1".to_owned())),
+            ))
+            .unwrap();
+    }
     let runner = PersistentTokioRunner::new(
         "test-app".to_string(),
         config,
@@ -1464,6 +1781,60 @@ async fn recovery_limit_fails_the_invocation_with_a_stored_error() {
         .unwrap()
         .expect("stored error");
     assert_eq!(error.error_type, "RecoveryLimitExceeded");
+}
+
+#[tokio::test]
+async fn task_max_recoveries_zero_fails_the_first_recovery() {
+    // The app would recover without limit; the task says "at most once".
+    let mut config = AppConfig::default();
+    config.max_invocation_recoveries = 0;
+    let fixture = recovery_fixture(config);
+    let inv_id = orphaned_running(&fixture, "at_most_once").await;
+
+    assert_eq!(fixture.runner.recover_stale_invocations().await.unwrap(), 0);
+    let status = fixture
+        .orchestrator
+        .get_invocation_status(&inv_id)
+        .await
+        .unwrap();
+    assert_eq!(status.status, InvocationStatus::Failed);
+    let error = fixture
+        .state_backend
+        .get_error(&inv_id)
+        .await
+        .unwrap()
+        .expect("stored error");
+    assert_eq!(error.error_type, "RecoveryLimitExceeded");
+    assert!(error.message.contains("at most once"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn task_max_recoveries_overrides_a_stricter_app_limit() {
+    let mut config = AppConfig::default();
+    config.max_invocation_recoveries = 1;
+    let fixture = recovery_fixture(config);
+    let inv_id = orphaned_running(&fixture, "generous").await;
+    // One recovery already happened: the app limit (1) would fail it now.
+    fixture
+        .state_backend
+        .add_history(&rustvello_proto::invocation::InvocationHistory::new(
+            inv_id.clone(),
+            rustvello_proto::status::InvocationStatusRecord::new(
+                InvocationStatus::RunningRecovery,
+                None,
+            ),
+            None,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.runner.recover_stale_invocations().await.unwrap(), 1);
+    let status = fixture
+        .orchestrator
+        .get_invocation_status(&inv_id)
+        .await
+        .unwrap();
+    assert_eq!(status.status, InvocationStatus::Rerouted);
 }
 
 /// The same three cases on SQLite, whose recovery takes the atomic

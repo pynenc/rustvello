@@ -7,14 +7,14 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 
-use rustvello_core::orchestrator::AtomicServiceExecution;
-use rustvello_proto::identifiers::InvocationId;
+use rustvello_core::orchestrator::{AtomicServiceExecution, ParkedInvocation};
+use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::invocation::InvocationDTO;
 use rustvello_proto::status::InvocationStatusRecord;
 
@@ -54,6 +54,36 @@ pub struct OrchestratorState {
     pub(crate) atomic_timeline: Vec<AtomicServiceExecution>,
     /// Auto-purge schedule: invocation_id -> scheduled_at timestamp
     pub(crate) auto_purge_queue: HashMap<Arc<str>, DateTime<Utc>>,
+    /// Parked runs per (task, concurrency key), oldest first.
+    pub(crate) parked: HashMap<(TaskId, String), Vec<ParkedInvocation>>,
+    /// Reverse lookup: parked invocation_id -> its (task, concurrency key).
+    pub(crate) parked_by_id: HashMap<Arc<str>, (TaskId, String)>,
+    /// The same schedule ordered by time, so a purge pass reads only due entries.
+    pub(crate) auto_purge_by_time: BTreeSet<(DateTime<Utc>, Arc<str>)>,
+}
+
+impl OrchestratorState {
+    /// Remove one run from the parked set; returns whether it was parked.
+    pub(crate) fn unpark(&mut self, invocation_id: &str) -> bool {
+        let Some(key) = self.parked_by_id.remove(invocation_id) else {
+            return false;
+        };
+        if let Some(entries) = self.parked.get_mut(&key) {
+            entries.retain(|p| p.invocation_id.as_str() != invocation_id);
+            if entries.is_empty() {
+                self.parked.remove(&key);
+            }
+        }
+        true
+    }
+
+    /// Remove one invocation from the purge schedule.
+    pub(crate) fn unschedule_purge(&mut self, invocation_id: &str) {
+        if let Some(at) = self.auto_purge_queue.remove(invocation_id) {
+            self.auto_purge_by_time
+                .remove(&(at, Arc::from(invocation_id)));
+        }
+    }
 }
 
 pub struct MemOrchestrator {
@@ -81,6 +111,9 @@ impl MemOrchestrator {
                 runner_last_service_end: HashMap::with_capacity(4),
                 atomic_timeline: Vec::new(),
                 auto_purge_queue: HashMap::new(),
+                parked: HashMap::new(),
+                parked_by_id: HashMap::new(),
+                auto_purge_by_time: BTreeSet::new(),
             }),
         }
     }

@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::{sleep, Duration};
 
 use rustvello_core::error::{InfraErrorKind, RustvelloError, RustvelloResult};
-use rustvello_core::orchestrator::OrchestratorConcurrency;
+use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::status::ConcurrencyControlType;
 
-use super::{cc_pair_mongo_key, MongoOrchestrator, CC_COL, STATUS_COL};
+use super::{cc_pair_mongo_key, MongoOrchestrator, CC_COL, PARKED_COL, STATUS_COL};
 use crate::connection::mongo_err;
 
 const CC_LOCK_ID: &str = "__rustvello_concurrency_lock__";
@@ -290,5 +290,111 @@ impl OrchestratorConcurrency for MongoOrchestrator {
         .await;
         self.release_concurrency_lock(&owner).await?;
         result
+    }
+    async fn park_invocation(&self, parked: &ParkedInvocation) -> RustvelloResult<()> {
+        let db = self.pool.db().await?;
+        let col = db.collection::<mongodb::bson::Document>(PARKED_COL);
+        let record =
+            serde_json::to_string(parked).map_err(|error| RustvelloError::Serialization {
+                message: format!("parked invocation: {error}"),
+            })?;
+        let document = doc! {
+            "_id": parked.invocation_id.as_str(),
+            "task_id": parked.task_id.to_string(),
+            "cc_key": &parked.cc_key,
+            "parked_at_us": parked.parked_at.timestamp_micros(),
+            "record": record,
+        };
+        match col.insert_one(document).await {
+            Ok(_) => Ok(()),
+            // Already parked: it keeps its place.
+            Err(error) if is_duplicate_key(&error) => Ok(()),
+            Err(error) => Err(mongo_err(error)),
+        }
+    }
+
+    async fn wake_next_parked(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Option<ParkedInvocation>> {
+        rustvello_core::orchestrator::reserve_oldest_parked(self, task_id, cc_key).await
+    }
+
+    async fn get_parked_keys(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> RustvelloResult<Vec<(TaskId, String)>> {
+        use futures_util::StreamExt;
+        let db = self.pool.db().await?;
+        let col = db.collection::<mongodb::bson::Document>(PARKED_COL);
+        let filter = match task_id {
+            Some(task) => doc! { "task_id": task.to_string() },
+            None => doc! {},
+        };
+        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(document) = StreamExt::next(&mut cursor).await {
+            let document = document.map_err(mongo_err)?;
+            let (Ok(task), Ok(key)) = (document.get_str("task_id"), document.get_str("cc_key"))
+            else {
+                continue;
+            };
+            seen.insert((task.to_owned(), key.to_owned()));
+        }
+        seen.into_iter()
+            .map(|(task, key)| {
+                task.parse::<TaskId>()
+                    .map(|task| (task, key))
+                    .map_err(|error| RustvelloError::Serialization {
+                        message: format!("parked task id: {error}"),
+                    })
+            })
+            .collect()
+    }
+
+    async fn get_parked_invocations(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Vec<ParkedInvocation>> {
+        use futures_util::StreamExt;
+        let db = self.pool.db().await?;
+        let col = db.collection::<mongodb::bson::Document>(PARKED_COL);
+        let filter = doc! { "task_id": task_id.to_string(), "cc_key": cc_key };
+        let options = mongodb::options::FindOptions::builder()
+            .sort(doc! { "parked_at_us": 1, "_id": 1 })
+            .build();
+        let mut cursor = col
+            .find(filter)
+            .with_options(options)
+            .await
+            .map_err(mongo_err)?;
+        let mut parked = Vec::new();
+        while let Some(document) = StreamExt::next(&mut cursor).await {
+            let document = document.map_err(mongo_err)?;
+            let Ok(record) = document.get_str("record") else {
+                continue;
+            };
+            parked.push(serde_json::from_str(record).map_err(|error| {
+                RustvelloError::Serialization {
+                    message: format!("parked invocation: {error}"),
+                }
+            })?);
+        }
+        Ok(parked)
+    }
+
+    async fn remove_parked_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        let db = self.pool.db().await?;
+        let col = db.collection::<mongodb::bson::Document>(PARKED_COL);
+        let result = col
+            .delete_one(doc! { "_id": invocation_id.as_str() })
+            .await
+            .map_err(mongo_err)?;
+        Ok(result.deleted_count > 0)
     }
 }

@@ -115,7 +115,7 @@ impl PerformanceBuilder {
         self
     }
 
-    /// Set hours after which final invocations can be auto-purged (0 = disabled).
+    /// Set hours after which finished invocations are purged (default 168 = 7 days; 0 keeps them).
     pub fn auto_final_invocation_purge_hours(mut self, hours: f64) -> Self {
         self.parent.programmatic.insert(
             "auto_final_invocation_purge_hours",

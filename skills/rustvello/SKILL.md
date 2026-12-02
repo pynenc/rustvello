@@ -1,9 +1,9 @@
 ---
 name: rustvello
-description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
+description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, concurrency limits, group/chord/chain joins, running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
 license: MIT
 metadata:
-  rustvello-version: "0.9"
+  rustvello-version: "0.10"
 ---
 
 # Rustvello
@@ -15,7 +15,7 @@ the calls shown here exist in the version below.
 
 ## Requirements
 
-- `rustvello` **0.9.x** (`pip install "rustvello>=0.9,<0.10"`), CPython 3.12+.
+- `rustvello` **0.10.x** (`pip install "rustvello>=0.10,<0.11"`), CPython 3.12+.
   Check with `python -c "import rustvello; print(rustvello.__version__)"`.
 - SQLite needs nothing else. Other backends need their server (PostgreSQL,
   Redis, MongoDB, RabbitMQ).
@@ -132,23 +132,54 @@ python -m rustvello.worker myproject.tasks:app --no-triggers   # do not evaluate
 `ConnectionError` with backoff, an async task that exceeds its deadline, and
 how failures surface to the producer.
 
-| `@app.task(...)` option            | Default                | Meaning                                                              |
-| ---------------------------------- | ---------------------- | -------------------------------------------------------------------- |
-| `max_retries`                      | `0`                    | Retries after the first failed attempt                               |
-| `retry_for=(ConnectionError, ...)` | `()` = every exception | Exception classes that may retry (matched by class name)             |
-| `retry_delay` (s)                  | `0`                    | Delay before the first retry; `0` retries at once                    |
-| `retry_backoff`                    | `2.0`                  | Growth factor per retry                                              |
-| `retry_max_delay` (s)              | `300`                  | Cap of the delay                                                     |
-| `retry_jitter`                     | `"equal"`              | `"equal"`, `"full"` or `"none"`                                      |
-| `timeout` (s)                      | `None`                 | Deadline of **one attempt**; expiry fails it with `TaskTimeoutError` |
-| `retry_on_timeout`                 | `True`                 | Whether a timed-out attempt may be retried                           |
+| `@app.task(...)` option            | Default                | Meaning                                                             |
+| ---------------------------------- | ---------------------- | ------------------------------------------------------------------- |
+| `max_retries`                      | `0`                    | Retries after the first failed attempt                              |
+| `retry_for=(ConnectionError, ...)` | `()` = every exception | Exception classes that may retry (the classes and their subclasses) |
+| `retry_delay` (s)                  | `0`                    | Delay before the first retry; `0` retries at once                   |
+| `retry_backoff`                    | `2.0`                  | Growth factor per retry                                             |
+| `retry_max_delay` (s)              | `300`                  | Cap of the delay                                                    |
+| `retry_jitter`                     | `"equal"`              | `"equal"`, `"full"` or `"none"`                                     |
+| `timeout` (s)                      | `None`                 | Deadline of **one attempt**: raises `TaskTimeoutError` in the body  |
+| `timeout_grace` (s)                | `10`                   | Then the attempt is abandoned (threads) or its process killed       |
+| `retry_on_timeout`                 | `True`                 | Whether a timed-out attempt may be retried                          |
+| `max_recoveries`                   | config (`3`)           | Re-runs after the worker died; `0` never re-runs                    |
 
-- The backoff wait is stored in the backend, not slept in a worker. It
-  survives a worker crash on SQLite and PostgreSQL only (see section 6).
-- On timeout an `async def` body is cancelled at its next `await`. A sync body
-  cannot be interrupted: its thread keeps running and its result is discarded.
-  Use `async def` or `--processes N` (the worker process is killed) for work
+- The backoff wait is stored in the backend, not slept in a worker, on every
+  built-in backend. On RabbitMQ a delay rounds up to the next step of a √2
+  scale (never early, at most about 41 % late).
+- On timeout `TaskTimeoutError` (alias `SoftTimeLimitExceeded`) is raised
+  inside the body, so it can clean up. After `timeout_grace` the attempt is
+  abandoned, or its process killed with `--processes N`. In threads the
+  exception cannot interrupt a blocking C call: use `--processes N` for work
   that must really stop.
+- From the body, `raise rustvello.Retry(delay=..., max_retries=..., carry=..., exc=...)`
+  retries this call with its own delay and budget. `carry` is a JSON value the
+  next attempt reads as `app.current_invocation().carry`; the arguments never
+  change.
+
+### Concurrency limits
+
+```python
+@app.task(running_concurrency=1, on_concurrency_limit="wait")  # one at a time, others queue up
+def rebuild_index() -> None: ...
+```
+
+- `on_concurrency_limit="skip"` (default) drops a run that finds the limit
+  full; `"wait"` parks it, and the run that frees the place wakes the next one
+  in arrival order.
+- The limit counts the task's own PENDING and RUNNING invocations; no lock
+  expiry is needed (a hung run frees its place at `timeout`, a dead worker's
+  at recovery).
+
+### Groups, chords and chains
+
+`app.group(...).then(callback)`, `app.chord(...)` and `app.chain(...)` store
+the join in the backend: the last member to finish submits the callback, and
+no worker slot waits. `on_member_failure="fail"` (the callback does not run)
+or `"call"`. Members read `app.current_invocation().group_id`. Use an
+`@app.workflow` body instead when the next step depends on results in ways a
+fixed shape cannot express.
 
 ## 4. Cron and interval triggers
 
@@ -165,6 +196,9 @@ app.trigger(write_report).on_interval(300).register()  # every 300 s
   time of the app module. Registering the same trigger again is a no-op.
 - A running worker (not started with `--no-triggers`) evaluates triggers every
   few seconds; each slot fires once even with several workers.
+- `on_cron(..., skip_if_running=True)` / `on_interval(..., skip_if_running=True)`
+  skips a firing while the previous run of the task is still pending or
+  running.
 - Triggers target Python tasks of this app; `with_args(...)` values must be
   JSON.
 
@@ -184,16 +218,17 @@ keep running but their result is discarded). `result()` then raises
 
 ## 6. Choose a backend
 
-| Need                                        | Use                                                                                                                     |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| One machine, durable, no server             | `backend="sqlite"` (a file on local disk, WAL)                                                                          |
-| Several machines, durable                   | `backend="postgres"`                                                                                                    |
-| Tests, throwaway scripts                    | `backend="memory"` (nothing survives the process)                                                                       |
-| Redis / MongoDB / RabbitMQ already in place | allowed, but retries with backoff are **not** durable there (they retry at once) and several guarantees are best effort |
+| Need                                        | Use                                                                             |
+| ------------------------------------------- | ------------------------------------------------------------------------------- |
+| One machine, durable, no server             | `backend="sqlite"` (a file on local disk, WAL)                                  |
+| Several machines, durable                   | `backend="postgres"`                                                            |
+| Tests, throwaway scripts                    | `backend="memory"` (nothing survives the process)                               |
+| Redis / MongoDB / RabbitMQ already in place | allowed; delayed retries work there too, but several guarantees are best effort |
 
 Only SQLite and PostgreSQL carry every guarantee (atomic publication, trigger
-atomicity, stale-owner recovery, ordering, durability, delayed retry), each
-proven by process-kill tests. Print the matrix of the installed version, or
+atomicity, stale-owner recovery, ordering, durability), each proven by
+process-kill tests. Finished invocations are purged after 7 days by default
+(`auto_final_invocation_purge_hours`; `0` keeps them). Print the matrix of the installed version, or
 filter it by what you need:
 
 ```bash

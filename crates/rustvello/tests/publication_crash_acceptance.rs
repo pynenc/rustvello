@@ -90,6 +90,11 @@ fn task() -> TaskId {
     TaskId::new("lc07c", "workflow")
 }
 
+/// A second run of the task, waiting for the place `id()` holds.
+fn waiter_run_id() -> InvocationId {
+    InvocationId::from_string("7eaec910-1234-4567-890a-123456789abe")
+}
+
 fn waiter_id() -> InvocationId {
     InvocationId::from_string("7eaec910-1234-4567-890a-123456789abd")
 }
@@ -142,11 +147,20 @@ async fn app(dir: &Path, role: &str) -> RustvelloApp {
     config.max_retries = 1;
     config.queue = "critical".into();
     config.priority = 7.0;
-    if role == "reroute" {
+    if role == "park" {
+        // Never admitted: the run is parked until a runner without the limit
+        // (role "run") sweeps it back to its queue.
         config.concurrency_control = ConcurrencyControlType::Task;
         config.running_concurrency = Some(0);
-        config.reroute_on_cc = true;
+        config.on_concurrency_limit = rustvello_proto::config::OnConcurrencyLimit::Wait;
     }
+    let holding = matches!(role, "hold" | "run_both");
+    if holding {
+        config.concurrency_control = ConcurrencyControlType::Task;
+        config.running_concurrency = Some(1);
+        config.on_concurrency_limit = rustvello_proto::config::OnConcurrencyLimit::Wait;
+    }
+    let slow = role == "hold";
     let orchestrator = app.orchestrator();
     app.register_task(
         task(),
@@ -172,6 +186,11 @@ async fn app(dir: &Path, role: &str) -> RustvelloApp {
                         .unwrap());
                 });
             }
+            if slow {
+                // Both runs are claimed at once; the one admitted holds the
+                // place long enough for the other to be parked.
+                std::thread::sleep(Duration::from_millis(300));
+            }
             if pause {
                 std::fs::write(dir.join("executing"), serde_json::to_vec(&trace).unwrap()).unwrap();
                 let deadline = Instant::now() + TIMEOUT;
@@ -185,6 +204,7 @@ async fn app(dir: &Path, role: &str) -> RustvelloApp {
                     error_type: "FixturePermanentError".into(),
                     message: "fixture permanent failure".into(),
                     traceback: None,
+                    error_types: Vec::new(),
                 });
             }
             if dir.join("fail-once").exists() && retries == 0 {
@@ -227,6 +247,52 @@ fn publication_child() {
         .block_on(async {
             let application = app(&dir, &role).await;
             match role.as_str() {
+                "submit_waiter" => {
+                    let mut args = SerializedArguments::new();
+                    args.insert("waiter", "true");
+                    let submitted = application
+                        .submit_with_id(waiter_run_id(), &task(), args, Some(carrier()))
+                        .await
+                        .unwrap();
+                    assert_eq!(submitted, waiter_run_id());
+                }
+                "hold" => {
+                    let _ = application
+                        .into_runner()
+                        .with_num_workers(2)
+                        .with_graceful_shutdown(std::future::pending::<()>())
+                        .await;
+                }
+                "run_both" => {
+                    let state = application.state_backend();
+                    let signal = async {
+                        loop {
+                            let mut done = true;
+                            for run in [id(), waiter_run_id()] {
+                                done &= state
+                                    .get_invocation(&run)
+                                    .await
+                                    .unwrap()
+                                    .status
+                                    .is_terminal();
+                            }
+                            if done {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    };
+                    tokio::time::timeout(
+                        TIMEOUT,
+                        application
+                            .into_runner()
+                            .with_num_workers(2)
+                            .with_bounded_shutdown(signal, Duration::from_secs(1)),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                }
                 "submit" | "submit_busy" => {
                     let result = application
                         .submit_with_id(id(), &task(), SerializedArguments::new(), Some(carrier()))
@@ -239,7 +305,7 @@ fn publication_child() {
                         assert_eq!(result.unwrap(), id());
                     }
                 }
-                "pause" | "reroute" => {
+                "pause" | "park" => {
                     let _ = application
                         .into_runner()
                         .with_num_workers(1)
@@ -596,22 +662,85 @@ async fn submission_write_failures_roll_back_without_orphans() {
 }
 
 #[tokio::test]
-async fn concurrency_reroute_does_not_strand_unclaimable_work() {
+async fn concurrency_park_does_not_strand_unclaimable_work() {
     for point in [
-        "reroute.before_begin",
-        "reroute.concurrency_status",
-        "reroute.status_history",
-        "reroute.queue",
-        "reroute.before_commit",
-        "reroute.after_commit",
+        "park.before_begin",
+        "park.status_history",
+        "park.parked",
+        "park.before_commit",
+        "park.after_commit",
     ] {
         let f = Fixture::new();
         f.spawn("submit", "", "").finish();
-        let mut rerouter = f.spawn("reroute", point, "pause");
+        let mut parker = f.spawn("park", point, "pause");
         wait(&f.path().join("barrier")).await;
-        rerouter.kill();
+        parker.kill();
+        // The run role has no limit: its sweep sends a parked run back.
         f.spawn("run", "", "").finish();
         assert_complete(&f).await;
+        let application = app(f.path(), "inspect").await;
+        assert!(application
+            .orchestrator()
+            .get_parked_keys(None)
+            .await
+            .unwrap()
+            .is_empty());
+        println!("LC07C {point} passed");
+    }
+}
+
+/// The worker dies after its run released the place and before the parked
+/// run was woken. SQLite does both in one transaction, so a kill at the wake
+/// step rolls the release back too: recovery (the dead runner's run) frees
+/// the place again and wakes the parked run in that same transaction. A kill
+/// after the commit leaves a woken run queued. Either way both runs finish
+/// and nothing stays parked.
+#[tokio::test]
+async fn kill_between_release_and_wake_leaves_no_parked_run_behind() {
+    for point in [
+        "complete.wake",
+        "complete.before_commit",
+        "complete.after_commit",
+    ] {
+        let f = Fixture::new();
+        f.spawn("submit", "", "").finish();
+        f.spawn("submit_waiter", "", "").finish();
+        let mut holder = f.spawn("hold", point, "pause");
+        wait(&f.path().join("barrier")).await;
+        holder.kill();
+        f.spawn("run_both", "", "").finish();
+
+        let application = app(f.path(), "inspect").await;
+        let state = application.state_backend();
+        let mut parked_entries = 0;
+        for run in [id(), waiter_run_id()] {
+            let invocation = state.get_invocation(&run).await.unwrap();
+            assert_eq!(invocation.status, InvocationStatus::Success, "{point}");
+            let history = state.get_history(&run).await.unwrap();
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|h| h.status_record.status.is_terminal())
+                    .count(),
+                1,
+                "{point}"
+            );
+            parked_entries += history
+                .iter()
+                .filter(|h| h.status_record.status == InvocationStatus::ConcurrencyControlled)
+                .count();
+        }
+        assert!(parked_entries >= 1, "{point}: one run waited for the place");
+        assert!(application
+            .orchestrator()
+            .get_parked_keys(None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            application.broker().count_invocations(None).await.unwrap(),
+            0
+        );
         println!("LC07C {point} passed");
     }
 }

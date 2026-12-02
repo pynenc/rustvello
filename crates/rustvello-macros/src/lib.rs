@@ -90,7 +90,6 @@ use syn::{
 /// | `retry_for_errors` | `[&str]` | Error type names that trigger retries            |
 /// | `on_diff_non_key_args_raise` | `bool` | Raise on non-key arg mismatch          |
 /// | `parallel_batch_size` | `usize` | Batch size for parallelize()                   |
-/// | `reroute_on_cc` | `bool`     | Reroute when hitting concurrency limits          |
 /// | `blocking`      | `bool`     | Run on a blocking thread                         |
 /// | `queue`         | `&str`     | Logical broker queue                             |
 /// | `priority`      | `f64`      | Broker priority from -100.0 through 100.0       |
@@ -100,6 +99,9 @@ use syn::{
 /// | `retry_jitter`  | `&str`     | "equal" (default), "full" or "none"              |
 /// | `timeout_ms`    | `u64`      | Execution deadline of one attempt                |
 /// | `retry_on_timeout` | `bool`  | Whether timed-out attempts may retry (default true) |
+/// | `timeout_grace_ms` | `u64`   | Time a body may run after its deadline before it is abandoned (default 10000) |
+/// | `max_recoveries` | `u32`     | Recoveries after a dead worker; 0 runs at most once |
+/// | `on_concurrency_limit` | `&str` | "skip" (default) or "wait": what a run refused by the concurrency limit does |
 #[proc_macro_attribute]
 pub fn task(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attrs = parse_macro_input!(attr as TaskAttrs);
@@ -144,11 +146,11 @@ struct TaskAttrs {
     retry_for_errors: Option<Vec<String>>,
     on_diff_non_key_args_raise: Option<bool>,
     parallel_batch_size: Option<usize>,
-    reroute_on_cc: Option<bool>,
     blocking: Option<bool>,
     queue: Option<String>,
     priority: Option<f64>,
     retry: RetryAttrs,
+    on_concurrency_limit: Option<String>,
 }
 
 /// Retry backoff and deadline attributes (all optional).
@@ -160,6 +162,8 @@ struct RetryAttrs {
     retry_jitter: Option<String>,
     timeout_ms: Option<u64>,
     retry_on_timeout: Option<bool>,
+    timeout_grace_ms: Option<u64>,
+    max_recoveries: Option<u32>,
 }
 
 impl Parse for TaskAttrs {
@@ -174,11 +178,11 @@ impl Parse for TaskAttrs {
         let mut retry_for_errors = None;
         let mut on_diff_non_key_args_raise = None;
         let mut parallel_batch_size = None;
-        let mut reroute_on_cc = None;
         let mut blocking = None;
         let mut queue = None;
         let mut priority = None;
         let mut retry = RetryAttrs::default();
+        let mut on_concurrency_limit = None;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
@@ -232,11 +236,6 @@ impl Parse for TaskAttrs {
                     check_dup!(cache_results);
                     let lit: LitBool = input.parse()?;
                     cache_results = Some(lit.value());
-                }
-                "reroute_on_cc" => {
-                    check_dup!(reroute_on_cc);
-                    let lit: LitBool = input.parse()?;
-                    reroute_on_cc = Some(lit.value());
                 }
                 "blocking" => {
                     check_dup!(blocking);
@@ -354,6 +353,28 @@ impl Parse for TaskAttrs {
                     let lit: LitBool = input.parse()?;
                     retry.retry_on_timeout = Some(lit.value());
                 }
+                "timeout_grace_ms" => {
+                    check_dup!(retry.timeout_grace_ms);
+                    let lit: LitInt = input.parse()?;
+                    retry.timeout_grace_ms = Some(lit.base10_parse()?);
+                }
+                "max_recoveries" => {
+                    check_dup!(retry.max_recoveries);
+                    let lit: LitInt = input.parse()?;
+                    retry.max_recoveries = Some(lit.base10_parse()?);
+                }
+                "on_concurrency_limit" => {
+                    check_dup!(on_concurrency_limit);
+                    let lit: LitStr = input.parse()?;
+                    let value = lit.value();
+                    if !matches!(value.as_str(), "skip" | "wait") {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            "on_concurrency_limit must be \"skip\" or \"wait\"",
+                        ));
+                    }
+                    on_concurrency_limit = Some(value);
+                }
                 other => {
                     let known = [
                         "max_retries",
@@ -366,7 +387,6 @@ impl Parse for TaskAttrs {
                         "retry_for_errors",
                         "on_diff_non_key_args_raise",
                         "parallel_batch_size",
-                        "reroute_on_cc",
                         "blocking",
                         "queue",
                         "priority",
@@ -376,6 +396,9 @@ impl Parse for TaskAttrs {
                         "retry_jitter",
                         "timeout_ms",
                         "retry_on_timeout",
+                        "timeout_grace_ms",
+                        "max_recoveries",
+                        "on_concurrency_limit",
                     ];
                     let suggestion = known
                         .iter()
@@ -421,11 +444,11 @@ impl Parse for TaskAttrs {
             retry_for_errors,
             on_diff_non_key_args_raise,
             parallel_batch_size,
-            reroute_on_cc,
             blocking,
             queue,
             priority,
             retry,
+            on_concurrency_limit,
         })
     }
 }
@@ -898,10 +921,6 @@ fn build_config(
         setters.push(quote! { config.cache_results = #cache; });
     }
 
-    if let Some(reroute) = attrs.reroute_on_cc {
-        setters.push(quote! { config.reroute_on_cc = #reroute; });
-    }
-
     if let Some(blocking) = attrs.blocking {
         setters.push(quote! { config.blocking = #blocking; });
     }
@@ -969,6 +988,22 @@ fn build_config(
     }
     if let Some(flag) = retry.retry_on_timeout {
         setters.push(quote! { config.retry_on_timeout = #flag; });
+    }
+    if let Some(ms) = retry.timeout_grace_ms {
+        setters.push(quote! { config.timeout_grace_ms = #ms; });
+    }
+    if let Some(limit) = retry.max_recoveries {
+        setters.push(quote! { config.max_recoveries = ::core::option::Option::Some(#limit); });
+    }
+    if let Some(ref mode) = attrs.on_concurrency_limit {
+        let variant = if mode == "wait" {
+            quote! { Wait }
+        } else {
+            quote! { Skip }
+        };
+        setters.push(quote! {
+            config.on_concurrency_limit = #proto_path::config::OnConcurrencyLimit::#variant;
+        });
     }
 
     quote! {

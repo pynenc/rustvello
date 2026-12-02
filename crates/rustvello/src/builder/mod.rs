@@ -312,7 +312,7 @@ impl RustvelloBuilder {
         self
     }
 
-    /// Set hours after which final invocations can be auto-purged (0 = disabled).
+    /// Set hours after which finished invocations are purged (default 168 = 7 days; 0 keeps them).
     pub fn auto_final_invocation_purge_hours(mut self, hours: f64) -> Self {
         self.programmatic.insert(
             "auto_final_invocation_purge_hours",
@@ -554,9 +554,6 @@ pub(super) fn parse_task_config_override(
     if let Some(toml::Value::Boolean(v)) = table.get("is_workflow_task") {
         o.is_workflow_task = Some(*v);
     }
-    if let Some(toml::Value::Boolean(v)) = table.get("reroute_on_cc") {
-        o.reroute_on_cc = Some(*v);
-    }
     if let Some(toml::Value::Boolean(v)) = table.get("blocking") {
         o.blocking = Some(*v);
     }
@@ -608,9 +605,19 @@ pub(super) fn parse_task_config_override(
     if let Some(toml::Value::Boolean(v)) = table.get("retry_on_timeout") {
         o.retry_on_timeout = Some(*v);
     }
+    o.timeout_grace_ms = millis("timeout_grace_ms");
+    if let Some(toml::Value::Integer(v)) = table.get("max_recoveries") {
+        if let Ok(n) = u32::try_from(*v) {
+            o.max_recoveries = Some(Some(n));
+        }
+    }
+    if let Some(toml::Value::String(v)) = table.get("on_concurrency_limit") {
+        o.on_concurrency_limit = v.parse().ok();
+    }
 
     o
 }
+
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod tests {
@@ -925,6 +932,17 @@ heartbeat_interval_seconds = 11
     // Cistell integration: env key compatibility + defaults verification
     // -----------------------------------------------------------------------
 
+    #[test]
+    fn task_override_reads_timeout_grace_ms() {
+        let table: toml::map::Map<String, toml::Value> =
+            toml::from_str("timeout_ms = 2000\ntimeout_grace_ms = 500\n").unwrap();
+        let o = parse_task_config_override(&table);
+        assert_eq!(o.timeout_ms, Some(Some(2_000)));
+        assert_eq!(o.timeout_grace_ms, Some(500));
+        let empty = parse_task_config_override(&toml::map::Map::new());
+        assert_eq!(empty.timeout_grace_ms, None);
+    }
+
     /// Verify that AppConfig::default() matches the expected hardcoded defaults,
     /// providing a regression test for #[config(default = ...)] annotations.
     #[test]
@@ -949,7 +967,7 @@ heartbeat_interval_seconds = 11
         assert!(cfg.log_use_colors.is_none());
         assert!(cfg.compact_log_context);
         assert!(cfg.blocking_control);
-        assert_eq!(cfg.auto_final_invocation_purge_hours, 0.0);
+        assert_eq!(cfg.auto_final_invocation_purge_hours, 168.0);
         assert_eq!(cfg.scheduler_interval_seconds, 60);
         assert!(cfg.enable_scheduler);
     }

@@ -85,6 +85,7 @@ async fn register_and_get_trigger() {
         condition_ids: cond_ids,
         logic: TriggerLogic::Or,
         argument_template: Some(serde_json::json!({"key": "value"})),
+        skip_if_running: false,
     };
     store.register_trigger(&trigger).await.unwrap();
 
@@ -110,6 +111,7 @@ async fn get_triggers_for_condition() {
         condition_ids: vec![cond_id.clone()],
         logic: TriggerLogic::Or,
         argument_template: None,
+        skip_if_running: false,
     };
     store.register_trigger(&trigger).await.unwrap();
 
@@ -127,6 +129,7 @@ async fn remove_triggers_for_task() {
         condition_ids: vec![],
         logic: TriggerLogic::And,
         argument_template: None,
+        skip_if_running: false,
     };
     store.register_trigger(&trigger).await.unwrap();
 
@@ -244,6 +247,7 @@ async fn monitoring_records_round_trip_and_filter() {
         triggered_invocation_id: None,
         atomic_service_run_id: None,
         atomic_service_runner_id: None,
+        skipped_reason: None,
     };
     store.store_trigger_run(&run).await.unwrap();
 

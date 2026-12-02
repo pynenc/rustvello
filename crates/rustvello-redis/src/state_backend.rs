@@ -27,11 +27,14 @@ fn prefixed_key(prefix: &str, suffix: &str) -> String {
 /// in Redis keys with structured prefixes.
 #[non_exhaustive]
 pub struct RedisStateBackend {
-    pool: Arc<RedisPool>,
+    pub(crate) pool: Arc<RedisPool>,
     inv_prefix: String,
     call_prefix: String,
+    /// call_id → invocations using it; the call goes with its last user
+    call_users_prefix: String,
     result_prefix: String,
     error_prefix: String,
+    retry_carry_prefix: String,
     history_prefix: String,
     wf_prefix: String,
     child_prefix: String,
@@ -51,8 +54,10 @@ impl RedisStateBackend {
         Self {
             inv_prefix: format!("{p}state:inv:"),
             call_prefix: format!("{p}state:call:"),
+            call_users_prefix: format!("{p}state:call_inv:"),
             result_prefix: format!("{p}state:result:"),
             error_prefix: format!("{p}state:error:"),
+            retry_carry_prefix: format!("{p}state:retry_carry:"),
             history_prefix: format!("{p}state:history:"),
             wf_prefix: format!("{p}state:wf:"),
             child_prefix: format!("{p}state:child:"),
@@ -100,6 +105,14 @@ impl StateBackendCore for RedisStateBackend {
         .await
         .map_err(redis_err)?;
 
+        // Register the user before writing the call: a concurrent purge of the
+        // call's last other user then sees this one and keeps the call.
+        conn.sadd::<_, _, ()>(
+            prefixed_key(&self.call_users_prefix, &call.call_id.to_string()),
+            invocation.invocation_id.as_str(),
+        )
+        .await
+        .map_err(redis_err)?;
         conn.set::<_, _, ()>(
             prefixed_key(&self.call_prefix, &call.call_id.to_string()),
             &call_json,
@@ -276,12 +289,142 @@ impl StateBackendCore for RedisStateBackend {
             .collect()
     }
 
+    async fn set_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+        carry: Option<&str>,
+    ) -> RustvelloResult<()> {
+        let mut conn = self.pool.conn().await?;
+        let key = prefixed_key(&self.retry_carry_prefix, invocation_id.as_ref());
+        match carry {
+            Some(carry) => conn.set::<_, _, ()>(key, carry).await.map_err(redis_err),
+            None => conn.del::<_, ()>(key).await.map_err(redis_err),
+        }
+    }
+
+    async fn get_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<Option<String>> {
+        let mut conn = self.pool.conn().await?;
+        conn.get(prefixed_key(
+            &self.retry_carry_prefix,
+            invocation_id.as_ref(),
+        ))
+        .await
+        .map_err(redis_err)
+    }
+
+    async fn purge_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<rustvello_core::purge::PurgedState> {
+        let mut conn = self.pool.conn().await?;
+        let inv_json: Option<String> = conn
+            .get(prefixed_key(&self.inv_prefix, invocation_id.as_ref()))
+            .await
+            .map_err(redis_err)?;
+        let invocation: Option<InvocationDTO> =
+            inv_json.and_then(|json| serde_json::from_str(&json).ok());
+        let history = self.get_history(invocation_id).await.unwrap_or_default();
+        let mut runners: Vec<String> = history
+            .iter()
+            .filter_map(|h| h.runner_id.as_ref().or(h.status_record.runner_id.as_ref()))
+            .map(|r| r.as_str().to_owned())
+            .collect();
+        runners.sort_unstable();
+        runners.dedup();
+        let (call_id, workflow_id, workflow_type, parent_id) = match &invocation {
+            Some(inv) => (
+                inv.call_id.to_string(),
+                inv.workflow
+                    .as_ref()
+                    .map(|w| w.workflow_id.to_string())
+                    .unwrap_or_default(),
+                inv.workflow
+                    .as_ref()
+                    .map(|w| w.workflow_type.to_string())
+                    .unwrap_or_default(),
+                inv.parent_invocation_id
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+            ),
+            None => Default::default(),
+        };
+        // PURGE RECORDS (state, Redis): every per-invocation key or set member
+        // below, removed in one script. ARGV[7..] are the runners in its history.
+        let script = redis::Script::new(
+            r#"
+            local p, id, call, wf, wf_type, parent = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6]
+            local call_json = ''
+            if call ~= '' then
+                local users = p .. 'state:call_inv:' .. call
+                redis.call('SREM', users, id)
+                if redis.call('SCARD', users) == 0 then
+                    call_json = redis.call('GET', p .. 'state:call:' .. call) or ''
+                    redis.call('DEL', p .. 'state:call:' .. call, users)
+                end
+            end
+            local result = redis.call('GET', p .. 'state:result:' .. id) or ''
+            local history = p .. 'state:history:' .. id
+            for _, entry in ipairs(redis.call('LRANGE', history, 0, -1)) do
+                redis.call('ZREM', p .. 'state:history_ts', entry)
+            end
+            for i = 7, #ARGV do redis.call('SREM', p .. 'state:runner_inv:' .. ARGV[i], id) end
+            if wf ~= '' then
+                redis.call('SREM', p .. 'state:wf:' .. wf, id)
+                redis.call('SREM', p .. 'state:wf_sub:' .. wf, id)
+                if wf == id then redis.call('HDEL', p .. 'state:wf_runs:' .. wf_type, id) end
+            end
+            if parent ~= '' then redis.call('SREM', p .. 'state:child:' .. parent, id) end
+            redis.call('DEL',
+                p .. 'state:inv:' .. id,
+                p .. 'state:result:' .. id,
+                p .. 'state:error:' .. id,
+                p .. 'state:retry_carry:' .. id,
+                history,
+                p .. 'state:wf:' .. id,
+                p .. 'state:wf_sub:' .. id,
+                p .. 'state:wf_data:' .. id,
+                p .. 'state:child:' .. id,
+                p .. 'publication:submission:' .. id)
+            return {call_json, result}
+            "#,
+        );
+        let mut invocation_script = script.prepare_invoke();
+        invocation_script
+            .arg(self.pool.prefix())
+            .arg(invocation_id.as_str())
+            .arg(&call_id)
+            .arg(&workflow_id)
+            .arg(&workflow_type)
+            .arg(&parent_id);
+        for runner in &runners {
+            invocation_script.arg(runner);
+        }
+        let (call_json, result): (String, String) = invocation_script
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        let mut held: Vec<String> = Vec::new();
+        if let Ok(call) = serde_json::from_str::<CallDTO>(&call_json) {
+            held.extend(call.serialized_arguments.0.into_values());
+        }
+        held.push(result);
+        Ok(rustvello_core::purge::PurgedState::with_client_data(
+            held.iter().map(String::as_str),
+        ))
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let prefixes = [
             &self.inv_prefix,
             &self.call_prefix,
+            &self.call_users_prefix,
             &self.result_prefix,
             &self.error_prefix,
+            &self.retry_carry_prefix,
             &self.history_prefix,
             &self.wf_prefix,
             &self.child_prefix,
@@ -305,6 +448,7 @@ impl StateBackendCore for RedisStateBackend {
         ] {
             conn.del::<_, ()>(key).await.map_err(redis_err)?;
         }
+        self.purge_joins().await?;
         Ok(())
     }
 }
@@ -602,6 +746,20 @@ impl StateBackendRunner for RedisStateBackend {
             iter.map(InvocationId::from_string).collect()
         };
         Ok(ids)
+    }
+
+    async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()> {
+        let mut conn = self.pool.conn().await?;
+        conn.del::<_, ()>(&[
+            prefixed_key(&self.runner_prefix, runner_id),
+            prefixed_key(&self.runner_inv_prefix, runner_id),
+        ])
+        .await
+        .map_err(redis_err)
+    }
+
+    async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool> {
+        Ok(self.count_invocations_by_runner(runner_id).await? > 0)
     }
 
     async fn count_invocations_by_runner(&self, runner_id: &str) -> RustvelloResult<usize> {

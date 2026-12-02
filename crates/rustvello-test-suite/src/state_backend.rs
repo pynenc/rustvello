@@ -115,6 +115,33 @@ pub async fn test_purge(sb: &dyn StateBackend) {
     assert!(result.is_err());
 }
 
+/// A retry carry is stored, replaced, removed and purged.
+pub async fn test_retry_carry(sb: &dyn StateBackend) {
+    let id = InvocationId::new();
+    assert_eq!(sb.get_retry_carry(&id).await.unwrap(), None);
+
+    sb.set_retry_carry(&id, Some(r#"{"page":2}"#))
+        .await
+        .unwrap();
+    assert_eq!(
+        sb.get_retry_carry(&id).await.unwrap().as_deref(),
+        Some(r#"{"page":2}"#)
+    );
+
+    sb.set_retry_carry(&id, Some("[1,2]")).await.unwrap();
+    assert_eq!(
+        sb.get_retry_carry(&id).await.unwrap().as_deref(),
+        Some("[1,2]")
+    );
+
+    sb.set_retry_carry(&id, None).await.unwrap();
+    assert_eq!(sb.get_retry_carry(&id).await.unwrap(), None);
+
+    sb.set_retry_carry(&id, Some("3")).await.unwrap();
+    sb.purge().await.unwrap();
+    assert!(matches!(sb.get_retry_carry(&id).await, Ok(None)));
+}
+
 /// Macro to generate all state backend suite tests.
 #[macro_export]
 macro_rules! state_backend_suite {
@@ -159,6 +186,12 @@ macro_rules! state_backend_suite {
         async fn suite_sb_purge() {
             let sb = $setup;
             $crate::state_backend::test_purge(&sb).await;
+        }
+
+        #[tokio::test]
+        async fn suite_sb_retry_carry() {
+            let sb = $setup;
+            $crate::state_backend::test_retry_carry(&sb).await;
         }
     };
 }
@@ -217,6 +250,13 @@ macro_rules! async_state_backend_suite {
         async fn suite_sb_purge() {
             let (_c, sb) = $setup.await;
             $crate::state_backend::test_purge(&sb).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_sb_retry_carry() {
+            let (_c, sb) = $setup.await;
+            $crate::state_backend::test_retry_carry(&sb).await;
         }
     };
 }

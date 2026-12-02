@@ -39,6 +39,20 @@ pub trait ClientDataStore: Send + Sync {
     /// Remove all stored data.
     async fn purge(&self) -> RustvelloResult<()>;
 
+    /// Remove those of `keys` that were last stored before `stored_before`.
+    ///
+    /// The retention purge calls it with the keys a purged invocation held.
+    /// Values are content-addressed: every new reference stores the value
+    /// again, which refreshes its time, so a key still in recent use is kept.
+    /// Returns how many entries were removed. The default keeps everything.
+    async fn remove_unused(
+        &self,
+        _keys: &[String],
+        _stored_before: chrono::DateTime<chrono::Utc>,
+    ) -> RustvelloResult<usize> {
+        Ok(0)
+    }
+
     /// Human-readable name of this backend implementation.
     fn backend_name(&self) -> &'static str {
         "Unknown"
@@ -201,6 +215,28 @@ impl ClientDataStoreManager {
             })?
             .clear();
         self.backend.purge().await
+    }
+
+    /// Remove those of `keys` last stored before `stored_before` from the
+    /// backend and the local cache; see [`ClientDataStore::remove_unused`].
+    pub async fn remove_unused(
+        &self,
+        keys: &[String],
+        stored_before: chrono::DateTime<chrono::Utc>,
+    ) -> RustvelloResult<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let removed = self.backend.remove_unused(keys, stored_before).await?;
+        if removed > 0 {
+            let mut cache = self.cache.lock().map_err(|e| RustvelloError::Internal {
+                message: format!("CDS cache lock poisoned: {e}"),
+            })?;
+            for key in keys {
+                cache.pop(key);
+            }
+        }
+        Ok(removed)
     }
 
     /// Get the current configuration.

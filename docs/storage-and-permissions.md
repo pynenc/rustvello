@@ -93,13 +93,15 @@ next to it). Every process of the app must use the same path.
 ## RabbitMQ (`broker="rabbitmq"`)
 
 RabbitMQ carries only the queue; state and results stay in the backend.
+Queues are durable and messages persistent.
 
 | Setting        | Value                                                                                                                                                                                                                          |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Vhost          | The one in `rabbitmq_url` (default `/`)                                                                                                                                                                                        |
 | Queues         | `<rabbitmq_prefix>_rustvello_broker_<language>_<queue>` per declared queue and task language, for example `shop_rustvello_broker_python_default` (`rabbitmq_prefix` defaults to the `app_id`)                                  |
 | Minimal rights | On that vhost: `configure` (to declare the queues), `write` (publish) and `read` (consume), for example `rabbitmqctl set_permissions -p / tasks "^shop_rustvello_broker_" "^shop_rustvello_broker_" "^shop_rustvello_broker_"` |
-| `purge()`      | Purges the app's queues; no delete right needed                                                                                                                                                                                |
+| Wait queues    | `<queue name>_delay_<milliseconds>ms`, durable, one per delay bucket used by a retry delay, for example `shop_rustvello_broker_python_default_delay_2000ms`; covered by the same rights                                        |
+| `purge()`      | Purges the app's queues, wait queues included; no delete right needed                                                                                                                                                          |
 
 ## In-memory (`backend="memory"`)
 

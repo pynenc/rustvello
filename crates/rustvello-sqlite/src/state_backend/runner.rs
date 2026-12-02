@@ -15,6 +15,36 @@ use super::SqliteStateBackend;
 
 #[async_trait]
 impl StateBackendRunner for SqliteStateBackend {
+    async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()> {
+        let db = Arc::clone(&self.db);
+        let runner_id = runner_id.to_owned();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            conn.execute(
+                "DELETE FROM runner_contexts WHERE runner_id = ?1",
+                [&runner_id],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool> {
+        let db = Arc::clone(&self.db);
+        let runner_id = runner_id.to_owned();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM history WHERE runner_id = ?1)",
+                [&runner_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)
+        })
+        .await
+    }
+
     async fn store_runner_context(&self, context: &StoredRunnerContext) -> RustvelloResult<()> {
         let db = Arc::clone(&self.db);
         let context = context.clone();

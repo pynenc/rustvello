@@ -22,6 +22,7 @@ fn network_error(error: std::io::Error) -> RustvelloError {
         error_type: "TransientNetworkError".into(),
         message: error.to_string(),
         traceback: None,
+        error_types: Vec::new(),
     }
 }
 
@@ -204,14 +205,14 @@ and message.
 
 The following cancellation cases are covered by tests in both languages:
 
-| Case                                                                           | Outcome                                                                                                                                                           |
-| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The body panics (Rust)                                                         | Error `task panicked: ...`; retried or `FAILED`                                                                                                                   |
-| The body is aborted on the runtime (Rust)                                      | Error type `TaskCancelled`; retried or `FAILED`                                                                                                                   |
-| The coroutine is cancelled (Python)                                            | Error type `CancelledError`; retried or `FAILED`                                                                                                                  |
-| The attempt exceeds its `timeout_ms` / `timeout` (Rust and Python)             | The body is aborted (Rust) or its coroutine cancelled (Python) at the next await; error type `TaskTimeoutError`, retried per `retry_on_timeout` or `FAILED`       |
-| The invocation is cancelled while running (Rust and Python)                    | The body is aborted (Rust) or its coroutine cancelled (Python) at the next await within `cancellation_check_interval_seconds`; status `CANCELLED`                 |
-| The worker is dropped mid-await (Rust bounded shutdown deadline, process exit) | The body is aborted, never left running detached. The invocation stays `RUNNING` under the dead worker, and stale-runner recovery re-routes it to another worker. |
+| Case                                                                           | Outcome                                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The body panics (Rust)                                                         | Error `task panicked: ...`; retried or `FAILED`                                                                                                                                                                                                   |
+| The body is aborted on the runtime (Rust)                                      | Error type `TaskCancelled`; retried or `FAILED`                                                                                                                                                                                                   |
+| The coroutine is cancelled (Python)                                            | Error type `CancelledError`; retried or `FAILED`                                                                                                                                                                                                  |
+| The attempt exceeds its `timeout_ms` / `timeout` (Rust and Python)             | Python: the coroutine is cancelled at its next await and reports `TaskTimeoutError` unless it returns. Rust: the body can watch `deadline_reached()`. After `timeout_grace` a running body is aborted; retried per `retry_on_timeout` or `FAILED` |
+| The invocation is cancelled while running (Rust and Python)                    | The body is aborted (Rust) or its coroutine cancelled (Python) at the next await within `cancellation_check_interval_seconds`; status `CANCELLED`                                                                                                 |
+| The worker is dropped mid-await (Rust bounded shutdown deadline, process exit) | The body is aborted, never left running detached. The invocation stays `RUNNING` under the dead worker, and stale-runner recovery re-routes it to another worker.                                                                                 |
 
 A cancelled body may have performed some of its side effects before the
 cancellation, and a recovered invocation runs again from the start. Keep async

@@ -20,6 +20,7 @@ mod failure_log;
 mod persistent_tokio;
 #[cfg(feature = "rayon")]
 mod rayon_runner;
+mod retry_policy;
 
 pub use bounded::ShutdownOutcome;
 pub use executor::SubprocessSpec;

@@ -15,6 +15,11 @@ mod state_backend_suite {
     rustvello_test_suite::state_backend_suite!(MemStateBackend::new());
 }
 
+mod join_suite {
+    use rustvello_mem::state_backend::MemStateBackend;
+    rustvello_test_suite::join_suite!(MemStateBackend::new());
+}
+
 mod trigger_suite {
     use rustvello_mem::trigger::MemTriggerStore;
     rustvello_test_suite::trigger_suite!(MemTriggerStore::new());
@@ -44,6 +49,21 @@ mod lifecycle_suite {
             orchestrator: Arc::new(MemOrchestrator::new()),
             state_backend: Arc::new(MemStateBackend::new()),
         }
+    });
+}
+
+mod purge_suite {
+    use std::sync::Arc;
+
+    use rustvello_mem::client_data_store::MemClientDataStore;
+    use rustvello_mem::orchestrator::MemOrchestrator;
+    use rustvello_mem::state_backend::MemStateBackend;
+    use rustvello_test_suite::purge::PurgeBackends;
+
+    rustvello_test_suite::purge_suite!(PurgeBackends {
+        orchestrator: Arc::new(MemOrchestrator::new()),
+        state_backend: Arc::new(MemStateBackend::new()),
+        client_data_store: Arc::new(MemClientDataStore::new()),
     });
 }
 

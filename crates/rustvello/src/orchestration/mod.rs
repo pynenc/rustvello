@@ -11,7 +11,10 @@
 mod backends;
 mod control;
 mod dispatch;
+mod joins;
 mod maintenance;
+mod parking;
+mod retention;
 mod retrieval;
 mod routing;
 mod submission;
@@ -19,6 +22,7 @@ mod triggers;
 
 pub use control::CancelOutcome;
 pub(crate) use dispatch::queue_names_for_retrieval;
+pub use joins::{JoinOutcome, JOIN_ERROR_KEY};
 pub use routing::RouteCallResult;
 
 use std::collections::BTreeMap;
@@ -56,6 +60,7 @@ pub struct Orchestrator {
 /// Named ports transferred from the application composition root to a runner.
 pub(crate) struct RunnerPorts {
     pub(crate) broker: Arc<dyn Broker>,
+    pub(crate) client_data_store: Arc<ClientDataStoreManager>,
     pub(crate) invocation_control: Arc<dyn InvocationControlBackend>,
     pub(crate) state_backend: Arc<dyn StateBackend>,
     pub(crate) trigger_manager: Option<TriggerManager>,
@@ -173,6 +178,7 @@ impl Orchestrator {
         state_backend: Arc<dyn StateBackend>,
         broker: Arc<dyn Broker>,
         trigger_manager: Option<TriggerManager>,
+        client_data_store: Option<Arc<ClientDataStoreManager>>,
         auto_purge_hours: f64,
     ) -> Self {
         Self {
@@ -181,6 +187,7 @@ impl Orchestrator {
                 state_backend,
                 broker,
                 trigger_manager,
+                client_data_store,
             ),
             stored_runner_cache: Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
@@ -235,6 +242,7 @@ impl Orchestrator {
     pub(crate) fn into_runner_ports(self) -> RunnerPorts {
         RunnerPorts {
             broker: self.backends.broker,
+            client_data_store: self.backends.client_data_store,
             invocation_control: self.backends.invocation_control,
             state_backend: self.backends.state_backend,
             trigger_manager: self.backends.trigger_manager,
@@ -253,19 +261,27 @@ impl Orchestrator {
             .await
     }
 
+    /// Release the run's concurrency place and wake the oldest parked run
+    /// of its task that can take it.
     pub(crate) async fn release_nontransactional_concurrency_slot(
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<()> {
         // Transactional publication releases slots under the ownership fence.
         // An executor-side delete could remove a replacement owner's slot.
-        if self.publication()?.is_some() {
-            return Ok(());
+        if self.publication()?.is_none() {
+            self.backends
+                .invocation_control
+                .remove_from_concurrency_index(invocation_id)
+                .await?;
         }
-        self.backends
-            .invocation_control
-            .remove_from_concurrency_index(invocation_id)
-            .await
+        // Publications that wake in their transaction already did; the others
+        // (and plain backends) wake right after the release. A failed wake is
+        // repaired by the maintenance sweep; it never fails the release.
+        if let Err(error) = self.wake_after_release(invocation_id).await {
+            tracing::warn!(%invocation_id, "waking parked runs failed (the sweep retries): {error}");
+        }
+        Ok(())
     }
 
     pub(crate) async fn retry_invocation(
@@ -347,6 +363,9 @@ impl Orchestrator {
                 .expect("ordinary status publication always returns a record");
             self.report_published_status(invocation_id, runner_id, status, task_id, arguments)
                 .await?;
+            if status.is_terminal() {
+                self.report_join_member_final(invocation_id).await;
+            }
             return Ok(record);
         }
         // 1. Atomic status transition
@@ -384,6 +403,11 @@ impl Orchestrator {
                 arguments,
             };
             tm.report_status_change(&ctx).await?;
+        }
+
+        // 5. Joins waiting on this invocation
+        if status.is_terminal() {
+            self.report_join_member_final(invocation_id).await;
         }
 
         Ok(record)
@@ -541,6 +565,7 @@ impl Orchestrator {
                 arguments.clone(),
             )
             .await?;
+            self.report_join_member_final(invocation_id).await;
         } else {
             self.backends
                 .state_backend
@@ -643,6 +668,7 @@ impl Orchestrator {
                 arguments.clone(),
             )
             .await?;
+            self.report_join_member_final(invocation_id).await;
         } else {
             self.backends
                 .state_backend

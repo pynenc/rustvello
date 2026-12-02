@@ -329,9 +329,25 @@ mod tests {
         ) -> RustvelloResult<Vec<rustvello_proto::invocation::InvocationHistory>> {
             Ok(Vec::new())
         }
+        async fn set_retry_carry(
+            &self,
+            _id: &InvocationId,
+            _carry: Option<&str>,
+        ) -> RustvelloResult<()> {
+            Ok(())
+        }
+        async fn get_retry_carry(&self, _id: &InvocationId) -> RustvelloResult<Option<String>> {
+            Ok(None)
+        }
         async fn purge(&self) -> RustvelloResult<()> {
             self.data.lock().unwrap().clear();
             Ok(())
+        }
+        async fn purge_invocation(
+            &self,
+            _id: &InvocationId,
+        ) -> RustvelloResult<crate::purge::PurgedState> {
+            Ok(crate::purge::PurgedState::default())
         }
     }
 
@@ -468,6 +484,9 @@ mod tests {
                 method: "get_runner_context".into(),
             })
         }
+        async fn remove_runner_context(&self, _runner_id: &str) -> RustvelloResult<()> {
+            Ok(())
+        }
         async fn get_runner_contexts_by_parent(
             &self,
             _parent_runner_id: &str,
@@ -514,6 +533,62 @@ mod tests {
                 backend: "TestStateBackend".into(),
                 method: "get_matching_runner_contexts".into(),
             })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::join::StateBackendJoin for TestStateBackend {
+        async fn create_join(
+            &self,
+            _join: &rustvello_proto::join::JoinRecord,
+        ) -> RustvelloResult<bool> {
+            Err(crate::error::RustvelloError::NotSupported {
+                backend: "TestStateBackend".into(),
+                method: "create_join".into(),
+            })
+        }
+        async fn get_join(
+            &self,
+            _join_id: &rustvello_proto::join::JoinId,
+        ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+            Ok(None)
+        }
+        async fn get_member_joins(
+            &self,
+            _member: &InvocationId,
+        ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
+            Ok(Vec::new())
+        }
+        async fn record_join_member_final(
+            &self,
+            _join_id: &rustvello_proto::join::JoinId,
+            _member: &InvocationId,
+        ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+            Ok(None)
+        }
+        async fn claim_join(
+            &self,
+            _join_id: &rustvello_proto::join::JoinId,
+            _stale_after_seconds: u64,
+        ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+            Ok(None)
+        }
+        async fn finish_join(
+            &self,
+            _join_id: &rustvello_proto::join::JoinId,
+            _state: rustvello_proto::join::JoinState,
+            _failed_member: Option<&InvocationId>,
+        ) -> RustvelloResult<()> {
+            Ok(())
+        }
+        async fn get_open_joins(
+            &self,
+            _limit: usize,
+        ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
+            Ok(Vec::new())
+        }
+        async fn remove_finished_joins_of(&self, _member: &InvocationId) -> RustvelloResult<usize> {
+            Ok(0)
         }
     }
 

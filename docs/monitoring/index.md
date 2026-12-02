@@ -208,12 +208,17 @@ component answered, 503 otherwise, with one JSON body:
   },
   "runners": { "active": 0, "dead_after_seconds": 300 },
   "queues": { "default": 0, "hpa": 12 },
+  "retention": { "purge_hours": 168.0, "purge": "after 168 h" },
   "problems": [
     "state_backend: ...",
     "no active runners (no heartbeat in the last 300s)"
   ]
 }
 ```
+
+`retention` shows how long finished invocations are kept
+(`auto_final_invocation_purge_hours`, default 168 h = 7 days); `purge` is
+`"off"` when it is `0` and they are kept forever.
 
 Having no runners is a `problem`, not an error: a monitor pod stays healthy
 while the workers are down. `App.health()` returns the same dictionary
@@ -231,7 +236,7 @@ lists the routes:
 | `/api/invocations?status=Failed&task_id=...&limit=50&offset=0` | Invocations by status (newest first) with task id, timestamps and the investigation link |
 | `/invocations/{id}/investigation`                              | One invocation: status, stored error, history, runners, workflow                         |
 | `/api/queues`                                                  | Queued invocations per declared queue                                                    |
-| `/api/config`                                                  | Effective `AppConfig`, backend implementations, registered tasks                         |
+| `/api/config`                                                  | Effective `AppConfig`, backend implementations, registered tasks, `retention`            |
 | `/api/health`                                                  | The health report above                                                                  |
 
 ---

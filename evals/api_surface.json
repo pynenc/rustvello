@@ -3,12 +3,15 @@
     "App": [
       "backend",
       "cancel",
+      "chain",
+      "chord",
       "config",
       "current_invocation",
       "dev_mode_force_sync",
       "flush_telemetry",
       "foreign_task",
       "get_task",
+      "group",
       "health",
       "import_path",
       "purge",
@@ -51,12 +54,16 @@
     "ConcurrencyControlType",
     "CurrentInvocation",
     "ForeignTaskHandle",
+    "Group",
     "Invocation",
     "InvocationCancelledError",
     "InvocationId",
     "InvocationResult",
     "InvocationStatus",
+    "JOIN_ERROR_KEY",
+    "JoinHandle",
     "MonitorServer",
+    "Retry",
     "RustMemBroker",
     "RustMemClientDataStore",
     "RustMemOrchestrator",
@@ -96,13 +103,16 @@
     "RustTaskRunner",
     "RustTaskRunnerBuilder",
     "Rustvello",
+    "SoftTimeLimitExceeded",
     "TaskConfig",
     "TaskHandle",
     "TaskId",
     "TaskLanguage",
+    "TaskTimeoutError",
     "WorkflowRoot",
     "app",
     "backends",
+    "canvas",
     "compute_args_id",
     "get_current_invocation_id",
     "get_current_num_retries",
@@ -111,6 +121,8 @@
     "get_current_workflow_info",
     "get_version",
     "init_logging",
+    "is_member_error",
+    "retry",
     "rustvello",
     "status_from_serde",
     "status_to_serde",
@@ -167,12 +179,13 @@
       "concurrency",
       "func",
       "key_arguments",
+      "max_recoveries",
       "max_retries",
+      "on_concurrency_limit",
       "parallel_batch_size",
       "priority",
       "queue",
       "replace",
-      "reroute_on_cc",
       "retry_backoff",
       "retry_delay",
       "retry_for",
@@ -180,19 +193,21 @@
       "retry_max_delay",
       "retry_on_timeout",
       "running_concurrency",
-      "timeout"
+      "timeout",
+      "timeout_grace"
     ],
     "App.workflow": [
       "cache_results",
       "concurrency",
       "func",
       "key_arguments",
+      "max_recoveries",
       "max_retries",
+      "on_concurrency_limit",
       "parallel_batch_size",
       "priority",
       "queue",
       "replace",
-      "reroute_on_cc",
       "retry_backoff",
       "retry_delay",
       "retry_for",
@@ -200,7 +215,8 @@
       "retry_max_delay",
       "retry_on_timeout",
       "running_concurrency",
-      "timeout"
+      "timeout",
+      "timeout_grace"
     ],
     "Invocation.result": [
       "poll_interval",
@@ -212,11 +228,13 @@
     ],
     "TriggerBuilder.on_cron": [
       "expression",
-      "min_interval_seconds"
+      "min_interval_seconds",
+      "skip_if_running"
     ],
     "TriggerBuilder.on_interval": [
-      "seconds"
+      "seconds",
+      "skip_if_running"
     ]
   },
-  "version": "0.9.1"
+  "version": "0.10.0"
 }

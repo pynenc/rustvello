@@ -7,7 +7,6 @@
 //! may set; workers still running the attempt notice it cooperatively.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
@@ -34,21 +33,14 @@ impl CancelOutcome {
     }
 }
 
-static DELAY_UNSUPPORTED_WARNED: AtomicBool = AtomicBool::new(false);
-
-fn warn_delay_unsupported(invocation_id: &InvocationId, delay: Duration) {
-    if !DELAY_UNSUPPORTED_WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            %invocation_id,
-            delay_ms = delay.as_millis() as u64,
-            "broker has no durable delayed delivery; retry backoff is ignored and \
-             retries are routed immediately (warned once per process)"
-        );
-    }
-}
-
 impl Orchestrator {
     /// Whether retries with a backoff delay are stored durably by these backends.
+    ///
+    /// Every built-in backend does. Rustvello's runners check this at
+    /// start-up and refuse to start without it (a custom broker that keeps
+    /// the default [`Broker::route_invocation_after`]).
+    ///
+    /// [`Broker::route_invocation_after`]: rustvello_core::broker::Broker::route_invocation_after
     pub fn supports_durable_retry_delay(&self) -> RustvelloResult<bool> {
         Ok(match self.publication()? {
             Some(publication) => publication.supports_delayed_retry(),
@@ -60,8 +52,9 @@ impl Orchestrator {
     ///
     /// With a zero delay this is exactly [`Self::set_invocation_retry_with_context`].
     /// The not-before time is committed with the Retry status (transactional
-    /// publication) or with the queued broker entry. Backends without durable
-    /// delayed delivery degrade to an immediate retry and log a warning once.
+    /// publication) or with the queued broker entry. A positive delay on
+    /// backends without durable delayed delivery is an error: the retry is
+    /// never silently made immediate.
     #[allow(clippy::too_many_arguments)]
     pub async fn set_invocation_retry_after_with_context(
         &self,
@@ -73,10 +66,7 @@ impl Orchestrator {
         priority: f64,
         delay: Duration,
     ) -> RustvelloResult<()> {
-        if delay.is_zero() || !self.supports_durable_retry_delay()? {
-            if !delay.is_zero() {
-                warn_delay_unsupported(invocation_id, delay);
-            }
+        if delay.is_zero() {
             return self
                 .set_invocation_retry_with_context(
                     invocation_id,
@@ -87,6 +77,16 @@ impl Orchestrator {
                     priority,
                 )
                 .await;
+        }
+        if !self.supports_durable_retry_delay()? {
+            return Err(RustvelloError::Configuration {
+                message: format!(
+                    "invocation {invocation_id}: a retry delay of {} ms needs durable delayed \
+                     delivery, which the backends in use (broker {}) do not provide",
+                    delay.as_millis(),
+                    self.backends.broker.backend_name()
+                ),
+            });
         }
         if let Some(publication) = self.publication()? {
             publication
@@ -180,6 +180,18 @@ impl Orchestrator {
                 });
             }
             Err(error) => return Err(error),
+        }
+        if current == InvocationStatus::ConcurrencyControlled {
+            // A parked run leaves the parked set (transactional publications
+            // already removed it with the status).
+            if let Err(error) = self
+                .backends
+                .invocation_control
+                .remove_parked_invocation(invocation_id)
+                .await
+            {
+                tracing::warn!(%invocation_id, "failed to unpark cancelled invocation: {error}");
+            }
         }
         if let Err(error) = self
             .release_nontransactional_concurrency_slot(invocation_id)

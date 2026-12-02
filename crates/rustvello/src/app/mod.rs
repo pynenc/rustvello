@@ -1,5 +1,10 @@
 mod delegation;
+mod joins;
 mod submission;
+
+pub use joins::{
+    Chain, Group, JoinBuilder, JoinHandle, JoinStepSpec, DEFAULT_RESULTS_ARG, DEFAULT_RESULT_ARG,
+};
 
 use std::sync::Arc;
 
@@ -277,6 +282,7 @@ impl RustvelloApp {
     pub fn into_runner(self) -> crate::runner::TaskRunner {
         let crate::orchestration::RunnerPorts {
             broker,
+            client_data_store,
             invocation_control,
             state_backend,
             trigger_manager,
@@ -292,6 +298,7 @@ impl RustvelloApp {
             trigger_manager,
         )
         .with_shared_event_emitter(event_emitter)
+        .with_client_data_store(client_data_store)
     }
 }
 

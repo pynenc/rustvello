@@ -22,6 +22,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use rustvello_proto::identifiers::{ExecutorKind, InvocationId, RunnerId, TaskId, TaskLanguage};
 use rustvello_proto::invocation::{TraceContextCarrier, WorkflowIdentity};
@@ -72,6 +73,32 @@ pub struct InvocationContext {
     pub num_retries: u32,
     /// Persisted execution span identity inherited by child submissions.
     pub trace_context: TraceContextCarrier,
+}
+
+impl InvocationContext {
+    /// The value the previous attempt handed over with
+    /// [`Retry::carry`](crate::error::Retry::carry), or `None` when no
+    /// `Retry` set one. Read from the state backend, so it survives a crash
+    /// of the worker; a synchronous task can read it with
+    /// `tokio::runtime::Handle::current().block_on(ctx.retry_carry())`.
+    pub async fn retry_carry(&self) -> crate::error::RustvelloResult<Option<serde_json::Value>> {
+        let Some(state_backend) = &self.state_backend else {
+            return Ok(None);
+        };
+        crate::state_backend::StateBackendCore::get_retry_carry(
+            state_backend.as_ref(),
+            &self.invocation_id,
+        )
+        .await?
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|error| {
+                crate::error::RustvelloError::Serialization {
+                    message: format!("stored retry carry is not JSON: {error}"),
+                }
+            })
+        })
+        .transpose()
+    }
 }
 
 impl std::fmt::Debug for InvocationContext {
@@ -406,32 +433,114 @@ pub fn scope_current_contexts<'a, T: 'a>(
 }
 
 // ---------------------------------------------------------------------------
-// AttemptSignal — the runner abandoned the running attempt
+// AttemptSignal — the attempt reached its deadline, or the runner abandoned it
 // ---------------------------------------------------------------------------
 
 type AbandonHook = Box<dyn FnOnce() + Send>;
 
-/// Raised by the runner when it abandons a running attempt: its execution
-/// deadline expired or its invocation was cancelled.
+/// What the runner tells the body of one running attempt.
 ///
-/// The runner aborts native async Rust bodies itself. Code it cannot preempt
-/// (a synchronous body on a blocking thread, a coroutine on a foreign event
-/// loop) can poll [`AttemptSignal::is_abandoned`] or register a hook with
-/// [`AttemptSignal::on_abandon`] to stop cooperatively. The result of an
-/// abandoned attempt is discarded either way.
+/// Two moments matter:
+///
+/// 1. **Timed out**: the attempt reached its execution deadline. The runner
+///    raises [`AttemptSignal::time_out`]; executors turn it into an exception
+///    inside the body (a `TaskTimeoutError` in a Python thread or worker
+///    process, a cancelled Python coroutine). Rust bodies watch it with
+///    [`AttemptSignal::is_past_deadline`] or [`AttemptSignal::deadline_reached`].
+///    A body that stops and returns within the task's grace period keeps its
+///    outcome.
+/// 2. **Abandoned**: the grace period also ran out, or the invocation was
+///    cancelled. The runner drops the attempt (native async Rust bodies are
+///    aborted, worker processes killed) and discards its result. Code it
+///    cannot preempt (a synchronous body on a blocking thread, a coroutine on
+///    a foreign event loop) can poll [`AttemptSignal::is_abandoned`] or
+///    register [`AttemptSignal::on_abandon`] to stop cooperatively.
 #[derive(Clone, Default)]
 pub struct AttemptSignal(Arc<AttemptSignalInner>);
 
 #[derive(Default)]
 struct AttemptSignalInner {
+    deadline: Option<Instant>,
+    timed_out: AtomicBool,
+    timeout_hooks: Mutex<Vec<AbandonHook>>,
     abandoned: AtomicBool,
     hooks: Mutex<Vec<AbandonHook>>,
 }
 
+/// Run `hook` once when `flag` is raised; at once if it already is.
+fn register_hook(flag: &AtomicBool, hooks: &Mutex<Vec<AbandonHook>>, hook: AbandonHook) {
+    let mut pending = hooks.lock().unwrap_or_else(PoisonError::into_inner);
+    if flag.load(Ordering::Acquire) {
+        drop(pending);
+        hook();
+    } else {
+        pending.push(hook);
+    }
+}
+
+/// Raise `flag` and run the hooks registered so far (each once).
+fn raise_flag(flag: &AtomicBool, hooks: &Mutex<Vec<AbandonHook>>) {
+    let pending = {
+        let mut pending = hooks.lock().unwrap_or_else(PoisonError::into_inner);
+        flag.store(true, Ordering::Release);
+        std::mem::take(&mut *pending)
+    };
+    for hook in pending {
+        hook();
+    }
+}
+
 impl AttemptSignal {
-    /// A signal that has not been raised.
+    /// A signal without a deadline that has not been raised.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A signal for an attempt that must stop at `deadline` (`None`: no deadline).
+    pub fn with_deadline(deadline: Option<Instant>) -> Self {
+        Self(Arc::new(AttemptSignalInner {
+            deadline,
+            ..AttemptSignalInner::default()
+        }))
+    }
+
+    /// The attempt's execution deadline, if the task has a `timeout`.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.0.deadline
+    }
+
+    /// Whether the deadline has passed (cheap: for loops in blocking bodies).
+    pub fn is_past_deadline(&self) -> bool {
+        self.is_timed_out() || self.0.deadline.is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// Complete when the deadline passes; never without a deadline.
+    ///
+    /// For async Rust bodies: `tokio::select!` on it to clean up and return
+    /// within the grace period. Needs a Tokio runtime.
+    pub async fn deadline_reached(&self) {
+        match self.0.deadline {
+            Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Whether the runner has raised the timeout of this attempt.
+    pub fn is_timed_out(&self) -> bool {
+        self.0.timed_out.load(Ordering::Acquire)
+    }
+
+    /// Run `hook` once when the runner raises the timeout; at once if it already did.
+    ///
+    /// Hooks run on a blocking thread of the runner and must not block for
+    /// long. The body may already have returned when a hook runs.
+    pub fn on_timeout<F: FnOnce() + Send + 'static>(&self, hook: F) {
+        register_hook(&self.0.timed_out, &self.0.timeout_hooks, Box::new(hook));
+    }
+
+    /// Mark the attempt timed out and run the timeout hooks (once).
+    pub fn time_out(&self) {
+        raise_flag(&self.0.timed_out, &self.0.timeout_hooks);
     }
 
     /// Whether the runner has abandoned this attempt.
@@ -444,38 +553,27 @@ impl AttemptSignal {
     /// Hooks run on the thread that raises the signal (a blocking thread in the
     /// runner), so they must not block for long.
     pub fn on_abandon<F: FnOnce() + Send + 'static>(&self, hook: F) {
-        let mut hooks = self.0.hooks.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_abandoned() {
-            drop(hooks);
-            hook();
-        } else {
-            hooks.push(Box::new(hook));
-        }
+        register_hook(&self.0.abandoned, &self.0.hooks, Box::new(hook));
     }
 
     /// Mark the attempt abandoned and run the registered hooks (once).
     pub fn abandon(&self) {
-        let hooks = {
-            let mut hooks = self.0.hooks.lock().unwrap_or_else(PoisonError::into_inner);
-            self.0.abandoned.store(true, Ordering::Release);
-            std::mem::take(&mut *hooks)
-        };
-        for hook in hooks {
-            hook();
-        }
+        raise_flag(&self.0.abandoned, &self.0.hooks);
     }
 }
 
 impl std::fmt::Debug for AttemptSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AttemptSignal")
+            .field("deadline", &self.deadline())
+            .field("timed_out", &self.is_timed_out())
             .field("abandoned", &self.is_abandoned())
             .finish_non_exhaustive()
     }
 }
 
 tokio::task_local! {
-    /// The abandon signal of the attempt being executed.
+    /// The signal of the attempt being executed.
     pub static ATTEMPT_SIGNAL: AttemptSignal;
 }
 
@@ -496,7 +594,7 @@ pub fn clear_thread_attempt_signal() {
     set_thread_attempt_signal(None);
 }
 
-/// The abandon signal of the running attempt, if called inside one.
+/// The signal of the running attempt (deadline, timeout, abandon), if called inside one.
 ///
 /// Resolution order matches [`get_invocation_context`]: the task-local first,
 /// then the thread-local set for blocking and Rayon threads.
@@ -660,6 +758,52 @@ mod tests {
         // Registered after the fact: runs immediately.
         signal.on_abandon(hook(&fired));
         assert_eq!(fired.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn attempt_signal_timeout_is_separate_from_abandon() {
+        use std::sync::atomic::AtomicUsize;
+
+        let signal = AttemptSignal::with_deadline(Some(Instant::now()));
+        assert!(signal.is_past_deadline(), "a deadline of now has passed");
+        assert!(!signal.is_timed_out());
+        let fired = Arc::new(AtomicUsize::new(0));
+        signal.on_timeout({
+            let fired = Arc::clone(&fired);
+            move || {
+                fired.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        signal.time_out();
+        signal.time_out();
+        assert_eq!(fired.load(Ordering::SeqCst), 1, "timeout hooks run once");
+        assert!(signal.is_timed_out());
+        assert!(
+            !signal.is_abandoned(),
+            "a timeout does not abandon the attempt"
+        );
+
+        let no_deadline = AttemptSignal::new();
+        assert_eq!(no_deadline.deadline(), None);
+        assert!(!no_deadline.is_past_deadline());
+        let later =
+            AttemptSignal::with_deadline(Some(Instant::now() + std::time::Duration::from_secs(60)));
+        assert!(!later.is_past_deadline());
+    }
+
+    #[tokio::test]
+    async fn deadline_reached_completes_at_the_deadline() {
+        let at = Instant::now() + std::time::Duration::from_millis(30);
+        let signal = AttemptSignal::with_deadline(Some(at));
+        signal.deadline_reached().await;
+        assert!(Instant::now() >= at);
+        let none = AttemptSignal::new();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            none.deadline_reached(),
+        )
+        .await;
+        assert!(waited.is_err(), "no deadline: never completes");
     }
 
     #[tokio::test]

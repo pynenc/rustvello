@@ -2,14 +2,22 @@
 
 Distributed task queue and workflow runtime with a Rust core. Define tasks in
 Python, submit them from any process, and run them on workers that share a
-backend (memory, SQLite, PostgreSQL, Redis, MongoDB or RabbitMQ). Retries,
-queues and priorities, cron and event triggers, workflow roots with
-deterministic replay, worker recovery and a monitoring dashboard come built in.
+backend (memory, SQLite, PostgreSQL, Redis, MongoDB or RabbitMQ). Retries with
+stored delays, timeouts, concurrency limits, queues and priorities, cron and
+event triggers, group/chord/chain joins, workflow roots with deterministic
+replay, worker recovery and a monitoring dashboard come built in.
 Rust and Python tasks can call each other through the same backend.
 
 - **Documentation**: <https://rustvello.readthedocs.io>
 - **Source code**: <https://github.com/pynenc/rustvello>
 - **Changelog**: <https://rustvello.readthedocs.io/en/latest/changelog.html>
+
+Guides:
+
+- [When to use Rustvello](https://github.com/pynenc/rustvello/blob/main/docs/when-to-use.md): fit, non-goals and alternatives
+- [Migrating from Celery](https://github.com/pynenc/rustvello/blob/main/docs/migrating-from-celery.md): every Celery feature and its Rustvello equivalent
+- [Retries, timeouts and cancellation](https://github.com/pynenc/rustvello/blob/main/docs/retries-timeouts-cancellation.md): backoff, `Retry(...)` from a task, deadlines, cancellation
+- [Workflows](https://github.com/pynenc/rustvello/blob/main/docs/workflows.md): workflow bodies and `group` / `chord` / `chain` joins
 
 ## Install
 
@@ -80,7 +88,7 @@ Rustvello backends inside a Pynenc app.
 
 ## Building from source
 
-Requires Rust 1.85+ and [maturin](https://www.maturin.rs/). From the repository
+Requires Rust 1.99+ and [maturin](https://www.maturin.rs/). From the repository
 root:
 
 ```bash

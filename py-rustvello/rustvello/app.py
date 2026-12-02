@@ -42,9 +42,12 @@ the OpenTelemetry context are the same as for a synchronous task. While the
 loop waits on I/O it releases the GIL, so other workers keep running; CPU-bound
 code inside a coroutine still holds the GIL and stalls that worker's loop.
 Tasks a coroutine leaves running when it returns are cancelled before the
-worker takes its next invocation. When the attempt times out or its invocation
-is cancelled, the coroutine is cancelled on its loop (``CancelledError`` at the
-next ``await``).
+worker takes its next invocation. When the attempt reaches its ``timeout`` or
+its invocation is cancelled, the coroutine is cancelled on its loop
+(``asyncio.CancelledError`` at the next ``await``, as with ``asyncio.timeout``).
+A timed-out coroutine that lets the cancellation propagate fails with
+``TaskTimeoutError``; one that catches it and returns within ``timeout_grace``
+keeps its result.
 """
 
 from __future__ import annotations
@@ -64,7 +67,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from enum import Enum
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from rustvello.backends import create_backends as _create_backends
 from rustvello.rustvello import (
@@ -76,17 +79,36 @@ from rustvello.rustvello import (
     RustTaskRunnerBuilder,
     Rustvello,
     TaskConfig,
+    TaskTimeoutError,
+    call_task_body,
     get_current_invocation_id,
     get_current_num_retries,
     get_current_trace_context,
     init_logging_from_config,
     on_attempt_abandoned,
+    on_attempt_timeout,
+    task_body_armed,
     wait_runner_python_calls,
 )
 
+if TYPE_CHECKING:
+    from rustvello.canvas import Group, JoinHandle
+
 F = TypeVar("F", bound=Callable[..., Any])
 
-__all__ = ["App", "CurrentInvocation", "ForeignTaskHandle", "Invocation", "TaskHandle", "TaskLanguage"]
+__all__ = [
+    "App",
+    "CurrentInvocation",
+    "ForeignTaskHandle",
+    "Invocation",
+    "SoftTimeLimitExceeded",
+    "TaskHandle",
+    "TaskLanguage",
+    "TaskTimeoutError",
+]
+
+#: Celery's name for the exception a task body gets at its ``timeout``.
+SoftTimeLimitExceeded = TaskTimeoutError
 
 
 _SENTINEL = object()  # marks "no pre-computed result"
@@ -201,6 +223,38 @@ def _cancel_from_runner(loop: asyncio.AbstractEventLoop, task: asyncio.Task[Any]
         pass  # the worker loop is already closed: nothing left to stop
 
 
+_COROUTINE_TIMEOUT_MESSAGE = "the task's execution deadline passed (timeout); its coroutine was cancelled"
+_SIGNAL_TIMEOUT_MESSAGE = "the task's execution deadline passed (timeout); clean up and return within timeout_grace"
+
+
+class _CoroutineAttempt:
+    """The coroutine of the attempt running on this thread's worker loop."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, task: asyncio.Task[Any]) -> None:
+        self.loop = loop
+        self.task = task
+        self.timed_out = False
+
+    def time_out(self) -> None:
+        """The deadline passed: cancel the coroutine; its ``CancelledError`` becomes ``TaskTimeoutError``."""
+        self.timed_out = True
+        _cancel_from_runner(self.loop, self.task)
+
+
+def _deliver_deadline_signal(signum: int, frame: Any) -> None:
+    """``SIGALRM`` handler of a worker process: the running attempt reached its deadline.
+
+    Raises ``TaskTimeoutError`` inside a synchronous body (only while one runs, so a
+    late signal never hits the worker's own code) or cancels the running coroutine.
+    """
+    del signum, frame
+    if task_body_armed():
+        raise TaskTimeoutError(_SIGNAL_TIMEOUT_MESSAGE)
+    attempt: _CoroutineAttempt | None = getattr(_worker_loops, "attempt", None)
+    if attempt is not None:
+        attempt.time_out()
+
+
 def _run_coroutine(coro: Any) -> Any:
     """Drive a task coroutine to completion from synchronous worker code.
 
@@ -208,19 +262,29 @@ def _run_coroutine(coro: Any) -> Any:
     loop is already running here (a dev-mode call made from async code), the
     coroutine runs to completion on a helper thread with its own loop instead.
 
-    When the runner abandons the attempt (execution deadline or cancellation), the
-    coroutine's task is cancelled on its loop, so the body stops at its next ``await``.
+    At the attempt's deadline, and again when the runner abandons the attempt (end
+    of the grace period, cancellation), the coroutine's task is cancelled on its loop:
+    the body sees ``asyncio.CancelledError`` at its next ``await``. After a deadline,
+    a cancellation that propagates out of the body is reported as ``TaskTimeoutError``.
     """
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         loop = _worker_event_loop()
         task = loop.create_task(coro)
+        attempt = _CoroutineAttempt(loop, task)
 
         on_attempt_abandoned(lambda: _cancel_from_runner(loop, task))
+        on_attempt_timeout(attempt.time_out)
+        _worker_loops.attempt = attempt  # a worker process's deadline signal finds it here
         try:
             return loop.run_until_complete(task)
+        except asyncio.CancelledError as error:
+            if attempt.timed_out:
+                raise TaskTimeoutError(_COROUTINE_TIMEOUT_MESSAGE) from error
+            raise
         finally:
+            _worker_loops.attempt = None
             _cancel_leftover_tasks(loop)
 
     outcome: dict[str, Any] = {}
@@ -241,8 +305,12 @@ def _run_coroutine(coro: Any) -> Any:
 
 
 def _call_task_function(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-    """Call a task body; an ``async def`` body is awaited on the worker's event loop."""
-    result = fn(**kwargs)
+    """Call a task body; an ``async def`` body is awaited on the worker's event loop.
+
+    ``call_task_body`` arms the timeout delivery only while ``fn`` itself runs, so
+    ``TaskTimeoutError`` is raised inside the body and never in this wrapper.
+    """
+    result = call_task_body(fn, kwargs)
     if inspect.iscoroutine(result):
         return _run_coroutine(result)
     return result
@@ -268,6 +336,10 @@ class CurrentInvocation:
     task_key: str
     num_retries: int
     arguments: dict[str, Any]
+    carry: Any = None
+    """What the last :class:`rustvello.Retry` handed to this attempt (``None`` when never set)."""
+    group_id: str | None = None
+    """Id of the stored join (group, chord or chain) this invocation is a member of, if any."""
 
 
 class Invocation:
@@ -675,7 +747,6 @@ class App:
         key_arguments: list[str] | None = None,
         blocking: bool = False,
         parallel_batch_size: int = 100,
-        reroute_on_cc: bool = False,
         queue: str = "default",
         priority: float = 0.0,
         retry_for: tuple[type[BaseException], ...] = (),
@@ -686,7 +757,10 @@ class App:
         retry_jitter: str = "equal",
         timeout: float | None = None,
         retry_on_timeout: bool = True,
+        timeout_grace: float = 10.0,
+        max_recoveries: int | None = None,
         _is_workflow_task: bool = False,
+        on_concurrency_limit: str = "skip",
     ) -> Any:
         """Register a function as a distributed task.
 
@@ -714,13 +788,13 @@ class App:
             blocking: If ``True``, the task will block a runner slot while
                 waiting for sub-task results.
             parallel_batch_size: How many invocations to retrieve per batch.
-            reroute_on_cc: If ``True``, reroute invocations back to the broker
-                when concurrency-controlled (instead of failing).
             queue: Broker queue shared by initial submission, recovery and retries.
             priority: Larger values are claimed first within a queue.
-            retry_for: Exception classes that trigger a retry (matched by class name,
-                as ``retry_for_errors``). Empty means every exception retries while
-                ``max_retries`` allows.
+            retry_for: Exception classes that trigger a retry. An exception matches
+                when its class or one of its parent classes is listed (exact
+                ``__qualname__``, stored as ``retry_for_errors``). Empty means every
+                exception retries while ``max_retries`` allows. Raising
+                :class:`rustvello.Retry` always asks for a retry.
             replace: Re-register a task already known under the same ``module.name``
                 (module reloads, tests redefining a task) instead of raising.
             retry_delay: Seconds before the first retry (default 0: retry at once).
@@ -731,16 +805,36 @@ class App:
             retry_jitter: ``"equal"`` (default: half the delay plus a random half),
                 ``"full"`` (random in ``[0, delay]``) or ``"none"``.
             timeout: Execution deadline of one attempt in seconds (``None`` = none).
-                An expired attempt fails with ``TaskTimeoutError``. An ``async def``
-                body is cancelled at its next ``await``; a synchronous function
-                cannot be interrupted, so its thread keeps running and its result
-                is discarded (use ``num_processes`` to have the worker process
-                killed instead).
+                At the deadline ``rustvello.TaskTimeoutError`` (alias
+                ``SoftTimeLimitExceeded``) is raised inside the body, so ``finally``
+                blocks and ``except`` handlers run. In a worker process
+                (``num_processes``) it interrupts ``time.sleep`` and blocking reads;
+                in a worker thread it lands between Python bytecodes, so not inside
+                a blocking C call (only when that call returns); an ``async def``
+                body gets ``asyncio.CancelledError`` at its next ``await``. A body
+                that catches it and returns keeps its result; one that raises fails
+                with that error.
             retry_on_timeout: Whether a timed-out attempt may be retried.
+            timeout_grace: Seconds a body may keep running after the timeout was
+                raised inside it (default 10). Then the attempt fails with
+                ``TaskTimeoutError``: the worker process is killed, a coroutine is
+                dropped, a thread is abandoned (it keeps running; its result is
+                discarded). ``0`` does this right at the deadline.
+            max_recoveries: Times an invocation may be recovered after its worker
+                died, instead of ``AppConfig.max_invocation_recoveries``. ``0`` never
+                recovers: the run fails with ``RecoveryLimitExceeded``, so the body
+                runs at most once. ``None`` uses the app value.
+            on_concurrency_limit: What a run refused by ``running_concurrency``
+                does. ``"skip"`` (default) drops it as
+                ``CONCURRENCY_CONTROLLED_FINAL``. ``"wait"`` parks it once
+                (``CONCURRENCY_CONTROLLED``) and queues it again, in arrival
+                order, when a run of the same key frees its place.
 
         Returns:
             A :class:`TaskHandle` that submits the task when called.
         """
+        if on_concurrency_limit not in ("skip", "wait"):
+            raise ValueError(f"on_concurrency_limit must be 'skip' or 'wait', not {on_concurrency_limit!r}")
         extra_config = {
             "max_retries": max_retries,
             "cache_results": cache_results,
@@ -749,17 +843,19 @@ class App:
             "key_arguments": key_arguments or [],
             "blocking": blocking,
             "parallel_batch_size": parallel_batch_size,
-            "reroute_on_cc": reroute_on_cc,
             "is_workflow_task": _is_workflow_task,
             "queue": queue,
             "priority": priority,
-            "retry_for_errors": [cls.__name__ for cls in retry_for],
+            "retry_for_errors": [cls.__qualname__ for cls in retry_for],
             "retry_delay": retry_delay,
             "retry_max_delay": retry_max_delay,
             "retry_backoff": retry_backoff,
             "retry_jitter": retry_jitter,
             "timeout": timeout,
             "retry_on_timeout": retry_on_timeout,
+            "timeout_grace": timeout_grace,
+            "max_recoveries": max_recoveries,
+            "on_concurrency_limit": on_concurrency_limit,
         }
 
         def decorator(fn: Callable[..., Any]) -> TaskHandle:
@@ -776,7 +872,8 @@ class App:
                 is_workflow_task=_is_workflow_task,
                 queue=queue,
                 priority=priority,
-                retry_for_errors=[cls.__name__ for cls in retry_for],
+                retry_for_errors=[cls.__qualname__ for cls in retry_for],
+                max_recoveries=max_recoveries,
             ).with_retry_policy(
                 retry_delay=retry_delay,
                 retry_max_delay=retry_max_delay,
@@ -784,6 +881,7 @@ class App:
                 retry_jitter=retry_jitter,
                 timeout=timeout,
                 retry_on_timeout=retry_on_timeout,
+                timeout_grace=timeout_grace,
             )
 
             def _rust_wrapper(args_json: str) -> str:
@@ -812,7 +910,6 @@ class App:
         concurrency: str = "unlimited",
         key_arguments: list[str] | None = None,
         parallel_batch_size: int = 100,
-        reroute_on_cc: bool = False,
         queue: str = "default",
         priority: float = 0.0,
         retry_for: tuple[type[BaseException], ...] = (),
@@ -823,6 +920,9 @@ class App:
         retry_jitter: str = "equal",
         timeout: float | None = None,
         retry_on_timeout: bool = True,
+        timeout_grace: float = 10.0,
+        max_recoveries: int | None = None,
+        on_concurrency_limit: str = "skip",
     ) -> Any:
         """Register a function as an explicit workflow root.
 
@@ -840,7 +940,6 @@ class App:
             key_arguments=key_arguments,
             blocking=True,
             parallel_batch_size=parallel_batch_size,
-            reroute_on_cc=reroute_on_cc,
             queue=queue,
             priority=priority,
             retry_for=retry_for,
@@ -851,7 +950,10 @@ class App:
             retry_jitter=retry_jitter,
             timeout=timeout,
             retry_on_timeout=retry_on_timeout,
+            timeout_grace=timeout_grace,
+            max_recoveries=max_recoveries,
             _is_workflow_task=True,
+            on_concurrency_limit=on_concurrency_limit,
         )
 
     def foreign_task(
@@ -1027,6 +1129,7 @@ class App:
                 self._backend_objects["orchestrator"],
                 self._backend_objects["state_backend"],
                 self._backend_objects.get("trigger") if evaluate_triggers else None,
+                self._backend_objects.get("client_data_store"),
             )
         else:
             builder.memory()
@@ -1044,7 +1147,6 @@ class App:
                 handle._make_rust_wrapper(),
                 concurrency_control=extra.get("concurrency", "unlimited"),
                 key_arguments=extra.get("key_arguments", []),
-                reroute_on_cc=extra.get("reroute_on_cc", False),
                 running_concurrency=extra.get("running_concurrency"),
                 max_retries=extra.get("max_retries", 0),
                 retry_for_errors=extra.get("retry_for_errors", []),
@@ -1062,6 +1164,9 @@ class App:
                 retry_jitter=extra.get("retry_jitter", "equal"),
                 timeout=extra.get("timeout"),
                 retry_on_timeout=extra.get("retry_on_timeout", True),
+                timeout_grace=extra.get("timeout_grace", 10.0),
+                max_recoveries=extra.get("max_recoveries"),
+                on_concurrency_limit=extra.get("on_concurrency_limit", "skip"),
             )
 
         for handle in self._foreign_tasks.values():
@@ -1242,15 +1347,21 @@ class App:
         return Invocation(self, inv_id)
 
     def current_invocation(self) -> CurrentInvocation | None:
-        """Identity, retry count and arguments of the task attempt running in this thread."""
+        """Identity, retry count, arguments and retry carry of the task attempt running in this thread."""
         invocation_id = get_current_invocation_id()
         if invocation_id is None:
             return None
         num_retries = get_current_num_retries() or 0
         task_key = ""
         arguments: dict[str, Any] = {}
+        carry: Any = None
         assert self._backend_objects is not None
         state_backend = self._backend_objects["state_backend"]
+        # The carry is not best effort: a task that relies on it must not
+        # silently start over, so a read error propagates.
+        carry_json = state_backend.get_retry_carry(invocation_id)
+        if carry_json is not None:
+            carry = json.loads(carry_json)
         try:
             invocation = json.loads(state_backend.get_invocation(invocation_id))
             task = invocation["task_id"]
@@ -1261,7 +1372,12 @@ class App:
             arguments = {k: json.loads(v) for k, v in call.get("serialized_arguments", {}).items()}
         except Exception:  # noqa: BLE001 - metadata is best effort; the id and retries are authoritative
             pass
-        return CurrentInvocation(invocation_id, task_key, num_retries, arguments)
+        group_id = None
+        try:
+            group_id = self._engine.join_of_member(invocation_id)
+        except Exception:  # noqa: BLE001 - join membership is best effort, like the metadata above
+            pass
+        return CurrentInvocation(invocation_id, task_key, num_retries, arguments, carry, group_id)
 
     def wait_results(
         self, invocations: Sequence["Invocation"], timeout: float = 60.0, poll_interval: float = 0.05
@@ -1285,6 +1401,44 @@ class App:
                     raise TimeoutError(f"{len(pending)} invocation(s) still pending after {timeout}s")
                 time.sleep(poll_interval)
         return results
+
+    def group(self, invocations: Sequence[Invocation]) -> Group:
+        """Group already-submitted invocations; ``.then(callback)`` runs the callback once all are final.
+
+        No worker waits: the join is stored and the callback is submitted when the
+        last member finishes. See :mod:`rustvello.canvas`.
+        """
+        from rustvello.canvas import Group
+
+        return Group(self, invocations)
+
+    def chord(
+        self,
+        invocations: Sequence[Invocation],
+        callback: TaskHandle | ForeignTaskHandle,
+        *,
+        results_arg: str = "results",
+        on_member_failure: str = "fail",
+        **extra_kwargs: Any,
+    ) -> JoinHandle:
+        """``group(invocations).then(callback, ...)``: the callback receives the results in member order."""
+        return self.group(invocations).then(
+            callback, results_arg=results_arg, on_member_failure=on_member_failure, **extra_kwargs
+        )
+
+    def chain(
+        self,
+        first: Invocation,
+        *steps: TaskHandle | ForeignTaskHandle | tuple[TaskHandle | ForeignTaskHandle, dict[str, Any]],
+        result_arg: str = "result",
+    ) -> JoinHandle:
+        """Run each step (a handle or ``(handle, extra_kwargs)``) with the previous result in ``result_arg``.
+
+        A step runs only when the previous one succeeded; a failure fails the chain.
+        """
+        from rustvello.canvas import chain
+
+        return chain(self, first, steps, result_arg=result_arg)
 
     @property
     def dev_mode_force_sync(self) -> bool:
@@ -1352,7 +1506,9 @@ class App:
 
         Keys: ``status`` (``"ok"`` when every backend answered, else ``"error"``),
         ``components`` (per backend: ``status``, ``implementation``, ``error``),
-        ``runners.active``, ``queues`` (depth per declared queue) and ``problems``
+        ``runners.active``, ``queues`` (depth per declared queue), ``retention``
+        (``purge_hours`` and ``purge``: ``"after 168 h"``, or ``"off"`` when finished
+        invocations are kept forever) and ``problems``
         (component errors, then warnings such as "no active runners"). Used by
         ``python -m rustvello.doctor`` as a readiness check.
         """
@@ -1454,8 +1610,15 @@ class _TriggerBuilder:
         self._cron: str = ""
         self._min_interval_seconds = 0
         self._kwargs: dict[str, Any] = {}
+        self._skip_if_running = False
 
-    def on_cron(self, expression: str, *, min_interval_seconds: int | None = None) -> "_TriggerBuilder":
+    def on_cron(
+        self,
+        expression: str,
+        *,
+        min_interval_seconds: int | None = None,
+        skip_if_running: bool = False,
+    ) -> "_TriggerBuilder":
         """Fire the task on a cron schedule.
 
         Args:
@@ -1464,6 +1627,10 @@ class _TriggerBuilder:
             min_interval_seconds: Minimum time between two firings. Defaults to 50
                 for a 5-field expression (as the Rust ``TriggerBuilder::on_cron``),
                 so a minute slot fires once, and to 0 for a 6-field expression.
+            skip_if_running: Skip a firing (publish nothing; the trigger run is
+                recorded as skipped) while the task's concurrency limit refuses a
+                new run with the trigger's arguments. A task without a limit counts
+                as limited to one pending or running run.
         """
         if min_interval_seconds is None:
             min_interval_seconds = 50 if len(expression.split()) == 5 else 0
@@ -1473,9 +1640,10 @@ class _TriggerBuilder:
         self._schedule = expression
         self._cron = expression
         self._min_interval_seconds = min_interval_seconds
+        self._skip_if_running = skip_if_running
         return self
 
-    def on_interval(self, seconds: float) -> "_TriggerBuilder":
+    def on_interval(self, seconds: float, *, skip_if_running: bool = False) -> "_TriggerBuilder":
         """Fire the task at a fixed interval.
 
         The interval is enforced on whole seconds, and triggers are evaluated every
@@ -1484,6 +1652,8 @@ class _TriggerBuilder:
 
         Args:
             seconds: Interval in seconds between trigger firings (at least 1).
+            skip_if_running: Skip a firing while the task is still running (see
+                :meth:`on_cron`).
         """
         if seconds < 1:
             raise ValueError("on_interval needs at least 1 second")
@@ -1491,6 +1661,7 @@ class _TriggerBuilder:
         self._schedule = str(seconds)
         self._cron = "* * * * * *"
         self._min_interval_seconds = math.ceil(seconds)
+        self._skip_if_running = skip_if_running
         return self
 
     def with_args(self, **kwargs: Any) -> "_TriggerBuilder":
@@ -1522,7 +1693,14 @@ class _TriggerBuilder:
             raise RuntimeError(f"backend {self._app.backend!r} has no trigger store")
         arguments = json.dumps(self._kwargs) if self._kwargs else None
         condition_id = store.register_cron_condition(self._cron, self._min_interval_seconds)
-        store.register_trigger_typed(handle._module, handle._name, [condition_id], "All", arguments)
+        store.register_trigger_typed(
+            handle._module,
+            handle._name,
+            [condition_id],
+            "All",
+            arguments,
+            skip_if_running=self._skip_if_running,
+        )
         key = f"{handle._language}::{handle._module}.{handle._name}"
         tdef = _TriggerDef(key, self._kind, self._schedule, self._kwargs)
         tdef.condition_id = condition_id

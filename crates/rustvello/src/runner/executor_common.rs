@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rustvello_core::context::{AttemptSignal, InvocationContext, RunnerContext, ATTEMPT_SIGNAL};
-use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
+use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::middleware::TaskMiddleware;
 use rustvello_core::observability::{
     EventEmitter, LastResult, TaskAttemptContext, TaskLifecycleEvent, WorkerState,
@@ -24,6 +24,7 @@ use rustvello_proto::status::InvocationStatus;
 use crate::orchestration::Orchestrator as InvocationOrchestrator;
 use crate::runner::attempt::{supervise, AttemptLimits, Interruption};
 use crate::runner::executor::TaskExecutor;
+use crate::runner::retry_policy;
 use crate::task_catalog::TaskCatalog;
 
 /// Extract a human-readable message from a panic payload.
@@ -229,9 +230,10 @@ pub(crate) async fn execute_invocation_common(
     // --- 6. Execute the task (runner-specific) under deadline and cancellation ---
     let limits = AttemptLimits::new(
         resolved_task_config.timeout(),
+        resolved_task_config.timeout_grace(),
         deps.app_config.cancellation_check_interval_seconds,
     );
-    let attempt_signal = AttemptSignal::new();
+    let attempt_signal = AttemptSignal::with_deadline(limits.deadline_from_now());
     let (exec_result, interruption) = supervise(
         ATTEMPT_SIGNAL.scope(
             attempt_signal.clone(),
@@ -243,6 +245,7 @@ pub(crate) async fn execute_invocation_common(
             ),
         ),
         &limits,
+        &attempt_signal,
         &deps.lifecycle,
         invocation_id,
     )
@@ -342,33 +345,17 @@ pub(crate) async fn execute_invocation_common(
             }
         }
         Err(err) => {
-            let task_error = match &err {
-                RustvelloError::TaskExecution {
-                    error_type,
-                    message,
-                    traceback,
-                } => TaskError {
-                    error_type: error_type.clone(),
-                    message: message.clone(),
-                    traceback: traceback.clone(),
-                },
-                _ => TaskError {
-                    error_type: "TaskExecutionError".to_string(),
-                    message: err.to_string(),
-                    traceback: None,
-                },
-            };
-
             let retry_count = num_retries;
-            let max_retries = task.config().max_retries;
-            let retry_for_errors = &task.config().retry_for_errors;
             let timed_out = matches!(interruption, Some(Interruption::TimedOut(_)));
-            let should_retry = retry_count < max_retries
-                && (!timed_out || resolved_task_config.retry_on_timeout)
-                && (retry_for_errors.is_empty()
-                    || retry_for_errors
-                        .iter()
-                        .any(|e| task_error.error_type.contains(e.as_str())));
+            let decision = retry_policy::decide(
+                &err,
+                retry_count,
+                &resolved_task_config,
+                timed_out,
+                rand::random::<f64>(),
+            );
+            let task_error = decision.error;
+            let max_retries = decision.budget;
 
             let exec_duration = exec_start.elapsed();
             deps.emitter.on_task_lifecycle(&TaskLifecycleEvent::failed(
@@ -377,14 +364,26 @@ pub(crate) async fn execute_invocation_common(
                 exec_duration,
             ));
 
-            if should_retry {
+            if let Some(planned) = decision.retry {
                 let next_attempt = telemetry_context.attempt.checked_add(1).ok_or_else(|| {
                     RustvelloError::state_backend("execution attempt counter exhausted")
                 })?;
                 deps.lifecycle
                     .release_nontransactional_concurrency_slot(invocation_id)
                     .await?;
-                let delay = resolved_task_config.retry_delay(retry_count, rand::random::<f64>());
+                // Saved before the Retry status, so the next attempt (which
+                // may start as soon as the retry is queued) always sees it.
+                if let Some(carry) = &planned.carry {
+                    deps.state_backend
+                        .set_retry_carry(invocation_id, carry.as_deref())
+                        .await?;
+                    rustvello_core::failpoints::boundary(
+                        "retry.carry_saved",
+                        invocation_id.as_str(),
+                    )
+                    .await?;
+                }
+                let delay = planned.delay;
                 let written = deps
                     .lifecycle
                     .set_invocation_retry_after_with_context(
@@ -452,7 +451,7 @@ pub(crate) async fn execute_invocation_common(
                     return Ok(());
                 }
 
-                tracing::error!("Invocation status:failed permanently: {}", err);
+                tracing::error!("Invocation status:failed permanently: {}", task_error);
 
                 // Remove from CC index now that invocation is terminal
                 if let Err(e) = deps
@@ -471,7 +470,7 @@ pub(crate) async fn execute_invocation_common(
                             state.started_at = None;
                             state.last_result = Some(LastResult::Failed {
                                 task_id: inv_dto.task_id.clone(),
-                                error: err.to_string(),
+                                error: task_error.to_string(),
                             });
                             state.invocations_completed += 1;
                         }

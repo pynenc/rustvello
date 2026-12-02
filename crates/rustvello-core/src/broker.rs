@@ -64,9 +64,9 @@ pub trait Broker: Send + Sync {
     /// Whether [`Self::route_invocation_after`] stores the delay durably in
     /// the broker, so a delayed delivery survives a worker restart.
     ///
-    /// Brokers returning `false` keep the default implementation, which
-    /// fails; callers must then decide how to degrade (the runner retries
-    /// immediately and logs a warning).
+    /// Every built-in broker returns `true`. A broker returning `false` keeps
+    /// the default implementation, which fails; Rustvello's runners then
+    /// refuse to start, because a retry delay could not be stored.
     fn supports_delayed_delivery(&self) -> bool {
         false
     }
@@ -75,7 +75,8 @@ pub trait Broker: Send + Sync {
     /// elapsed.
     ///
     /// The not-before time is persisted with the queued entry and measured
-    /// on the broker's clock where the backend has one (database time), so
+    /// on the broker's clock where the backend has one (database time, or
+    /// the message TTL in RabbitMQ), else on the routing worker's clock, so
     /// a worker crash or restart during the delay neither loses nor
     /// duplicates the delivery. Delayed entries are invisible to retrieval
     /// and to queue counts until they are due.

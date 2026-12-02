@@ -20,6 +20,11 @@ pub struct TriggerDefinitionDTO {
     pub logic: TriggerLogic,
     /// Optional static arguments to pass to the triggered task.
     pub argument_template: Option<serde_json::Value>,
+    /// Skip a firing (publish nothing) while the task's concurrency check
+    /// refuses a new run with the firing's arguments. A task without a
+    /// concurrency limit counts as limited to one pending or running run.
+    #[serde(default)]
+    pub skip_if_running: bool,
 }
 
 impl TriggerDefinitionDTO {

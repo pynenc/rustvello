@@ -25,6 +25,12 @@ mod state_backend_suite {
     rustvello_test_suite::state_backend_suite!(SqliteStateBackend::new(make_db()));
 }
 
+mod join_suite {
+    use super::*;
+    use rustvello_sqlite::state_backend::SqliteStateBackend;
+    rustvello_test_suite::join_suite!(SqliteStateBackend::new(make_db()));
+}
+
 mod trigger_suite {
     use super::*;
     use rustvello_sqlite::trigger::SqliteTriggerStore;
@@ -56,6 +62,23 @@ mod lifecycle_suite {
             broker: Arc::new(SqliteBroker::new(Arc::clone(&db))),
             orchestrator: Arc::new(SqliteOrchestrator::new(Arc::clone(&db))),
             state_backend: Arc::new(SqliteStateBackend::new(db)),
+        }
+    });
+}
+
+mod purge_suite {
+    use super::*;
+    use rustvello_sqlite::client_data_store::SqliteClientDataStore;
+    use rustvello_sqlite::orchestrator::SqliteOrchestrator;
+    use rustvello_sqlite::state_backend::SqliteStateBackend;
+    use rustvello_test_suite::purge::PurgeBackends;
+
+    rustvello_test_suite::purge_suite!({
+        let db = make_db();
+        PurgeBackends {
+            orchestrator: Arc::new(SqliteOrchestrator::new(Arc::clone(&db))),
+            state_backend: Arc::new(SqliteStateBackend::new(Arc::clone(&db))),
+            client_data_store: Arc::new(SqliteClientDataStore::new(db)),
         }
     });
 }

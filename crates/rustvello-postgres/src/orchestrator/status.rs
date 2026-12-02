@@ -1,7 +1,7 @@
 //! PostgreSQL-backed [`OrchestratorStatus`] implementation.
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::OrchestratorStatus;
@@ -11,6 +11,22 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use super::PostgresOrchestrator;
 use crate::db::{parse_status, pg_err};
+
+/// PURGE RECORDS (control, PostgreSQL): every table holding one invocation's
+/// control records, as `(table, invocation column)`. Deleted in this order in
+/// one transaction; the purge-schedule entry is last.
+const CONTROL_RECORDS: &[(&str, &str)] = &[
+    ("submission_publications", "invocation_id"),
+    ("broker_queue", "invocation_id"),
+    ("cc_arg_pairs", "invocation_id"),
+    ("parked_invocations", "invocation_id"),
+    ("waiting_for", "waiter_id"),
+    ("waiting_for", "waited_on_id"),
+    ("retries", "invocation_id"),
+    ("status_records", "invocation_id"),
+    ("invocations", "invocation_id"),
+    ("auto_purge_schedule", "invocation_id"),
+];
 
 #[async_trait]
 impl OrchestratorStatus for PostgresOrchestrator {
@@ -251,46 +267,14 @@ impl OrchestratorStatus for PostgresOrchestrator {
             &[&invocation_id.as_str()],
         )
         .await?;
-        tx.execute(
-            "UPDATE submission_publications SET identity_json='' WHERE invocation_id=$1",
-            &[&invocation_id.as_str()],
-        )
-        .await?;
-        tx.execute(
-            "DELETE FROM broker_queue WHERE invocation_id=$1",
-            &[&invocation_id.as_str()],
-        )
-        .await?;
-        tx.execute(
-            "DELETE FROM cc_arg_pairs WHERE invocation_id = $1",
-            &[&invocation_id.as_str()],
-        )
-        .await
-        .map_err(pg_err)?;
-        tx.execute(
-            "DELETE FROM waiting_for WHERE waiter_id = $1 OR waited_on_id = $1",
-            &[&invocation_id.as_str()],
-        )
-        .await
-        .map_err(pg_err)?;
-        tx.execute(
-            "DELETE FROM retries WHERE invocation_id = $1",
-            &[&invocation_id.as_str()],
-        )
-        .await
-        .map_err(pg_err)?;
-        tx.execute(
-            "DELETE FROM status_records WHERE invocation_id = $1",
-            &[&invocation_id.as_str()],
-        )
-        .await
-        .map_err(pg_err)?;
-        tx.execute(
-            "DELETE FROM invocations WHERE invocation_id = $1",
-            &[&invocation_id.as_str()],
-        )
-        .await
-        .map_err(pg_err)?;
+        for (table, column) in CONTROL_RECORDS {
+            tx.execute(
+                format!("DELETE FROM {table} WHERE {column} = $1").as_str(),
+                &[&invocation_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
         tx.commit().await.map_err(pg_err)?;
         Ok(())
     }
@@ -304,6 +288,7 @@ impl OrchestratorStatus for PostgresOrchestrator {
         tx.execute("DELETE FROM cc_arg_pairs", &[])
             .await
             .map_err(pg_err)?;
+        tx.execute("DELETE FROM parked_invocations", &[]).await?;
         tx.execute("DELETE FROM waiting_for", &[])
             .await
             .map_err(pg_err)?;
@@ -340,36 +325,23 @@ impl OrchestratorStatus for PostgresOrchestrator {
         Ok(())
     }
 
-    async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>> {
-        let threshold =
-            Utc::now() - chrono::Duration::seconds(i64::try_from(max_age_secs).unwrap_or(i64::MAX));
-        let mut client = self.db.conn().await?;
-        let tx = client.transaction().await.map_err(pg_err)?;
-        let rows = tx
+    async fn due_for_purge(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: usize,
+    ) -> RustvelloResult<Vec<InvocationId>> {
+        let client = self.db.conn().await?;
+        let rows = client
             .query(
-                "SELECT invocation_id FROM auto_purge_schedule WHERE scheduled_at <= $1",
-                &[&threshold],
+                "SELECT invocation_id FROM auto_purge_schedule
+                 WHERE scheduled_at <= $1 ORDER BY scheduled_at LIMIT $2",
+                &[&older_than, &i64::try_from(limit).unwrap_or(i64::MAX)],
             )
             .await
             .map_err(pg_err)?;
-        let expired: Vec<InvocationId> = rows
+        Ok(rows
             .iter()
             .map(|row| InvocationId::from_string(row.get::<_, String>(0)))
-            .collect();
-        tx.execute(
-            "DELETE FROM auto_purge_schedule WHERE scheduled_at <= $1",
-            &[&threshold],
-        )
-        .await
-        .map_err(pg_err)?;
-        tx.commit().await.map_err(pg_err)?;
-
-        let mut purged = Vec::new();
-        for invocation_id in expired {
-            if self.remove_invocation(&invocation_id).await.is_ok() {
-                purged.push(invocation_id);
-            }
-        }
-        Ok(purged)
+            .collect())
     }
 }

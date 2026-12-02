@@ -26,6 +26,7 @@ import rustvello.rustvello as rv
         ("CycleDetectedError", ["TaskError", "RustvelloError"]),
         ("RunnerNotExecutableError", ["TaskError", "RustvelloError"]),
         ("TaskClassNotFoundError", ["TaskError", "RustvelloError"]),
+        ("TaskTimeoutError", ["TaskError", "RustvelloError"]),
         # Invocation
         ("InvocationError", ["RustvelloError"]),
         ("InvocationNotFoundError", ["InvocationError", "RustvelloError"]),

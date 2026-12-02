@@ -11,6 +11,10 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 use super::{deserialize_record, serialize_record, MongoOrchestrator, AUTO_PURGE_COL, STATUS_COL};
 use crate::connection::mongo_err;
 
+/// PURGE RECORDS (control, MongoDB): collections holding one invocation's
+/// control records under its `_id`.
+const CONTROL_RECORDS: &[&str] = &[STATUS_COL, super::WAITERS_COL, "orch_retries"];
+
 #[async_trait]
 impl OrchestratorStatus for MongoOrchestrator {
     fn backend_name(&self) -> &'static str {
@@ -172,20 +176,17 @@ impl OrchestratorStatus for MongoOrchestrator {
     async fn remove_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         let inv_str = invocation_id.to_string();
-        // Remove status
-        db.collection::<mongodb::bson::Document>(STATUS_COL)
-            .delete_one(doc! { "_id": &inv_str })
-            .await
-            .map_err(mongo_err)?;
-        // Remove from CC
+        // PURGE RECORDS (control, MongoDB): ordered deletes; the task and call
+        // indexes are fields of the status document. Schedule entry last.
         self.remove_from_concurrency_index(invocation_id).await?;
-        // Remove waiters
-        db.collection::<mongodb::bson::Document>(super::WAITERS_COL)
-            .delete_one(doc! { "_id": &inv_str })
-            .await
-            .map_err(mongo_err)?;
-        // Remove retries
-        db.collection::<mongodb::bson::Document>("orch_retries")
+        self.remove_parked_invocation(invocation_id).await?;
+        for col_name in CONTROL_RECORDS {
+            db.collection::<mongodb::bson::Document>(col_name)
+                .delete_one(doc! { "_id": &inv_str })
+                .await
+                .map_err(mongo_err)?;
+        }
+        db.collection::<mongodb::bson::Document>(AUTO_PURGE_COL)
             .delete_one(doc! { "_id": &inv_str })
             .await
             .map_err(mongo_err)?;
@@ -201,6 +202,7 @@ impl OrchestratorStatus for MongoOrchestrator {
             super::HEARTBEAT_COL,
             "orch_retries",
             AUTO_PURGE_COL,
+            super::PARKED_COL,
         ] {
             db.collection::<mongodb::bson::Document>(col_name)
                 .delete_many(doc! {})
@@ -215,7 +217,7 @@ impl OrchestratorStatus for MongoOrchestrator {
         let col = db.collection::<mongodb::bson::Document>(AUTO_PURGE_COL);
         col.update_one(
             doc! { "_id": invocation_id.as_str() },
-            doc! { "$set": { "scheduled_at": Utc::now().to_rfc3339() } },
+            doc! { "$set": { "scheduled_at": Utc::now().timestamp_millis() } },
         )
         .upsert(true)
         .await
@@ -223,40 +225,28 @@ impl OrchestratorStatus for MongoOrchestrator {
         Ok(())
     }
 
-    async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>> {
-        let threshold =
-            Utc::now() - chrono::Duration::seconds(i64::try_from(max_age_secs).unwrap_or(i64::MAX));
+    async fn due_for_purge(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: usize,
+    ) -> RustvelloResult<Vec<InvocationId>> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(AUTO_PURGE_COL);
-        let mut cursor = col.find(doc! {}).await.map_err(mongo_err)?;
-        let mut expired = Vec::new();
+        let mut cursor = col
+            .find(doc! { "scheduled_at": { "$lte": older_than.timestamp_millis() } })
+            .sort(doc! { "scheduled_at": 1 })
+            .limit(i64::try_from(limit).unwrap_or(i64::MAX))
+            .await
+            .map_err(mongo_err)?;
+        let mut due = Vec::new();
         use futures_util::StreamExt;
         while let Some(item) = StreamExt::next(&mut cursor).await {
             let document = item.map_err(mongo_err)?;
-            let timestamp = document
-                .get_str("scheduled_at")
+            let id = document
+                .get_str("_id")
                 .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-            let scheduled = DateTime::parse_from_rfc3339(timestamp)
-                .map(|value| value.with_timezone(&Utc))
-                .map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            if scheduled <= threshold {
-                let id = document
-                    .get_str("_id")
-                    .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-                expired.push(InvocationId::from_string(id));
-            }
+            due.push(InvocationId::from_string(id));
         }
-        let mut purged = Vec::new();
-        for invocation_id in expired {
-            col.delete_one(doc! { "_id": invocation_id.as_str() })
-                .await
-                .map_err(mongo_err)?;
-            if self.remove_invocation(&invocation_id).await.is_ok() {
-                purged.push(invocation_id);
-            }
-        }
-        Ok(purged)
+        Ok(due)
     }
 }

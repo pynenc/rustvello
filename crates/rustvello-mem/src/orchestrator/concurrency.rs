@@ -4,14 +4,69 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::orchestrator::OrchestratorConcurrency;
+use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::InvocationId;
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
-use super::MemOrchestrator;
+use super::{MemOrchestrator, OrchestratorState};
+
+/// Reservations of `(task_key, pairs)` held by runs other than `invocation_id`.
+fn reserved_by_others(
+    state: &OrchestratorState,
+    task_key: &str,
+    pairs: &[(String, String)],
+    invocation_id: &str,
+) -> usize {
+    let mut intersection: Option<HashSet<Arc<str>>> = None;
+    for (key, value) in pairs {
+        let indexed = state
+            .cc_index
+            .get(&(task_key.to_owned(), key.clone(), value.clone()))
+            .cloned()
+            .unwrap_or_default();
+        intersection = Some(match intersection {
+            Some(previous) => previous.intersection(&indexed).cloned().collect(),
+            None => indexed,
+        });
+    }
+    intersection.map_or(0, |members| {
+        members
+            .iter()
+            .filter(|member| member.as_ref() != invocation_id)
+            .count()
+    })
+}
+
+/// Index `invocation_id` under every pair (reserve its place).
+fn reserve(
+    state: &mut OrchestratorState,
+    task_key: &str,
+    pairs: Vec<(String, String)>,
+    invocation_id: &InvocationId,
+) {
+    let mut triples = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        let triple = (task_key.to_owned(), key, value);
+        state
+            .cc_index
+            .entry(triple.clone())
+            .or_default()
+            .insert(Arc::from(invocation_id.as_str()));
+        triples.push(triple);
+    }
+    let reverse = state
+        .cc_reverse
+        .entry(Arc::from(invocation_id.as_str()))
+        .or_default();
+    for triple in triples {
+        if !reverse.contains(&triple) {
+            reverse.push(triple);
+        }
+    }
+}
 
 #[async_trait]
 impl OrchestratorConcurrency for MemOrchestrator {
@@ -141,47 +196,14 @@ impl OrchestratorConcurrency for MemOrchestrator {
         let mut state = self.state.lock().await;
         let task_key = task_id.to_string();
         let pairs = cc_args.cloned().unwrap_or_default().cc_arg_pairs();
-        let mut intersection: Option<HashSet<Arc<str>>> = None;
-        for (key, value) in &pairs {
-            let indexed = state
-                .cc_index
-                .get(&(task_key.clone(), key.clone(), value.clone()))
-                .cloned()
-                .unwrap_or_default();
-            intersection = Some(match intersection {
-                Some(previous) => previous.intersection(&indexed).cloned().collect(),
-                None => indexed,
-            });
-        }
-
         // Count only other invocations: an entry left by this invocation's own
         // earlier attempt (rerouted by recovery) must not block it.
-        let reserved = intersection.map_or(0, |members| {
-            members
-                .iter()
-                .filter(|member| member.as_ref() != invocation_id.as_str())
-                .count()
-        });
+        let reserved = reserved_by_others(&state, &task_key, &pairs, invocation_id.as_str());
         let limit = task_config.running_concurrency.unwrap_or(1) as usize;
         if reserved >= limit {
             return Ok(false);
         }
-
-        let mut triples = Vec::with_capacity(pairs.len());
-        for (key, value) in pairs {
-            let triple = (task_key.clone(), key, value);
-            state
-                .cc_index
-                .entry(triple.clone())
-                .or_default()
-                .insert(Arc::from(invocation_id.as_str()));
-            triples.push(triple);
-        }
-        state
-            .cc_reverse
-            .entry(Arc::from(invocation_id.as_str()))
-            .or_default()
-            .extend(triples);
+        reserve(&mut state, &task_key, pairs, invocation_id);
         Ok(true)
     }
 
@@ -203,5 +225,86 @@ impl OrchestratorConcurrency for MemOrchestrator {
         }
 
         Ok(())
+    }
+
+    async fn park_invocation(&self, parked: &ParkedInvocation) -> RustvelloResult<()> {
+        let mut state = self.state.lock().await;
+        let id: Arc<str> = Arc::from(parked.invocation_id.as_str());
+        if state.parked_by_id.contains_key(&id) {
+            return Ok(());
+        }
+        let key = (parked.task_id.clone(), parked.cc_key.clone());
+        let entries = state.parked.entry(key.clone()).or_default();
+        // Stable: equal timestamps keep their arrival order.
+        let position = entries.partition_point(|p| p.parked_at <= parked.parked_at);
+        entries.insert(position, parked.clone());
+        state.parked_by_id.insert(id, key);
+        Ok(())
+    }
+
+    async fn wake_next_parked(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Option<ParkedInvocation>> {
+        let mut state = self.state.lock().await;
+        let key = (task_id.clone(), cc_key.to_owned());
+        loop {
+            let Some(candidate) = state.parked.get(&key).and_then(|e| e.first()).cloned() else {
+                return Ok(None);
+            };
+            let waiting = state
+                .status_records
+                .get(candidate.invocation_id.as_str())
+                .is_some_and(|r| r.status == InvocationStatus::ConcurrencyControlled);
+            if !waiting {
+                state.unpark(candidate.invocation_id.as_str());
+                continue;
+            }
+            let task_key = task_id.to_string();
+            let pairs = candidate.cc_args.cc_arg_pairs();
+            let reserved =
+                reserved_by_others(&state, &task_key, &pairs, candidate.invocation_id.as_str());
+            if reserved >= candidate.limit as usize {
+                return Ok(None);
+            }
+            reserve(&mut state, &task_key, pairs, &candidate.invocation_id);
+            state.unpark(candidate.invocation_id.as_str());
+            return Ok(Some(candidate));
+        }
+    }
+
+    async fn get_parked_keys(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> RustvelloResult<Vec<(TaskId, String)>> {
+        let state = self.state.lock().await;
+        Ok(state
+            .parked
+            .keys()
+            .filter(|(task, _)| task_id.is_none_or(|t| t == task))
+            .cloned()
+            .collect())
+    }
+
+    async fn get_parked_invocations(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Vec<ParkedInvocation>> {
+        let state = self.state.lock().await;
+        Ok(state
+            .parked
+            .get(&(task_id.clone(), cc_key.to_owned()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn remove_parked_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        let mut state = self.state.lock().await;
+        Ok(state.unpark(invocation_id.as_str()))
     }
 }

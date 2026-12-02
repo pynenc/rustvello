@@ -14,10 +14,10 @@ a backend, so a failing one blocks the release.
 | --- | --- | --- | --- | --- | --- | --- |
 | sqlite | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed |
 | postgres | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed |
-| redis | best effort | best effort | best effort | guaranteed | best effort | not supported |
-| mongodb | not supported | best effort | best effort | guaranteed | best effort | not supported |
-| mongodb3 | not supported | best effort | best effort | guaranteed | best effort | not supported |
-| rabbitmq | not supported | n/a | n/a | guaranteed | best effort | not supported |
+| redis | best effort | best effort | best effort | guaranteed | best effort | best effort |
+| mongodb | not supported | best effort | best effort | guaranteed | best effort | best effort |
+| mongodb3 | not supported | best effort | best effort | guaranteed | best effort | best effort |
+| rabbitmq | not supported | n/a | n/a | guaranteed | best effort | best effort |
 | memory | not supported | guaranteed | n/a | guaranteed | not supported | best effort |
 
 *Mixed backends* (for example a RabbitMQ broker with another control
@@ -75,8 +75,13 @@ otherwise the broker; see
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_fifo_ordering`
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_named_queues_and_priorities`
 - **durability**: best effort. depends on Redis persistence (AOF with appendfsync).
-- **delayed retry**: not supported. no durable delayed delivery: the backend refuses it and the runner retries immediately, logging a warning.
+- **delayed retry**: best effort. not-before time stored in Redis with the queued entry; depends on Redis persistence; no kill test yet.
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_invisible_until_due`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_language_routing`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_counts_exclude_delayed`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_purge_removes_delayed`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority`
 
 ## mongodb
 
@@ -87,8 +92,13 @@ otherwise the broker; see
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_fifo_ordering`
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_named_queues_and_priorities`
 - **durability**: best effort. depends on the write concern.
-- **delayed retry**: not supported. no durable delayed delivery: the backend refuses it and the runner retries immediately, logging a warning.
+- **delayed retry**: best effort. queue document with a not-before time on the routing worker's clock; clock skew between workers shifts the delivery time; no kill test yet.
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_invisible_until_due`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_language_routing`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_counts_exclude_delayed`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_purge_removes_delayed`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority`
 
 ## mongodb3
 
@@ -99,8 +109,13 @@ otherwise the broker; see
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_fifo_ordering`
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_named_queues_and_priorities`
 - **durability**: best effort. depends on the write concern.
-- **delayed retry**: not supported. no durable delayed delivery: the backend refuses it and the runner retries immediately, logging a warning.
+- **delayed retry**: best effort. queue document with a not-before time on the routing worker's clock; clock skew between workers shifts the delivery time; no kill test yet.
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_invisible_until_due`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_language_routing`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_counts_exclude_delayed`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_purge_removes_delayed`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority`
 
 ## rabbitmq
 
@@ -111,8 +126,13 @@ otherwise the broker; see
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_fifo_ordering`
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_named_queues_and_priorities`
 - **durability**: best effort. durable queues; depends on the broker configuration.
-- **delayed retry**: not supported. no durable delayed delivery: the backend refuses it and the runner retries immediately, logging a warning.
+- **delayed retry**: best effort. durable wait queue per delay bucket whose message TTL dead-letters into the target queue; delays are rounded up to the next bucket (at most about 41 % late); no kill test yet.
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_invisible_until_due`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_language_routing`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_counts_exclude_delayed`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_purge_removes_delayed`
+  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority`
 
 ## memory
 

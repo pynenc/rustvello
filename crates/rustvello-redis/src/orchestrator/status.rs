@@ -4,7 +4,7 @@ use redis::AsyncCommands;
 
 use rustvello_core::error::RustvelloError;
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::orchestrator::{OrchestratorConcurrency, OrchestratorStatus};
+use rustvello_core::orchestrator::OrchestratorStatus;
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
@@ -39,16 +39,16 @@ impl OrchestratorStatus for RedisOrchestrator {
         };
         let mut conn = self.pool.conn().await?;
 
+        let task_key = prefixed_key(&self.task_inv_prefix, &call.task_id.to_string());
+        let call_key = prefixed_key(&self.call_inv_prefix, &call.call_id.to_string());
         redis::pipe()
             .atomic()
             .set(self.status_key(&inv_id), serialize_status_record(&record)?)
+            .sadd(&task_key, inv_id.as_str())
+            .sadd(&call_key, inv_id.as_str())
             .sadd(
-                prefixed_key(&self.task_inv_prefix, &call.task_id.to_string()),
-                inv_id.as_str(),
-            )
-            .sadd(
-                prefixed_key(&self.call_inv_prefix, &call.call_id.to_string()),
-                inv_id.as_str(),
+                prefixed_key(&self.inv_idx_prefix, inv_id.as_str()),
+                &[&task_key, &call_key],
             )
             .query_async::<()>(&mut conn)
             .await
@@ -96,7 +96,11 @@ impl OrchestratorStatus for RedisOrchestrator {
                 return 0
             end
             local current_status = string.match(current, '^{"status":"([^"]*)"')
-            if string.upper(current_status) ~= string.upper(ARGV[1]) then
+            -- The record stores `ConcurrencyControlled`, ARGV[1] is the
+            -- display name `CONCURRENCY_CONTROLLED`: compare without case
+            -- and underscores, or a two-word status never matches.
+            local function norm(s) return (string.gsub(string.upper(s or ''), '_', '')) end
+            if norm(current_status) ~= norm(ARGV[1]) then
                 return -1
             end
             redis.call('SET', KEYS[1], ARGV[2])
@@ -165,16 +169,16 @@ impl OrchestratorStatus for RedisOrchestrator {
             .map_err(redis_err)?;
         let was_set = result.is_some();
         if was_set {
-            // Index by task and call
+            // Index by task and call, and remember both sets for removal
+            let task_key = prefixed_key(&self.task_inv_prefix, &call.task_id.to_string());
+            let call_key = prefixed_key(&self.call_inv_prefix, &call.call_id.to_string());
             redis::pipe()
                 .atomic()
+                .sadd(&task_key, invocation_id.as_str())
+                .sadd(&call_key, invocation_id.as_str())
                 .sadd(
-                    prefixed_key(&self.task_inv_prefix, &call.task_id.to_string()),
-                    invocation_id.as_str(),
-                )
-                .sadd(
-                    prefixed_key(&self.call_inv_prefix, &call.call_id.to_string()),
-                    invocation_id.as_str(),
+                    prefixed_key(&self.inv_idx_prefix, invocation_id.as_str()),
+                    &[&task_key, &call_key],
                 )
                 .query_async::<()>(&mut conn)
                 .await
@@ -201,19 +205,34 @@ impl OrchestratorStatus for RedisOrchestrator {
     }
 
     async fn remove_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
+        // PURGE RECORDS (control, Redis): every per-invocation key or set
+        // member below, removed in one script; the schedule entry is last.
+        let script = redis::Script::new(
+            r#"
+            local p, id = ARGV[1], ARGV[2]
+            local idx = p .. 'orch:inv_idx:' .. id
+            for _, key in ipairs(redis.call('SMEMBERS', idx)) do redis.call('SREM', key, id) end
+            local cc_rev = p .. 'orch:cc_rev:' .. id
+            for _, key in ipairs(redis.call('SMEMBERS', cc_rev)) do redis.call('SREM', key, id) end
+            redis.call('DEL', idx, cc_rev,
+                p .. 'orch:status:' .. id,
+                p .. 'orch:retries:' .. id,
+                p .. 'orch:waiters:' .. id,
+                p .. 'publication:submission:' .. id)
+            redis.call('ZREM', p .. 'orch:auto_purge', id)
+            return 1
+            "#,
+        );
         let mut conn = self.pool.conn().await?;
-        // Remove status record
-        conn.del::<_, ()>(self.status_key(invocation_id))
-            .await
-            .map_err(redis_err)?;
-        // Remove from CC index
-        self.remove_from_concurrency_index(invocation_id).await?;
-        // Remove retries
-        conn.del::<_, ()>(prefixed_key(&self.retries_prefix, invocation_id.as_str()))
-            .await
-            .map_err(redis_err)?;
-        // Remove waiters (both directions)
-        conn.del::<_, ()>(prefixed_key(&self.waiters_prefix, invocation_id.as_str()))
+        rustvello_core::orchestrator::OrchestratorConcurrency::remove_parked_invocation(
+            self,
+            invocation_id,
+        )
+        .await?;
+        script
+            .arg(self.pool.prefix())
+            .arg(invocation_id.as_str())
+            .invoke_async::<i64>(&mut conn)
             .await
             .map_err(redis_err)?;
         Ok(())
@@ -230,7 +249,9 @@ impl OrchestratorStatus for RedisOrchestrator {
             format!("{}*", self.cc_rev_prefix),
             format!("{}*", self.heartbeat_prefix),
             format!("{}*", self.retries_prefix),
-            format!("{}*", self.auto_purge_prefix),
+            self.auto_purge_key.clone(),
+            format!("{}*", self.inv_idx_prefix),
+            format!("{}orch:parked*", self.pool.prefix()),
         ];
         for pattern in &patterns {
             let keys = crate::connection::scan_keys(&mut conn, pattern).await?;
@@ -247,48 +268,31 @@ impl OrchestratorStatus for RedisOrchestrator {
 
     async fn schedule_auto_purge(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
         let mut conn = self.pool.conn().await?;
-        conn.set::<_, _, ()>(
-            prefixed_key(&self.auto_purge_prefix, invocation_id.as_str()),
-            Utc::now().to_rfc3339(),
+        conn.zadd::<_, _, _, ()>(
+            &self.auto_purge_key,
+            invocation_id.as_str(),
+            Utc::now().timestamp_millis(),
         )
         .await
         .map_err(redis_err)
     }
 
-    async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>> {
-        let threshold =
-            Utc::now() - chrono::Duration::seconds(i64::try_from(max_age_secs).unwrap_or(i64::MAX));
+    async fn due_for_purge(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: usize,
+    ) -> RustvelloResult<Vec<InvocationId>> {
         let mut conn = self.pool.conn().await?;
-        let keys = crate::connection::scan_keys(&mut conn, &format!("{}*", self.auto_purge_prefix))
-            .await?;
-        let mut expired = Vec::new();
-        for key in keys {
-            let value: Option<String> = conn.get(&key).await.map_err(redis_err)?;
-            if let Some(value) = value {
-                let scheduled = DateTime::parse_from_rfc3339(&value)
-                    .map(|timestamp| timestamp.with_timezone(&Utc))
-                    .map_err(|error| RustvelloError::Serialization {
-                        message: error.to_string(),
-                    })?;
-                if scheduled <= threshold {
-                    if let Some(id) = key.strip_prefix(&self.auto_purge_prefix) {
-                        expired.push(InvocationId::from_string(id));
-                    }
-                }
-            }
-        }
-        let mut purged = Vec::new();
-        for invocation_id in expired {
-            conn.del::<_, ()>(prefixed_key(
-                &self.auto_purge_prefix,
-                invocation_id.as_str(),
-            ))
+        let ids: Vec<String> = redis::cmd("ZRANGEBYSCORE")
+            .arg(&self.auto_purge_key)
+            .arg("-inf")
+            .arg(older_than.timestamp_millis())
+            .arg("LIMIT")
+            .arg(0)
+            .arg(limit)
+            .query_async(&mut conn)
             .await
             .map_err(redis_err)?;
-            if self.remove_invocation(&invocation_id).await.is_ok() {
-                purged.push(invocation_id);
-            }
-        }
-        Ok(purged)
+        Ok(ids.into_iter().map(InvocationId::from_string).collect())
     }
 }

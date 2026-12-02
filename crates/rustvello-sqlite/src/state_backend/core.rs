@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rusqlite::OptionalExtension;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_core::state_backend::StateBackendCore;
@@ -15,6 +16,22 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err};
 
 use super::SqliteStateBackend;
+
+/// PURGE RECORDS (state, SQLite): every table holding one invocation's state
+/// records, as `(table, invocation column)`, deleted in one transaction. The
+/// call is handled apart: it is removed only when no other invocation uses it.
+const STATE_RECORDS: &[(&str, &str)] = &[
+    ("results", "invocation_id"),
+    ("errors", "invocation_id"),
+    ("retry_carries", "invocation_id"),
+    ("history", "invocation_id"),
+    ("submission_publications", "invocation_id"),
+    ("workflow_runs", "workflow_id"),
+    ("workflow_data", "workflow_id"),
+    ("workflow_sub_invocations", "workflow_id"),
+    ("workflow_sub_invocations", "sub_invocation_id"),
+    ("invocations", "invocation_id"),
+];
 
 #[async_trait]
 impl StateBackendCore for SqliteStateBackend {
@@ -437,6 +454,127 @@ impl StateBackendCore for SqliteStateBackend {
         .await
     }
 
+    async fn set_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+        carry: Option<&str>,
+    ) -> RustvelloResult<()> {
+        let db = Arc::clone(&self.db);
+        let invocation_id = invocation_id.clone();
+        let carry = carry.map(str::to_owned);
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            match carry {
+                Some(carry) => conn.execute(
+                    "INSERT INTO retry_carries (invocation_id, carry) VALUES (?1, ?2) \
+                     ON CONFLICT(invocation_id) DO UPDATE SET carry = excluded.carry",
+                    rusqlite::params![invocation_id.as_str(), carry],
+                ),
+                None => conn.execute(
+                    "DELETE FROM retry_carries WHERE invocation_id = ?1",
+                    [invocation_id.as_str()],
+                ),
+            }
+            .map_err(sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<Option<String>> {
+        let db = Arc::clone(&self.db);
+        let invocation_id = invocation_id.clone();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            conn.query_row(
+                "SELECT carry FROM retry_carries WHERE invocation_id = ?1",
+                [invocation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)
+        })
+        .await
+    }
+
+    async fn purge_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<rustvello_core::purge::PurgedState> {
+        use rusqlite::OptionalExtension;
+        let db = Arc::clone(&self.db);
+        let invocation_id = invocation_id.clone();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = rusqlite::Transaction::new_unchecked(
+                &conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(sql_err)?;
+            let id = invocation_id.as_str();
+            let mut held: Vec<String> = Vec::new();
+            let call_id: Option<String> = tx
+                .query_row(
+                    "SELECT call_id FROM invocations WHERE invocation_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if let Some(call_id) = call_id {
+                let shared: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM invocations
+                         WHERE call_id = ?1 AND invocation_id <> ?2)",
+                        [call_id.as_str(), id],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql_err)?;
+                if !shared {
+                    let args: Option<String> = tx
+                        .query_row(
+                            "SELECT serialized_arguments FROM calls WHERE call_id = ?1",
+                            [call_id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(sql_err)?;
+                    if let Some(args) = args {
+                        if let Ok(map) = serde_json::from_str::<
+                            std::collections::BTreeMap<String, String>,
+                        >(&args)
+                        {
+                            held.extend(map.into_values());
+                        }
+                    }
+                    tx.execute("DELETE FROM calls WHERE call_id = ?1", [call_id.as_str()])
+                        .map_err(sql_err)?;
+                }
+            }
+            let result: Option<String> = tx
+                .query_row(
+                    "SELECT result FROM results WHERE invocation_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            held.extend(result);
+            for (table, column) in STATE_RECORDS {
+                tx.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [id])
+                    .map_err(sql_err)?;
+            }
+            tx.commit().map_err(sql_err)?;
+            Ok(rustvello_core::purge::PurgedState::with_client_data(
+                held.iter().map(String::as_str),
+            ))
+        })
+        .await
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let db = Arc::clone(&self.db);
         blocking(move || {
@@ -450,6 +588,7 @@ impl StateBackendCore for SqliteStateBackend {
                  DELETE FROM calls;
                  DELETE FROM results;
                  DELETE FROM errors;
+                 DELETE FROM retry_carries;
                  DELETE FROM history;
                  DELETE FROM status_records;
                  DELETE FROM waiting_for;
@@ -461,6 +600,7 @@ impl StateBackendCore for SqliteStateBackend {
                  DELETE FROM runner_contexts;",
             )
             .map_err(sql_err)?;
+            tx.execute_batch(super::JOIN_PURGE).map_err(sql_err)?;
             tx.commit().map_err(sql_err)?;
             Ok(())
         })

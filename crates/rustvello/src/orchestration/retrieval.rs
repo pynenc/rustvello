@@ -20,8 +20,8 @@ impl Orchestrator {
     ///
     /// 1. Prioritise blocking invocations (those with waiters)
     /// 2. Fill remaining slots from broker queue
-    /// 3. For each candidate: check CC, set PENDING or reject/reroute
-    /// 4. Reroute CC-denied invocations at the end
+    /// 3. For each candidate: check CC, set PENDING or apply the task's
+    ///    `on_concurrency_limit` (drop it, or park it until a place frees up)
     ///
     /// `config_for_task` resolves the effective task config for CC decisions.
     /// Returns `None` when the task is unknown (CC is skipped).
@@ -33,7 +33,6 @@ impl Orchestrator {
         config_for_task: &dyn Fn(&TaskId) -> Option<TaskConfig>,
     ) -> RustvelloResult<Vec<InvocationId>> {
         let mut result = Vec::new();
-        let mut reroute_ids = Vec::new();
 
         // --- Phase 1: blocking-priority invocations ---
         if let Ok(blocking) = self
@@ -121,100 +120,13 @@ impl Orchestrator {
                 .check_cc_for_invocation(&inv_id, config_for_task)
                 .await?;
             if !cc_ok {
-                let inv_dto = match self.backends.state_backend.get_invocation(&inv_id).await {
-                    Ok(dto) => dto,
-                    Err(_) => continue,
-                };
-                let reroute = config_for_task(&inv_dto.task_id).is_some_and(|c| c.reroute_on_cc);
-
-                if reroute {
-                    if let Some(publication) = self.publication()? {
-                        let config =
-                            config_for_task(&inv_dto.task_id).expect("reroute config was resolved");
-                        match publication
-                            .change(
-                                &inv_id,
-                                runner_id,
-                                rustvello_core::publication::PublicationChange::ConcurrencyReroute(
-                                    rustvello_core::publication::PublicationRoute {
-                                        queue: config.queue.clone(),
-                                        priority: config.priority,
-                                    },
-                                ),
-                                false,
-                            )
-                            .await
-                        {
-                            Ok(_) | Err(RustvelloError::InvalidStatusTransition { .. }) => {}
-                            Err(error) => return Err(error),
-                        }
-                        continue;
-                    }
-                    match self
-                        .backends
-                        .invocation_control
-                        .set_invocation_status(
-                            &inv_id,
-                            InvocationStatus::ConcurrencyControlled,
-                            Some(runner_id),
-                        )
-                        .await
-                    {
-                        Ok(_) => reroute_ids.push(inv_id),
-                        Err(RustvelloError::InvalidStatusTransition { .. }) => {}
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    match self
-                        .backends
-                        .invocation_control
-                        .set_invocation_status(
-                            &inv_id,
-                            InvocationStatus::ConcurrencyControlledFinal,
-                            Some(runner_id),
-                        )
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(RustvelloError::InvalidStatusTransition { .. }) => {}
-                        Err(e) => return Err(e),
-                    }
-                }
+                self.refuse_candidate(&inv_id, runner_id, config_for_task)
+                    .await?;
                 continue;
             }
 
             self.try_transition_to_pending(&inv_id, runner_id, &mut result)
                 .await?;
-        }
-
-        // --- Phase 3: reroute CC-denied invocations ---
-        for inv_id in &reroute_ids {
-            match self
-                .backends
-                .invocation_control
-                .set_invocation_status(inv_id, InvocationStatus::Rerouted, Some(runner_id))
-                .await
-            {
-                Ok(_) => {
-                    if let Ok(invocation) = self.backends.state_backend.get_invocation(inv_id).await
-                    {
-                        if let Some(config) = config_for_task(&invocation.task_id) {
-                            let _ = self
-                                .backends
-                                .broker
-                                .route_invocation_with_options(
-                                    inv_id,
-                                    Some(&invocation.task_id),
-                                    &config.queue,
-                                    config.priority,
-                                )
-                                .await;
-                        }
-                    }
-                }
-                Err(RustvelloError::InvalidStatusTransition { .. }) => {}
-                Err(e) => return Err(e),
-            }
         }
 
         Ok(result)
@@ -223,6 +135,47 @@ impl Orchestrator {
     // -----------------------------------------------------------------------
     // Private helpers (used by get_invocations_to_run)
     // -----------------------------------------------------------------------
+
+    /// Apply `on_concurrency_limit` to a candidate the limit refused.
+    async fn refuse_candidate(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+        config_for_task: &dyn Fn(&TaskId) -> Option<TaskConfig>,
+    ) -> RustvelloResult<()> {
+        let Ok(invocation) = self
+            .backends
+            .state_backend
+            .get_invocation(invocation_id)
+            .await
+        else {
+            return Ok(());
+        };
+        let Some(config) = config_for_task(&invocation.task_id) else {
+            return Ok(());
+        };
+        let cc_args = match self
+            .backends
+            .state_backend
+            .get_call(&invocation.call_id)
+            .await
+        {
+            Ok(call) => crate::task_config::concurrency_arguments(
+                config.concurrency_control,
+                &config.key_arguments,
+                &call.serialized_arguments,
+            ),
+            Err(_) => None,
+        };
+        self.refuse_for_concurrency(
+            invocation_id,
+            &invocation.task_id,
+            &config,
+            cc_args.as_ref(),
+            Some(runner_id),
+        )
+        .await
+    }
 
     /// Transition an invocation to PENDING, record history + trigger, push to result.
     ///

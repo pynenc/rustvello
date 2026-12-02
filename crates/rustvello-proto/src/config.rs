@@ -176,8 +176,50 @@ impl std::fmt::Display for RetryJitter {
     }
 }
 
+/// What a run does when the task's concurrency limit refuses it.
+///
+/// The limit counts the task's own `PENDING` and `RUNNING` runs (per
+/// concurrency key when `concurrency_control` is `Argument`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OnConcurrencyLimit {
+    /// Drop the run: it ends as `ConcurrencyControlledFinal`.
+    #[default]
+    Skip,
+    /// Park the run (`ConcurrencyControlled`) and queue it again, in arrival
+    /// order, when a run of the same key frees its place.
+    Wait,
+}
+
+impl std::str::FromStr for OnConcurrencyLimit {
+    type Err = ConfigParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "skip" => Ok(Self::Skip),
+            "wait" => Ok(Self::Wait),
+            _ => Err(ConfigParseError(format!(
+                "invalid OnConcurrencyLimit: {value}; expected skip or wait"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for OnConcurrencyLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Skip => "skip",
+            Self::Wait => "wait",
+        })
+    }
+}
+
 /// Error type recorded when an attempt exceeds its execution deadline.
 pub const TASK_TIMEOUT_ERROR: &str = "TaskTimeoutError";
+
+/// Default grace period after the execution deadline (10 seconds).
+pub const DEFAULT_TIMEOUT_GRACE_MS: u64 = 10_000;
 
 /// Default cap of the exponential retry delay (5 minutes).
 pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 300_000;
@@ -191,6 +233,10 @@ fn default_retry_max_delay_ms() -> u64 {
 
 fn default_retry_backoff() -> f64 {
     DEFAULT_RETRY_BACKOFF
+}
+
+fn default_timeout_grace_ms() -> u64 {
+    DEFAULT_TIMEOUT_GRACE_MS
 }
 
 fn default_true() -> bool {
@@ -210,8 +256,9 @@ pub struct TaskConfig {
     pub priority: f64,
     /// Maximum number of retry attempts (0 = no retries)
     pub max_retries: u32,
-    /// Error type names that should trigger a retry.
-    /// Empty means only explicit `RetryError` triggers retries.
+    /// Error type names that trigger a retry, matched exactly against the
+    /// error's type (and, for a Python exception, its parent classes).
+    /// Empty means every error retries while `max_retries` allows.
     pub retry_for_errors: Vec<String>,
     /// Concurrency control strategy for running invocations
     pub concurrency_control: ConcurrencyControlType,
@@ -233,8 +280,6 @@ pub struct TaskConfig {
     /// Whether this task explicitly defines a workflow or sub-workflow root.
     #[serde(default, alias = "force_new_workflow")]
     pub is_workflow_task: bool,
-    /// Reroute an invocation when it hits concurrency control limits
-    pub reroute_on_cc: bool,
     /// Whether to run this task on a blocking thread (`tokio::task::spawn_blocking`).
     /// Use for CPU-bound or synchronous I/O tasks that could starve the async executor.
     pub blocking: bool,
@@ -253,13 +298,31 @@ pub struct TaskConfig {
     #[serde(default)]
     pub retry_jitter: RetryJitter,
     /// Execution deadline of one attempt, in milliseconds. `None` (default)
-    /// means no deadline. An expired attempt fails with [`TASK_TIMEOUT_ERROR`].
+    /// means no deadline. At the deadline the timeout is raised inside the
+    /// body; see `timeout_grace_ms` for what happens if it keeps running.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// Whether a timed-out attempt may be retried (subject to `max_retries`
     /// and `retry_for_errors`). `false` makes a timeout terminal.
     #[serde(default = "default_true")]
     pub retry_on_timeout: bool,
+    /// How long a body may keep running after the timeout was raised inside
+    /// it, in milliseconds (default 10 000). A body still running then is
+    /// abandoned (thread), dropped (async) or killed (worker process), and the
+    /// attempt fails with [`TASK_TIMEOUT_ERROR`]. `0` abandons it at once.
+    #[serde(default = "default_timeout_grace_ms")]
+    pub timeout_grace_ms: u64,
+    /// How many times an invocation of this task may be recovered after its
+    /// worker died, replacing the app's `max_invocation_recoveries`. `Some(0)`
+    /// never recovers: the run fails with `RecoveryLimitExceeded`, so the body
+    /// runs at most once. `None` (default) uses the app value.
+    #[serde(default)]
+    pub max_recoveries: Option<u32>,
+    /// What a run refused by the concurrency limit does: [`OnConcurrencyLimit::Skip`]
+    /// (default) drops it as `ConcurrencyControlledFinal`;
+    /// [`OnConcurrencyLimit::Wait`] parks it until a place frees up.
+    #[serde(default)]
+    pub on_concurrency_limit: OnConcurrencyLimit,
 }
 
 impl TaskConfig {
@@ -300,6 +363,11 @@ impl TaskConfig {
             .filter(|ms| *ms > 0)
             .map(std::time::Duration::from_millis)
     }
+
+    /// The grace period after the deadline before the attempt is abandoned.
+    pub fn timeout_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_grace_ms)
+    }
 }
 
 impl Default for TaskConfig {
@@ -318,7 +386,6 @@ impl Default for TaskConfig {
             on_diff_non_key_args_raise: false,
             parallel_batch_size: 100,
             is_workflow_task: false,
-            reroute_on_cc: false,
             blocking: false,
             retry_delay_ms: 0,
             retry_max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MS,
@@ -326,6 +393,9 @@ impl Default for TaskConfig {
             retry_jitter: RetryJitter::Equal,
             timeout_ms: None,
             retry_on_timeout: true,
+            timeout_grace_ms: DEFAULT_TIMEOUT_GRACE_MS,
+            max_recoveries: None,
+            on_concurrency_limit: OnConcurrencyLimit::Skip,
         }
     }
 }
@@ -405,8 +475,9 @@ pub struct AppConfig {
     /// Blocking control — whether orchestrator uses blocking/waiting semantics
     #[config(default = true)]
     pub blocking_control: bool,
-    /// Hours after which final invocations can be auto-purged (0 = disabled)
-    #[config(default = 0.0f64)]
+    /// Hours after which finished invocations are purged (default 168 = 7 days;
+    /// 0 keeps them forever)
+    #[config(default = 168.0f64)]
     pub auto_final_invocation_purge_hours: f64,
     /// Scheduler evaluation interval in seconds (trigger scheduler)
     #[config(default = 60u64)]
@@ -463,7 +534,7 @@ impl Default for AppConfig {
             log_use_colors: None,
             compact_log_context: true,
             blocking_control: true,
-            auto_final_invocation_purge_hours: 0.0,
+            auto_final_invocation_purge_hours: 168.0,
             scheduler_interval_seconds: 60,
             enable_scheduler: true,
             atomic_service_interval_minutes: 5.0,
@@ -538,7 +609,7 @@ mod tests {
         assert!(!tc.cache_results);
         assert!(tc.key_arguments.is_empty());
         assert!(!tc.is_workflow_task);
-        assert!(!tc.reroute_on_cc);
+        assert_eq!(tc.on_concurrency_limit, OnConcurrencyLimit::Skip);
     }
 
     #[test]
@@ -573,7 +644,6 @@ mod tests {
             on_diff_non_key_args_raise: true,
             parallel_batch_size: 50,
             is_workflow_task: true,
-            reroute_on_cc: true,
             blocking: false,
             retry_delay_ms: 250,
             retry_max_delay_ms: 10_000,
@@ -581,6 +651,9 @@ mod tests {
             retry_jitter: RetryJitter::Full,
             timeout_ms: Some(1_500),
             retry_on_timeout: false,
+            timeout_grace_ms: 250,
+            max_recoveries: Some(0),
+            on_concurrency_limit: OnConcurrencyLimit::Wait,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let back: TaskConfig = serde_json::from_str(&json).unwrap();
@@ -596,7 +669,7 @@ mod tests {
         assert!(back.cache_results);
         assert_eq!(back.key_arguments, vec!["order_id"]);
         assert!(back.is_workflow_task);
-        assert!(back.reroute_on_cc);
+        assert_eq!(back.on_concurrency_limit, OnConcurrencyLimit::Wait);
         assert!(!back.blocking);
         assert_eq!(back.retry_delay_ms, 250);
         assert_eq!(back.retry_max_delay_ms, 10_000);
@@ -604,6 +677,7 @@ mod tests {
         assert_eq!(back.retry_jitter, RetryJitter::Full);
         assert_eq!(back.timeout_ms, Some(1_500));
         assert!(!back.retry_on_timeout);
+        assert_eq!(back.timeout_grace_ms, 250);
     }
 
     /// Configs serialized before retry backoff and deadlines existed keep
@@ -619,6 +693,7 @@ mod tests {
             "retry_jitter",
             "timeout_ms",
             "retry_on_timeout",
+            "timeout_grace_ms",
         ] {
             object.remove(key).unwrap();
         }
@@ -627,7 +702,26 @@ mod tests {
         assert_eq!(back.retry_delay(0, 0.5), std::time::Duration::ZERO);
         assert_eq!(back.timeout(), None);
         assert!(back.retry_on_timeout);
+        assert_eq!(back.timeout_grace_ms, DEFAULT_TIMEOUT_GRACE_MS);
         assert_eq!(back.retry_jitter, RetryJitter::Equal);
+    }
+
+    #[test]
+    fn on_concurrency_limit_parses_and_defaults_to_skip() {
+        assert_eq!(
+            "wait".parse::<OnConcurrencyLimit>().unwrap(),
+            OnConcurrencyLimit::Wait
+        );
+        assert_eq!(
+            "SKIP".parse::<OnConcurrencyLimit>().unwrap(),
+            OnConcurrencyLimit::Skip
+        );
+        assert!("reroute".parse::<OnConcurrencyLimit>().is_err());
+        assert_eq!(OnConcurrencyLimit::Wait.to_string(), "wait");
+        let mut json = serde_json::to_value(TaskConfig::default()).unwrap();
+        json.as_object_mut().unwrap().remove("on_concurrency_limit");
+        let back: TaskConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.on_concurrency_limit, OnConcurrencyLimit::Skip);
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub mod backend_extract;
 pub mod broker;
 pub mod client_data_store;
 pub mod config;
+pub mod deadline;
 pub mod error;
 pub mod identifiers;
 pub mod invocation;

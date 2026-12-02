@@ -81,8 +81,44 @@ Application-level settings that apply to the entire `RustvelloApp`.
 | `logging_level`                       | `String`                  | `"info"`      | Log level for both Rust and Python runtimes (`trace`, `debug`, `info`, `warn`, `error`)                                              |
 | `log_format`                          | `LogFormat`               | `Text`        | Log output format: `Text` (human-readable) or `Json` (NDJSON)                                                                        |
 | `cancellation_check_interval_seconds` | `f64`                     | `1.0`         | How often a worker re-reads a running invocation's status to notice a cancel (0 = off)                                               |
+| `auto_final_invocation_purge_hours`   | `f64`                     | `168.0`       | Hours a finished invocation is kept before a worker purges it (7 days); `0` keeps finished invocations forever                       |
 
 See {doc}`../monitoring/logging` for details on the unified logging format.
+
+### Retention of finished invocations
+
+A worker purges finished invocations (success, failure, cancelled) older than
+`auto_final_invocation_purge_hours`, during its maintenance slot. The default
+is 168 hours (7 days); Celery's `result_expires` is 1 day. Set it to `0` to
+keep them forever:
+
+```bash
+RUSTVELLO__AUTO_FINAL_INVOCATION_PURGE_HOURS=0    # keep forever
+RUSTVELLO__AUTO_FINAL_INVOCATION_PURGE_HOURS=24   # one day
+```
+
+From Python: `config.auto_final_invocation_purge_hours = 24`. `App.health()`,
+`/health`, `/api/config` and `python -m rustvello.doctor` show the setting
+under `retention` (`"purge": "off"` when it is `0`).
+
+**What a purge removes.** Every stored record of the invocation, on every
+backend: its status, history, result and error, its task and call index
+entries, retries, concurrency and waiting records, its submission record and
+the workflow data it owns. Its call (the arguments) goes too when no other
+invocation shares it. A runner's stored context goes once no invocation refers
+to that runner. Large values in the client data store are kept: they are
+shared by content, and a run that is still waiting may use the same value. Stored joins (group, chain,
+chord) it was a member of go too once they are finished (callback submitted,
+or failed), with their member index; a join still waiting keeps them.
+
+**What it keeps.** An invocation that is not finished, one another invocation
+waits on, and one whose parent or workflow root is still running. These are
+checked again one retention period later.
+
+**How often and how much.** A worker purges in its maintenance slot (every
+`atomic_service_interval_minutes`, 5 minutes by default), at most 10 batches
+of 500 invocations per pass, oldest first. Each pass reads an index of
+finished invocations by time, so its cost does not grow with history.
 
 ---
 
@@ -91,29 +127,31 @@ See {doc}`../monitoring/logging` for details on the unified logging format.
 Per-task settings. Apply globally via `[task_defaults]` or per-task via `[tasks.<name>]`
 in a TOML file, or via env vars.
 
-| Field                        | Type                     | Default            | Description                                                             |
-| ---------------------------- | ------------------------ | ------------------ | ----------------------------------------------------------------------- |
-| `max_retries`                | `u32`                    | `0`                | Maximum retry attempts on failure                                       |
-| `queue`                      | `String`                 | `"default"`        | Logical queue used for this task                                        |
-| `priority`                   | `f64`                    | `0.0`              | Priority within the queue, from `-100.0` through `100.0`                |
-| `concurrency_control`        | `ConcurrencyControlType` | `Unlimited`        | Execution-time concurrency mode                                         |
-| `running_concurrency`        | `Option<u32>`            | `None` (unlimited) | Max simultaneous running instances                                      |
-| `registration_concurrency`   | `ConcurrencyControlType` | `Unlimited`        | Registration-time dedup mode                                            |
-| `key_arguments`              | `Vec<String>`            | `[]`               | Arg names used as the concurrency key for `Keys` mode                   |
-| `cache_results`              | `bool`                   | `false`            | Cache and return previous result for identical args                     |
-| `disable_cache_args`         | `Vec<String>`            | `[]`               | Args excluded from cache key computation                                |
-| `retry_for_errors`           | `Vec<String>`            | `[]`               | Error type names that trigger a retry                                   |
-| `on_diff_non_key_args_raise` | `bool`                   | `false`            | Raise if a duplicate is found with different non-key args               |
-| `is_workflow_task`           | `bool`                   | `false`            | Internal marker set by `#[rustvello::workflow]` or language adapters    |
-| `reroute_on_cc`              | `bool`                   | `false`            | Reroute to the existing invocation when hitting concurrency limits      |
-| `parallel_batch_size`        | `usize`                  | `100`              | Batch size used by `parallelize()`                                      |
-| `blocking`                   | `bool`                   | `false`            | Run on a blocking (OS) thread rather than Tokio                         |
-| `retry_delay_ms`             | `u64`                    | `0`                | First retry delay; `0` retries immediately (previous behaviour)         |
-| `retry_max_delay_ms`         | `u64`                    | `300000`           | Cap of the exponential retry delay, before jitter                       |
-| `retry_backoff`              | `f64`                    | `2.0`              | Delay growth factor per retry (values below `1.0` act as `1.0`)         |
-| `retry_jitter`               | `RetryJitter`            | `equal`            | `equal`, `full` or `none`                                               |
-| `timeout_ms`                 | `Option<u64>`            | `None`             | Execution deadline of one attempt; expiry fails with `TaskTimeoutError` |
-| `retry_on_timeout`           | `bool`                   | `true`             | Whether a timed-out attempt may be retried                              |
+| Field                        | Type                     | Default            | Description                                                                 |
+| ---------------------------- | ------------------------ | ------------------ | --------------------------------------------------------------------------- |
+| `max_retries`                | `u32`                    | `0`                | Maximum retry attempts on failure                                           |
+| `queue`                      | `String`                 | `"default"`        | Logical queue used for this task                                            |
+| `priority`                   | `f64`                    | `0.0`              | Priority within the queue, from `-100.0` through `100.0`                    |
+| `concurrency_control`        | `ConcurrencyControlType` | `Unlimited`        | Execution-time concurrency mode                                             |
+| `running_concurrency`        | `Option<u32>`            | `None` (unlimited) | Max simultaneous running instances                                          |
+| `registration_concurrency`   | `ConcurrencyControlType` | `Unlimited`        | Registration-time dedup mode                                                |
+| `key_arguments`              | `Vec<String>`            | `[]`               | Arg names used as the concurrency key for `Keys` mode                       |
+| `cache_results`              | `bool`                   | `false`            | Cache and return previous result for identical args                         |
+| `disable_cache_args`         | `Vec<String>`            | `[]`               | Args excluded from cache key computation                                    |
+| `retry_for_errors`           | `Vec<String>`            | `[]`               | Error type names that trigger a retry (exact names)                         |
+| `on_diff_non_key_args_raise` | `bool`                   | `false`            | Raise if a duplicate is found with different non-key args                   |
+| `is_workflow_task`           | `bool`                   | `false`            | Internal marker set by `#[rustvello::workflow]` or language adapters        |
+| `parallel_batch_size`        | `usize`                  | `100`              | Batch size used by `parallelize()`                                          |
+| `blocking`                   | `bool`                   | `false`            | Run on a blocking (OS) thread rather than Tokio                             |
+| `retry_delay_ms`             | `u64`                    | `0`                | First retry delay; `0` retries immediately (previous behaviour)             |
+| `retry_max_delay_ms`         | `u64`                    | `300000`           | Cap of the exponential retry delay, before jitter                           |
+| `retry_backoff`              | `f64`                    | `2.0`              | Delay growth factor per retry (values below `1.0` act as `1.0`)             |
+| `retry_jitter`               | `RetryJitter`            | `equal`            | `equal`, `full` or `none`                                                   |
+| `timeout_ms`                 | `Option<u64>`            | `None`             | Execution deadline of one attempt; `TaskTimeoutError` is raised in the body |
+| `retry_on_timeout`           | `bool`                   | `true`             | Whether a timed-out attempt may be retried                                  |
+| `timeout_grace_ms`           | `u64`                    | `10000`            | Time a body may run after its deadline before it is abandoned or killed     |
+| `max_recoveries`             | `Option<u32>`            | `None` (app value) | Recoveries after a dead worker; `0` runs the body at most once              |
+| `on_concurrency_limit`       | `OnConcurrencyLimit`     | `skip`             | A run refused by the limit: `skip` drops it, `wait` parks it                |
 
 Retry delays are stored in the backend, not slept in a worker; see
 {doc}`../retries-timeouts-cancellation` for the backoff formula, per-backend
@@ -170,7 +208,9 @@ FIFO; other backends preserve the original float precision.
 ### Retry only for some exceptions
 
 `retry_for_errors` lists exception class names; an attempt is retried only when
-the raised exception's class name contains one of them. From Python:
+the error's type, or for Python one of its parent classes, has exactly one of
+those names. A task can also raise `Retry` to ask for a retry itself; see
+{doc}`../retries-timeouts-cancellation`. From Python:
 
 ```python
 @app.task(max_retries=3, retry_for=(ConnectionError, TimeoutError))
@@ -202,6 +242,64 @@ graceful shutdown stops retrieving new work and drains invocations that have
 already started; stale pending or running ownership is recovered by the atomic
 service after an ungraceful worker loss.
 
+### What counts and when a place frees up
+
+The limit counts the task's own `PENDING` and `RUNNING` runs (per key with
+`Argument`). There is no lock to expire: a place is the run's own status, so it
+frees up when the run ends (any final status, a retry, a cancellation), when a
+hung run reaches its `timeout`, or when recovery takes over the run of a dead
+worker (`runner_dead_after_seconds`).
+
+### When the limit refuses a run: `on_concurrency_limit`
+
+| Value  | What a refused run does                                                                        |
+| ------ | ---------------------------------------------------------------------------------------------- |
+| `skip` | Default. It ends as `CONCURRENCY_CONTROLLED_FINAL` and never runs.                             |
+| `wait` | It is set to `CONCURRENCY_CONTROLLED` once and **parked**: out of the queue, nothing polls it. |
+
+A parked run waits under its task and key, in arrival order. When a run of
+that task frees its place, the oldest parked run of a key with room gets the
+place and goes back to its queue (`REROUTED`, one history entry). So a waiting
+run has exactly one `CONCURRENCY_CONTROLLED` and one `REROUTED` entry, however
+long it waited. SQLite and PostgreSQL wake in the same transaction that frees
+the place; the other backends wake right after it. The runner's maintenance
+pass (with recovery, every `recovery_check_interval_seconds`) wakes any parked
+run whose key has room, so a wake lost in a crash is repaired. Cancelling a
+parked run removes it from the parked set.
+
+```rust
+#[rustvello::task(concurrency = "task", on_concurrency_limit = "wait")]
+fn nightly_report() -> String { ... }
+```
+
+```python
+@app.task(concurrency="task", running_concurrency=1, on_concurrency_limit="wait")
+def nightly_report() -> str: ...
+```
+
+TOML `on_concurrency_limit = "wait"`, environment
+`RUSTVELLO__TASK__<TASK_NAME>__ON_CONCURRENCY_LIMIT=wait`.
+
+### Skip a trigger firing while the task runs: `skip_if_running`
+
+A cron or interval trigger with `skip_if_running` publishes nothing while the
+task's concurrency check refuses a new run with the trigger's arguments; the
+trigger run is recorded as skipped (`skipped_reason`). A task without a limit
+counts as limited to one pending or running run.
+
+```python
+app.trigger(nightly_report).on_cron("0 3 * * *", skip_if_running=True).register()
+app.trigger(nightly_report).on_interval(600, skip_if_running=True).register()
+```
+
+```rust
+TriggerBuilder::new()
+    .on_cron("0 3 * * *")?
+    .skip_if_running(true)
+    .build_and_register(&task_id, &store)
+    .await?;
+```
+
 Set with the macro attribute:
 
 ```rust
@@ -220,6 +318,7 @@ concurrency_control = "task"
 
 [tasks.per_user_task]
 concurrency_control = "argument"
+on_concurrency_limit = "wait"
 ```
 
 ---

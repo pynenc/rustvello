@@ -578,6 +578,18 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_cc_arg_lookup
                 ON cc_arg_pairs(task_id, arg_key, arg_value);
 
+            -- Runs parked by their concurrency limit (on_concurrency_limit = wait)
+            CREATE TABLE IF NOT EXISTS parked_invocations (
+                seq BIGSERIAL PRIMARY KEY,
+                invocation_id TEXT NOT NULL UNIQUE,
+                task_id TEXT NOT NULL,
+                cc_key TEXT NOT NULL,
+                parked_at TIMESTAMPTZ NOT NULL,
+                record_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_parked_order
+                ON parked_invocations(task_id, cc_key, parked_at, seq);
+
             -- Client data store
             CREATE TABLE IF NOT EXISTS client_data (
                 data_key TEXT PRIMARY KEY,
@@ -606,6 +618,12 @@ impl Database {
             CREATE TABLE IF NOT EXISTS retries (
                 invocation_id TEXT PRIMARY KEY,
                 count INTEGER NOT NULL DEFAULT 0
+            );
+
+            -- Retry carries (value handed to the next attempt)
+            CREATE TABLE IF NOT EXISTS retry_carries (
+                invocation_id TEXT PRIMARY KEY,
+                carry TEXT NOT NULL
             );
 
             -- Trigger conditions
@@ -742,6 +760,11 @@ impl Database {
                 sub_invocation_id TEXT NOT NULL,
                 PRIMARY KEY (workflow_id, sub_invocation_id)
             );
+            -- Purge lookups by invocation
+            CREATE INDEX IF NOT EXISTS idx_wf_sub_inv_sub
+                ON workflow_sub_invocations(sub_invocation_id);
+            CREATE INDEX IF NOT EXISTS idx_broker_queue_invocation
+                ON broker_queue(invocation_id);
 
             -- Runner execution contexts
             CREATE TABLE IF NOT EXISTS runner_contexts (
@@ -769,6 +792,7 @@ impl Database {
             ALTER TABLE broker_queue ADD COLUMN IF NOT EXISTS reserved_until TIMESTAMPTZ;
             -- Trigger outbox: pre-0.6 runs keep NULL and are never re-published.
             ALTER TABLE trg_trigger_runs ADD COLUMN IF NOT EXISTS planned_invocation_id TEXT;
+            ALTER TABLE trg_triggers ADD COLUMN IF NOT EXISTS skip_if_running BOOLEAN NOT NULL DEFAULT FALSE;
             CREATE INDEX IF NOT EXISTS idx_trg_runs_pending ON trg_trigger_runs(claimed_at)
                 WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS submission_publications (
@@ -791,6 +815,10 @@ impl Database {
             .await
             .map_err(pg_err)?;
         client
+            .batch_execute(crate::join::JOIN_DDL)
+            .await
+            .map_err(pg_err)?;
+        client
             .execute(
                 "INSERT INTO rustvello_schema_version (version) VALUES ($1)
                  ON CONFLICT (singleton) DO UPDATE SET version = EXCLUDED.version",
@@ -802,7 +830,7 @@ impl Database {
 }
 
 /// Version of the DDL batch in `apply_schema_ddl`; bump it whenever that batch changes.
-const SCHEMA_DDL_VERSION: i32 = 2;
+const SCHEMA_DDL_VERSION: i32 = 3;
 
 pub(crate) fn pg_err(e: RustvelloError) -> RustvelloError {
     e

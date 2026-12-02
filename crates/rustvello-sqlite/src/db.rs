@@ -295,6 +295,18 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_cc_arg_lookup
                 ON cc_arg_pairs(task_id, arg_key, arg_value);
 
+            -- Runs parked by their concurrency limit (on_concurrency_limit = wait)
+            CREATE TABLE IF NOT EXISTS parked_invocations (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                invocation_id TEXT NOT NULL UNIQUE,
+                task_id TEXT NOT NULL,
+                cc_key TEXT NOT NULL,
+                parked_at_us INTEGER NOT NULL,
+                record_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_parked_order
+                ON parked_invocations(task_id, cc_key, parked_at_us, seq);
+
             -- Client data store
             CREATE TABLE IF NOT EXISTS client_data (
                 data_key TEXT PRIMARY KEY,
@@ -316,6 +328,12 @@ impl Database {
             CREATE TABLE IF NOT EXISTS retries (
                 invocation_id TEXT PRIMARY KEY,
                 retry_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            -- Retry carries (value handed to the next attempt)
+            CREATE TABLE IF NOT EXISTS retry_carries (
+                invocation_id TEXT PRIMARY KEY,
+                carry TEXT NOT NULL
             );
 
             -- Trigger conditions
@@ -463,11 +481,18 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_runner_contexts_parent
                 ON runner_contexts(parent_runner_id);
 
-            -- Auto-purge schedule
+            -- Auto-purge schedule (finished invocations by time)
             CREATE TABLE IF NOT EXISTS auto_purge_schedule (
                 invocation_id TEXT PRIMARY KEY,
                 scheduled_at TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_auto_purge_schedule_at
+                ON auto_purge_schedule(scheduled_at);
+            -- Purge lookups: runner references and sub-invocation links
+            CREATE INDEX IF NOT EXISTS idx_history_runner
+                ON history(runner_id);
+            CREATE INDEX IF NOT EXISTS idx_wf_sub_inv_sub
+                ON workflow_sub_invocations(sub_invocation_id);
 
             -- Index for time-range queries on history (COALESCE for history_timestamp fallback)
             CREATE INDEX IF NOT EXISTS idx_history_timestamp
@@ -501,11 +526,16 @@ impl Database {
         // will publish; pre-0.6 rows keep NULL and are never re-published.
         let _ = conn
             .execute_batch("ALTER TABLE trg_trigger_runs ADD COLUMN planned_invocation_id TEXT");
+        let _ = conn.execute_batch(
+            "ALTER TABLE trg_triggers ADD COLUMN skip_if_running INTEGER NOT NULL DEFAULT 0",
+        );
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_trg_runs_pending ON trg_trigger_runs(claimed_at)
              WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL",
         )
         .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
+        conn.execute_batch(crate::state_backend::JOIN_SCHEMA)
+            .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
 
         Ok(())
     }

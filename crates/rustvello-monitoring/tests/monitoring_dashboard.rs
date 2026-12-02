@@ -111,6 +111,7 @@ async fn test_event_and_trigger_run_monitoring_views() {
         triggered_invocation_id: Some(InvocationId::from_string("triggered-invocation")),
         atomic_service_run_id: None,
         atomic_service_runner_id: None,
+        skipped_reason: None,
     };
     store.store_trigger_run(&run).await.unwrap();
 
@@ -268,6 +269,7 @@ async fn test_event_timeline_link_fits_generated_invocation_history() {
             triggered_invocation_id: Some(generated_id.clone()),
             atomic_service_run_id: None,
             atomic_service_runner_id: None,
+            skipped_reason: None,
         })
         .await
         .unwrap();
@@ -1811,6 +1813,8 @@ async fn test_health_reports_every_component() {
         "In-Memory"
     );
     assert_eq!(body["runners"]["active"], 0);
+    assert_eq!(body["retention"]["purge_hours"], 168.0);
+    assert_eq!(body["retention"]["purge"], "after 168 h");
     let problems = body["problems"].as_array().expect("problems");
     assert!(
         problems
@@ -1879,6 +1883,8 @@ async fn test_json_api_routes() {
     assert_eq!(config["implementations"]["state_backend"], "In-Memory");
     assert_eq!(config["implementations"]["broker"], "In-Memory");
     assert_eq!(config["config"]["app_id"], "test-json-api");
+    assert_eq!(config["retention"]["purge_hours"], 168.0);
+    assert_eq!(config["config"]["auto_final_invocation_purge_hours"], 168.0);
 
     let resp = client
         .get(format!(
@@ -2354,6 +2360,10 @@ async fn test_hierarchical_timeline() {
         assert!(
             investigation["error"].is_null(),
             "a successful invocation has no error"
+        );
+        assert!(
+            investigation["retry_carry"].is_null(),
+            "no Retry handed a carry"
         );
         assert!(investigation["history"].is_array());
         assert!(investigation["integrity"]["has_registered_event"]

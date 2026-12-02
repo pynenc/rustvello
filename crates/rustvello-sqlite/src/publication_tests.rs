@@ -225,13 +225,29 @@ async fn replay_rejects_different_content_and_purge_is_explicit() {
         .remove_invocation(&s.invocation.invocation_id)
         .await
         .unwrap();
-    // Removal must not let a replay inherit retained results/history/attempt identity.
+    // Control removal keeps the history, so a replay cannot inherit it.
     assert!(p
-        .submit(s)
+        .submit(s.clone())
         .await
         .unwrap_err()
         .to_string()
-        .contains("was removed"));
+        .contains("use a fresh ID"));
+    // After the full retention purge nothing of it remains: the ID is free.
+    SqliteStateBackend::new(Arc::clone(&db))
+        .purge_invocation(&s.invocation.invocation_id)
+        .await
+        .unwrap();
+    let remaining: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM submission_publications WHERE invocation_id = ?1",
+            [s.invocation.invocation_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
     assert!(p.submit(submission()).await.unwrap());
 }
 

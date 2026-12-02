@@ -2,13 +2,15 @@ use async_trait::async_trait;
 use redis::AsyncCommands;
 
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::orchestrator::OrchestratorConcurrency;
+use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::status::InvocationStatus;
 
-use super::{cc_pair_redis_key, deserialize_status_record, prefixed_key, RedisOrchestrator};
+use super::{
+    cc_pair_redis_key, deserialize_status_record, parking, prefixed_key, RedisOrchestrator,
+};
 use crate::connection::redis_err;
 
 #[async_trait]
@@ -241,5 +243,39 @@ impl OrchestratorConcurrency for RedisOrchestrator {
             .await
             .map_err(redis_err)?;
         Ok(result == 1)
+    }
+
+    async fn park_invocation(&self, parked: &ParkedInvocation) -> RustvelloResult<()> {
+        parking::park(&self.pool, parked).await
+    }
+
+    async fn wake_next_parked(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Option<ParkedInvocation>> {
+        parking::reserve_next(&self.pool, task_id, cc_key).await
+    }
+
+    async fn get_parked_keys(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> RustvelloResult<Vec<(TaskId, String)>> {
+        parking::keys(&self.pool, task_id).await
+    }
+
+    async fn get_parked_invocations(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Vec<ParkedInvocation>> {
+        parking::list(&self.pool, task_id, cc_key).await
+    }
+
+    async fn remove_parked_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        parking::unpark(&self.pool, invocation_id).await
     }
 }

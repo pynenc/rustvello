@@ -69,20 +69,21 @@ For the full architecture, see [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Typed Task System**: proc-macro `#[rustvello::task]` generates serializable params, deterministic call IDs, and compile-time auto-discovery via `inventory`
 - **Async Tasks**: `async fn` (Rust) and `async def` (Python) task bodies awaited natively on the worker's runtime or event loop, with the same retries, results and context propagation as synchronous tasks
 - **Idempotency Keys**: at-least-once execution with a stable invocation id per retry and recovery; `submit_with_key` / `submit_call_with_key` turn repeated submissions of one key into one invocation on SQLite and PostgreSQL
-- **Retries, Timeouts and Cancellation**: exponential backoff with jitter stored as durable delayed retries, per-attempt execution deadlines, and cooperative cancellation of queued or running invocations
+- **Retries, Timeouts and Cancellation**: exponential backoff with jitter stored as delayed deliveries on every built-in backend, `raise Retry(delay=..., carry=...)` from a task body, per-attempt deadlines that raise `TaskTimeoutError` inside the body before the attempt is abandoned or killed, `max_recoveries` per task, and cooperative cancellation of queued or running invocations
 - **Invocation State Machine**: 14-state FSM with guarded transitions, ownership tracking, and automatic recovery
 - **Declared Guarantees**: a per-backend guarantee matrix (atomic publication, exactly-once trigger firings, stale-owner recovery, ordering, durability, delayed retries) served at `/api/capabilities`, with every guaranteed cell backed by process-kill tests that gate releases
 - **Pluggable Backends**: Swap between in-memory, SQLite, Redis, PostgreSQL, MongoDB, and RabbitMQ backends via feature flags
-- **Concurrency Control**: Four levels (Unlimited, Task, Argument, None) enforced at both registration and execution time
+- **Concurrency Control**: Four levels (Unlimited, Task, Argument, None) enforced at both registration and execution time; a run over the limit is skipped or waits (`on_concurrency_limit`) and is woken by the run that frees the place; triggers can skip a firing while the task still runs (`skip_if_running`)
 - **Queues and Priorities**: Named logical queues, configurable runner selection, and finite float priorities with FIFO ties
 - **Trigger System**: Event-driven and cron-scheduled task execution with durable event/run evidence in memory and SQLite
 - **Client Data Store**: SHA-256 content-addressed external storage for large arguments/results with LRU caching
-- **Workflow System**: Explicit `#[rustvello::workflow]` roots, child identity propagation, and root-scoped deterministic replay
+- **Workflow System**: Explicit `#[rustvello::workflow]` roots, child identity propagation, and root-scoped deterministic replay; native `group`, `chord` and `chain` joins stored in the backend, with no worker slot held while waiting
 - **Recovery & Heartbeat**: Automatic detection and re-routing of stale invocations from crashed runners
 - **Monitoring Dashboard**: Browser-based UI for invocations, runners, workflows, trigger evidence, and timelines (Axum + Askama + HTMX)
 - **Cross-Language Support**: Closed `TaskLanguage`, canonical `language::module.name` task IDs, typed foreign tasks, and physical language queues
 - **Builder Pattern**: Fluent configuration with env var overrides (`RUSTVELLO__*`), TOML file support, and `.memory()`/`.sqlite()` presets
 - **Python Bindings**: Full PyO3 bridge for standalone Python usage and optional pynenc integration
+- **Retention**: finished invocations are purged after 7 days by default (`auto_final_invocation_purge_hours`; `0` keeps them), shown by the health report
 - **CLI Tool**: Run workers, inspect invocations, and purge data from the command line
 - **Shared Test Suite**: Macro-generated backend compliance tests ensuring all implementations satisfy the same contracts
 
@@ -107,7 +108,7 @@ Feature flags:
 
 ```toml
 [dependencies]
-rustvello = { version = "0.9", features = ["sqlite"] }
+rustvello = { version = "0.10", features = ["sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use rustvello_core::broker::Broker;
+use rustvello_core::client_data_store::ClientDataStoreManager;
 use rustvello_core::orchestrator::InvocationControlBackend;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::task::TaskRegistry;
@@ -29,6 +30,8 @@ pub(crate) struct RunnerControlPlane {
     pub(crate) state_backend: Arc<dyn StateBackend>,
     pub(crate) task_catalog: Arc<TaskCatalog>,
     pub(crate) trigger_manager: Option<Arc<TriggerManager>>,
+    /// Client data store the retention purge cleans; `None` skips that step.
+    pub(crate) client_data_store: Option<Arc<ClientDataStoreManager>>,
     shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
@@ -55,6 +58,7 @@ impl RunnerControlPlane {
             state_backend,
             task_catalog: Arc::new(TaskCatalog::from_registry((*task_registry).clone())),
             trigger_manager: trigger_manager.map(Arc::new),
+            client_data_store: None,
             shutdown_tx: Arc::new(shutdown_tx),
         }
     }
@@ -81,6 +85,7 @@ impl RunnerControlPlane {
             state_backend,
             task_catalog,
             trigger_manager: trigger_manager.map(Arc::new),
+            client_data_store: None,
             shutdown_tx: Arc::new(shutdown_tx),
         }
     }
@@ -123,17 +128,14 @@ impl RunnerControlPlane {
         super::dispatcher::claim_next(self).await
     }
 
-    pub(crate) fn task_registry(&self) -> &TaskRegistry {
-        self.task_catalog.registry()
-    }
-
     /// Check at start-up that every backend accepts this runner's reads and
     /// writes, then store the runner context and the first heartbeat.
     ///
     /// A backend that refuses the runner's credentials (for example MongoDB
     /// "not authorized on <db>") makes the runner exit with the backend name,
     /// the refused action and the backend's own error, instead of starting
-    /// and silently failing every heartbeat.
+    /// and silently failing every heartbeat. It also refuses to start when
+    /// the backends cannot store a retry delay durably.
     pub(crate) async fn startup_check(
         &self,
         runner_id: &RunnerId,
@@ -197,6 +199,19 @@ impl RunnerControlPlane {
             .count_invocations_in_queues(&queues, None)
             .await
             .map_err(|e| refused("broker", broker, "the queue depth read", &e))?;
+        // Retry backoff is stored in the backend, never slept through in a
+        // worker. Refuse to start rather than fail the first delayed retry.
+        if !self.lifecycle().supports_durable_retry_delay()? {
+            return Err(rustvello_core::error::RustvelloError::Configuration {
+                message: format!(
+                    "broker ({broker}) has no durable delayed delivery, so retry backoff \
+                     delays cannot be stored for app '{}'. Every built-in broker provides it; \
+                     a custom broker must implement Broker::supports_delayed_delivery and \
+                     Broker::route_invocation_after",
+                    self.app_id
+                ),
+            });
+        }
         tracing::info!(
             "backend check passed: broker={broker}, orchestrator={orchestrator}, state_backend={state_backend}"
         );
@@ -222,6 +237,12 @@ impl RunnerControlPlane {
             .await
     }
 
+    /// Remove finished invocations past the retention; see
+    /// `auto_final_invocation_purge_hours`.
+    pub(crate) async fn run_auto_purge(&self) -> RustvelloResult<usize> {
+        self.lifecycle().run_auto_purge().await
+    }
+
     pub(crate) async fn evaluate_triggers(
         &self,
         runner_id: &RunnerId,
@@ -237,6 +258,7 @@ impl RunnerControlPlane {
             Arc::clone(&self.state_backend),
             Arc::clone(&self.broker),
             self.trigger_manager.as_deref().cloned(),
+            self.client_data_store.clone(),
             self.config.auto_final_invocation_purge_hours,
         )
     }

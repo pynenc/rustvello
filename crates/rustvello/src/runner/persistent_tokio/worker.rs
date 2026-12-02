@@ -316,6 +316,11 @@ impl PersistentTokioRunner {
                             tracing::error!("Trigger evaluation cycle failed: {}", e);
                         }
                     }
+                    match self.control_plane.run_auto_purge().await {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!("auto-purge: removed {n} finished invocation(s)"),
+                        Err(e) => tracing::error!("Auto-purge cycle failed: {}", e),
+                    }
                     let svc_end = chrono::Utc::now();
                     if let Err(e) = self
                         .control_plane

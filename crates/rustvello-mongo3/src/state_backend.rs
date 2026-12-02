@@ -17,6 +17,7 @@ const INV_COL: &str = "state_invocations";
 const CALL_COL: &str = "state_calls";
 const RESULT_COL: &str = "state_results";
 const ERROR_COL: &str = "state_errors";
+const RETRY_CARRY_COL: &str = "state_retry_carries";
 const HISTORY_COL: &str = "state_history";
 const WF_RUNS_COL: &str = "state_workflow_runs";
 const WF_DATA_COL: &str = "state_workflow_data";
@@ -31,7 +32,7 @@ const RUNNER_CTX_COL: &str = "state_runner_contexts";
 /// BSON documents keyed by their IDs.
 #[non_exhaustive]
 pub struct Mongo3StateBackend {
-    pool: Arc<MongoPool>,
+    pub(crate) pool: Arc<MongoPool>,
 }
 
 impl Mongo3StateBackend {
@@ -67,6 +68,7 @@ impl StateBackendCore for Mongo3StateBackend {
         let update = doc! {
             "$set": {
                 "data": &inv_json,
+                "call_id": call.call_id.to_string(),
                 "workflow_id": invocation.workflow.as_ref().map(|w| w.workflow_id.to_string()),
                 "parent_invocation_id": invocation.parent_invocation_id.as_ref().map(ToString::to_string),
             }
@@ -270,6 +272,116 @@ impl StateBackendCore for Mongo3StateBackend {
         Ok(result)
     }
 
+    async fn set_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+        carry: Option<&str>,
+    ) -> RustvelloResult<()> {
+        let db = self.pool.db().await?;
+        let col = db.collection::<mongodb::bson::Document>(RETRY_CARRY_COL);
+        let filter = doc! { "_id": invocation_id.to_string() };
+        match carry {
+            Some(carry) => {
+                col.update_one(
+                    filter,
+                    doc! { "$set": { "carry": carry } },
+                    Some(
+                        mongodb::options::UpdateOptions::builder()
+                            .upsert(true)
+                            .build(),
+                    ),
+                )
+                .await
+                .map_err(mongo_err)?;
+            }
+            None => {
+                col.delete_one(filter, None).await.map_err(mongo_err)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_retry_carry(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<Option<String>> {
+        let db = self.pool.db().await?;
+        let col = db.collection::<mongodb::bson::Document>(RETRY_CARRY_COL);
+        let filter = doc! { "_id": invocation_id.to_string() };
+        let result = col.find_one(filter, None).await.map_err(mongo_err)?;
+        Ok(result.and_then(|d| d.get_str("carry").ok().map(ToString::to_string)))
+    }
+
+    async fn purge_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<rustvello_core::purge::PurgedState> {
+        let db = self.pool.db().await?;
+        let id = invocation_id.to_string();
+        let inv_col = db.collection::<mongodb::bson::Document>(INV_COL);
+        let invocation: Option<InvocationDTO> = inv_col
+            .find_one(doc! { "_id": &id }, None)
+            .await
+            .map_err(mongo_err)?
+            .and_then(|d| d.get_str("data").ok().map(ToString::to_string))
+            .and_then(|data| serde_json::from_str(&data).ok());
+        let mut held: Vec<String> = Vec::new();
+        if let Some(invocation) = &invocation {
+            let call_id = invocation.call_id.to_string();
+            let shared = inv_col
+                .find_one(doc! { "call_id": &call_id, "_id": { "$ne": &id } }, None)
+                .await
+                .map_err(mongo_err)?
+                .is_some();
+            if !shared {
+                let call_col = db.collection::<mongodb::bson::Document>(CALL_COL);
+                if let Some(call) = call_col
+                    .find_one(doc! { "_id": &call_id }, None)
+                    .await
+                    .map_err(mongo_err)?
+                    .and_then(|d| d.get_str("data").ok().map(ToString::to_string))
+                    .and_then(|data| serde_json::from_str::<CallDTO>(&data).ok())
+                {
+                    held.extend(call.serialized_arguments.0.into_values());
+                }
+                call_col
+                    .delete_one(doc! { "_id": &call_id }, None)
+                    .await
+                    .map_err(mongo_err)?;
+            }
+        }
+        if let Some(result) = db
+            .collection::<mongodb::bson::Document>(RESULT_COL)
+            .find_one(doc! { "_id": &id }, None)
+            .await
+            .map_err(mongo_err)?
+            .and_then(|d| d.get_str("result").ok().map(ToString::to_string))
+        {
+            held.push(result);
+        }
+        // PURGE RECORDS (state, MongoDB 3.6): `(collection, field holding the
+        // invocation id)`, deleted in order; the invocation document is last.
+        for (col_name, field) in [
+            (RESULT_COL, "_id"),
+            (ERROR_COL, "_id"),
+            (RETRY_CARRY_COL, "_id"),
+            (HISTORY_COL, "invocation_id"),
+            (WF_RUNS_COL, "_id"),
+            (WF_DATA_COL, "workflow_id"),
+            (WF_SUB_COL, "workflow_id"),
+            (WF_SUB_COL, "sub_invocation_id"),
+            (INV_COL, "_id"),
+        ] {
+            db.collection::<mongodb::bson::Document>(col_name)
+                .delete_many(doc! { field: &id }, None)
+                .await
+                .map_err(mongo_err)?;
+        }
+        Ok(rustvello_core::purge::PurgedState::with_client_data(
+            held.iter().map(String::as_str),
+        ))
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         for col_name in [
@@ -277,6 +389,7 @@ impl StateBackendCore for Mongo3StateBackend {
             CALL_COL,
             RESULT_COL,
             ERROR_COL,
+            RETRY_CARRY_COL,
             HISTORY_COL,
             WF_RUNS_COL,
             WF_DATA_COL,
@@ -287,6 +400,7 @@ impl StateBackendCore for Mongo3StateBackend {
             let col = db.collection::<mongodb::bson::Document>(col_name);
             col.delete_many(doc! {}, None).await.map_err(mongo_err)?;
         }
+        self.purge_joins().await?;
         Ok(())
     }
 }
@@ -759,6 +873,25 @@ impl StateBackendRunner for Mongo3StateBackend {
             iter.collect()
         };
         Ok(ids)
+    }
+
+    async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()> {
+        let db = self.pool.db().await?;
+        db.collection::<mongodb::bson::Document>(RUNNER_CTX_COL)
+            .delete_one(doc! { "_id": runner_id }, None)
+            .await
+            .map_err(mongo_err)?;
+        Ok(())
+    }
+
+    async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool> {
+        let db = self.pool.db().await?;
+        Ok(db
+            .collection::<mongodb::bson::Document>(HISTORY_COL)
+            .find_one(doc! { "runner_id": runner_id }, None)
+            .await
+            .map_err(mongo_err)?
+            .is_some())
     }
 
     async fn count_invocations_by_runner(&self, runner_id: &str) -> RustvelloResult<usize> {

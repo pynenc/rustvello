@@ -1,5 +1,6 @@
 mod blocking;
 mod concurrency;
+pub(crate) mod parking;
 mod query;
 mod recovery;
 mod status;
@@ -40,7 +41,10 @@ pub struct RedisOrchestrator {
     pub(crate) cc_rev_prefix: String,
     pub(crate) heartbeat_prefix: String,
     pub(crate) retries_prefix: String,
-    pub(crate) auto_purge_prefix: String,
+    /// Sorted set of finished invocations, scored by when they finished (ms).
+    pub(crate) auto_purge_key: String,
+    /// Per invocation, the task and call index sets it was added to.
+    pub(crate) inv_idx_prefix: String,
     pub(crate) atomic_timeline_key: String,
     pub(crate) atomic_timeline_sequence_key: String,
 }
@@ -57,7 +61,8 @@ impl RedisOrchestrator {
             cc_rev_prefix: format!("{p}orch:cc_rev:"),
             heartbeat_prefix: format!("{p}orch:heartbeat:"),
             retries_prefix: format!("{p}orch:retries:"),
-            auto_purge_prefix: format!("{p}orch:auto_purge:"),
+            auto_purge_key: format!("{p}orch:auto_purge"),
+            inv_idx_prefix: format!("{p}orch:inv_idx:"),
             atomic_timeline_key: format!("{p}orch:atomic_timeline"),
             atomic_timeline_sequence_key: format!("{p}orch:atomic_timeline_sequence"),
             pool,

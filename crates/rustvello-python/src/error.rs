@@ -24,6 +24,9 @@ create_exception!(rustvello, TaskNotRegisteredError, TaskError);
 create_exception!(rustvello, CycleDetectedError, TaskError);
 create_exception!(rustvello, RunnerNotExecutableError, TaskError);
 create_exception!(rustvello, TaskClassNotFoundError, TaskError);
+// Raised inside a task body when its execution deadline passes (Celery users:
+// `SoftTimeLimitExceeded` is an alias).
+create_exception!(rustvello, TaskTimeoutError, TaskError);
 
 // Invocation hierarchy
 create_exception!(rustvello, InvocationError, RustvelloError);
@@ -58,9 +61,14 @@ pub fn to_py_err(e: CoreError) -> PyErr {
 fn to_py_err_impl(py: Python<'_>, e: CoreError) -> PyErr {
     match e {
         // ── Retry ───────────────────────────────────────────────
-        CoreError::Retry { reason } => {
-            let err = RetryError::new_err(format!("retry requested: {reason}"));
-            let _ = err.value(py).setattr("reason", &*reason);
+        CoreError::Retry(request) => {
+            let err = RetryError::new_err("retry requested");
+            {
+                let val = err.value(py);
+                let _ = val.setattr("delay", request.delay.map(|d| d.as_secs_f64()));
+                let _ = val.setattr("max_retries", request.max_retries);
+                let _ = val.setattr("carry", request.carry.as_deref());
+            }
             err
         }
         CoreError::ConcurrencyRetry { task_id, reason } => {
@@ -206,6 +214,7 @@ fn to_py_err_impl(py: Python<'_>, e: CoreError) -> PyErr {
             error_type,
             message,
             traceback,
+            ..
         } => {
             let err = RunnerError::new_err(format!("{error_type}: {message}"));
             {
@@ -266,6 +275,7 @@ pub fn register_exceptions(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<
         "TaskClassNotFoundError",
         py.get_type::<TaskClassNotFoundError>(),
     )?;
+    m.add("TaskTimeoutError", py.get_type::<TaskTimeoutError>())?;
 
     // Invocation
     m.add("InvocationError", py.get_type::<InvocationError>())?;
@@ -320,9 +330,7 @@ mod tests {
     #[test]
     fn retry_maps_to_retry_error() {
         Python::attach(|py| {
-            let err = to_py_err(CoreError::Retry {
-                reason: "transient".into(),
-            });
+            let err = to_py_err(rustvello_core::error::Retry::new().max_retries(2).into());
             assert!(err.is_instance_of::<RetryError>(py));
             assert!(err.is_instance_of::<RustvelloError>(py));
         });

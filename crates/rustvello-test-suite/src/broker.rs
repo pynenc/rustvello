@@ -4,7 +4,7 @@
 //! Backend crates call these with their concrete implementation.
 
 use rustvello_core::broker::Broker;
-use rustvello_proto::identifiers::InvocationId;
+use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
 use crate::helpers::{generate_invocation_ids, test_foreign_task_id, test_task_id};
 
@@ -266,19 +266,66 @@ pub async fn test_global_queue_language_fallback(broker: &dyn Broker) {
     assert_eq!(got, Some(inv));
 }
 
+/// Delay used by the delayed-delivery suites. One second is the smallest
+/// delay bucket of the RabbitMQ broker, so every backend delivers it on time.
+const DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a suite waits for a delayed entry before failing. Generous, so a
+/// slow test server does not make the suites flaky.
+const DELIVERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn assert_supports_delayed_delivery(broker: &dyn Broker) {
+    assert!(
+        broker.supports_delayed_delivery(),
+        "the {} broker must provide durable delayed delivery",
+        broker.backend_name()
+    );
+}
+
+/// Poll a queue until it delivers an entry or the deadline passes.
+async fn retrieve_when_due(
+    broker: &dyn Broker,
+    queue_name: &str,
+    task_id: Option<&TaskId>,
+) -> Option<InvocationId> {
+    let deadline = tokio::time::Instant::now() + DELIVERY_DEADLINE;
+    loop {
+        if let Some(id) = broker
+            .retrieve_invocation_from_queue(queue_name, task_id)
+            .await
+            .unwrap()
+        {
+            return Some(id);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Poll the queue depth until it reaches `expected` or the deadline passes.
+async fn wait_for_count(broker: &dyn Broker, queue_name: &str, expected: usize) -> usize {
+    let deadline = tokio::time::Instant::now() + DELIVERY_DEADLINE;
+    loop {
+        let count = broker
+            .count_invocations_in_queues(&[queue_name.to_owned()], None)
+            .await
+            .unwrap();
+        if count >= expected || tokio::time::Instant::now() >= deadline {
+            return count;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Delayed delivery is either durable and honest (hidden until due, then
 /// delivered once) or explicitly refused; never silently immediate.
 pub async fn test_delayed_delivery_capability(broker: &dyn Broker) {
     let task = test_task_id("delayed_task");
     let inv = InvocationId::new();
     let routed = broker
-        .route_invocation_after(
-            &inv,
-            Some(&task),
-            "default",
-            0.0,
-            std::time::Duration::from_millis(600),
-        )
+        .route_invocation_after(&inv, Some(&task), "default", 0.0, DELAY)
         .await;
     if !broker.supports_delayed_delivery() {
         assert!(
@@ -297,12 +344,8 @@ pub async fn test_delayed_delivery_capability(broker: &dyn Broker) {
         None
     );
     assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
-    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
     assert_eq!(
-        broker
-            .retrieve_invocation_from_queue("default", Some(&task))
-            .await
-            .unwrap(),
+        retrieve_when_due(broker, "default", Some(&task)).await,
         Some(inv)
     );
     assert_eq!(
@@ -312,6 +355,188 @@ pub async fn test_delayed_delivery_capability(broker: &dyn Broker) {
             .unwrap(),
         None
     );
+}
+
+/// A delayed entry is invisible to every retrieval path until its delay has
+/// elapsed, then delivered exactly once, never early.
+pub async fn test_delayed_delivery_invisible_until_due(broker: &dyn Broker) {
+    assert_supports_delayed_delivery(broker);
+    let task = test_task_id("delayed_hidden");
+    let inv = InvocationId::new();
+    let routed_at = tokio::time::Instant::now();
+    broker
+        .route_invocation_after(&inv, Some(&task), "default", 0.0, DELAY)
+        .await
+        .unwrap();
+
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+    assert_eq!(broker.retrieve_invocation(Some(&task)).await.unwrap(), None);
+    assert_eq!(
+        broker
+            .retrieve_invocation_for_language(TaskLanguage::Rust)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(broker
+        .retrieve_invocations(10, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let delivered = retrieve_when_due(broker, "default", Some(&task)).await;
+    assert!(
+        routed_at.elapsed() >= DELAY,
+        "delivered after {:?}, before its {DELAY:?} delay",
+        routed_at.elapsed()
+    );
+    assert_eq!(delivered, Some(inv));
+    // Delivered once: nothing is left behind, even after a further wait.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
+}
+
+/// A delayed entry of another runtime stays hidden from that runtime's worker
+/// until due, and is never handed to a worker of a different language.
+pub async fn test_delayed_delivery_language_routing(broker: &dyn Broker) {
+    assert_supports_delayed_delivery(broker);
+    let py_task = test_foreign_task_id(TaskLanguage::Python, "delayed_train");
+    let inv = InvocationId::new();
+    broker
+        .route_invocation_after(&inv, Some(&py_task), "default", 0.0, DELAY)
+        .await
+        .unwrap();
+    assert_eq!(
+        broker
+            .retrieve_invocation_for_language(TaskLanguage::Python)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(wait_for_count(broker, "default", 1).await, 1);
+    assert_eq!(
+        broker
+            .retrieve_invocation_for_language(TaskLanguage::Rust)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        broker
+            .retrieve_invocation_for_language(TaskLanguage::Python)
+            .await
+            .unwrap(),
+        Some(inv)
+    );
+}
+
+/// Queue counts include due entries only.
+pub async fn test_delayed_delivery_counts_exclude_delayed(broker: &dyn Broker) {
+    assert_supports_delayed_delivery(broker);
+    let task = test_task_id("delayed_count");
+    let ready = InvocationId::new();
+    let delayed = InvocationId::new();
+    broker
+        .route_invocation_with_options(&ready, Some(&task), "default", 0.0)
+        .await
+        .unwrap();
+    broker
+        .route_invocation_after(&delayed, Some(&task), "default", 0.0, DELAY)
+        .await
+        .unwrap();
+
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 1);
+    assert_eq!(broker.count_invocations(Some(&task)).await.unwrap(), 1);
+    assert_eq!(
+        broker
+            .count_invocations_in_queues(&["default".to_owned()], Some(&task))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        broker.retrieve_invocation(Some(&task)).await.unwrap(),
+        Some(ready)
+    );
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
+
+    assert_eq!(wait_for_count(broker, "default", 1).await, 1);
+    assert_eq!(broker.count_invocations(Some(&task)).await.unwrap(), 1);
+    assert_eq!(
+        broker.retrieve_invocation(Some(&task)).await.unwrap(),
+        Some(delayed)
+    );
+}
+
+/// Purge removes delayed entries too, for all tasks or for one task.
+pub async fn test_delayed_delivery_purge_removes_delayed(broker: &dyn Broker) {
+    assert_supports_delayed_delivery(broker);
+    let task_a = test_task_id("delayed_purge_a");
+    let task_b = test_task_id("delayed_purge_b");
+    for task in [&task_a, &task_b] {
+        broker
+            .route_invocation_after(&InvocationId::new(), Some(task), "default", 0.0, DELAY)
+            .await
+            .unwrap();
+    }
+    broker
+        .route_invocation_after(&InvocationId::new(), Some(&task_b), "reports", 0.0, DELAY)
+        .await
+        .unwrap();
+
+    // One task: only its delayed entries go.
+    broker.purge(Some(&task_a)).await.unwrap();
+    assert_eq!(wait_for_count(broker, "default", 1).await, 1);
+    assert_eq!(wait_for_count(broker, "reports", 1).await, 1);
+    assert_eq!(
+        broker.retrieve_invocation(Some(&task_a)).await.unwrap(),
+        None
+    );
+    assert_eq!(broker.count_invocations(Some(&task_b)).await.unwrap(), 2);
+
+    // Everything: delayed entries in every queue go, and never come back.
+    broker
+        .route_invocation_after(&InvocationId::new(), Some(&task_a), "default", 0.0, DELAY)
+        .await
+        .unwrap();
+    broker.purge(None).await.unwrap();
+    tokio::time::sleep(DELAY + std::time::Duration::from_millis(500)).await;
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+    assert_eq!(
+        broker
+            .retrieve_invocation_from_queue("reports", None)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// Once several delayed entries are due, priority (then FIFO) decides the order.
+pub async fn test_delayed_delivery_due_entries_respect_priority(broker: &dyn Broker) {
+    assert_supports_delayed_delivery(broker);
+    let task = test_task_id("delayed_priority");
+    let low = InvocationId::new();
+    let high_first = InvocationId::new();
+    let high_second = InvocationId::new();
+    for (id, priority) in [(&low, -50.0), (&high_first, 50.0), (&high_second, 50.0)] {
+        broker
+            .route_invocation_after(id, Some(&task), "default", priority, DELAY)
+            .await
+            .unwrap();
+    }
+    assert_eq!(wait_for_count(broker, "default", 3).await, 3);
+    for expected in [high_first, high_second, low] {
+        assert_eq!(
+            broker
+                .retrieve_invocation_from_queue("default", Some(&task))
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+    }
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
 }
 
 /// Macro to generate all broker suite tests for a given setup expression.
@@ -409,6 +634,36 @@ macro_rules! broker_suite {
         async fn suite_broker_delayed_delivery_capability() {
             let broker = $setup;
             $crate::broker::test_delayed_delivery_capability(&broker).await;
+        }
+
+        #[tokio::test]
+        async fn suite_broker_delayed_delivery_invisible_until_due() {
+            let broker = $setup;
+            $crate::broker::test_delayed_delivery_invisible_until_due(&broker).await;
+        }
+
+        #[tokio::test]
+        async fn suite_broker_delayed_delivery_language_routing() {
+            let broker = $setup;
+            $crate::broker::test_delayed_delivery_language_routing(&broker).await;
+        }
+
+        #[tokio::test]
+        async fn suite_broker_delayed_delivery_counts_exclude_delayed() {
+            let broker = $setup;
+            $crate::broker::test_delayed_delivery_counts_exclude_delayed(&broker).await;
+        }
+
+        #[tokio::test]
+        async fn suite_broker_delayed_delivery_purge_removes_delayed() {
+            let broker = $setup;
+            $crate::broker::test_delayed_delivery_purge_removes_delayed(&broker).await;
+        }
+
+        #[tokio::test]
+        async fn suite_broker_delayed_delivery_due_entries_respect_priority() {
+            let broker = $setup;
+            $crate::broker::test_delayed_delivery_due_entries_respect_priority(&broker).await;
         }
     };
 }
@@ -539,6 +794,41 @@ macro_rules! async_broker_suite {
         async fn suite_broker_delayed_delivery_capability() {
             let (_c, broker) = $setup.await;
             $crate::broker::test_delayed_delivery_capability(&broker).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_broker_delayed_delivery_invisible_until_due() {
+            let (_c, broker) = $setup.await;
+            $crate::broker::test_delayed_delivery_invisible_until_due(&broker).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_broker_delayed_delivery_language_routing() {
+            let (_c, broker) = $setup.await;
+            $crate::broker::test_delayed_delivery_language_routing(&broker).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_broker_delayed_delivery_counts_exclude_delayed() {
+            let (_c, broker) = $setup.await;
+            $crate::broker::test_delayed_delivery_counts_exclude_delayed(&broker).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_broker_delayed_delivery_purge_removes_delayed() {
+            let (_c, broker) = $setup.await;
+            $crate::broker::test_delayed_delivery_purge_removes_delayed(&broker).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_broker_delayed_delivery_due_entries_respect_priority() {
+            let (_c, broker) = $setup.await;
+            $crate::broker::test_delayed_delivery_due_entries_respect_priority(&broker).await;
         }
     };
 }

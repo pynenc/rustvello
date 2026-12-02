@@ -1,13 +1,13 @@
 use async_trait::async_trait;
 
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::orchestrator::OrchestratorConcurrency;
+use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::status::ConcurrencyControlType;
 
-use super::PostgresOrchestrator;
+use super::{parking, PostgresOrchestrator};
 use crate::db::pg_err;
 
 #[async_trait]
@@ -221,5 +221,58 @@ impl OrchestratorConcurrency for PostgresOrchestrator {
 
         tx.commit().await.map_err(pg_err)?;
         Ok(allowed)
+    }
+
+    async fn park_invocation(&self, parked: &ParkedInvocation) -> RustvelloResult<()> {
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        parking::park(&tx, parked).await?;
+        tx.commit().await
+    }
+
+    async fn wake_next_parked(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Option<ParkedInvocation>> {
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        let woken = parking::reserve_next(&tx, &task_id.to_string(), cc_key).await?;
+        tx.commit().await?;
+        Ok(woken)
+    }
+
+    async fn get_parked_keys(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> RustvelloResult<Vec<(TaskId, String)>> {
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        let keys = parking::keys(&tx, task_id).await?;
+        tx.commit().await?;
+        Ok(keys)
+    }
+
+    async fn get_parked_invocations(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+    ) -> RustvelloResult<Vec<ParkedInvocation>> {
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        let parked = parking::list(&tx, &task_id.to_string(), cc_key).await?;
+        tx.commit().await?;
+        Ok(parked)
+    }
+
+    async fn remove_parked_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        let removed = parking::unpark(&tx, invocation_id.as_str()).await?;
+        tx.commit().await?;
+        Ok(removed)
     }
 }

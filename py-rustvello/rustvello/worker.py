@@ -10,6 +10,13 @@ Two entry points share this module:
   stdin/stdout (see ``crates/rustvello/src/runner/executor/subprocess.rs``): it prints a
   ready line after importing the app, then answers one request per line. Anything the
   task prints goes to stderr so the protocol stream stays clean.
+
+A request's ``deadline_ms`` arms ``SIGALRM`` for the attempt's deadline. Its handler
+raises ``rustvello.TaskTimeoutError`` inside a running synchronous body (interrupting
+``time.sleep`` and blocking reads) or cancels a running coroutine; it does nothing
+once the body has returned. Task code must not use ``signal.alarm`` or
+``ITIMER_REAL`` itself. A body still running after ``timeout_grace`` is killed with
+its process by the runner.
 """
 
 from __future__ import annotations
@@ -52,12 +59,30 @@ def load_app(import_path: str) -> App:
 
 
 def _error_response(exc: BaseException) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "error_type": type(exc).__name__,
-        "message": str(exc),
-        "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
-    }
+    from rustvello.retry import task_error_report
+
+    return {"ok": False, **json.loads(task_error_report(exc))}
+
+
+def _arm_deadline(deadline_ms: Any) -> bool:
+    """Start the deadline timer of one request; ``False`` when there is none to arm.
+
+    Only armed when the deadline handler is installed (``run_child``): the default
+    ``SIGALRM`` action would end the process.
+    """
+    from rustvello.app import _deliver_deadline_signal
+
+    if deadline_ms is None or not hasattr(signal, "setitimer"):
+        return False
+    if signal.getsignal(signal.SIGALRM) is not _deliver_deadline_signal:
+        return False
+    signal.setitimer(signal.ITIMER_REAL, max(float(deadline_ms), 1.0) / 1000.0)
+    return True
+
+
+def _disarm_deadline(armed: bool) -> None:
+    if armed:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def execute_request(app: App, request: dict[str, Any]) -> dict[str, Any]:
@@ -79,9 +104,11 @@ def execute_request(app: App, request: dict[str, Any]) -> dict[str, Any]:
             traceparent=request.get("traceparent"),
             tracestate=request.get("tracestate"),
         )
+        armed = _arm_deadline(request.get("deadline_ms"))
         try:
             result = _run_python_task(handle._func, json.dumps(request.get("args") or {}))
         finally:
+            _disarm_deadline(armed)
             clear_current_invocation_context()
     except BaseException as exc:  # noqa: BLE001 - every failure must reach the executor as a response
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -126,6 +153,10 @@ def run_child(import_path: str) -> int:
     protocol_out = os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1)
     sys.stdout = sys.stderr
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if hasattr(signal, "SIGALRM"):
+        from rustvello.app import _deliver_deadline_signal
+
+        signal.signal(signal.SIGALRM, _deliver_deadline_signal)
     try:
         app = load_app(import_path)
     except Exception:  # noqa: BLE001 - the executor reports a missing ready line as a configuration error

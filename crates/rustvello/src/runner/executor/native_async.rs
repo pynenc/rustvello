@@ -5,7 +5,10 @@ use std::sync::Arc;
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::Instrument;
 
-use rustvello_core::context::{InvocationContext, RunnerContext, INVOCATION_CTX, RUNNER_CTX};
+use rustvello_core::context::{
+    current_attempt_signal, InvocationContext, RunnerContext, ATTEMPT_SIGNAL, INVOCATION_CTX,
+    RUNNER_CTX,
+};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::observability::in_w3c_trace_context;
 use rustvello_core::task::DynTask;
@@ -27,7 +30,8 @@ impl Drop for AbortOnDrop {
 /// Await an async task body as its own Tokio task.
 ///
 /// The body holds no blocking thread; the caller's permit (one worker slot)
-/// bounds concurrency. The invocation and runner contexts are task-locals and
+/// bounds concurrency. The invocation and runner contexts and the attempt
+/// signal (deadline, timeout, abandon) are task-locals and
 /// the W3C context is attached on every poll, so all of them survive `.await`
 /// points without touching the thread-local fallbacks that other bodies polled
 /// on the same thread would observe. The current tracing span is carried in.
@@ -44,6 +48,7 @@ pub(crate) async fn execute_native_async(
 ) -> RustvelloResult<String> {
     let invocation_id = invocation_context.invocation_id.clone();
     let body = in_w3c_trace_context(&invocation_context.trace_context, task.execute_async(args));
+    let body = ATTEMPT_SIGNAL.scope(current_attempt_signal().unwrap_or_default(), body);
     let body = INVOCATION_CTX
         .scope(invocation_context, RUNNER_CTX.scope(runner_context, body))
         .instrument(tracing::Span::current());
@@ -71,6 +76,7 @@ async fn join_task_body(
                 "async task body for invocation {invocation_id} was cancelled: {error}"
             ),
             traceback: None,
+            error_types: Vec::new(),
         }),
     }
 }

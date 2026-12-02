@@ -1,6 +1,6 @@
 # Rustvello
 
-> Rustvello is a distributed task queue and orchestration engine with a Rust core and Python bindings (`pip install rustvello`, `cargo add rustvello`). Producers submit invocations of registered tasks (`@app.task` in Python, `#[rustvello::task]` in Rust, sync or async) to a shared backend; workers (`python -m rustvello.worker module:app`, `App.run()`, `into_runner()`) execute them. It has retries with durable exponential backoff, per-attempt timeouts, cancellation, cron triggers with exactly-once firings, idempotency keys for submissions, workflows, and a monitoring API. Backends: SQLite and PostgreSQL (every guarantee, process-kill tested), Redis, MongoDB, RabbitMQ and in-memory (see the guarantee matrix). Status: beta.
+> Rustvello is a distributed task queue and orchestration engine with a Rust core and Python bindings (`pip install rustvello`, `cargo add rustvello`). Producers submit invocations of registered tasks (`@app.task` in Python, `#[rustvello::task]` in Rust, sync or async) to a shared backend; workers (`python -m rustvello.worker module:app`, `App.run()`, `into_runner()`) execute them. It has retries with stored exponential backoff on every backend (`raise rustvello.Retry(delay=..., carry=...)` from a body), per-attempt timeouts that raise `TaskTimeoutError` inside the body, concurrency limits that skip or wait (`on_concurrency_limit`), cancellation, cron triggers with exactly-once firings (`skip_if_running`), idempotency keys for submissions, `group`/`chord`/`chain` joins, workflows, and a monitoring API. Finished invocations are purged after 7 days by default. Backends: SQLite and PostgreSQL (every guarantee, process-kill tested), Redis, MongoDB, RabbitMQ and in-memory (see the guarantee matrix). Status: beta.
 
 Rules for agents:
 
@@ -9,8 +9,9 @@ Rules for agents:
 - Execution is at least once: give external side effects an idempotency key (`app.current_invocation().invocation_id` is stable across retries). To turn a repeated client request into one invocation, submit with a key: `task.submit_with_key(request_id, **kwargs)` (Python) or `app.submit_call_with_key(key, &task, params, None)` (Rust); SQLite and PostgreSQL only.
 - To debug an invocation, call `GET /api/capabilities` first, then `GET /invocations/<id>/investigation` (status, stored error, history, runners). On SQLite without a server: `rustvello investigate <id> --app-id <app> --db-path <db> --format json` or `python skills/rustvello/scripts/investigate.py <id> --db-path <db> --app-id <app>`.
 - Never run `app.purge()` / `rustvello purge`, cancel production invocations, or delete a database file without the owner's approval; never print connection strings with passwords.
-- Durable retries with backoff need SQLite or PostgreSQL; Redis, MongoDB and RabbitMQ retry at once.
-- Health and probes: `app.health()` / `GET /health` (200 or 503, per-component JSON) / `python -m rustvello.doctor module:app` (exit 1: a backend refused a read, 2: no runner alive). JSON for scripts: `/api/runners`, `/api/invocations?status=Failed`, `/api/queues`, `/api/config`.
+- Retries wait in the backend on every built-in backend (RabbitMQ rounds a delay up to a √2 step); the arguments of a retry never change, progress goes in `Retry(carry=...)`. `retry_for` matches the listed classes and their subclasses. `max_recoveries=0` never re-runs a task after its worker died.
+- One run at a time: `@app.task(running_concurrency=1, on_concurrency_limit="skip" | "wait")`; no lock expiry needed. Fan-out and fan-in: `app.group(...).then(callback)`, `app.chord(...)`, `app.chain(...)` (stored joins, no worker slot held).
+- Health and probes: `app.health()` / `GET /health` (200 or 503, per-component JSON, `retention` of finished invocations) / `python -m rustvello.doctor module:app` (exit 1: a backend refused a read, 2: no runner alive). JSON for scripts: `/api/runners`, `/api/invocations?status=Failed`, `/api/queues`, `/api/config`.
 - Submit by name without the task's code: `app.send_task("module.task", kwargs, queue=...)`; `app.get_task` only finds tasks whose module was imported.
 - MongoDB data lives in `<mongo_db>_<app_id>` (`readWrite` on it); `mongo_db_verbatim=True` uses the name as given. Rights per backend: the storage-and-permissions page.
 
@@ -34,7 +35,7 @@ Rules for agents:
 - [Monitoring investigation API](https://rustvello.readthedocs.io/en/latest/contributing/agent-monitoring.html): `/api/capabilities`, investigation, timeline and list endpoints, the `rustvello investigate` CLI
 - [CLI](https://rustvello.readthedocs.io/en/latest/cli/index.html): `run`, `status`, `cancel`, `list`, `purge` (plus `investigate`, see the investigation API); Python `rustvello.worker`, `rustvello.doctor`, `rustvello.monitor`
 - [Architecture](https://rustvello.readthedocs.io/en/latest/architecture.html): ports, backends, invocation state machine
-- [Migrating from Celery](https://rustvello.readthedocs.io/en/latest/migrating-from-celery.html): concept mapping and a runnable before/after example
+- [Migrating from Celery](https://rustvello.readthedocs.io/en/latest/migrating-from-celery.html): one row per Celery feature (equivalent, not needed, or not supported) and a runnable before/after example
 - [Benchmark against Celery](https://rustvello.readthedocs.io/en/latest/benchmarks.html): method, results and limits
 - [FAQ](https://rustvello.readthedocs.io/en/latest/faq.html)
 

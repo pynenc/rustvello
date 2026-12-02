@@ -206,6 +206,7 @@ pub struct PyTaskRunnerBuilder {
     orchestrator: Option<Arc<dyn InvocationControlBackend>>,
     state_backend: Option<Arc<dyn StateBackend>>,
     trigger_manager: Option<TriggerManager>,
+    client_data_store: Option<Arc<rustvello_core::client_data_store::ClientDataStoreManager>>,
     task_registry: TaskRegistry,
     num_workers: Option<usize>,
     /// Worker command and extra env for the subprocess executor (one interpreter per worker).
@@ -226,6 +227,7 @@ impl PyTaskRunnerBuilder {
             orchestrator: None,
             state_backend: None,
             trigger_manager: None,
+            client_data_store: None,
             task_registry: TaskRegistry::new(),
             num_workers: None,
             process_pool: None,
@@ -250,19 +252,25 @@ impl PyTaskRunnerBuilder {
     ///
     /// This shares the same backend instances that the Python adapters use,
     /// so the runner operates on the same state as the orchestrator/broker/etc.
-    #[pyo3(signature = (broker, orchestrator, state_backend, trigger_store=None))]
+    /// `client_data_store` lets the retention purge remove client data that
+    /// only purged invocations held.
+    #[pyo3(signature = (broker, orchestrator, state_backend, trigger_store=None, client_data_store=None))]
     fn with_backends<'a>(
         mut slf: PyRefMut<'a, Self>,
         broker: &Bound<'_, PyAny>,
         orchestrator: &Bound<'_, PyAny>,
         state_backend: &Bound<'_, PyAny>,
         trigger_store: Option<&Bound<'_, PyAny>>,
+        client_data_store: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRefMut<'a, Self>> {
         slf.broker = Some(extract_broker(broker)?);
         slf.orchestrator = Some(extract_orchestrator(orchestrator)?);
         slf.state_backend = Some(extract_state_backend(state_backend)?);
         if let Some(ts) = trigger_store {
             slf.trigger_manager = Some(extract_trigger_manager(ts)?);
+        }
+        if let Some(cds) = client_data_store {
+            slf.client_data_store = Some(crate::backend_extract::extract_client_data_store(cds)?);
         }
         Ok(slf)
     }
@@ -332,7 +340,6 @@ impl PyTaskRunnerBuilder {
         concurrency_control = "Unlimited",
         running_concurrency = None,
         key_arguments = vec![],
-        reroute_on_cc = false,
         max_retries = 0,
         retry_for_errors = vec![],
         registration_concurrency = "Unlimited",
@@ -349,6 +356,9 @@ impl PyTaskRunnerBuilder {
         retry_jitter = "equal",
         timeout = None,
         retry_on_timeout = true,
+        timeout_grace = 10.0,
+        max_recoveries = None,
+        on_concurrency_limit = "skip",
     ))]
     #[allow(clippy::too_many_arguments)]
     fn register_task(
@@ -360,7 +370,6 @@ impl PyTaskRunnerBuilder {
         concurrency_control: &str,
         running_concurrency: Option<u32>,
         key_arguments: Vec<String>,
-        reroute_on_cc: bool,
         max_retries: u32,
         retry_for_errors: Vec<String>,
         registration_concurrency: &str,
@@ -377,6 +386,9 @@ impl PyTaskRunnerBuilder {
         retry_jitter: &str,
         timeout: Option<f64>,
         retry_on_timeout: bool,
+        timeout_grace: f64,
+        max_recoveries: Option<u32>,
+        on_concurrency_limit: &str,
     ) -> PyResult<()> {
         validate_routing(queue, priority)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
@@ -395,21 +407,7 @@ impl PyTaskRunnerBuilder {
                             message: e.to_string(),
                         })
                 }
-                Err(py_err) => {
-                    let error_type = py_err
-                        .get_type(py)
-                        .name()
-                        .map_or_else(|_| "UnknownError".to_string(), |n| n.to_string());
-                    let message = py_err.to_string();
-                    let traceback = py_err
-                        .traceback(py)
-                        .map(|tb| tb.format().unwrap_or_default());
-                    Err(RustvelloError::TaskExecution {
-                        error_type,
-                        message,
-                        traceback,
-                    })
-                }
+                Err(py_err) => Err(crate::utils::task_error_from_py(py, &py_err)),
             })
         });
 
@@ -418,7 +416,6 @@ impl PyTaskRunnerBuilder {
         config.concurrency_control = parse_cc_type(concurrency_control)?;
         config.running_concurrency = running_concurrency;
         config.key_arguments = key_arguments;
-        config.reroute_on_cc = reroute_on_cc;
         config.max_retries = max_retries;
         config.retry_for_errors = retry_for_errors;
         config.registration_concurrency = parse_cc_type(registration_concurrency)?;
@@ -429,6 +426,7 @@ impl PyTaskRunnerBuilder {
         config.is_workflow_task = is_workflow_task;
         config.queue = queue.to_owned();
         config.priority = priority;
+        config.max_recoveries = max_recoveries;
         crate::config::apply_retry_policy(
             &mut config,
             retry_delay,
@@ -437,7 +435,11 @@ impl PyTaskRunnerBuilder {
             retry_jitter,
             timeout,
             retry_on_timeout,
+            timeout_grace,
         )?;
+        config.on_concurrency_limit = on_concurrency_limit
+            .parse::<rustvello_proto::config::OnConcurrencyLimit>()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
 
         self.task_registry
             .register(TaskDefinition::new(task_id, config, task_fn))
@@ -489,6 +491,10 @@ impl PyTaskRunnerBuilder {
             Arc::new(registry),
             self.trigger_manager.clone(),
         );
+
+        if let Some(cds) = &self.client_data_store {
+            runner = runner.with_client_data_store(Arc::clone(cds));
+        }
 
         if let Some(n) = self.num_workers {
             runner = runner.with_num_workers(n);

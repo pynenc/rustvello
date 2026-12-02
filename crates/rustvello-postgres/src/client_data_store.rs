@@ -34,7 +34,7 @@ impl ClientDataStore for PostgresClientDataStore {
         client
             .execute(
                 "INSERT INTO client_data (data_key, data_value) VALUES ($1, $2)
-                 ON CONFLICT (data_key) DO UPDATE SET data_value = $2",
+                 ON CONFLICT (data_key) DO UPDATE SET data_value = $2, created_at = NOW()",
                 &[&key, &value],
             )
             .await
@@ -57,6 +57,23 @@ impl ClientDataStore for PostgresClientDataStore {
                 ))
             })?;
         Ok(row.get(0))
+    }
+
+    async fn remove_unused(
+        &self,
+        keys: &[String],
+        stored_before: chrono::DateTime<chrono::Utc>,
+    ) -> RustvelloResult<usize> {
+        // `created_at` is refreshed by every store.
+        let client = self.db.conn().await?;
+        let removed = client
+            .execute(
+                "DELETE FROM client_data WHERE data_key = ANY($1) AND created_at < $2",
+                &[&keys, &stored_before],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(usize::try_from(removed).unwrap_or(usize::MAX))
     }
 
     async fn purge(&self) -> RustvelloResult<()> {

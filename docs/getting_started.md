@@ -334,7 +334,7 @@ than two minutes, for example while no worker ran, is skipped).
     concurrency="keys",
     key_arguments=["user_id"],
     parallel_batch_size=50,
-    reroute_on_cc=True,
+    on_concurrency_limit="wait",  # a refused run waits for a free place
 )
 def process_user(user_id: str, data: str) -> str:
     return data.upper()

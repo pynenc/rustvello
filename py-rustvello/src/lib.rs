@@ -152,6 +152,21 @@ fn rustvello(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     )?)?;
 
     m.add_function(wrap_pyfunction!(
+        rustvello_python::deadline::on_attempt_timeout,
+        m
+    )?)?;
+
+    m.add_function(wrap_pyfunction!(
+        rustvello_python::deadline::call_task_body,
+        m
+    )?)?;
+
+    m.add_function(wrap_pyfunction!(
+        rustvello_python::deadline::task_body_armed,
+        m
+    )?)?;
+
+    m.add_function(wrap_pyfunction!(
         rustvello_python::utils::wait_runner_python_calls,
         m
     )?)?;

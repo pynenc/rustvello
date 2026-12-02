@@ -23,11 +23,13 @@ pub mod execution;
 pub mod failpoints;
 pub mod guarantees;
 pub mod invocation;
+pub mod join;
 pub mod logging;
 pub mod middleware;
 pub mod observability;
 pub mod orchestrator;
 pub mod publication;
+pub mod purge;
 pub mod reconnectable;
 pub mod runner;
 pub mod serializer;
@@ -44,7 +46,7 @@ pub mod prelude {
         current_attempt_signal, get_invocation_context, get_runner_context, AttemptSignal,
         InvocationContext, RunnerContext,
     };
-    pub use crate::error::{RustvelloError, RustvelloResult};
+    pub use crate::error::{Retry, RustvelloError, RustvelloResult};
     pub use crate::invocation::{Invocation, InvocationHandle, SyncInvocation};
     pub use crate::observability::{
         capture_w3c_trace_context, extract_w3c_trace_context, is_valid_w3c_trace_context,
@@ -55,11 +57,11 @@ pub mod prelude {
     };
     pub use crate::orchestrator::{
         InvocationControlBackend, OrchestratorBlocking, OrchestratorConcurrency, OrchestratorQuery,
-        OrchestratorRecovery, OrchestratorStatus,
+        OrchestratorRecovery, OrchestratorStatus, ParkedInvocation,
     };
     pub use crate::runner::Runner;
     pub use crate::serializer::{SerdeSerializer, Serializer};
-    pub use crate::state_backend::StateBackend;
+    pub use crate::state_backend::{StateBackend, StateBackendJoin};
     pub use crate::task::{
         block_on_task_future, CrossLanguageSafe, DynTask, ForeignTask, ForeignTaskProxy, Task,
         TaskDefinition, TaskFuture, TaskModule, TaskRegistry,

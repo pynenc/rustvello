@@ -86,7 +86,7 @@ impl MongoPool {
                 if let Err(e) = ensure_indexes(&c.database(&self.db_name)).await {
                     tracing::warn!("MongoDB index creation failed (non-fatal): {e}");
                 }
-                Ok(c)
+                Ok::<_, RustvelloError>(c)
             })
             .await?;
         Ok(client.database(&self.db_name))
@@ -97,6 +97,9 @@ impl MongoPool {
 async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
     use mongodb::IndexModel;
 
+    // Claims sort by priority, then arrival, within one queue. `not_before`
+    // comes last so the scan skips delayed entries on the index keys alone,
+    // without fetching their documents.
     let broker_col = db.collection::<mongodb::bson::Document>("broker_queue");
     broker_col
         .create_index(
@@ -105,6 +108,7 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
                     "queue_name": 1,
                     "priority": -1,
                     "_id": 1,
+                    "not_before": 1,
                 })
                 .build(),
         )
@@ -117,6 +121,7 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
                     "task_id": 1,
                     "priority": -1,
                     "_id": 1,
+                    "not_before": 1,
                 })
                 .build(),
         )
@@ -250,6 +255,23 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         )
         .await?;
 
+    // Retention purge lookups: call users and records owned by an invocation.
+    for (collection, field) in [
+        ("state_invocations", "call_id"),
+        ("state_workflow_data", "workflow_id"),
+        ("state_workflow_sub_invocations", "workflow_id"),
+        ("state_workflow_sub_invocations", "sub_invocation_id"),
+        ("client_data_store", "stored_at"),
+    ] {
+        db.collection::<mongodb::bson::Document>(collection)
+            .create_index(
+                IndexModel::builder()
+                    .keys(mongodb::bson::doc! { field: 1 })
+                    .build(),
+            )
+            .await?;
+    }
+
     // Cover membership filtering and stable page order without a collection scan.
     db.collection::<mongodb::bson::Document>("state_invocations")
         .create_index(
@@ -295,6 +317,21 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         )
         .await?;
 
+    let join_col = db.collection::<mongodb::bson::Document>(crate::join::JOIN_COL);
+    join_col
+        .create_index(
+            IndexModel::builder()
+                .keys(mongodb::bson::doc! { "members": 1 })
+                .build(),
+        )
+        .await?;
+    join_col
+        .create_index(
+            IndexModel::builder()
+                .keys(mongodb::bson::doc! { "state": 1, "created_at": 1 })
+                .build(),
+        )
+        .await?;
     Ok(())
 }
 

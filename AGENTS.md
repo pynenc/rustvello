@@ -111,6 +111,7 @@ curl -sS "$BASE/invocations/<id>/history" | jq
 
 - core invocation data, including the current `status`
 - the stored `error` (type, message, traceback tail) of a failed invocation
+- the `retry_carry` the last `Retry` handed to the next attempt (JSON or null)
 - ordered status history
 - runner context per history row
 - parent and workflow references

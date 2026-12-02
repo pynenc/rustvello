@@ -21,6 +21,7 @@ fn seconds_to_ms(name: &str, seconds: f64) -> PyResult<u64> {
 ///
 /// Shared by `TaskConfig.with_retry_policy` and the runner's `register_task`,
 /// so both Python registration paths validate identically.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_retry_policy(
     config: &mut TaskConfig,
     retry_delay: f64,
@@ -29,6 +30,7 @@ pub(crate) fn apply_retry_policy(
     retry_jitter: &str,
     timeout: Option<f64>,
     retry_on_timeout: bool,
+    timeout_grace: f64,
 ) -> PyResult<()> {
     if !retry_backoff.is_finite() || retry_backoff < 1.0 {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -53,6 +55,7 @@ pub(crate) fn apply_retry_policy(
         }
     };
     config.retry_on_timeout = retry_on_timeout;
+    config.timeout_grace_ms = seconds_to_ms("timeout_grace", timeout_grace)?;
     Ok(())
 }
 
@@ -66,7 +69,7 @@ pub struct PyTaskConfig {
 #[pymethods]
 impl PyTaskConfig {
     #[new]
-    #[pyo3(signature = (max_retries=0, concurrency_control="unlimited", running_concurrency=None, cache_results=false, queue="default", priority=0.0, is_workflow_task=false, retry_for_errors=vec![]))]
+    #[pyo3(signature = (max_retries=0, concurrency_control="unlimited", running_concurrency=None, cache_results=false, queue="default", priority=0.0, is_workflow_task=false, retry_for_errors=vec![], max_recoveries=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         max_retries: u32,
@@ -77,6 +80,7 @@ impl PyTaskConfig {
         priority: f64,
         is_workflow_task: bool,
         retry_for_errors: Vec<String>,
+        max_recoveries: Option<u32>,
     ) -> PyResult<Self> {
         validate_routing(queue, priority)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
@@ -101,6 +105,7 @@ impl PyTaskConfig {
         inner.priority = priority;
         inner.is_workflow_task = is_workflow_task;
         inner.retry_for_errors = retry_for_errors;
+        inner.max_recoveries = max_recoveries;
         Ok(Self { inner })
     }
 
@@ -113,6 +118,13 @@ impl PyTaskConfig {
     #[getter]
     fn retry_for_errors(&self) -> Vec<String> {
         self.inner.retry_for_errors.clone()
+    }
+
+    /// Recoveries after a dead worker before the invocation fails; ``None``
+    /// uses ``AppConfig.max_invocation_recoveries``, ``0`` never recovers.
+    #[getter]
+    fn max_recoveries(&self) -> Option<u32> {
+        self.inner.max_recoveries
     }
 
     #[getter]
@@ -142,8 +154,9 @@ impl PyTaskConfig {
 
     /// Return a copy with retry backoff and an execution deadline (seconds).
     ///
-    /// Defaults keep today's behaviour: immediate retries, no deadline.
-    #[pyo3(signature = (*, retry_delay=0.0, retry_max_delay=300.0, retry_backoff=2.0, retry_jitter="equal", timeout=None, retry_on_timeout=true))]
+    /// Defaults: immediate retries, no deadline, 10 s grace after a deadline.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, retry_delay=0.0, retry_max_delay=300.0, retry_backoff=2.0, retry_jitter="equal", timeout=None, retry_on_timeout=true, timeout_grace=10.0))]
     fn with_retry_policy(
         &self,
         retry_delay: f64,
@@ -152,6 +165,7 @@ impl PyTaskConfig {
         retry_jitter: &str,
         timeout: Option<f64>,
         retry_on_timeout: bool,
+        timeout_grace: f64,
     ) -> PyResult<Self> {
         let mut inner = self.inner.clone();
         apply_retry_policy(
@@ -162,6 +176,7 @@ impl PyTaskConfig {
             retry_jitter,
             timeout,
             retry_on_timeout,
+            timeout_grace,
         )?;
         Ok(Self { inner })
     }
@@ -200,6 +215,18 @@ impl PyTaskConfig {
     #[getter]
     fn retry_on_timeout(&self) -> bool {
         self.inner.retry_on_timeout
+    }
+
+    /// Seconds a body may keep running after the timeout was raised inside it.
+    #[getter]
+    fn timeout_grace(&self) -> f64 {
+        self.inner.timeout_grace_ms as f64 / 1000.0
+    }
+
+    /// What a run refused by the concurrency limit does: ``"skip"`` or ``"wait"``.
+    #[getter]
+    fn on_concurrency_limit(&self) -> String {
+        self.inner.on_concurrency_limit.to_string()
     }
 
     fn __repr__(&self) -> String {
@@ -451,6 +478,24 @@ impl PyAppConfig {
         Ok(())
     }
 
+    /// Hours after which finished invocations are purged (default 168 = 7 days;
+    /// `0` keeps them forever).
+    #[getter]
+    fn auto_final_invocation_purge_hours(&self) -> f64 {
+        self.inner.auto_final_invocation_purge_hours
+    }
+
+    #[setter]
+    fn set_auto_final_invocation_purge_hours(&mut self, value: f64) -> PyResult<()> {
+        if !value.is_finite() || value < 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "auto_final_invocation_purge_hours must be finite and >= 0",
+            ));
+        }
+        self.inner.auto_final_invocation_purge_hours = value;
+        Ok(())
+    }
+
     #[getter]
     fn max_pending_seconds(&self) -> u64 {
         self.inner.max_pending_seconds
@@ -546,8 +591,18 @@ mod tests {
     #[test]
     fn task_config_defaults() {
         Python::attach(|_py| {
-            let cfg = PyTaskConfig::new(0, "unlimited", None, false, "default", 0.0, false, vec![])
-                .unwrap();
+            let cfg = PyTaskConfig::new(
+                0,
+                "unlimited",
+                None,
+                false,
+                "default",
+                0.0,
+                false,
+                vec![],
+                None,
+            )
+            .unwrap();
             assert_eq!(cfg.max_retries(), 0);
             assert!(!cfg.cache_results());
             assert_eq!(cfg.running_concurrency(), None);
@@ -567,6 +622,7 @@ mod tests {
                 12.5,
                 true,
                 vec!["ValueError".to_owned()],
+                None,
             )
             .unwrap();
             assert_eq!(cfg.max_retries(), 3);
@@ -583,7 +639,8 @@ mod tests {
         Python::attach(|_py| {
             for cc in &["unlimited", "task", "argument", "none"] {
                 assert!(
-                    PyTaskConfig::new(0, cc, None, false, "default", 0.0, false, vec![]).is_ok()
+                    PyTaskConfig::new(0, cc, None, false, "default", 0.0, false, vec![], None)
+                        .is_ok()
                 );
             }
         });
@@ -592,8 +649,17 @@ mod tests {
     #[test]
     fn task_config_invalid_concurrency_type() {
         Python::attach(|_py| {
-            let result =
-                PyTaskConfig::new(0, "invalid", None, false, "default", 0.0, false, vec![]);
+            let result = PyTaskConfig::new(
+                0,
+                "invalid",
+                None,
+                false,
+                "default",
+                0.0,
+                false,
+                vec![],
+                None,
+            );
             assert!(result.is_err());
         });
     }
@@ -601,8 +667,18 @@ mod tests {
     #[test]
     fn task_config_repr() {
         Python::attach(|_py| {
-            let cfg = PyTaskConfig::new(2, "unlimited", None, true, "default", 0.0, true, vec![])
-                .unwrap();
+            let cfg = PyTaskConfig::new(
+                2,
+                "unlimited",
+                None,
+                true,
+                "default",
+                0.0,
+                true,
+                vec![],
+                None,
+            )
+            .unwrap();
             let repr = cfg.__repr__();
             assert!(repr.contains("max_retries=2"));
             assert!(repr.contains("cache_results=true"));
