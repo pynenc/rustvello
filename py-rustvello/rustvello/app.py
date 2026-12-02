@@ -1129,6 +1129,7 @@ class App:
                 self._backend_objects["orchestrator"],
                 self._backend_objects["state_backend"],
                 self._backend_objects.get("trigger") if evaluate_triggers else None,
+                self._backend_objects.get("client_data_store"),
             )
         else:
             builder.memory()

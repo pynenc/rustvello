@@ -43,13 +43,16 @@ impl RuntimeBackends {
         state_backend: Arc<dyn StateBackend>,
         broker: Arc<dyn Broker>,
         trigger_manager: Option<TriggerManager>,
+        client_data_store: Option<Arc<ClientDataStoreManager>>,
     ) -> Self {
-        let mut config = ClientDataStoreConfig::default();
-        config.disabled = true;
-        let client_data_store = Arc::new(ClientDataStoreManager::new(
-            Arc::new(RunnerOnlyClientDataStore),
-            config,
-        ));
+        let client_data_store = client_data_store.unwrap_or_else(|| {
+            let mut config = ClientDataStoreConfig::default();
+            config.disabled = true;
+            Arc::new(ClientDataStoreManager::new(
+                Arc::new(RunnerOnlyClientDataStore),
+                config,
+            ))
+        });
         Self::new(
             invocation_control,
             state_backend,

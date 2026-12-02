@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use rustvello_mongo::prelude::*;
 use rustvello_test_suite::lifecycle::BackendTriple;
+use rustvello_test_suite::purge::PurgeBackends;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::mongo::Mongo;
 
@@ -57,6 +58,21 @@ async fn make_triple() -> (testcontainers::ContainerAsync<Mongo>, BackendTriple)
         state_backend: Arc::new(MongoStateBackend::new(pool)),
     };
     (container, triple)
+}
+
+async fn make_purge_backends() -> (testcontainers::ContainerAsync<Mongo>, PurgeBackends) {
+    let (container, pool) = mongo_pool().await;
+    let backends = PurgeBackends {
+        orchestrator: Arc::new(MongoOrchestrator::new(Arc::clone(&pool))),
+        state_backend: Arc::new(MongoStateBackend::new(Arc::clone(&pool))),
+        client_data_store: Arc::new(MongoClientDataStore::new(pool)),
+    };
+    (container, backends)
+}
+
+mod purge_suite {
+    use super::*;
+    rustvello_test_suite::async_purge_suite!(make_purge_backends());
 }
 
 mod broker_suite {

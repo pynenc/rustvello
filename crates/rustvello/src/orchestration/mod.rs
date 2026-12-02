@@ -14,6 +14,7 @@ mod dispatch;
 mod joins;
 mod maintenance;
 mod parking;
+mod retention;
 mod retrieval;
 mod routing;
 mod submission;
@@ -59,6 +60,7 @@ pub struct Orchestrator {
 /// Named ports transferred from the application composition root to a runner.
 pub(crate) struct RunnerPorts {
     pub(crate) broker: Arc<dyn Broker>,
+    pub(crate) client_data_store: Arc<ClientDataStoreManager>,
     pub(crate) invocation_control: Arc<dyn InvocationControlBackend>,
     pub(crate) state_backend: Arc<dyn StateBackend>,
     pub(crate) trigger_manager: Option<TriggerManager>,
@@ -176,6 +178,7 @@ impl Orchestrator {
         state_backend: Arc<dyn StateBackend>,
         broker: Arc<dyn Broker>,
         trigger_manager: Option<TriggerManager>,
+        client_data_store: Option<Arc<ClientDataStoreManager>>,
         auto_purge_hours: f64,
     ) -> Self {
         Self {
@@ -184,6 +187,7 @@ impl Orchestrator {
                 state_backend,
                 broker,
                 trigger_manager,
+                client_data_store,
             ),
             stored_runner_cache: Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
@@ -191,22 +195,6 @@ impl Orchestrator {
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
         }
-    }
-
-    /// Remove the finished invocations older than the retention
-    /// (`auto_final_invocation_purge_hours`); does nothing when it is 0.
-    ///
-    /// Returns how many invocations were removed.
-    pub(crate) async fn run_auto_purge(&self) -> RustvelloResult<usize> {
-        if self.auto_purge_delay_secs == 0 {
-            return Ok(0);
-        }
-        let purged = self
-            .backends
-            .invocation_control
-            .run_auto_purge(self.auto_purge_delay_secs)
-            .await?;
-        Ok(purged.len())
     }
 
     pub(crate) fn broker(&self) -> Arc<dyn Broker> {
@@ -254,6 +242,7 @@ impl Orchestrator {
     pub(crate) fn into_runner_ports(self) -> RunnerPorts {
         RunnerPorts {
             broker: self.backends.broker,
+            client_data_store: self.backends.client_data_store,
             invocation_control: self.backends.invocation_control,
             state_backend: self.backends.state_backend,
             trigger_manager: self.backends.trigger_manager,

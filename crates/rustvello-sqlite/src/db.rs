@@ -481,11 +481,18 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_runner_contexts_parent
                 ON runner_contexts(parent_runner_id);
 
-            -- Auto-purge schedule
+            -- Auto-purge schedule (finished invocations by time)
             CREATE TABLE IF NOT EXISTS auto_purge_schedule (
                 invocation_id TEXT PRIMARY KEY,
                 scheduled_at TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_auto_purge_schedule_at
+                ON auto_purge_schedule(scheduled_at);
+            -- Purge lookups: runner references and sub-invocation links
+            CREATE INDEX IF NOT EXISTS idx_history_runner
+                ON history(runner_id);
+            CREATE INDEX IF NOT EXISTS idx_wf_sub_inv_sub
+                ON workflow_sub_invocations(sub_invocation_id);
 
             -- Index for time-range queries on history (COALESCE for history_timestamp fallback)
             CREATE INDEX IF NOT EXISTS idx_history_timestamp

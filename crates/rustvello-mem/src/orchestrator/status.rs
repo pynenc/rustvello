@@ -89,15 +89,25 @@ impl OrchestratorStatus for MemOrchestrator {
     async fn remove_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
         let inv_key = invocation_id.as_str();
-        state.invocations.remove(inv_key);
+        // PURGE RECORDS (control, in-memory): every per-invocation record below.
+        if let Some(dto) = state.invocations.remove(inv_key) {
+            let task_key = dto.task_id.to_string();
+            if let Some(set) = state.task_invocations.get_mut(&task_key) {
+                set.remove(inv_key);
+                if set.is_empty() {
+                    state.task_invocations.remove(&task_key);
+                }
+            }
+            let call_key = dto.call_id.to_string();
+            if let Some(set) = state.call_invocations.get_mut(&call_key) {
+                set.remove(inv_key);
+                if set.is_empty() {
+                    state.call_invocations.remove(&call_key);
+                }
+            }
+        }
         state.status_records.remove(inv_key);
         state.retries.remove(inv_key);
-        for task_inv_set in state.task_invocations.values_mut() {
-            task_inv_set.remove(inv_key);
-        }
-        for call_inv_set in state.call_invocations.values_mut() {
-            call_inv_set.remove(inv_key);
-        }
         if let Some(triples) = state.cc_reverse.remove(inv_key) {
             for key in &triples {
                 if let Some(inv_set) = state.cc_index.get_mut(key) {
@@ -108,9 +118,23 @@ impl OrchestratorStatus for MemOrchestrator {
                 }
             }
         }
-        state.waiting_for.remove(inv_key);
-        state.waiters.remove(inv_key);
+        // Waiting edges in both directions.
+        if let Some(waited_on) = state.waiting_for.remove(inv_key) {
+            if let Some(set) = state.waiters.get_mut(&waited_on) {
+                set.remove(inv_key);
+                if set.is_empty() {
+                    state.waiters.remove(&waited_on);
+                }
+            }
+        }
+        if let Some(waiters) = state.waiters.remove(inv_key) {
+            for waiter in waiters {
+                state.waiting_for.remove(&waiter);
+            }
+        }
         state.unpark(inv_key);
+        // The schedule entry goes last.
+        state.unschedule_purge(inv_key);
         Ok(())
     }
 
@@ -243,44 +267,32 @@ impl OrchestratorStatus for MemOrchestrator {
         // Intentionally keep heartbeats — runners are still alive
         // Intentionally keep atomic_timeline — monitoring history, capped at 200 entries
         state.auto_purge_queue.clear();
+        state.auto_purge_by_time.clear();
         Ok(())
     }
 
     async fn schedule_auto_purge(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
-        state
-            .auto_purge_queue
-            .insert(Arc::from(invocation_id.as_str()), Utc::now());
+        state.unschedule_purge(invocation_id.as_str());
+        let id: Arc<str> = Arc::from(invocation_id.as_str());
+        let now = Utc::now();
+        state.auto_purge_queue.insert(Arc::clone(&id), now);
+        state.auto_purge_by_time.insert((now, id));
         Ok(())
     }
 
-    async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>> {
-        let threshold =
-            Utc::now() - chrono::Duration::seconds(i64::try_from(max_age_secs).unwrap_or(i64::MAX));
-        let expired: Vec<Arc<str>> = {
-            let state = self.state.lock().await;
-            state
-                .auto_purge_queue
-                .iter()
-                .filter(|(_, &scheduled_at)| scheduled_at <= threshold)
-                .map(|(id, _)| Arc::clone(id))
-                .collect()
-        };
-        // Remove from queue first, then clean up each invocation
-        {
-            let mut state = self.state.lock().await;
-            for id in &expired {
-                state.auto_purge_queue.remove(id);
-            }
-        }
-        let mut purged = Vec::new();
-        for id_str in expired {
-            let inv_id = InvocationId::from_string(id_str);
-            // remove_invocation may fail if already removed — ignore errors
-            if self.remove_invocation(&inv_id).await.is_ok() {
-                purged.push(inv_id);
-            }
-        }
-        Ok(purged)
+    async fn due_for_purge(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: usize,
+    ) -> RustvelloResult<Vec<InvocationId>> {
+        let state = self.state.lock().await;
+        Ok(state
+            .auto_purge_by_time
+            .iter()
+            .take_while(|(at, _)| *at <= older_than)
+            .take(limit)
+            .map(|(_, id)| InvocationId::from_string(Arc::clone(id)))
+            .collect())
     }
 }

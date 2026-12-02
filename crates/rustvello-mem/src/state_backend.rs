@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use tracing::instrument;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
+use rustvello_core::purge::PurgedState;
 use rustvello_core::state_backend::{
     StateBackendCore, StateBackendQuery, StateBackendRunner, StoredRunnerContext,
 };
@@ -16,6 +17,8 @@ use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIden
 struct BackendState {
     invocations: HashMap<Arc<str>, InvocationDTO>,
     calls: HashMap<String, CallDTO>,
+    /// call_id → invocations using that call (a call is removed with its last user)
+    call_users: HashMap<String, HashSet<Arc<str>>>,
     results: HashMap<Arc<str>, String>,
     errors: HashMap<Arc<str>, TaskError>,
     /// invocation_id → retry carry (JSON text)
@@ -55,6 +58,7 @@ impl MemStateBackend {
             state: Mutex::new(BackendState {
                 invocations: HashMap::with_capacity(64),
                 calls: HashMap::with_capacity(64),
+                call_users: HashMap::with_capacity(64),
                 results: HashMap::with_capacity(32),
                 errors: HashMap::new(),
                 retry_carries: HashMap::new(),
@@ -119,6 +123,11 @@ impl StateBackendCore for MemStateBackend {
             Arc::from(invocation.invocation_id.as_str()),
             invocation.clone(),
         );
+        state
+            .call_users
+            .entry(call.call_id.to_string())
+            .or_default()
+            .insert(Arc::from(invocation.invocation_id.as_str()));
         state.calls.insert(call.call_id.to_string(), call.clone());
         Ok(())
     }
@@ -245,6 +254,7 @@ impl StateBackendCore for MemStateBackend {
         let mut state = self.state.lock().await;
         state.invocations.clear();
         state.calls.clear();
+        state.call_users.clear();
         state.results.clear();
         state.errors.clear();
         state.retry_carries.clear();
@@ -261,6 +271,78 @@ impl StateBackendCore for MemStateBackend {
         drop(state);
         self.joins.lock().await.clear();
         Ok(())
+    }
+
+    async fn purge_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<PurgedState> {
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        let id = invocation_id.as_str();
+        // PURGE RECORDS (state, in-memory): every per-invocation record below.
+        let Some(invocation) = state.invocations.remove(id) else {
+            return Ok(PurgedState::default());
+        };
+        let mut held: Vec<String> = Vec::new();
+        let call_key = invocation.call_id.to_string();
+        let call_unused = state.call_users.get_mut(&call_key).is_none_or(|users| {
+            users.remove(id);
+            users.is_empty()
+        });
+        if call_unused {
+            state.call_users.remove(&call_key);
+            if let Some(call) = state.calls.remove(&call_key) {
+                held.extend(call.serialized_arguments.0.into_values());
+            }
+        }
+        if let Some(result) = state.results.remove(id) {
+            held.push(result);
+        }
+        state.errors.remove(id);
+        state.retry_carries.remove(id);
+        if let Some(history) = state.histories.remove(id) {
+            for entry in history {
+                if let Some(runner) = entry.runner_id.or(entry.status_record.runner_id) {
+                    if let Some(ids) = state.runner_invocations.get_mut(runner.as_str()) {
+                        ids.retain(|other| other != invocation_id);
+                        if ids.is_empty() {
+                            state.runner_invocations.remove(runner.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(workflow) = &invocation.workflow {
+            if let Some(members) = state
+                .workflow_members
+                .get_mut(workflow.workflow_id.as_str())
+            {
+                members.retain(|other| other != invocation_id);
+            }
+            if let Some(subs) = state
+                .workflow_sub_invocations
+                .get_mut(workflow.workflow_id.as_str())
+            {
+                subs.retain(|other| other != invocation_id);
+            }
+            if workflow.workflow_id == *invocation_id {
+                let type_key = workflow.workflow_type.to_string();
+                if let Some(runs) = state.workflow_runs.get_mut(&type_key) {
+                    runs.retain(|run| run.workflow_id != *invocation_id);
+                }
+            }
+        }
+        if let Some(parent) = &invocation.parent_invocation_id {
+            if let Some(children) = state.children.get_mut(parent.as_str()) {
+                children.retain(|other| other != invocation_id);
+            }
+        }
+        // Records this invocation owns as a workflow root or parent.
+        state.workflow_members.remove(id);
+        state.workflow_sub_invocations.remove(id);
+        state.workflow_data.remove(id);
+        state.children.remove(id);
+        Ok(PurgedState::with_client_data(
+            held.iter().map(String::as_str),
+        ))
     }
 
     fn backend_name(&self) -> &'static str {
@@ -516,6 +598,13 @@ impl StateBackendRunner for MemStateBackend {
     ) -> RustvelloResult<Option<StoredRunnerContext>> {
         let state = self.state.lock().await;
         Ok(state.runner_contexts.get(runner_id).cloned())
+    }
+
+    async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()> {
+        let mut state = self.state.lock().await;
+        state.runner_contexts.remove(runner_id);
+        state.runner_invocations.remove(runner_id);
+        Ok(())
     }
 
     async fn get_runner_contexts_by_parent(

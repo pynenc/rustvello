@@ -131,8 +131,12 @@ pub trait OrchestratorStatus: Send + Sync {
     /// Get the current retry count for an invocation.
     async fn get_invocation_retries(&self, invocation_id: &InvocationId) -> RustvelloResult<u32>;
 
-    /// Remove an invocation from all indexes (status, task, call, retries, CC).
-    /// Used during auto-purge of terminal invocations.
+    /// Remove every control record of an invocation: status, task and call
+    /// indexes, retries, concurrency index, waiters, queued delivery and its
+    /// purge-schedule entry (removed last). Idempotent.
+    ///
+    /// Used by the retention purge (see [`crate::purge`]); the state records
+    /// are removed by [`crate::state_backend::StateBackendCore::purge_invocation`].
     async fn remove_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()>;
 
     // --- Status management ---
@@ -185,11 +189,43 @@ pub trait OrchestratorStatus: Send + Sync {
     /// `run_auto_purge`, which uses the *current* max-age configuration.
     async fn schedule_auto_purge(&self, invocation_id: &InvocationId) -> RustvelloResult<()>;
 
-    /// Execute scheduled auto-purges older than `max_age_secs`.
+    /// The oldest scheduled invocations whose schedule time is at or before
+    /// `older_than`, oldest first, at most `limit`. Read-only.
     ///
-    /// Purges invocations whose schedule timestamp is ≤ `now - max_age_secs`.
-    /// Returns the IDs of purged invocations.
-    async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>>;
+    /// Backends answer from an index of the schedule by time, so the cost
+    /// depends on `limit`, not on how many invocations are stored.
+    async fn due_for_purge(
+        &self,
+        older_than: DateTime<Utc>,
+        limit: usize,
+    ) -> RustvelloResult<Vec<InvocationId>>;
+
+    /// Remove the control records of one batch of scheduled invocations older
+    /// than `max_age_secs`. Returns the IDs removed.
+    ///
+    /// Control records only: the full retention purge, which also removes
+    /// state and client data, is run by the `rustvello` orchestrator. An
+    /// invocation that is not final is rescheduled instead of removed.
+    async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>> {
+        let Some(cutoff) = crate::purge::purge_cutoff(max_age_secs) else {
+            return Ok(Vec::new());
+        };
+        let mut purged = Vec::new();
+        for invocation_id in self
+            .due_for_purge(cutoff, crate::purge::PURGE_BATCH_SIZE)
+            .await?
+        {
+            if let Ok(record) = self.get_invocation_status(&invocation_id).await {
+                if !record.status.is_terminal() {
+                    self.schedule_auto_purge(&invocation_id).await?;
+                    continue;
+                }
+            }
+            self.remove_invocation(&invocation_id).await?;
+            purged.push(invocation_id);
+        }
+        Ok(purged)
+    }
 }
 
 // ===========================================================================

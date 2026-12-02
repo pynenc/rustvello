@@ -20,6 +20,22 @@ use rustvello_proto::status::InvocationStatusRecord;
 
 use crate::db::{parse_status, pg_err, Database};
 
+/// PURGE RECORDS (state, PostgreSQL): every table holding one invocation's
+/// state records, as `(table, invocation column)`, deleted in one transaction.
+/// The call is handled apart: it is removed only when no other invocation uses it.
+const STATE_RECORDS: &[(&str, &str)] = &[
+    ("results", "invocation_id"),
+    ("errors", "invocation_id"),
+    ("retry_carries", "invocation_id"),
+    ("history", "invocation_id"),
+    ("submission_publications", "invocation_id"),
+    ("workflow_runs", "workflow_id"),
+    ("workflow_data", "workflow_id"),
+    ("workflow_sub_invocations", "workflow_id"),
+    ("workflow_sub_invocations", "sub_invocation_id"),
+    ("invocations", "invocation_id"),
+];
+
 /// PostgreSQL-backed state backend implementation.
 pub struct PostgresStateBackend {
     pub(crate) db: Arc<Database>,
@@ -441,6 +457,77 @@ impl StateBackendCore for PostgresStateBackend {
         Ok(row.map(|r| r.get(0)))
     }
 
+    async fn purge_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<rustvello_core::purge::PurgedState> {
+        let id = invocation_id.as_str();
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        // Same fence as submission: a replay cannot interleave with the purge.
+        tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':submission:' || $1, 0))", &[&id]).await?;
+        let mut held: Vec<String> = Vec::new();
+        let call_id: Option<String> = tx
+            .query_opt(
+                "SELECT call_id FROM invocations WHERE invocation_id = $1",
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?
+            .map(|row| row.get(0));
+        if let Some(call_id) = call_id {
+            // Lock the call row so a concurrent registration of the same call waits.
+            let args: Option<String> = tx
+                .query_opt(
+                    "SELECT serialized_arguments FROM calls WHERE call_id = $1 FOR UPDATE",
+                    &[&call_id],
+                )
+                .await
+                .map_err(pg_err)?
+                .map(|row| row.get(0));
+            let shared: bool = tx
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM invocations
+                     WHERE call_id = $1 AND invocation_id <> $2)",
+                    &[&call_id, &id],
+                )
+                .await
+                .map_err(pg_err)?
+                .get(0);
+            if !shared {
+                if let Some(map) = args.and_then(|args| {
+                    serde_json::from_str::<std::collections::BTreeMap<String, String>>(&args).ok()
+                }) {
+                    held.extend(map.into_values());
+                }
+                tx.execute("DELETE FROM calls WHERE call_id = $1", &[&call_id])
+                    .await
+                    .map_err(pg_err)?;
+            }
+        }
+        let result: Option<String> = tx
+            .query_opt(
+                "SELECT result FROM results WHERE invocation_id = $1",
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?
+            .map(|row| row.get(0));
+        held.extend(result);
+        for (table, column) in STATE_RECORDS {
+            tx.execute(
+                format!("DELETE FROM {table} WHERE {column} = $1").as_str(),
+                &[&id],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+        tx.commit().await.map_err(pg_err)?;
+        Ok(rustvello_core::purge::PurgedState::with_client_data(
+            held.iter().map(String::as_str),
+        ))
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let client = self.db.conn().await?;
         client
@@ -824,6 +911,30 @@ impl StateBackendQuery for PostgresStateBackend {
 
 #[async_trait]
 impl StateBackendRunner for PostgresStateBackend {
+    async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()> {
+        let client = self.db.conn().await?;
+        client
+            .execute(
+                "DELETE FROM runner_contexts WHERE runner_id = $1",
+                &[&runner_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool> {
+        let client = self.db.conn().await?;
+        let row = client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM history WHERE runner_id = $1)",
+                &[&runner_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(row.get(0))
+    }
+
     async fn store_runner_context(&self, context: &StoredRunnerContext) -> RustvelloResult<()> {
         let client = self.db.conn().await?;
         client

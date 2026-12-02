@@ -760,6 +760,11 @@ impl Database {
                 sub_invocation_id TEXT NOT NULL,
                 PRIMARY KEY (workflow_id, sub_invocation_id)
             );
+            -- Purge lookups by invocation
+            CREATE INDEX IF NOT EXISTS idx_wf_sub_inv_sub
+                ON workflow_sub_invocations(sub_invocation_id);
+            CREATE INDEX IF NOT EXISTS idx_broker_queue_invocation
+                ON broker_queue(invocation_id);
 
             -- Runner execution contexts
             CREATE TABLE IF NOT EXISTS runner_contexts (

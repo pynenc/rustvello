@@ -34,7 +34,10 @@ impl ClientDataStore for MongoClientDataStore {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(COLLECTION);
         let filter = doc! { "_id": key };
-        let update = doc! { "$set": { "value": value } };
+        let update = doc! { "$set": {
+            "value": value,
+            "stored_at": chrono::Utc::now().timestamp_millis(),
+        } };
         col.update_one(filter, update)
             .upsert(true)
             .await
@@ -59,6 +62,23 @@ impl ClientDataStore for MongoClientDataStore {
                 key
             ))),
         }
+    }
+
+    async fn remove_unused(
+        &self,
+        keys: &[String],
+        stored_before: chrono::DateTime<chrono::Utc>,
+    ) -> RustvelloResult<usize> {
+        let db = self.pool.db().await?;
+        let col = db.collection::<mongodb::bson::Document>(COLLECTION);
+        let removed = col
+            .delete_many(doc! {
+                "_id": { "$in": keys.to_vec() },
+                "stored_at": { "$lt": stored_before.timestamp_millis() },
+            })
+            .await
+            .map_err(mongo_err)?;
+        Ok(usize::try_from(removed.deleted_count).unwrap_or(usize::MAX))
     }
 
     async fn purge(&self) -> RustvelloResult<()> {

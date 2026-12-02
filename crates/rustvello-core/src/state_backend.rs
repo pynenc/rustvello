@@ -250,6 +250,20 @@ pub trait StateBackendCore: Send + Sync {
     /// Purge all stored data.
     async fn purge(&self) -> RustvelloResult<()>;
 
+    /// Remove every state record of one finished invocation: the invocation,
+    /// its history, result and error, its submission record, the workflow
+    /// records it owns (runs, data, sub-invocation links) and its entries in
+    /// runner and workflow indexes. Its call (arguments) is removed only when
+    /// no other invocation shares it. Idempotent; transactional where the
+    /// backend has transactions.
+    ///
+    /// Returns the client-data keys the removed call and result held, so the
+    /// caller can remove those no one else uses. See [`crate::purge`].
+    async fn purge_invocation(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<crate::purge::PurgedState>;
+
     /// Human-readable name of this backend implementation.
     fn backend_name(&self) -> &'static str {
         "Unknown"
@@ -435,6 +449,10 @@ pub trait StateBackendRunner: Send + Sync {
         runner_id: &str,
     ) -> RustvelloResult<Option<StoredRunnerContext>>;
 
+    /// Remove a runner's stored context. The retention purge calls it once no
+    /// invocation refers to the runner any more.
+    async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()>;
+
     /// Get all runner contexts whose `parent_runner_id` matches the given runner.
     async fn get_runner_contexts_by_parent(
         &self,
@@ -453,6 +471,16 @@ pub trait StateBackendRunner: Send + Sync {
 
     /// Count invocations that were processed by a specific runner.
     async fn count_invocations_by_runner(&self, runner_id: &str) -> RustvelloResult<usize>;
+
+    /// Whether any stored invocation still refers to this runner.
+    ///
+    /// Backends should override it with an indexed existence check.
+    async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool> {
+        Ok(!self
+            .get_invocation_ids_by_runner(runner_id, 1, 0)
+            .await?
+            .is_empty())
+    }
 
     // --- Time-range queries ---
 

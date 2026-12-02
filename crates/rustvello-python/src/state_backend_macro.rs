@@ -183,6 +183,22 @@ macro_rules! impl_py_state_backend {
                     .map_err(crate::error::to_py_err)
             }
 
+            /// Remove every state record of one finished invocation; returns
+            /// the client-data keys its removed call and result held.
+            fn purge_invocation(
+                &self,
+                py: pyo3::Python<'_>,
+                invocation_id: &str,
+            ) -> pyo3::PyResult<Vec<String>> {
+                use rustvello_core::state_backend::StateBackendCore;
+                let backend = std::sync::Arc::clone(&self.inner);
+                let id = crate::utils::parse_invocation_id(invocation_id)?;
+                let rt = crate::runtime::shared_runtime()?;
+                py.detach(|| rt.block_on(backend.purge_invocation(&id)))
+                    .map(|purged| purged.client_data_keys)
+                    .map_err(crate::error::to_py_err)
+            }
+
             // ── History ────────────────────────────────────────
 
             #[pyo3(signature = (

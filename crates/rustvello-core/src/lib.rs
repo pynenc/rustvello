@@ -29,6 +29,7 @@ pub mod middleware;
 pub mod observability;
 pub mod orchestrator;
 pub mod publication;
+pub mod purge;
 pub mod reconnectable;
 pub mod runner;
 pub mod serializer;

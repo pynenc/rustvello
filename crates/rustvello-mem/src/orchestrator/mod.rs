@@ -7,7 +7,7 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -58,6 +58,8 @@ pub struct OrchestratorState {
     pub(crate) parked: HashMap<(TaskId, String), Vec<ParkedInvocation>>,
     /// Reverse lookup: parked invocation_id -> its (task, concurrency key).
     pub(crate) parked_by_id: HashMap<Arc<str>, (TaskId, String)>,
+    /// The same schedule ordered by time, so a purge pass reads only due entries.
+    pub(crate) auto_purge_by_time: BTreeSet<(DateTime<Utc>, Arc<str>)>,
 }
 
 impl OrchestratorState {
@@ -73,6 +75,14 @@ impl OrchestratorState {
             }
         }
         true
+    }
+
+    /// Remove one invocation from the purge schedule.
+    pub(crate) fn unschedule_purge(&mut self, invocation_id: &str) {
+        if let Some(at) = self.auto_purge_queue.remove(invocation_id) {
+            self.auto_purge_by_time
+                .remove(&(at, Arc::from(invocation_id)));
+        }
     }
 }
 
@@ -103,6 +113,7 @@ impl MemOrchestrator {
                 auto_purge_queue: HashMap::new(),
                 parked: HashMap::new(),
                 parked_by_id: HashMap::new(),
+                auto_purge_by_time: BTreeSet::new(),
             }),
         }
     }

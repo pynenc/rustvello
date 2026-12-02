@@ -226,17 +226,31 @@ pub async fn test_purge(orch: &dyn InvocationControlBackend) {
     assert_eq!(after, 0);
 }
 
-/// Scheduled invocations are removed once their auto-purge age expires.
+/// Scheduled final invocations are removed once their auto-purge age
+/// expires; a scheduled invocation that is not final is kept.
 pub async fn test_auto_purge(orch: &dyn InvocationControlBackend) {
     let task_id = test_task_id("auto_purge_task");
     let call = make_call(&task_id);
     let inv_id = orch.register_invocation(&call).await.unwrap();
+    let runner_id = rustvello_proto::identifiers::RunnerId::new();
+    for status in [
+        InvocationStatus::Pending,
+        InvocationStatus::Running,
+        InvocationStatus::Success,
+    ] {
+        orch.set_invocation_status(&inv_id, status, Some(&runner_id))
+            .await
+            .unwrap();
+    }
+    let waiting = orch.register_invocation(&call).await.unwrap();
 
     orch.schedule_auto_purge(&inv_id).await.unwrap();
+    orch.schedule_auto_purge(&waiting).await.unwrap();
     let purged = orch.run_auto_purge(0).await.unwrap();
 
-    assert!(purged.contains(&inv_id));
+    assert_eq!(purged, vec![inv_id.clone()]);
     assert!(orch.get_invocation_status(&inv_id).await.is_err());
+    assert!(orch.get_invocation_status(&waiting).await.is_ok());
 }
 
 // ===========================================================================

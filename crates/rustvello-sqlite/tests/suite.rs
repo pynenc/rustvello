@@ -66,6 +66,23 @@ mod lifecycle_suite {
     });
 }
 
+mod purge_suite {
+    use super::*;
+    use rustvello_sqlite::client_data_store::SqliteClientDataStore;
+    use rustvello_sqlite::orchestrator::SqliteOrchestrator;
+    use rustvello_sqlite::state_backend::SqliteStateBackend;
+    use rustvello_test_suite::purge::PurgeBackends;
+
+    rustvello_test_suite::purge_suite!({
+        let db = make_db();
+        PurgeBackends {
+            orchestrator: Arc::new(SqliteOrchestrator::new(Arc::clone(&db))),
+            state_backend: Arc::new(SqliteStateBackend::new(Arc::clone(&db))),
+            client_data_store: Arc::new(SqliteClientDataStore::new(db)),
+        }
+    });
+}
+
 /// SQLite isolation test: two file-based databases with different app_ids
 /// sharing the same base path.
 mod isolation_suite {

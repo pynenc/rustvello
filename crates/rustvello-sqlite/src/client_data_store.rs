@@ -36,7 +36,8 @@ impl ClientDataStore for SqliteClientDataStore {
         blocking(move || {
             let conn = db.conn.lock().map_err(lock_err)?;
             conn.execute(
-                "INSERT OR REPLACE INTO client_data (data_key, data_value) VALUES (?1, ?2)",
+                "INSERT OR REPLACE INTO client_data (data_key, data_value, created_at)
+                 VALUES (?1, ?2, datetime('now'))",
                 [&key, &value],
             )
             .map_err(sql_err)?;
@@ -61,6 +62,33 @@ impl ClientDataStore for SqliteClientDataStore {
                 }
                 other => sql_err(other),
             })
+        })
+        .await
+    }
+
+    async fn remove_unused(
+        &self,
+        keys: &[String],
+        stored_before: chrono::DateTime<chrono::Utc>,
+    ) -> RustvelloResult<usize> {
+        let db = Arc::clone(&self.db);
+        let keys = keys.to_vec();
+        // `created_at` is refreshed by every store (same format as datetime('now')).
+        let before = stored_before.format("%Y-%m-%d %H:%M:%S").to_string();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = conn.unchecked_transaction().map_err(sql_err)?;
+            let mut removed = 0;
+            for key in &keys {
+                removed += tx
+                    .execute(
+                        "DELETE FROM client_data WHERE data_key = ?1 AND created_at < ?2",
+                        [key, &before],
+                    )
+                    .map_err(sql_err)?;
+            }
+            tx.commit().map_err(sql_err)?;
+            Ok(removed)
         })
         .await
     }

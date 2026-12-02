@@ -206,6 +206,7 @@ pub struct PyTaskRunnerBuilder {
     orchestrator: Option<Arc<dyn InvocationControlBackend>>,
     state_backend: Option<Arc<dyn StateBackend>>,
     trigger_manager: Option<TriggerManager>,
+    client_data_store: Option<Arc<rustvello_core::client_data_store::ClientDataStoreManager>>,
     task_registry: TaskRegistry,
     num_workers: Option<usize>,
     /// Worker command and extra env for the subprocess executor (one interpreter per worker).
@@ -226,6 +227,7 @@ impl PyTaskRunnerBuilder {
             orchestrator: None,
             state_backend: None,
             trigger_manager: None,
+            client_data_store: None,
             task_registry: TaskRegistry::new(),
             num_workers: None,
             process_pool: None,
@@ -250,19 +252,25 @@ impl PyTaskRunnerBuilder {
     ///
     /// This shares the same backend instances that the Python adapters use,
     /// so the runner operates on the same state as the orchestrator/broker/etc.
-    #[pyo3(signature = (broker, orchestrator, state_backend, trigger_store=None))]
+    /// `client_data_store` lets the retention purge remove client data that
+    /// only purged invocations held.
+    #[pyo3(signature = (broker, orchestrator, state_backend, trigger_store=None, client_data_store=None))]
     fn with_backends<'a>(
         mut slf: PyRefMut<'a, Self>,
         broker: &Bound<'_, PyAny>,
         orchestrator: &Bound<'_, PyAny>,
         state_backend: &Bound<'_, PyAny>,
         trigger_store: Option<&Bound<'_, PyAny>>,
+        client_data_store: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRefMut<'a, Self>> {
         slf.broker = Some(extract_broker(broker)?);
         slf.orchestrator = Some(extract_orchestrator(orchestrator)?);
         slf.state_backend = Some(extract_state_backend(state_backend)?);
         if let Some(ts) = trigger_store {
             slf.trigger_manager = Some(extract_trigger_manager(ts)?);
+        }
+        if let Some(cds) = client_data_store {
+            slf.client_data_store = Some(crate::backend_extract::extract_client_data_store(cds)?);
         }
         Ok(slf)
     }
@@ -483,6 +491,10 @@ impl PyTaskRunnerBuilder {
             Arc::new(registry),
             self.trigger_manager.clone(),
         );
+
+        if let Some(cds) = &self.client_data_store {
+            runner = runner.with_client_data_store(Arc::clone(cds));
+        }
 
         if let Some(n) = self.num_workers {
             runner = runner.with_num_workers(n);
