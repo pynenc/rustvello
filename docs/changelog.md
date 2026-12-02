@@ -102,6 +102,10 @@ options were renamed or removed. There is no migration code.
   ran). `App.health()`, `/health`, `/api/health`, `/api/config` and
   `python -m rustvello.doctor` show the retention (`retention.purge_hours`,
   and `retention.purge` is `"off"` when it is `0`).
+- Redis: changing the status of a run whose status name has two words
+  (`CONCURRENCY_CONTROLLED`, `RUNNING_RECOVERY`, ...) no longer retries
+  forever: the status check compared `ConcurrencyControlled` with
+  `CONCURRENCY_CONTROLLED`.
 
 ## 0.9.1 - 2026-10-26
 

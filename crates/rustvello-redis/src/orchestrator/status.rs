@@ -96,7 +96,11 @@ impl OrchestratorStatus for RedisOrchestrator {
                 return 0
             end
             local current_status = string.match(current, '^{"status":"([^"]*)"')
-            if string.upper(current_status) ~= string.upper(ARGV[1]) then
+            -- The record stores `ConcurrencyControlled`, ARGV[1] is the
+            -- display name `CONCURRENCY_CONTROLLED`: compare without case
+            -- and underscores, or a two-word status never matches.
+            local function norm(s) return (string.gsub(string.upper(s or ''), '_', '')) end
+            if norm(current_status) ~= norm(ARGV[1]) then
                 return -1
             end
             redis.call('SET', KEYS[1], ARGV[2])
