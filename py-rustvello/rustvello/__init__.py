@@ -55,6 +55,7 @@ from rustvello.rustvello import (
     Rustvello,
     TaskConfig,
     TaskId,
+    TaskTimeoutError,
     WorkflowRoot,
     compute_args_id,
     get_current_invocation_id,
@@ -71,7 +72,15 @@ from rustvello.rustvello import (
 
 __version__: str = get_version()
 
-from rustvello.app import App, CurrentInvocation, ForeignTaskHandle, Invocation, TaskHandle, TaskLanguage
+from rustvello.app import (
+    App,
+    CurrentInvocation,
+    ForeignTaskHandle,
+    Invocation,
+    SoftTimeLimitExceeded,
+    TaskHandle,
+    TaskLanguage,
+)
 
 __all__ = [
     # Standalone DX layer
@@ -92,6 +101,8 @@ __all__ = [
     "Rustvello",
     "TaskConfig",
     "TaskId",
+    "TaskTimeoutError",
+    "SoftTimeLimitExceeded",
     "WorkflowRoot",
     "get_version",
     "init_logging",

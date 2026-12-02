@@ -42,9 +42,12 @@ the OpenTelemetry context are the same as for a synchronous task. While the
 loop waits on I/O it releases the GIL, so other workers keep running; CPU-bound
 code inside a coroutine still holds the GIL and stalls that worker's loop.
 Tasks a coroutine leaves running when it returns are cancelled before the
-worker takes its next invocation. When the attempt times out or its invocation
-is cancelled, the coroutine is cancelled on its loop (``CancelledError`` at the
-next ``await``).
+worker takes its next invocation. When the attempt reaches its ``timeout`` or
+its invocation is cancelled, the coroutine is cancelled on its loop
+(``asyncio.CancelledError`` at the next ``await``, as with ``asyncio.timeout``).
+A timed-out coroutine that lets the cancellation propagate fails with
+``TaskTimeoutError``; one that catches it and returns within ``timeout_grace``
+keeps its result.
 """
 
 from __future__ import annotations
@@ -76,17 +79,33 @@ from rustvello.rustvello import (
     RustTaskRunnerBuilder,
     Rustvello,
     TaskConfig,
+    TaskTimeoutError,
+    call_task_body,
     get_current_invocation_id,
     get_current_num_retries,
     get_current_trace_context,
     init_logging_from_config,
     on_attempt_abandoned,
+    on_attempt_timeout,
+    task_body_armed,
     wait_runner_python_calls,
 )
 
 F = TypeVar("F", bound=Callable[..., Any])
 
-__all__ = ["App", "CurrentInvocation", "ForeignTaskHandle", "Invocation", "TaskHandle", "TaskLanguage"]
+__all__ = [
+    "App",
+    "CurrentInvocation",
+    "ForeignTaskHandle",
+    "Invocation",
+    "SoftTimeLimitExceeded",
+    "TaskHandle",
+    "TaskLanguage",
+    "TaskTimeoutError",
+]
+
+#: Celery's name for the exception a task body gets at its ``timeout``.
+SoftTimeLimitExceeded = TaskTimeoutError
 
 
 _SENTINEL = object()  # marks "no pre-computed result"
@@ -201,6 +220,38 @@ def _cancel_from_runner(loop: asyncio.AbstractEventLoop, task: asyncio.Task[Any]
         pass  # the worker loop is already closed: nothing left to stop
 
 
+_COROUTINE_TIMEOUT_MESSAGE = "the task's execution deadline passed (timeout); its coroutine was cancelled"
+_SIGNAL_TIMEOUT_MESSAGE = "the task's execution deadline passed (timeout); clean up and return within timeout_grace"
+
+
+class _CoroutineAttempt:
+    """The coroutine of the attempt running on this thread's worker loop."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, task: asyncio.Task[Any]) -> None:
+        self.loop = loop
+        self.task = task
+        self.timed_out = False
+
+    def time_out(self) -> None:
+        """The deadline passed: cancel the coroutine; its ``CancelledError`` becomes ``TaskTimeoutError``."""
+        self.timed_out = True
+        _cancel_from_runner(self.loop, self.task)
+
+
+def _deliver_deadline_signal(signum: int, frame: Any) -> None:
+    """``SIGALRM`` handler of a worker process: the running attempt reached its deadline.
+
+    Raises ``TaskTimeoutError`` inside a synchronous body (only while one runs, so a
+    late signal never hits the worker's own code) or cancels the running coroutine.
+    """
+    del signum, frame
+    if task_body_armed():
+        raise TaskTimeoutError(_SIGNAL_TIMEOUT_MESSAGE)
+    attempt: _CoroutineAttempt | None = getattr(_worker_loops, "attempt", None)
+    if attempt is not None:
+        attempt.time_out()
+
+
 def _run_coroutine(coro: Any) -> Any:
     """Drive a task coroutine to completion from synchronous worker code.
 
@@ -208,19 +259,29 @@ def _run_coroutine(coro: Any) -> Any:
     loop is already running here (a dev-mode call made from async code), the
     coroutine runs to completion on a helper thread with its own loop instead.
 
-    When the runner abandons the attempt (execution deadline or cancellation), the
-    coroutine's task is cancelled on its loop, so the body stops at its next ``await``.
+    At the attempt's deadline, and again when the runner abandons the attempt (end
+    of the grace period, cancellation), the coroutine's task is cancelled on its loop:
+    the body sees ``asyncio.CancelledError`` at its next ``await``. After a deadline,
+    a cancellation that propagates out of the body is reported as ``TaskTimeoutError``.
     """
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         loop = _worker_event_loop()
         task = loop.create_task(coro)
+        attempt = _CoroutineAttempt(loop, task)
 
         on_attempt_abandoned(lambda: _cancel_from_runner(loop, task))
+        on_attempt_timeout(attempt.time_out)
+        _worker_loops.attempt = attempt  # a worker process's deadline signal finds it here
         try:
             return loop.run_until_complete(task)
+        except asyncio.CancelledError as error:
+            if attempt.timed_out:
+                raise TaskTimeoutError(_COROUTINE_TIMEOUT_MESSAGE) from error
+            raise
         finally:
+            _worker_loops.attempt = None
             _cancel_leftover_tasks(loop)
 
     outcome: dict[str, Any] = {}
@@ -241,8 +302,12 @@ def _run_coroutine(coro: Any) -> Any:
 
 
 def _call_task_function(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-    """Call a task body; an ``async def`` body is awaited on the worker's event loop."""
-    result = fn(**kwargs)
+    """Call a task body; an ``async def`` body is awaited on the worker's event loop.
+
+    ``call_task_body`` arms the timeout delivery only while ``fn`` itself runs, so
+    ``TaskTimeoutError`` is raised inside the body and never in this wrapper.
+    """
+    result = call_task_body(fn, kwargs)
     if inspect.iscoroutine(result):
         return _run_coroutine(result)
     return result
@@ -686,6 +751,7 @@ class App:
         retry_jitter: str = "equal",
         timeout: float | None = None,
         retry_on_timeout: bool = True,
+        timeout_grace: float = 10.0,
         _is_workflow_task: bool = False,
     ) -> Any:
         """Register a function as a distributed task.
@@ -731,12 +797,21 @@ class App:
             retry_jitter: ``"equal"`` (default: half the delay plus a random half),
                 ``"full"`` (random in ``[0, delay]``) or ``"none"``.
             timeout: Execution deadline of one attempt in seconds (``None`` = none).
-                An expired attempt fails with ``TaskTimeoutError``. An ``async def``
-                body is cancelled at its next ``await``; a synchronous function
-                cannot be interrupted, so its thread keeps running and its result
-                is discarded (use ``num_processes`` to have the worker process
-                killed instead).
+                At the deadline ``rustvello.TaskTimeoutError`` (alias
+                ``SoftTimeLimitExceeded``) is raised inside the body, so ``finally``
+                blocks and ``except`` handlers run. In a worker process
+                (``num_processes``) it interrupts ``time.sleep`` and blocking reads;
+                in a worker thread it lands between Python bytecodes, so not inside
+                a blocking C call (only when that call returns); an ``async def``
+                body gets ``asyncio.CancelledError`` at its next ``await``. A body
+                that catches it and returns keeps its result; one that raises fails
+                with that error.
             retry_on_timeout: Whether a timed-out attempt may be retried.
+            timeout_grace: Seconds a body may keep running after the timeout was
+                raised inside it (default 10). Then the attempt fails with
+                ``TaskTimeoutError``: the worker process is killed, a coroutine is
+                dropped, a thread is abandoned (it keeps running; its result is
+                discarded). ``0`` does this right at the deadline.
 
         Returns:
             A :class:`TaskHandle` that submits the task when called.
@@ -760,6 +835,7 @@ class App:
             "retry_jitter": retry_jitter,
             "timeout": timeout,
             "retry_on_timeout": retry_on_timeout,
+            "timeout_grace": timeout_grace,
         }
 
         def decorator(fn: Callable[..., Any]) -> TaskHandle:
@@ -784,6 +860,7 @@ class App:
                 retry_jitter=retry_jitter,
                 timeout=timeout,
                 retry_on_timeout=retry_on_timeout,
+                timeout_grace=timeout_grace,
             )
 
             def _rust_wrapper(args_json: str) -> str:
@@ -823,6 +900,7 @@ class App:
         retry_jitter: str = "equal",
         timeout: float | None = None,
         retry_on_timeout: bool = True,
+        timeout_grace: float = 10.0,
     ) -> Any:
         """Register a function as an explicit workflow root.
 
@@ -851,6 +929,7 @@ class App:
             retry_jitter=retry_jitter,
             timeout=timeout,
             retry_on_timeout=retry_on_timeout,
+            timeout_grace=timeout_grace,
             _is_workflow_task=True,
         )
 
@@ -1062,6 +1141,7 @@ class App:
                 retry_jitter=extra.get("retry_jitter", "equal"),
                 timeout=extra.get("timeout"),
                 retry_on_timeout=extra.get("retry_on_timeout", True),
+                timeout_grace=extra.get("timeout_grace", 10.0),
             )
 
         for handle in self._foreign_tasks.values():

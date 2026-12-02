@@ -21,6 +21,7 @@ fn seconds_to_ms(name: &str, seconds: f64) -> PyResult<u64> {
 ///
 /// Shared by `TaskConfig.with_retry_policy` and the runner's `register_task`,
 /// so both Python registration paths validate identically.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_retry_policy(
     config: &mut TaskConfig,
     retry_delay: f64,
@@ -29,6 +30,7 @@ pub(crate) fn apply_retry_policy(
     retry_jitter: &str,
     timeout: Option<f64>,
     retry_on_timeout: bool,
+    timeout_grace: f64,
 ) -> PyResult<()> {
     if !retry_backoff.is_finite() || retry_backoff < 1.0 {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -53,6 +55,7 @@ pub(crate) fn apply_retry_policy(
         }
     };
     config.retry_on_timeout = retry_on_timeout;
+    config.timeout_grace_ms = seconds_to_ms("timeout_grace", timeout_grace)?;
     Ok(())
 }
 
@@ -142,8 +145,9 @@ impl PyTaskConfig {
 
     /// Return a copy with retry backoff and an execution deadline (seconds).
     ///
-    /// Defaults keep today's behaviour: immediate retries, no deadline.
-    #[pyo3(signature = (*, retry_delay=0.0, retry_max_delay=300.0, retry_backoff=2.0, retry_jitter="equal", timeout=None, retry_on_timeout=true))]
+    /// Defaults: immediate retries, no deadline, 10 s grace after a deadline.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, retry_delay=0.0, retry_max_delay=300.0, retry_backoff=2.0, retry_jitter="equal", timeout=None, retry_on_timeout=true, timeout_grace=10.0))]
     fn with_retry_policy(
         &self,
         retry_delay: f64,
@@ -152,6 +156,7 @@ impl PyTaskConfig {
         retry_jitter: &str,
         timeout: Option<f64>,
         retry_on_timeout: bool,
+        timeout_grace: f64,
     ) -> PyResult<Self> {
         let mut inner = self.inner.clone();
         apply_retry_policy(
@@ -162,6 +167,7 @@ impl PyTaskConfig {
             retry_jitter,
             timeout,
             retry_on_timeout,
+            timeout_grace,
         )?;
         Ok(Self { inner })
     }
@@ -200,6 +206,12 @@ impl PyTaskConfig {
     #[getter]
     fn retry_on_timeout(&self) -> bool {
         self.inner.retry_on_timeout
+    }
+
+    /// Seconds a body may keep running after the timeout was raised inside it.
+    #[getter]
+    fn timeout_grace(&self) -> f64 {
+        self.inner.timeout_grace_ms as f64 / 1000.0
     }
 
     fn __repr__(&self) -> String {

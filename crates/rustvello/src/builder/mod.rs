@@ -608,6 +608,7 @@ pub(super) fn parse_task_config_override(
     if let Some(toml::Value::Boolean(v)) = table.get("retry_on_timeout") {
         o.retry_on_timeout = Some(*v);
     }
+    o.timeout_grace_ms = millis("timeout_grace_ms");
 
     o
 }
@@ -924,6 +925,17 @@ heartbeat_interval_seconds = 11
     // -----------------------------------------------------------------------
     // Cistell integration: env key compatibility + defaults verification
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn task_override_reads_timeout_grace_ms() {
+        let table: toml::map::Map<String, toml::Value> =
+            toml::from_str("timeout_ms = 2000\ntimeout_grace_ms = 500\n").unwrap();
+        let o = parse_task_config_override(&table);
+        assert_eq!(o.timeout_ms, Some(Some(2_000)));
+        assert_eq!(o.timeout_grace_ms, Some(500));
+        let empty = parse_task_config_override(&toml::map::Map::new());
+        assert_eq!(empty.timeout_grace_ms, None);
+    }
 
     /// Verify that AppConfig::default() matches the expected hardcoded defaults,
     /// providing a regression test for #[config(default = ...)] annotations.

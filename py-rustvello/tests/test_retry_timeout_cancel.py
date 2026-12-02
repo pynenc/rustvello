@@ -24,6 +24,7 @@ class TestRetryPolicyConfig:
         assert config.retry_jitter == "equal"
         assert config.timeout is None
         assert config.retry_on_timeout is True
+        assert config.timeout_grace == 10.0
 
     def test_with_retry_policy_round_trips_seconds(self) -> None:
         config = TaskConfig(max_retries=2).with_retry_policy(
@@ -33,6 +34,7 @@ class TestRetryPolicyConfig:
             retry_jitter="full",
             timeout=1.5,
             retry_on_timeout=False,
+            timeout_grace=0.25,
         )
         assert config.max_retries == 2
         assert config.retry_delay == 0.25
@@ -41,10 +43,17 @@ class TestRetryPolicyConfig:
         assert config.retry_jitter == "full"
         assert config.timeout == 1.5
         assert config.retry_on_timeout is False
+        assert config.timeout_grace == 0.25
 
     @pytest.mark.parametrize(
         "kwargs",
-        [{"retry_delay": -1}, {"retry_backoff": 0.5}, {"retry_jitter": "decorrelated"}, {"timeout": 0}],
+        [
+            {"retry_delay": -1},
+            {"retry_backoff": 0.5},
+            {"retry_jitter": "decorrelated"},
+            {"timeout": 0},
+            {"timeout_grace": -1},
+        ],
     )
     def test_invalid_policy_is_rejected(self, kwargs) -> None:
         with pytest.raises(ValueError):
@@ -83,7 +92,8 @@ def test_retry_waits_for_backoff_delay(tmp_path) -> None:
 def test_timeout_fails_with_task_timeout_error() -> None:
     app = App(app_id="timeouts")
 
-    @app.task(timeout=0.1)
+    # a blocking C call (time.sleep) is not interrupted in a thread: abandoned after the grace
+    @app.task(timeout=0.1, timeout_grace=0.1)
     def slow() -> str:
         time.sleep(1.0)
         return "late"
@@ -103,7 +113,7 @@ def test_timeout_retry_can_be_disabled() -> None:
     app = App(app_id="timeouts_final")
     calls: list[int] = []
 
-    @app.task(max_retries=3, timeout=0.05, retry_on_timeout=False)
+    @app.task(max_retries=3, timeout=0.05, retry_on_timeout=False, timeout_grace=0)
     def slow() -> None:
         calls.append(1)
         time.sleep(0.3)

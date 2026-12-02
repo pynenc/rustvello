@@ -229,9 +229,10 @@ pub(crate) async fn execute_invocation_common(
     // --- 6. Execute the task (runner-specific) under deadline and cancellation ---
     let limits = AttemptLimits::new(
         resolved_task_config.timeout(),
+        resolved_task_config.timeout_grace(),
         deps.app_config.cancellation_check_interval_seconds,
     );
-    let attempt_signal = AttemptSignal::new();
+    let attempt_signal = AttemptSignal::with_deadline(limits.deadline_from_now());
     let (exec_result, interruption) = supervise(
         ATTEMPT_SIGNAL.scope(
             attempt_signal.clone(),
@@ -243,6 +244,7 @@ pub(crate) async fn execute_invocation_common(
             ),
         ),
         &limits,
+        &attempt_signal,
         &deps.lifecycle,
         invocation_id,
     )

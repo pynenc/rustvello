@@ -71,8 +71,8 @@ def fetch(url: str) -> str: ...
 
 The same fields can be set in TOML (`[tasks.<name>]`, `[task_defaults]`) and
 through environment variables such as `RUSTVELLO__TASK__FETCH__RETRY_DELAY_MS`,
-`RETRY_MAX_DELAY_MS`, `RETRY_BACKOFF`, `RETRY_JITTER`, `TIMEOUT_MS` and
-`RETRY_ON_TIMEOUT`.
+`RETRY_MAX_DELAY_MS`, `RETRY_BACKOFF`, `RETRY_JITTER`, `TIMEOUT_MS`,
+`RETRY_ON_TIMEOUT` and `TIMEOUT_GRACE_MS`.
 
 ### Durable delayed retries
 
@@ -114,45 +114,82 @@ parent waiting on the child) would bypass the delay, so that shortcut skips
 ## Execution deadlines
 
 `timeout_ms` (Rust) or `timeout` in seconds (Python) sets a deadline for **one
-attempt**. When it expires, the attempt fails with error type
-`TaskTimeoutError`, and the invocation then follows the retry policy.
-Set `retry_on_timeout = false` to make a timeout final even when `max_retries`
-allows more attempts. `TaskTimeoutError` can also be listed in
-`retry_for_errors`.
+attempt**. It works in two steps, like Kubernetes stopping a pod (SIGTERM,
+then SIGKILL after a grace period):
+
+1. **At the deadline**, the timeout is raised **inside** the running body:
+   `rustvello.TaskTimeoutError` in Python (alias `SoftTimeLimitExceeded`), so
+   `finally` blocks and `except` handlers run. Rust bodies read the deadline
+   from their attempt signal.
+2. **`timeout_grace` later** (default 10 s; Rust `timeout_grace_ms`, Python
+   `timeout_grace` in seconds), a body that is still running is stopped the
+   hard way: its worker process is killed, its future dropped, or its thread
+   abandoned. The attempt fails with `TaskTimeoutError`.
+
+What the attempt reports:
+
+| The body after the deadline                        | Outcome                                                                |
+| -------------------------------------------------- | ---------------------------------------------------------------------- |
+| Catches the exception and returns within the grace | Success; its result is kept                                            |
+| Lets `TaskTimeoutError` propagate                  | Fails with `TaskTimeoutError`; `retry_on_timeout` applies              |
+| Raises another error (for example in cleanup code) | Fails with that error; the normal retry rules apply                    |
+| Still runs when the grace ends                     | Fails with `TaskTimeoutError` ("did not stop within its grace period") |
+
+Set `retry_on_timeout = false` to make a timeout final even when
+`max_retries` allows more attempts. `TaskTimeoutError` can also be listed in
+`retry_for_errors`. Set the grace to `0` to stop the body right at the
+deadline.
 
 The deadline starts when the worker begins the attempt. It includes waiting for
-a local executor slot.
+a local executor slot and starting a worker process.
 
-What happens to the code that was running depends on how the task runs:
+How the exception reaches the body depends on where it runs:
 
-| Task body                                        | On expiry                                                                                                                                                                       |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rust `async fn` (native async tasks)             | The body runs as its own Tokio task and is aborted: execution stops at its next `.await`. Code after that point never runs.                                                     |
-| Python `async def`                               | The coroutine's asyncio task is cancelled on its worker event loop: `CancelledError` is raised at its next `await`, and `except`/`finally` blocks run. The thread is then free. |
-| Sync, `blocking = true` (and sync Python tasks)  | A thread cannot be killed safely, so it keeps running in the background. Its result is discarded, and it keeps its executor slot until it returns.                              |
-| Sync, `blocking = false`                         | It cannot be preempted. The deadline is checked when it returns, and a late result is discarded.                                                                                |
-| Subprocess executor (`App.run(num_processes=N)`) | The worker process is killed and replaced, so the body really stops.                                                                                                            |
+| Task body                                           | At the deadline                                                                                                                                                                               | After the grace                                                                        |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Python, worker process (`App.run(num_processes=N)`) | **Reliable.** The worker arms `SIGALRM`; its handler raises `TaskTimeoutError` in the body. It interrupts `time.sleep` and blocking reads.                                                    | The process is killed and replaced.                                                    |
+| Python sync, worker thread (`App.run()`)            | **Best effort.** `TaskTimeoutError` is raised in the body's thread between Python bytecodes. It cannot interrupt a blocking C call (`time.sleep`, a socket read): it lands when that returns. | The thread keeps running in the background, holding its slot; its result is discarded. |
+| Python `async def`                                  | The coroutine's asyncio task is cancelled: the body sees `asyncio.CancelledError` at its next `await` (as with `asyncio.timeout`). If it propagates, the attempt reports `TaskTimeoutError`.  | The coroutine is cancelled again and abandoned.                                        |
+| Rust `async fn`                                     | Nothing is raised. The body can `select!` on `signal.deadline_reached()`.                                                                                                                     | The body is aborted at its next `.await`.                                              |
+| Rust sync, `blocking = true` (or Rayon)             | Nothing is raised. The body can poll `signal.is_past_deadline()`.                                                                                                                             | The thread keeps running in the background; its result is discarded.                   |
+| Rust sync, `blocking = false`                       | It cannot be preempted. Checked when it returns.                                                                                                                                              | A result after deadline plus grace is discarded.                                       |
 
-A Python coroutine that never awaits (CPU-bound code, a blocking call) cannot
-be interrupted either: it stops at its first `await` after the deadline, or
-runs to the end with its result discarded.
+The exception is armed only while the task body itself runs. A deadline that
+passes just after the body returned changes nothing. Task code in worker
+processes must not use `signal.alarm` or `ITIMER_REAL` itself. Windows has no
+`SIGALRM`: there a worker process is only killed after the grace.
 
-Because an abandoned synchronous body keeps its slot, a task that times out
-repeatedly can occupy every blocking slot. Either give such work a
-cooperative stop or run it in the process pool. A Rust sync body (blocking or
-Rayon) can watch its attempt signal and stop by itself once the runner gives
-up on it:
+A Python coroutine that never awaits (CPU-bound code, a blocking call) does not
+see the cancellation until its next `await`.
 
+````{tab} Python
+```python
+from rustvello import TaskTimeoutError
+
+@app.task(timeout=60, timeout_grace=10)
+def export(batch_id: str) -> int:
+    written = 0
+    try:
+        for row in rows(batch_id):
+            write(row)
+            written += 1
+    except TaskTimeoutError:
+        save_checkpoint(batch_id, written)  # runs, then the task succeeds
+    return written
+```
+````
+
+````{tab} Rust
 ```rust
 use rustvello::prelude::*;
 
-#[rustvello::task(blocking = true, timeout_ms = 30_000)]
+#[rustvello::task(blocking = true, timeout_ms = 30_000, timeout_grace_ms = 5_000)]
 fn crunch(chunks: Vec<String>) -> RustvelloResult<usize> {
     let signal = current_attempt_signal();
     let mut done = 0;
     for chunk in &chunks {
-        if signal.as_ref().is_some_and(AttemptSignal::is_abandoned) {
-            break; // timed out or cancelled: the result is discarded anyway
+        if signal.as_ref().is_some_and(AttemptSignal::is_past_deadline) {
+            break; // stop at the deadline and keep the partial count
         }
         process(chunk);
         done += 1;
@@ -161,8 +198,40 @@ fn crunch(chunks: Vec<String>) -> RustvelloResult<usize> {
 }
 ```
 
-`AttemptSignal::on_abandon` registers a callback instead; the Python runtime
-uses it to cancel `async def` bodies.
+An async body selects on the deadline:
+
+```rust
+#[rustvello::task(timeout_ms = 30_000)]
+async fn poll_feed(url: String) -> RustvelloResult<u32> {
+    let signal = current_attempt_signal().expect("inside a runner");
+    tokio::select! {
+        n = fetch_all(&url) => n,
+        () = signal.deadline_reached() => Ok(0), // clean up, then return
+    }
+}
+```
+````
+
+`AttemptSignal` also offers `deadline()`, `is_timed_out()` and `on_timeout`
+(a callback at the deadline), plus `is_abandoned()` and `on_abandon` for the
+moment the runner gives up on the attempt (end of the grace, or a
+cancellation). The Python runtime uses these hooks to deliver the exception
+and to cancel `async def` bodies.
+
+Because an abandoned synchronous thread keeps its slot, a task that ignores
+its timeout repeatedly can occupy every blocking slot. Stop at the deadline,
+or run such work in the process pool.
+
+### Coming from Celery
+
+| Celery                  | Rustvello                                                    |
+| ----------------------- | ------------------------------------------------------------ |
+| `soft_time_limit`       | `timeout`                                                    |
+| `SoftTimeLimitExceeded` | `TaskTimeoutError` (`rustvello.SoftTimeLimitExceeded` alias) |
+| `time_limit`            | `timeout + timeout_grace`                                    |
+
+Like Celery's soft limit, the exception is reliable in worker processes. In
+worker threads it is best effort, as described above.
 
 ## Cancellation
 
@@ -195,28 +264,30 @@ rustvello cancel <INVOCATION_ID> --app-id my-app --db-path ./tasks.db
 `CANCELLED` is a terminal status. Any non-final status can move to it, and the
 move is not limited to the runner that owns the invocation:
 
-| Invocation was                                        | Effect                                                                                                                                                                                                                                                                                 |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Registered, pending, rerouted, concurrency-controlled | It never runs. Its queued entry is dropped, or skipped when dequeued.                                                                                                                                                                                                                  |
-| Backing off before a retry (`RETRY`)                  | The retry never runs.                                                                                                                                                                                                                                                                  |
-| Running                                               | The worker re-reads the status every `cancellation_check_interval_seconds` (default 1 s) and abandons the attempt. The same rules as for deadlines apply: async bodies (Rust and Python) are stopped at their next await, sync bodies are abandoned, and the late result is discarded. |
-| Already finished (success, failure, cancelled)        | Nothing changes. Rust returns `CancelOutcome::AlreadyFinal`, Python returns `False`, and the CLI exits with code 3.                                                                                                                                                                    |
+| Invocation was                                        | Effect                                                                                                                                                                                                                                                                                                                             |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Registered, pending, rerouted, concurrency-controlled | It never runs. Its queued entry is dropped, or skipped when dequeued.                                                                                                                                                                                                                                                              |
+| Backing off before a retry (`RETRY`)                  | The retry never runs.                                                                                                                                                                                                                                                                                                              |
+| Running                                               | The worker re-reads the status every `cancellation_check_interval_seconds` (default 1 s) and abandons the attempt at once (no exception, no grace). The same rules as after a deadline's grace apply: async bodies (Rust and Python) are stopped at their next await, sync bodies are abandoned, and the late result is discarded. |
+| Already finished (success, failure, cancelled)        | Nothing changes. Rust returns `CancelOutcome::AlreadyFinal`, Python returns `False`, and the CLI exits with code 3.                                                                                                                                                                                                                |
 
 Waiters are released, and triggers see the `CANCELLED` status. Reading the
 result of a cancelled invocation fails with `RustvelloError::InvocationCancelled`
 (Rust) or `rustvello.InvocationCancelledError` (Python).
 
 The behaviour above is covered by `crates/rustvello/tests/retry_timeout_cancel.rs`
-(memory backend; the async abort cases also on SQLite) and
-`py-rustvello/tests/test_retry_timeout_cancel.py`.
+(memory backend; the async abort cases also on SQLite),
+`py-rustvello/tests/test_retry_timeout_cancel.py` and
+`py-rustvello/tests/test_timeout_grace.py` (threads, coroutines and worker
+processes).
 
 ## Side effects and idempotency
 
 Rustvello runs each invocation **at least once**:
 
 - a retry re-runs the whole task body;
-- a timed-out or cancelled synchronous body may keep running after the invocation
-  is already `FAILED`, `RETRY` or `CANCELLED`. It can finish its side effects
+- a synchronous body in a thread that ignores its timeout, or is cancelled, may
+  keep running after the invocation is already `FAILED`, `RETRY` or `CANCELLED`. It can finish its side effects
   (write a row, send an email) after the status says it stopped. It can even
   overlap a retry of the same invocation;
 - cancelling or timing out an async body (Rust or Python) stops it at an

@@ -100,6 +100,7 @@ use syn::{
 /// | `retry_jitter`  | `&str`     | "equal" (default), "full" or "none"              |
 /// | `timeout_ms`    | `u64`      | Execution deadline of one attempt                |
 /// | `retry_on_timeout` | `bool`  | Whether timed-out attempts may retry (default true) |
+/// | `timeout_grace_ms` | `u64`   | Time a body may run after its deadline before it is abandoned (default 10000) |
 #[proc_macro_attribute]
 pub fn task(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attrs = parse_macro_input!(attr as TaskAttrs);
@@ -160,6 +161,7 @@ struct RetryAttrs {
     retry_jitter: Option<String>,
     timeout_ms: Option<u64>,
     retry_on_timeout: Option<bool>,
+    timeout_grace_ms: Option<u64>,
 }
 
 impl Parse for TaskAttrs {
@@ -354,6 +356,11 @@ impl Parse for TaskAttrs {
                     let lit: LitBool = input.parse()?;
                     retry.retry_on_timeout = Some(lit.value());
                 }
+                "timeout_grace_ms" => {
+                    check_dup!(retry.timeout_grace_ms);
+                    let lit: LitInt = input.parse()?;
+                    retry.timeout_grace_ms = Some(lit.base10_parse()?);
+                }
                 other => {
                     let known = [
                         "max_retries",
@@ -376,6 +383,7 @@ impl Parse for TaskAttrs {
                         "retry_jitter",
                         "timeout_ms",
                         "retry_on_timeout",
+                        "timeout_grace_ms",
                     ];
                     let suggestion = known
                         .iter()
@@ -969,6 +977,9 @@ fn build_config(
     }
     if let Some(flag) = retry.retry_on_timeout {
         setters.push(quote! { config.retry_on_timeout = #flag; });
+    }
+    if let Some(ms) = retry.timeout_grace_ms {
+        setters.push(quote! { config.timeout_grace_ms = #ms; });
     }
 
     quote! {

@@ -40,6 +40,8 @@ pub struct TaskConfigOverride {
     pub timeout_ms: Option<Option<u64>>,
     #[serde(default)]
     pub retry_on_timeout: Option<bool>,
+    #[serde(default)]
+    pub timeout_grace_ms: Option<u64>,
 }
 
 pub(crate) fn concurrency_arguments(
@@ -131,6 +133,9 @@ impl TaskConfigOverride {
         if let Some(v) = self.retry_on_timeout {
             config.retry_on_timeout = v;
         }
+        if let Some(v) = self.timeout_grace_ms {
+            config.timeout_grace_ms = v;
+        }
     }
 }
 
@@ -216,6 +221,11 @@ pub(crate) fn apply_task_env_overrides(prefix: &str, config: &mut TaskConfig) {
     if let Some(val) = env(prefix, "RETRY_ON_TIMEOUT") {
         if let Ok(b) = val.parse::<bool>() {
             config.retry_on_timeout = b;
+        }
+    }
+    if let Some(val) = env(prefix, "TIMEOUT_GRACE_MS") {
+        if let Ok(ms) = val.parse::<u64>() {
+            config.timeout_grace_ms = ms;
         }
     }
 }

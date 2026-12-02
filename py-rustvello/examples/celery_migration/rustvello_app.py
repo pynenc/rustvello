@@ -46,7 +46,7 @@ def fetch_price(sku: str) -> int:
     return 100 + len(sku)
 
 
-@app.task(queue="emails", timeout=30)  # Celery task_routes + time_limit
+@app.task(queue="emails", timeout=30, timeout_grace=0)  # Celery task_routes + time_limit (= timeout + timeout_grace)
 def send_receipt(amount: int, order_id: str) -> str:
     return f"receipt for {order_id}: {amount}"
 
