@@ -105,9 +105,9 @@ under `retention` (`"purge": "off"` when it is `0`).
 backend: its status, history, result and error, its task and call index
 entries, retries, concurrency and waiting records, its submission record and
 the workflow data it owns. Its call (the arguments) goes too when no other
-invocation shares it, and so does client data that only it held and that was
-not stored again within the retention. A runner's stored context goes once no
-invocation refers to that runner.
+invocation shares it. A runner's stored context goes once no invocation refers
+to that runner. Large values in the client data store are kept: they are
+shared by content, and a run that is still waiting may use the same value.
 
 **What it keeps.** An invocation that is not finished, one another invocation
 waits on, and one whose parent or workflow root is still running. These are

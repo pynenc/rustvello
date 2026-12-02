@@ -54,7 +54,7 @@ impl Orchestrator {
             let due = control.due_for_purge(cutoff, PURGE_BATCH_SIZE).await?;
             let full_batch = due.len() >= PURGE_BATCH_SIZE;
             for invocation_id in due {
-                match self.purge_one(&invocation_id, cutoff, &mut runners).await {
+                match self.purge_one(&invocation_id, &mut runners).await {
                     Ok(PurgeOutcome::Purged) => purged += 1,
                     Ok(PurgeOutcome::Kept) => {}
                     Err(error) => {
@@ -79,7 +79,6 @@ impl Orchestrator {
     async fn purge_one(
         &self,
         invocation_id: &InvocationId,
-        cutoff: DateTime<Utc>,
         runners: &mut BTreeSet<String>,
     ) -> RustvelloResult<PurgeOutcome> {
         let control = &self.backends.invocation_control;
@@ -108,18 +107,13 @@ impl Orchestrator {
                 }
             }
         }
-        let removed = state.purge_invocation(invocation_id).await?;
+        // Large values in the client data store are shared by content: an
+        // older run that is still waiting (a long delayed retry, a parked
+        // run) may hold the same key, and nothing indexes who uses a key. The
+        // pass keeps them until the store can tell; `ClientDataStore::
+        // remove_unused` exists for that day.
+        let _removed = state.purge_invocation(invocation_id).await?;
         control.remove_invocation(invocation_id).await?;
-        if !removed.client_data_keys.is_empty() {
-            if let Err(error) = self
-                .backends
-                .client_data_store
-                .remove_unused(&removed.client_data_keys, cutoff)
-                .await
-            {
-                tracing::warn!(%invocation_id, %error, "purge of client data failed");
-            }
-        }
         Ok(PurgeOutcome::Purged)
     }
 

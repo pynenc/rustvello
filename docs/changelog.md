@@ -91,6 +91,11 @@ options were renamed or removed. There is no migration code.
   `StateBackend` requires `StateBackendJoin`; `OrchestratorConcurrency` has
   the parked-run methods; `PublicationChange::ConcurrencyReroute` is replaced
   by `Park`.
+- The purge removes every stored record of a finished invocation on every
+  backend (status, history, result, error, indexes, submission record, retry
+  carry, parked entry, its call when unshared, unused runner contexts), in
+  bounded batches whose cost does not grow with the stored history. Large
+  values in the client data store are kept: they are shared by content.
 - Finished invocations are purged after 7 days by default
   (`auto_final_invocation_purge_hours=0` keeps them). Workers now run the
   purge in their maintenance slot (before, the purge was scheduled but never
