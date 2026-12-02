@@ -226,8 +226,8 @@ pub async fn test_purge(orch: &dyn InvocationControlBackend) {
     assert_eq!(after, 0);
 }
 
-/// Scheduled final invocations are removed once their auto-purge age
-/// expires; a scheduled invocation that is not final is kept.
+/// Scheduled invocations are removed once their auto-purge age expires
+/// (scheduling states that the invocation is done); unscheduled ones stay.
 pub async fn test_auto_purge(orch: &dyn InvocationControlBackend) {
     let task_id = test_task_id("auto_purge_task");
     let call = make_call(&task_id);
@@ -245,7 +245,6 @@ pub async fn test_auto_purge(orch: &dyn InvocationControlBackend) {
     let waiting = orch.register_invocation(&call).await.unwrap();
 
     orch.schedule_auto_purge(&inv_id).await.unwrap();
-    orch.schedule_auto_purge(&waiting).await.unwrap();
     let purged = orch.run_auto_purge(0).await.unwrap();
 
     assert_eq!(purged, vec![inv_id.clone()]);

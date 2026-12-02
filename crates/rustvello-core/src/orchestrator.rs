@@ -203,9 +203,11 @@ pub trait OrchestratorStatus: Send + Sync {
     /// Remove the control records of one batch of scheduled invocations older
     /// than `max_age_secs`. Returns the IDs removed.
     ///
-    /// Control records only: the full retention purge, which also removes
-    /// state and client data, is run by the `rustvello` orchestrator. An
-    /// invocation that is not final is rescheduled instead of removed.
+    /// Control records only, for callers that purge their own state (the
+    /// Pynenc bridge). Scheduling is the caller's statement that the
+    /// invocation is done (Pynenc schedules on a final status), so every due
+    /// entry is removed. Rustvello's own retention pass, which also removes
+    /// state, checks the status again and keeps unfinished invocations.
     async fn run_auto_purge(&self, max_age_secs: u64) -> RustvelloResult<Vec<InvocationId>> {
         let Some(cutoff) = crate::purge::purge_cutoff(max_age_secs) else {
             return Ok(Vec::new());
@@ -215,12 +217,6 @@ pub trait OrchestratorStatus: Send + Sync {
             .due_for_purge(cutoff, crate::purge::PURGE_BATCH_SIZE)
             .await?
         {
-            if let Ok(record) = self.get_invocation_status(&invocation_id).await {
-                if !record.status.is_terminal() {
-                    self.schedule_auto_purge(&invocation_id).await?;
-                    continue;
-                }
-            }
             self.remove_invocation(&invocation_id).await?;
             purged.push(invocation_id);
         }

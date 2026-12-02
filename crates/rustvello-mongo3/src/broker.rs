@@ -47,10 +47,13 @@ impl Mongo3Broker {
         task_id: Option<&TaskId>,
         queue_name: &str,
         priority: f64,
-        not_before: DateTime,
+        delay: Option<Duration>,
     ) -> RustvelloResult<()> {
         validate_routing(queue_name, priority)?;
         let db = self.pool.db().await?;
+        // Read the clock once connected: a first connection (and its index
+        // creation) can take longer than a short delay.
+        let not_before = delay.map_or_else(due_at_once, due_after);
         let task_id = task_id.map_or(Bson::Null, |task| Bson::String(task.to_string()));
         db.collection::<Document>(COLLECTION)
             .insert_one(
@@ -95,7 +98,7 @@ impl Broker for Mongo3Broker {
         queue_name: &str,
         priority: f64,
     ) -> RustvelloResult<()> {
-        self.insert_entry(invocation_id, task_id, queue_name, priority, due_at_once())
+        self.insert_entry(invocation_id, task_id, queue_name, priority, None)
             .await
     }
 
@@ -115,14 +118,8 @@ impl Broker for Mongo3Broker {
         priority: f64,
         delay: Duration,
     ) -> RustvelloResult<()> {
-        self.insert_entry(
-            invocation_id,
-            task_id,
-            queue_name,
-            priority,
-            due_after(delay),
-        )
-        .await
+        self.insert_entry(invocation_id, task_id, queue_name, priority, Some(delay))
+            .await
     }
 
     async fn route_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
