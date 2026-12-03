@@ -128,13 +128,13 @@ finished invocations by time, so its cost does not grow with history.
 Large arguments and results: what stays inline, what is stored, and how large
 a value may be. See {doc}`../payloads` for how the payload layer works.
 
-| Field               | Type    | Default                 | Description                                                                                      |
-| ------------------- | ------- | ----------------------- | ------------------------------------------------------------------------------------------------ |
-| `inline_threshold`  | `usize` | `65536` (64 KiB)        | Values of this many bytes or more go to the payload store; smaller ones stay in their record     |
-| `max_payload_size`  | `usize` | `1073741824` (1 GiB)    | Largest value accepted; a larger one fails with `PayloadTooLarge` before anything is written     |
-| `cache_bytes`       | `usize` | `268435456` (256 MiB)   | Bytes of opened values each process keeps in memory                                              |
-| `compression_level` | `i32`   | `3`                     | zstd (Zstandard) compression level                                                               |
-| `sweep_grace_secs`  | `u64`   | `3600` (1 hour)         | An unheld stored value is deleted once it has not been used for this long                        |
+| Field               | Type    | Default               | Description                                                                                  |
+| ------------------- | ------- | --------------------- | -------------------------------------------------------------------------------------------- |
+| `inline_threshold`  | `usize` | `65536` (64 KiB)      | Values of this many bytes or more go to the payload store; smaller ones stay in their record |
+| `max_payload_size`  | `usize` | `1073741824` (1 GiB)  | Largest value accepted; a larger one fails with `PayloadTooLarge` before anything is written |
+| `cache_bytes`       | `usize` | `268435456` (256 MiB) | Bytes of opened values each process keeps in memory                                          |
+| `compression_level` | `i32`   | `3`                   | zstd (Zstandard) compression level                                                           |
+| `sweep_grace_secs`  | `u64`   | `3600` (1 hour)       | An unheld stored value is deleted once it has not been used for this long                    |
 
 Set it with the builder; each field has a `with_*` setter:
 

@@ -263,15 +263,15 @@ has recipes for timelines, workflows and triggers.
 
 ## Errors and what to do
 
-| You see                                              | Meaning                                   | Do                                                                                                                                       |
-| ---------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `TimeoutError: Invocation … still PENDING after 30s` | No worker picked it up                    | Start a worker for the same `app_id` and backend; check the worker imported the task's module under the same name and consumes its queue |
-| `RuntimeError: Task failed: TaskTimeoutError: …`     | An attempt exceeded `timeout`             | Raise `timeout`, make the body `async def` or split the work                                                                             |
-| `RuntimeError: Task failed: <YourError>: …`          | The task raised after all allowed retries | Fix the cause; add the class to `retry_for` only if a retry can succeed                                                                  |
-| `InvocationCancelledError`                           | Someone cancelled it                      | Not an error of the task; check who cancelled before resubmitting                                                                        |
-| `ValueError` from `register()` / `on_cron()`         | Invalid cron expression or a foreign task | Fix the expression (5 or 6 fields)                                                                                                       |
-| `PayloadTooLargeError`                               | An argument or result is over `max_payload_size` (1 GiB by default) | Pass a reference (a file path, an object key) instead of the data, or raise the limit                                   |
-| Status stays `RETRY`                                 | Waiting for its backoff                   | Expected; the not-before time is in the backend                                                                                          |
+| You see                                              | Meaning                                                             | Do                                                                                                                                       |
+| ---------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `TimeoutError: Invocation … still PENDING after 30s` | No worker picked it up                                              | Start a worker for the same `app_id` and backend; check the worker imported the task's module under the same name and consumes its queue |
+| `RuntimeError: Task failed: TaskTimeoutError: …`     | An attempt exceeded `timeout`                                       | Raise `timeout`, make the body `async def` or split the work                                                                             |
+| `RuntimeError: Task failed: <YourError>: …`          | The task raised after all allowed retries                           | Fix the cause; add the class to `retry_for` only if a retry can succeed                                                                  |
+| `InvocationCancelledError`                           | Someone cancelled it                                                | Not an error of the task; check who cancelled before resubmitting                                                                        |
+| `ValueError` from `register()` / `on_cron()`         | Invalid cron expression or a foreign task                           | Fix the expression (5 or 6 fields)                                                                                                       |
+| `PayloadTooLargeError`                               | An argument or result is over `max_payload_size` (1 GiB by default) | Pass a reference (a file path, an object key) instead of the data, or raise the limit                                                    |
+| Status stays `RETRY`                                 | Waiting for its backoff                                             | Expected; the not-before time is in the backend                                                                                          |
 
 ## Safe to run without asking
 

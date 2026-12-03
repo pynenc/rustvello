@@ -100,14 +100,14 @@ is the executable contract shared by implementations.
 
 The current implementation families are:
 
-| Backend             | Primary role                                                       |
-| ------------------- | ------------------------------------------------------------------ |
-| Memory              | Complete local development and test stack                          |
-| SQLite              | Persistent single-host stack                                       |
-| Redis               | Distributed broker, orchestration, state, trigger, and payloads    |
-| PostgreSQL          | Persistent database-backed components                              |
-| MongoDB / MongoDB 3 | Current and legacy-driver database-backed components               |
-| RabbitMQ            | Broker transport; other components must be supplied separately     |
+| Backend             | Primary role                                                    |
+| ------------------- | --------------------------------------------------------------- |
+| Memory              | Complete local development and test stack                       |
+| SQLite              | Persistent single-host stack                                    |
+| Redis               | Distributed broker, orchestration, state, trigger, and payloads |
+| PostgreSQL          | Persistent database-backed components                           |
+| MongoDB / MongoDB 3 | Current and legacy-driver database-backed components            |
+| RabbitMQ            | Broker transport; other components must be supplied separately  |
 
 ## Python And Pynenc Boundaries
 

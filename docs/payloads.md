@@ -13,10 +13,10 @@ arguments of a join step: a group, chain or chord callback), results, retry
 carries and workflow data.
 
 | Size of the value (its JSON (JavaScript Object Notation) text) | What happens                                                         |
-| --------------------------------------------------------------- | -------------------------------------------------------------------- |
-| Under 64 KiB (kibibytes, 1,024 bytes each)                       | Kept **inline**, inside the record (the call, the result row).        |
-| 64 KiB or more                                                  | **Stored** in the payload store; the record keeps a small reference. |
-| Over `max_payload_size` (1 GiB by default)                      | Refused before anything is written (see [Size limit](#size-limit)).   |
+| -------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Under 64 KiB (kibibytes, 1,024 bytes each)                     | Kept **inline**, inside the record (the call, the result row).       |
+| 64 KiB or more                                                 | **Stored** in the payload store; the record keeps a small reference. |
+| Over `max_payload_size` (1 GiB by default)                     | Refused before anything is written (see [Size limit](#size-limit)).  |
 
 A reference holds the value's digest, its size, its stored size and its codec.
 Reading a result or running a task opens references for you: task code always
@@ -113,13 +113,13 @@ arguments (an id, a type), not on large ones.
 
 All settings live in `PayloadConfig` (crate `rustvello-proto`):
 
-| Field               | Default         | Meaning                                                           |
-| ------------------- | --------------- | ----------------------------------------------------------------- |
-| `inline_threshold`  | 65,536 (64 KiB) | Values of this many bytes or more are stored                      |
-| `max_payload_size`  | 1 GiB           | Largest value accepted, in bytes                                  |
-| `cache_bytes`       | 256 MiB         | Bytes of opened values each process keeps in memory               |
-| `compression_level` | 3               | zstd level                                                        |
-| `sweep_grace_secs`  | 3,600 (1 hour)  | How long an unheld value is kept after its last use before sweep  |
+| Field               | Default         | Meaning                                                          |
+| ------------------- | --------------- | ---------------------------------------------------------------- |
+| `inline_threshold`  | 65,536 (64 KiB) | Values of this many bytes or more are stored                     |
+| `max_payload_size`  | 1 GiB           | Largest value accepted, in bytes                                 |
+| `cache_bytes`       | 256 MiB         | Bytes of opened values each process keeps in memory              |
+| `compression_level` | 3               | zstd level                                                       |
+| `sweep_grace_secs`  | 3,600 (1 hour)  | How long an unheld value is kept after its last use before sweep |
 
 ```rust
 use rustvello::prelude::*; // includes PayloadConfig
@@ -148,13 +148,13 @@ keywords, for example
 In the same database as the rest of the application's state, created at
 start-up with the other tables. What each backend creates:
 
-| Backend               | Payload store                                                                                                                                                                                       |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SQLite                | Tables `payloads` (manifests), `payload_chunks`, `payload_holders`, in the same file                                                                                                                 |
-| PostgreSQL            | Tables `payloads` (manifests), `payload_chunks`, `payload_holders`, in the application's schema                                                                                                      |
-| MongoDB and MongoDB 3 | Collections `payloads` (manifests, with their holders) and `payload_chunks`, in the application's database                                                                                           |
-| Redis                 | Keys under `rustvello:<app_id>:payload:` (`m:<digest>` manifest, `c:<digest>:<n>` chunks, `h:<digest>` holders, `by_holder:<holder>`, `used`, `count`, `stored_bytes`)                                |
-| Memory                | In the process                                                                                                                                                                                      |
+| Backend               | Payload store                                                                                                                                                          |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SQLite                | Tables `payloads` (manifests), `payload_chunks`, `payload_holders`, in the same file                                                                                   |
+| PostgreSQL            | Tables `payloads` (manifests), `payload_chunks`, `payload_holders`, in the application's schema                                                                        |
+| MongoDB and MongoDB 3 | Collections `payloads` (manifests, with their holders) and `payload_chunks`, in the application's database                                                             |
+| Redis                 | Keys under `rustvello:<app_id>:payload:` (`m:<digest>` manifest, `c:<digest>:<n>` chunks, `h:<digest>` holders, `by_holder:<holder>`, `used`, `count`, `stored_bytes`) |
+| Memory                | In the process                                                                                                                                                         |
 
 Rights needed: the same as for the other tables or collections; see
 {doc}`storage-and-permissions`. The largest payload per backend is in the

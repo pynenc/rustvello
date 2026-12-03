@@ -40,14 +40,14 @@ are no longer used; they can be dropped.
 
 ## MongoDB (`backend="mongo"` and `backend="mongo3"`)
 
-| Setting            | Value                                                                                                                                                                                                                                |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Database name      | `<mongo_db>_<app_id>` (default `mongo_db="rustvello"`)                                                                                                                                                                               |
-| Exact name instead | `App(mongo_db="ops_tasks", mongo_db_verbatim=True)`                                                                                                                                                                                  |
+| Setting            | Value                                                                                                                                                                                                                                                      |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Database name      | `<mongo_db>_<app_id>` (default `mongo_db="rustvello"`)                                                                                                                                                                                                     |
+| Exact name instead | `App(mongo_db="ops_tasks", mongo_db_verbatim=True)`                                                                                                                                                                                                        |
 | Collections        | `broker_queue`, `orch_*` (status, retries, auto purge, atomic service timeline), `state_*` (invocations, history, runner contexts, workflow runs), `trg_*` (conditions, definitions, events, trigger runs), `payloads` and `payload_chunks` (large values) |
-| Minimal role       | `readWrite` on that database                                                                                                                                                                                                         |
-| Indexes            | Created on first connect; needs `readWrite` (a failure is logged and the app runs without them)                                                                                                                                      |
-| `purge()`          | `delete_many` on every collection: `readWrite` is enough; `dropDatabase` is never needed                                                                                                                                             |
+| Minimal role       | `readWrite` on that database                                                                                                                                                                                                                               |
+| Indexes            | Created on first connect; needs `readWrite` (a failure is logged and the app runs without them)                                                                                                                                                            |
+| `purge()`          | `delete_many` on every collection: `readWrite` is enough; `dropDatabase` is never needed                                                                                                                                                                   |
 
 `mongo_db` is a prefix, not the final name, so that several applications can
 share one cluster. An operator who creates and grants databases ahead of time
@@ -79,19 +79,19 @@ The Python pool objects report the final name:
 
 ## PostgreSQL (`backend="postgres"`)
 
-| Setting      | Value                                                                                                                                                          |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Database     | The one in `postgres_url`                                                                                                                                      |
-| Schema       | One schema per application, named after the `app_id` (`CREATE SCHEMA IF NOT EXISTS "<app_id>"`); every connection sets `search_path` to it                     |
+| Setting      | Value                                                                                                                                                                                                           |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Database     | The one in `postgres_url`                                                                                                                                                                                       |
+| Schema       | One schema per application, named after the `app_id` (`CREATE SCHEMA IF NOT EXISTS "<app_id>"`); every connection sets `search_path` to it                                                                      |
 | Tables       | `broker_queue`, `invocations`, `calls`, `results`, `errors`, `history`, the orchestrator, trigger and runner tables, and `payloads`, `payload_chunks`, `payload_holders` (large values), created at first start |
-| Minimal role | `CREATE` on the database at first start (the schema and its tables); afterwards `USAGE` on the schema and `SELECT`, `INSERT`, `UPDATE`, `DELETE` on its tables |
-| `purge()`    | `DELETE` on the app's rows; no `DROP` needed                                                                                                                   |
+| Minimal role | `CREATE` on the database at first start (the schema and its tables); afterwards `USAGE` on the schema and `SELECT`, `INSERT`, `UPDATE`, `DELETE` on its tables                                                  |
+| `purge()`    | `DELETE` on the app's rows; no `DROP` needed                                                                                                                                                                    |
 
 ## Redis (`backend="redis"`)
 
 | Setting        | Value                                                                                                                    |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Keys           | Prefixed with `rustvello:<app_id>:`; large values under `rustvello:<app_id>:payload:`                                     |
+| Keys           | Prefixed with `rustvello:<app_id>:`; large values under `rustvello:<app_id>:payload:`                                    |
 | Minimal rights | Read and write on those keys (an ACL rule such as `~rustvello:<app_id>:*` with `+@all`, or a dedicated logical database) |
 | `purge()`      | Deletes the app's keys                                                                                                   |
 

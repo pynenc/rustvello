@@ -42,25 +42,25 @@ Deciding whether it fits? Read [When to use Rustvello](docs/when-to-use.md),
 
 This is a **multi-crate Rust workspace** with Python bindings:
 
-| Crate                                                  | Description                                                                                                                    |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| [`rustvello-proto`](crates/rustvello-proto/)           | Data transfer objects and wire types (identifiers, status FSM, config, trigger types)                                          |
-| [`rustvello-core`](crates/rustvello-core/)             | Core ports (`Broker`, `InvocationControlBackend`, `StateBackend`, `TriggerStore`, `PayloadStore`) + business logic managers    |
-| [`rustvello-mem`](crates/rustvello-mem/)               | In-memory backend implementations (development and testing)                                                                    |
-| [`rustvello-sqlite`](crates/rustvello-sqlite/)         | SQLite-backed backend implementations (single-node production)                                                                 |
-| [`rustvello-redis`](crates/rustvello-redis/)           | Redis backend implementations                                                                                                  |
-| [`rustvello-postgres`](crates/rustvello-postgres/)     | PostgreSQL backend implementations                                                                                             |
-| [`rustvello-mongo`](crates/rustvello-mongo/)           | MongoDB backend implementations (driver v3)                                                                                    |
-| [`rustvello-mongo3`](crates/rustvello-mongo3/)         | MongoDB backend implementations (driver v2 — legacy)                                                                           |
-| [`rustvello-rabbitmq`](crates/rustvello-rabbitmq/)     | RabbitMQ broker implementation                                                                                                 |
-| [`rustvello-otel`](crates/rustvello-otel/)             | Bounded OTLP lifecycle exporter                                                                                                |
-| [`rustvello-macros`](crates/rustvello-macros/)         | `#[rustvello::task]` proc-macro with 8 configuration attributes                                                                |
-| [`rustvello`](crates/rustvello/)                       | Main library — app builder, task runner, trigger builder, auto-discovery                                                       |
-| [`rustvello-cli`](crates/rustvello-cli/)               | CLI tool for running workers, inspecting status, and purging data                                                              |
-| [`rustvello-monitoring`](crates/rustvello-monitoring/) | Web-based monitoring dashboard (Axum + Askama + HTMX)                                                                          |
-| [`rustvello-test-suite`](crates/rustvello-test-suite/) | Shared backend compliance tests via macro-generated test suites                                                                |
-| [`rustvello-python`](crates/rustvello-python/)         | PyO3 bindings exposing Rust types to Python                                                                                    |
-| [`py-rustvello`](py-rustvello/)                        | Python package (cdylib + PyO3 bindings) providing the `rustvello` module                                                       |
+| Crate                                                  | Description                                                                                                                 |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| [`rustvello-proto`](crates/rustvello-proto/)           | Data transfer objects and wire types (identifiers, status FSM, config, trigger types)                                       |
+| [`rustvello-core`](crates/rustvello-core/)             | Core ports (`Broker`, `InvocationControlBackend`, `StateBackend`, `TriggerStore`, `PayloadStore`) + business logic managers |
+| [`rustvello-mem`](crates/rustvello-mem/)               | In-memory backend implementations (development and testing)                                                                 |
+| [`rustvello-sqlite`](crates/rustvello-sqlite/)         | SQLite-backed backend implementations (single-node production)                                                              |
+| [`rustvello-redis`](crates/rustvello-redis/)           | Redis backend implementations                                                                                               |
+| [`rustvello-postgres`](crates/rustvello-postgres/)     | PostgreSQL backend implementations                                                                                          |
+| [`rustvello-mongo`](crates/rustvello-mongo/)           | MongoDB backend implementations (driver v3)                                                                                 |
+| [`rustvello-mongo3`](crates/rustvello-mongo3/)         | MongoDB backend implementations (driver v2 — legacy)                                                                        |
+| [`rustvello-rabbitmq`](crates/rustvello-rabbitmq/)     | RabbitMQ broker implementation                                                                                              |
+| [`rustvello-otel`](crates/rustvello-otel/)             | Bounded OTLP lifecycle exporter                                                                                             |
+| [`rustvello-macros`](crates/rustvello-macros/)         | `#[rustvello::task]` proc-macro with 8 configuration attributes                                                             |
+| [`rustvello`](crates/rustvello/)                       | Main library — app builder, task runner, trigger builder, auto-discovery                                                    |
+| [`rustvello-cli`](crates/rustvello-cli/)               | CLI tool for running workers, inspecting status, and purging data                                                           |
+| [`rustvello-monitoring`](crates/rustvello-monitoring/) | Web-based monitoring dashboard (Axum + Askama + HTMX)                                                                       |
+| [`rustvello-test-suite`](crates/rustvello-test-suite/) | Shared backend compliance tests via macro-generated test suites                                                             |
+| [`rustvello-python`](crates/rustvello-python/)         | PyO3 bindings exposing Rust types to Python                                                                                 |
+| [`py-rustvello`](py-rustvello/)                        | Python package (cdylib + PyO3 bindings) providing the `rustvello` module                                                    |
 
 For the full architecture, see [ARCHITECTURE.md](ARCHITECTURE.md).
 

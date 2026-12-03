@@ -231,11 +231,11 @@ Mermaid source: [`_static/invocation-status-fsm.mmd`](_static/invocation-status-
 
 ### Configuration
 
-| Struct                  | Key Fields                                                                                                                                                            |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AppConfig`             | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`                  |
-| `TaskConfig`            | `max_retries`, `concurrency_control`, `running_concurrency`, `registration_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `on_concurrency_limit` |
-| `PayloadConfig`         | `inline_threshold`, `max_payload_size`, `cache_bytes`, `compression_level`, `sweep_grace_secs` (see {doc}`payloads`)                                                  |
+| Struct          | Key Fields                                                                                                                                                            |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AppConfig`     | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`                  |
+| `TaskConfig`    | `max_retries`, `concurrency_control`, `running_concurrency`, `registration_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `on_concurrency_limit` |
+| `PayloadConfig` | `inline_threshold`, `max_payload_size`, `cache_bytes`, `compression_level`, `sweep_grace_secs` (see {doc}`payloads`)                                                  |
 
 ---
 

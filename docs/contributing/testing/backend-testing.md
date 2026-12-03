@@ -210,14 +210,14 @@ it and fail with a clear error message listing the missing test.
 
 ## Current Backend Coverage
 
-| Backend  | Broker | Orchestrator | StateBackend | TriggerStore |  PayloadStore   | Lifecycle |
-| -------- | :----: | :----------: | :----------: | :----------: | :-------------: | :-------: |
-| mem      |   ✅   |      ✅      |      ✅      |      ✅      |       ✅        |    ✅     |
-| sqlite   |   ✅   |      ✅      |      ✅      |      ✅      |       ✅        |    ✅     |
-| redis    |   ✅   |      ✅      |      ✅      |      ✅      |       ✅        |    ✅     |
-| mongo    |   ✅   |      ✅      |      ✅      |      ✅      |       ✅        |    ✅     |
-| postgres |   ✅   |      ✅      |      ✅      |      ✅      |       ✅        |    ✅     |
-| rabbitmq |   ✅   |      —       |      —       |      —       |        —        |     —     |
+| Backend  | Broker | Orchestrator | StateBackend | TriggerStore | PayloadStore | Lifecycle |
+| -------- | :----: | :----------: | :----------: | :----------: | :----------: | :-------: |
+| mem      |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
+| sqlite   |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
+| redis    |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
+| mongo    |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
+| postgres |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
+| rabbitmq |   ✅   |      —       |      —       |      —       |      —       |     —     |
 
 RabbitMQ only implements the `Broker` trait (message queue functionality).
 

@@ -73,9 +73,6 @@ from rustvello.rustvello import (
 
 __version__: str = get_version()
 
-# A value is larger than ``max_payload_size``; raised before anything is written.
-PayloadTooLarge = PayloadTooLargeError
-
 from rustvello.app import (
     App,
     CurrentInvocation,
@@ -86,6 +83,9 @@ from rustvello.app import (
 )
 from rustvello.canvas import JOIN_ERROR_KEY, Group, JoinHandle, is_member_error
 from rustvello.retry import Retry
+
+# A value is larger than ``max_payload_size``; raised before anything is written.
+PayloadTooLarge = PayloadTooLargeError
 
 __all__ = [
     # Standalone DX layer
