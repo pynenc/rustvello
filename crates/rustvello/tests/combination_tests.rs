@@ -206,7 +206,7 @@ async fn do_full_lifecycle(b: Backends, rk: RunnerKind) {
     assert_eq!(status.status, InvocationStatus::Success);
 
     let result_raw = b.state_backend.get_result(&inv_id).await.unwrap().unwrap();
-    let result: i32 = serde_json::from_str(&result_raw).unwrap();
+    let result: i32 = serde_json::from_str(result_raw.as_inline().unwrap()).unwrap();
     assert_eq!(result, 42);
 }
 
@@ -283,7 +283,7 @@ async fn do_multiple_invocations(b: Backends, rk: RunnerKind) {
         let status = b.orchestrator.get_invocation_status(inv_id).await.unwrap();
         assert_eq!(status.status, InvocationStatus::Success);
         let result_raw = b.state_backend.get_result(inv_id).await.unwrap().unwrap();
-        let result: i32 = serde_json::from_str(&result_raw).unwrap();
+        let result: i32 = serde_json::from_str(result_raw.as_inline().unwrap()).unwrap();
         let expected = (i as i32) + (i as i32) * 10;
         assert_eq!(result, expected);
     }

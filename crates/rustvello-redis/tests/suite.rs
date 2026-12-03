@@ -11,12 +11,15 @@ use std::sync::Arc;
 use std::{path::Path, process::Command};
 
 use rustvello_core::broker::Broker;
+use rustvello_core::error::RustvelloResult;
 use rustvello_core::orchestrator::OrchestratorStatus;
+use rustvello_core::payload::{PayloadStore, StoredPayload};
 use rustvello_core::publication::{PublicationChange, PublicationRoute, SubmissionPublication};
 use rustvello_core::state_backend::{StateBackendCore, StoredRunnerContext};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, TraceContextCarrier};
+use rustvello_proto::payload::PayloadRef;
 use rustvello_proto::status::InvocationStatus;
 use rustvello_redis::prelude::*;
 use rustvello_test_suite::lifecycle::BackendTriple;
@@ -182,9 +185,59 @@ async fn make_trigger_store() -> (testcontainers::ContainerAsync<Redis>, RedisTr
     (c, RedisTriggerStore::new(make_pool(&uri)))
 }
 
-async fn make_client_data_store() -> (testcontainers::ContainerAsync<Redis>, RedisClientDataStore) {
-    let (c, uri) = redis_uri().await;
-    (c, RedisClientDataStore::new(make_pool(&uri)))
+/// A Redis payload store that keeps its container running while it lives.
+struct ContainedPayloadStore {
+    _container: testcontainers::ContainerAsync<Redis>,
+    store: RedisPayloadStore,
+}
+
+#[async_trait::async_trait]
+impl PayloadStore for ContainedPayloadStore {
+    async fn put(&self, meta: &PayloadRef, bytes: &[u8]) -> RustvelloResult<()> {
+        self.store.put(meta, bytes).await
+    }
+    async fn get(&self, digest: &str) -> RustvelloResult<StoredPayload> {
+        self.store.get(digest).await
+    }
+    async fn meta(&self, digest: &str) -> RustvelloResult<Option<PayloadRef>> {
+        self.store.meta(digest).await
+    }
+    async fn hold(&self, holder: &str, digests: &[String]) -> RustvelloResult<()> {
+        self.store.hold(holder, digests).await
+    }
+    async fn release(&self, holder: &str) -> RustvelloResult<()> {
+        self.store.release(holder).await
+    }
+    async fn sweep(&self, used_before: chrono::DateTime<chrono::Utc>) -> RustvelloResult<usize> {
+        self.store.sweep(used_before).await
+    }
+    async fn purge(&self) -> RustvelloResult<()> {
+        self.store.purge().await
+    }
+    fn backend_name(&self) -> &'static str {
+        self.store.backend_name()
+    }
+    async fn usage_stats(&self) -> Vec<(&'static str, String)> {
+        self.store.usage_stats().await
+    }
+}
+
+async fn make_payload_store() -> ContainedPayloadStore {
+    let (container, uri) = redis_uri().await;
+    // Generous timeouts: the suite moves values of up to 64 MiB.
+    let pool = RedisPool::new_with_options(
+        &uri,
+        "test",
+        RedisOptions {
+            operation_timeout_ms: 30_000,
+            ..RedisOptions::default()
+        },
+    )
+    .unwrap();
+    ContainedPayloadStore {
+        _container: container,
+        store: RedisPayloadStore::new(Arc::new(pool)),
+    }
 }
 
 async fn make_triple() -> (testcontainers::ContainerAsync<Redis>, BackendTriple) {
@@ -204,7 +257,7 @@ async fn make_purge_backends() -> (testcontainers::ContainerAsync<Redis>, PurgeB
     let backends = PurgeBackends {
         orchestrator: Arc::new(RedisOrchestrator::new(Arc::clone(&pool))),
         state_backend: Arc::new(RedisStateBackend::new(Arc::clone(&pool))),
-        client_data_store: Arc::new(RedisClientDataStore::new(pool)),
+        payload_store: Arc::new(RedisPayloadStore::new(pool)),
     };
     (container, backends)
 }
@@ -239,9 +292,9 @@ mod trigger_suite {
     rustvello_test_suite::async_trigger_suite!(make_trigger_store());
 }
 
-mod client_data_store_suite {
+mod payload_store_suite {
     use super::*;
-    rustvello_test_suite::async_client_data_store_suite!(make_client_data_store());
+    rustvello_test_suite::payload_store_suite!(ignored: make_payload_store().await);
 }
 
 mod concurrency_suite {
@@ -265,8 +318,8 @@ async fn make_isolation_pair() -> (
     RedisStateBackend,
     RedisTriggerStore,
     RedisTriggerStore,
-    RedisClientDataStore,
-    RedisClientDataStore,
+    RedisPayloadStore,
+    RedisPayloadStore,
 ) {
     let (container, uri) = redis_uri().await;
 
@@ -283,8 +336,8 @@ async fn make_isolation_pair() -> (
         RedisStateBackend::new(Arc::clone(&pool_b)),
         RedisTriggerStore::new(Arc::clone(&pool_a)),
         RedisTriggerStore::new(Arc::clone(&pool_b)),
-        RedisClientDataStore::new(Arc::clone(&pool_a)),
-        RedisClientDataStore::new(Arc::clone(&pool_b)),
+        RedisPayloadStore::new(Arc::clone(&pool_a)),
+        RedisPayloadStore::new(Arc::clone(&pool_b)),
     )
 }
 
@@ -394,7 +447,12 @@ async fn crash_consistent_publication_and_delivery_lease() {
         .await
         .unwrap();
     assert_eq!(
-        state.get_result(&invocation_id).await.unwrap().as_deref(),
+        state
+            .get_result(&invocation_id)
+            .await
+            .unwrap()
+            .as_ref()
+            .and_then(|result| result.as_inline()),
         Some("ok")
     );
     assert_eq!(

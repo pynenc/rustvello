@@ -117,7 +117,7 @@ async fn carry_saved_before_a_kill_reaches_the_recovered_attempt() {
         InvocationStatus::Running
     );
     let stored = client.state_backend().get_retry_carry(&id).await.unwrap();
-    assert_eq!(stored.as_deref(), Some(r#"{"cursor":7}"#));
+    assert_eq!(stored, Some(Payload::inline(r#"{"cursor":7}"#)));
 
     // A fresh worker recovers the dead worker's invocation and re-runs it.
     let _second = spawn_worker(dir.path(), None);

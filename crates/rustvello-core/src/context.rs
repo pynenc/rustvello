@@ -67,6 +67,9 @@ pub struct InvocationContext {
     pub is_workflow_defining: bool,
     /// Persistence used by root-scoped deterministic workflow operations.
     pub state_backend: Option<Arc<dyn StateBackend>>,
+    /// Opens stored payloads (retry carry, workflow values). `None` only
+    /// outside a runner (tests); inline values need no manager.
+    pub payloads: Option<Arc<crate::payload::PayloadManager>>,
     /// The parent invocation that spawned this one (None for top-level).
     pub parent_invocation_id: Option<InvocationId>,
     /// The current retry attempt number (0 for first attempt).
@@ -85,19 +88,20 @@ impl InvocationContext {
         let Some(state_backend) = &self.state_backend else {
             return Ok(None);
         };
-        crate::state_backend::StateBackendCore::get_retry_carry(
+        let carry = crate::state_backend::StateBackendCore::get_retry_carry(
             state_backend.as_ref(),
             &self.invocation_id,
         )
-        .await?
-        .map(|text| {
-            serde_json::from_str(&text).map_err(|error| {
-                crate::error::RustvelloError::Serialization {
-                    message: format!("stored retry carry is not JSON: {error}"),
-                }
-            })
+        .await?;
+        let Some(carry) = carry else {
+            return Ok(None);
+        };
+        let text = crate::payload::open_with(self.payloads.as_deref(), &carry).await?;
+        serde_json::from_str(&text).map(Some).map_err(|error| {
+            crate::error::RustvelloError::Serialization {
+                message: format!("stored retry carry is not JSON: {error}"),
+            }
         })
-        .transpose()
     }
 }
 
@@ -628,6 +632,7 @@ mod tests {
             workflow: Some(WorkflowIdentity::root(inv_id, task_id)),
             is_workflow_defining: true,
             state_backend: None,
+            payloads: None,
             parent_invocation_id: None,
             num_retries: 0,
             trace_context: Default::default(),
@@ -682,6 +687,7 @@ mod tests {
             workflow: outer.workflow.clone(),
             is_workflow_defining: false,
             state_backend: outer.state_backend.clone(),
+            payloads: None,
             parent_invocation_id: Some(outer.invocation_id.clone()),
             num_retries: 0,
             trace_context: Default::default(),

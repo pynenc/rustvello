@@ -7,6 +7,7 @@ use rustvello_core::state_backend::StateBackend;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::InvocationId;
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
+use rustvello_proto::payload::{Codec, Payload, PayloadRef};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::helpers::test_task_id;
@@ -45,11 +46,57 @@ pub async fn test_store_and_get_result(sb: &dyn StateBackend) {
     let (inv, call) = make_test_data();
     sb.upsert_invocation(&inv, &call).await.unwrap();
 
-    sb.store_result(&inv.invocation_id, r#""hello""#)
+    sb.store_result(&inv.invocation_id, &Payload::inline(r#""hello""#))
         .await
         .unwrap();
     let result = sb.get_result(&inv.invocation_id).await.unwrap();
-    assert_eq!(result, Some(r#""hello""#.to_string()));
+    assert_eq!(result, Some(Payload::inline(r#""hello""#)));
+}
+
+/// A reference to a stored value, as the payload layer would write it.
+fn stored_ref(seed: &str) -> Payload {
+    Payload::Stored(PayloadRef {
+        digest: rustvello_proto::payload::digest_of(seed.as_bytes()),
+        size: 14_000_000,
+        stored_size: 1_200_000,
+        codec: Codec::Zstd,
+    })
+}
+
+/// A result, a retry carry, workflow data and call arguments that are
+/// references to stored values come back as the same references; a backend
+/// never confuses them with inline text.
+pub async fn test_stored_payload_references_round_trip(sb: &dyn StateBackend) {
+    let task_id = test_task_id("stored_refs_task");
+    let mut args = SerializedArguments::new();
+    args.insert("rows", stored_ref("rows"));
+    args.insert("small", "1");
+    // An inline value that looks like a reference stays inline text.
+    args.insert(
+        "lookalike",
+        r#"{"digest":"x","size":1,"stored_size":1,"codec":"none"}"#,
+    );
+    let call = CallDTO::new(task_id.clone(), args.clone());
+    let inv = InvocationDTO::new(InvocationId::new(), task_id, call.call_id.clone());
+    sb.upsert_invocation(&inv, &call).await.unwrap();
+
+    let got = sb.get_call(&call.call_id).await.unwrap();
+    assert_eq!(got.serialized_arguments, args);
+    assert!(got.serialized_arguments.0["rows"].is_stored());
+    assert!(!got.serialized_arguments.0["lookalike"].is_stored());
+
+    let id = &inv.invocation_id;
+    let result = stored_ref("result");
+    sb.store_result(id, &result).await.unwrap();
+    assert_eq!(sb.get_result(id).await.unwrap(), Some(result));
+
+    let carry = stored_ref("carry");
+    sb.set_retry_carry(id, Some(&carry)).await.unwrap();
+    assert_eq!(sb.get_retry_carry(id).await.unwrap(), Some(carry));
+
+    let data = stored_ref("data");
+    sb.set_workflow_data(id, "rows", &data).await.unwrap();
+    assert_eq!(sb.get_workflow_data(id, "rows").await.unwrap(), Some(data));
 }
 
 /// Get result returns None when not stored.
@@ -104,7 +151,7 @@ pub async fn test_history(sb: &dyn StateBackend) {
 pub async fn test_purge(sb: &dyn StateBackend) {
     let (inv, call) = make_test_data();
     sb.upsert_invocation(&inv, &call).await.unwrap();
-    sb.store_result(&inv.invocation_id, r#""done""#)
+    sb.store_result(&inv.invocation_id, &Payload::inline(r#""done""#))
         .await
         .unwrap();
 
@@ -120,24 +167,28 @@ pub async fn test_retry_carry(sb: &dyn StateBackend) {
     let id = InvocationId::new();
     assert_eq!(sb.get_retry_carry(&id).await.unwrap(), None);
 
-    sb.set_retry_carry(&id, Some(r#"{"page":2}"#))
+    sb.set_retry_carry(&id, Some(&Payload::inline(r#"{"page":2}"#)))
         .await
         .unwrap();
     assert_eq!(
-        sb.get_retry_carry(&id).await.unwrap().as_deref(),
-        Some(r#"{"page":2}"#)
+        sb.get_retry_carry(&id).await.unwrap(),
+        Some(Payload::inline(r#"{"page":2}"#))
     );
 
-    sb.set_retry_carry(&id, Some("[1,2]")).await.unwrap();
+    sb.set_retry_carry(&id, Some(&Payload::inline("[1,2]")))
+        .await
+        .unwrap();
     assert_eq!(
-        sb.get_retry_carry(&id).await.unwrap().as_deref(),
-        Some("[1,2]")
+        sb.get_retry_carry(&id).await.unwrap(),
+        Some(Payload::inline("[1,2]"))
     );
 
     sb.set_retry_carry(&id, None).await.unwrap();
     assert_eq!(sb.get_retry_carry(&id).await.unwrap(), None);
 
-    sb.set_retry_carry(&id, Some("3")).await.unwrap();
+    sb.set_retry_carry(&id, Some(&Payload::inline("3")))
+        .await
+        .unwrap();
     sb.purge().await.unwrap();
     assert!(matches!(sb.get_retry_carry(&id).await, Ok(None)));
 }
@@ -192,6 +243,12 @@ macro_rules! state_backend_suite {
         async fn suite_sb_retry_carry() {
             let sb = $setup;
             $crate::state_backend::test_retry_carry(&sb).await;
+        }
+
+        #[tokio::test]
+        async fn suite_sb_stored_payload_references_round_trip() {
+            let sb = $setup;
+            $crate::state_backend::test_stored_payload_references_round_trip(&sb).await;
         }
     };
 }
@@ -257,6 +314,13 @@ macro_rules! async_state_backend_suite {
         async fn suite_sb_retry_carry() {
             let (_c, sb) = $setup.await;
             $crate::state_backend::test_retry_carry(&sb).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_sb_stored_payload_references_round_trip() {
+            let (_c, sb) = $setup.await;
+            $crate::state_backend::test_stored_payload_references_round_trip(&sb).await;
         }
     };
 }

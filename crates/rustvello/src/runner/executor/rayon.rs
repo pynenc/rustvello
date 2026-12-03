@@ -160,6 +160,7 @@ mod tests {
             workflow: None,
             is_workflow_defining: false,
             state_backend: None,
+            payloads: None,
             parent_invocation_id: None,
             num_retries: 0,
             trace_context: Default::default(),

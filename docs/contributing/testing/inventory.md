@@ -6,30 +6,30 @@ expand differently for each backend implementation.
 
 ## Summary
 
-| Category                     | Coverage                                                                                           |
-| ---------------------------- | -------------------------------------------------------------------------------------------------- |
-| Inline unit tests            | Internal modules across workspace crates                                                           |
-| Shared compliance functions  | Broker, orchestrator, state, trigger, client-data, lifecycle, isolation, and concurrency contracts |
-| Backend suite instantiations | Memory, SQLite, Redis, PostgreSQL, MongoDB, MongoDB 3, and RabbitMQ (broker-only)                  |
-| Integration tests            | Cross-component runner, workflow, trigger, monitoring, CLI, and binding behavior                   |
-| Property tests               | Serde, status graphs, argument/concurrency keys, trigger filters, and workflow histories           |
-| Fuzz targets                 | JSON trigger and TOML configuration parsing                                                        |
-| Stress/soak tests            | Fast in-memory contention plus ignored high-volume runner and SQLite persistence tests             |
+| Category                     | Coverage                                                                                             |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Inline unit tests            | Internal modules across workspace crates                                                             |
+| Shared compliance functions  | Broker, orchestrator, state, trigger, payload store, lifecycle, isolation, and concurrency contracts |
+| Backend suite instantiations | Memory, SQLite, Redis, PostgreSQL, MongoDB, MongoDB 3, and RabbitMQ (broker-only)                    |
+| Integration tests            | Cross-component runner, workflow, trigger, monitoring, CLI, and binding behavior                     |
+| Property tests               | Serde, status graphs, argument/concurrency keys, trigger filters, and workflow histories             |
+| Fuzz targets                 | JSON trigger and TOML configuration parsing                                                          |
+| Stress/soak tests            | Fast in-memory contention plus ignored high-volume runner and SQLite persistence tests               |
 
 ## Backend Compliance Suite
 
 Shared test functions are grouped by contract module:
 
-| Module              | What it verifies                                                                                      |
-| ------------------- | ----------------------------------------------------------------------------------------------------- |
-| `broker`            | Message routing, FIFO ordering, per-task isolation, batch routing, language queues, and purge         |
-| `orchestrator`      | Registration, status transitions, queries, pagination, concurrency, atomic-service history, and purge |
-| `state_backend`     | State upsert/get, call retrieval, result/error storage, history, and purge                            |
-| `trigger`           | Condition registration, events, cron, lifecycle, optimistic locking, deduplication, and purge         |
-| `client_data_store` | Store/retrieve, missing keys, upserts, multiple keys, large values, and backend name                  |
-| `lifecycle`         | Success/failure lifecycle, multiple invocations, purge-all, and component consistency                 |
-| `isolation`         | Application namespace isolation for persistent/distributed backends                                   |
-| `concurrency`       | Registration and running concurrency policies and atomic slot acquisition                             |
+| Module          | What it verifies                                                                                                                     |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `broker`        | Message routing, FIFO ordering, per-task isolation, batch routing, language queues, and purge                                        |
+| `orchestrator`  | Registration, status transitions, queries, pagination, concurrency, atomic-service history, and purge                                |
+| `state_backend` | State upsert/get, call retrieval, result/error storage, history, and purge                                                           |
+| `trigger`       | Condition registration, events, cron, lifecycle, optimistic locking, deduplication, and purge                                        |
+| `payload_store` | Round trip, missing values, no rewrite, no partial reads, holds and sweep, purge, 64 MiB values, compression, refusal over the limit |
+| `lifecycle`     | Success/failure lifecycle, multiple invocations, purge-all, and component consistency                                                |
+| `isolation`     | Application namespace isolation for persistent/distributed backends                                                                  |
+| `concurrency`   | Registration and running concurrency policies and atomic slot acquisition                                                            |
 
 ## Backend Instantiation Matrix
 
@@ -45,20 +45,20 @@ Shared test functions are grouped by contract module:
 
 ## Inline Unit Tests by Crate
 
-| Crate                  | Modules | Notable coverage                                                                            |
-| ---------------------- | ------: | ------------------------------------------------------------------------------------------- |
-| `rustvello-core`       |       9 | Context, serializer, call, workflow, trigger, task, client data store, error, observability |
-| `rustvello-proto`      |       6 | Call, invocation, status, trigger, identifiers, config                                      |
-| `rustvello-monitoring` |      13 | Parser, SVG rendering, builder, color, bounds, CSRF, time range, lane assignment            |
-| `rustvello`            |       5 | Trigger builder, app builder, persistent/per-invocation tokio runners                       |
-| `rustvello-mem`        |       5 | All 5 trait implementations                                                                 |
-| `rustvello-sqlite`     |       5 | All 5 trait implementations                                                                 |
-| `rustvello-redis`      |       3 | Broker, orchestrator, connection                                                            |
-| `rustvello-mongo`      |       2 | Connection, orchestrator                                                                    |
-| `rustvello-rabbitmq`   |       1 | Broker                                                                                      |
-| `rustvello-otel`       |       1 | Lifecycle-to-OTLP adapter                                                                   |
-| `rustvello-python`     |       2 | Utils, error                                                                                |
-| `rustvello-cli`        |       0 | Tests in integration file only                                                              |
+| Crate                  | Modules | Notable coverage                                                                        |
+| ---------------------- | ------: | --------------------------------------------------------------------------------------- |
+| `rustvello-core`       |       9 | Context, serializer, call, workflow, trigger, task, payload layer, error, observability |
+| `rustvello-proto`      |       6 | Call, invocation, status, trigger, identifiers, config                                  |
+| `rustvello-monitoring` |      13 | Parser, SVG rendering, builder, color, bounds, CSRF, time range, lane assignment        |
+| `rustvello`            |       5 | Trigger builder, app builder, persistent/per-invocation tokio runners                   |
+| `rustvello-mem`        |       5 | All 5 trait implementations                                                             |
+| `rustvello-sqlite`     |       5 | All 5 trait implementations                                                             |
+| `rustvello-redis`      |       3 | Broker, orchestrator, connection                                                        |
+| `rustvello-mongo`      |       2 | Connection, orchestrator                                                                |
+| `rustvello-rabbitmq`   |       1 | Broker                                                                                  |
+| `rustvello-otel`       |       1 | Lifecycle-to-OTLP adapter                                                               |
+| `rustvello-python`     |       2 | Utils, error                                                                            |
+| `rustvello-cli`        |       0 | Tests in integration file only                                                          |
 
 ## Integration Tests (Main Crate)
 

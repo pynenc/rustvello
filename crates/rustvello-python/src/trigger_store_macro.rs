@@ -350,7 +350,7 @@ macro_rules! impl_py_trigger_store {
                     .map_err(|e| {
                         pyo3::exceptions::PyValueError::new_err(e.to_string())
                     })?,
-                    result: serde_json::Value::String(result.to_string()),
+                    result: rustvello_proto::payload::Payload::inline(result),
                     arguments: std::collections::BTreeMap::new(),
                 };
                 let rt = crate::runtime::shared_runtime()?;

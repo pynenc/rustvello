@@ -55,3 +55,15 @@ class TestRustMemStateBackend:
         sb.store_result(UUID2, "result2")
         assert sb.get_result(UUID1) == "result1"
         assert sb.get_result(UUID2) == "result2"
+
+    def test_large_values_read_back_as_text(self):
+        """Values over the threshold go to the payload store; reads stay plain strings."""
+        sb = RustMemStateBackend(inline_threshold=1024)
+        big = '"' + "x" * 100_000 + '"'
+        sb.upsert_invocation(UUID1, "mod", "func", {"x": big})
+        sb.store_result(UUID1, big)
+        assert sb.get_result(UUID1) == big
+        sb.set_workflow_data(UUID1, "key", big)
+        assert sb.get_workflow_data(UUID1, "key") == big
+        assert sb.purge_invocation(UUID1) == []
+        assert sb.sweep_payloads() == 0  # still inside the grace period

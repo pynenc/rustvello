@@ -4,11 +4,11 @@
 //! production deployments and development.
 
 pub mod broker;
-pub mod client_data_store;
 mod completion;
 pub mod db;
 pub mod failpoints;
 pub mod orchestrator;
+pub mod payload_store;
 mod publication;
 #[cfg(test)]
 mod publication_tests;
@@ -20,8 +20,8 @@ mod reservation_tests;
 
 pub mod prelude {
     pub use crate::broker::SqliteBroker;
-    pub use crate::client_data_store::SqliteClientDataStore;
     pub use crate::orchestrator::SqliteOrchestrator;
+    pub use crate::payload_store::SqlitePayloadStore;
     pub use crate::state_backend::SqliteStateBackend;
     pub use crate::trigger::SqliteTriggerStore;
 }

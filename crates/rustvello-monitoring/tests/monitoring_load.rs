@@ -14,18 +14,16 @@ use std::time::Duration;
 
 use common::{should_keep_alive, start_test_server, TestAppSetup, TestServer};
 use rustvello::prelude::*;
-use rustvello_core::client_data_store::{ClientDataStore, ClientDataStoreManager};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::runner::Runner;
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_core::task::{TaskDefinition, TaskFn, TaskRegistry};
 use rustvello_core::trigger::{TriggerManager, TriggerStore};
 use rustvello_mem::broker::MemBroker;
-use rustvello_mem::client_data_store::MemClientDataStore;
 use rustvello_mem::orchestrator::MemOrchestrator;
 use rustvello_mem::state_backend::MemStateBackend;
 use rustvello_mem::trigger::MemTriggerStore;
-use rustvello_proto::config::{AppConfig, ClientDataStoreConfig, TaskConfig};
+use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 use rustvello_proto::status::InvocationStatus;
 
@@ -136,10 +134,7 @@ fn build_load_setup() -> (TestAppSetup, Vec<Arc<dyn Runner>>) {
         Arc::new(MemOrchestrator::new());
     let state_backend: Arc<dyn rustvello_core::state_backend::StateBackend> =
         Arc::new(MemStateBackend::new());
-    let client_data_store: Arc<ClientDataStoreManager> = Arc::new(ClientDataStoreManager::new(
-        Arc::new(MemClientDataStore::new()) as Arc<dyn ClientDataStore>,
-        ClientDataStoreConfig::default(),
-    ));
+    let payloads = common::mem_payloads();
     let trigger_store: Arc<dyn TriggerStore> = Arc::new(MemTriggerStore::new());
     let trigger_manager = TriggerManager::new(Arc::clone(&trigger_store));
 
@@ -240,7 +235,7 @@ fn build_load_setup() -> (TestAppSetup, Vec<Arc<dyn Runner>>) {
         Arc::clone(&broker),
         Arc::clone(&orchestrator),
         Arc::clone(&state_backend),
-        Arc::clone(&client_data_store),
+        Arc::clone(&payloads),
     );
     app.set_trigger_manager(trigger_manager.clone());
     app.register_task(
@@ -276,7 +271,7 @@ fn build_load_setup() -> (TestAppSetup, Vec<Arc<dyn Runner>>) {
         Arc::clone(&broker),
         Arc::clone(&orchestrator),
         Arc::clone(&state_backend),
-        Arc::clone(&client_data_store),
+        Arc::clone(&payloads),
     );
     runtime_app.set_trigger_manager(trigger_manager.clone());
     runtime_app
@@ -357,7 +352,7 @@ fn build_load_setup() -> (TestAppSetup, Vec<Arc<dyn Runner>>) {
         orchestrator: Arc::clone(&orchestrator),
         state_backend: Arc::clone(&state_backend),
         trigger_store,
-        client_data_store,
+        payloads,
         task_ids,
     };
     let mut runners: Vec<Arc<dyn Runner>> = Vec::new();

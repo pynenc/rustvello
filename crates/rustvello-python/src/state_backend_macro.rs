@@ -1,6 +1,11 @@
 /// Macro that generates all trait-forwarding `#[pymethods]` for any PyO3
 /// state-backend wrapper whose struct has `inner: Arc<T>` where
-/// `T: StateBackend`.
+/// `T: StateBackend`, and `payloads: Arc<PayloadManager>` over the same
+/// backend's payload store.
+///
+/// Python passes and reads plain strings: values at or above the inline
+/// threshold are stored through `payloads` and held by their invocation;
+/// reads return the opened text.
 ///
 /// Usage:
 /// ```ignore
@@ -31,17 +36,13 @@ macro_rules! impl_py_state_backend {
                 parent_invocation_id: Option<&str>,
                 workflow_json: Option<&str>,
             ) -> pyo3::PyResult<()> {
-                use rustvello_core::state_backend::{StateBackendCore, StateBackendQuery};
                 use rustvello_proto::call::{CallDTO, SerializedArguments};
                 use rustvello_proto::identifiers::TaskId;
                 use rustvello_proto::invocation::{InvocationDTO, WorkflowIdentity};
 
                 let task_id = TaskId::try_for_language(rustvello_proto::identifiers::TaskLanguage::Python, task_module, task_name)
                     .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-                let mut args = SerializedArguments::new();
-                for (k, v) in serialized_arguments {
-                    args.insert(k, v);
-                }
+                let args = SerializedArguments::from_inline(serialized_arguments);
                 let call = CallDTO::new(task_id.clone(), args);
                 let inv_id = crate::utils::parse_invocation_id(invocation_id)?;
                 let mut inv = InvocationDTO::new(inv_id, task_id, call.call_id.clone());
@@ -61,15 +62,16 @@ macro_rules! impl_py_state_backend {
                 }
 
                 let backend = std::sync::Arc::clone(&self.inner);
+                let payloads = std::sync::Arc::clone(&self.payloads);
                 let rt = crate::runtime::shared_runtime()?;
                 py.detach(|| {
-                    rt.block_on(async {
-                        backend.upsert_invocation(&inv, &call).await?;
-                        if let Some(ref wf) = workflow {
-                            backend.store_workflow_run(wf).await?;
-                        }
-                        Ok::<(), rustvello_core::error::RustvelloError>(())
-                    })
+                    rt.block_on(crate::payloads::upsert_invocation(
+                        backend.as_ref(),
+                        &payloads,
+                        &inv,
+                        call,
+                        workflow.as_ref(),
+                    ))
                 })
                 .map_err(crate::error::to_py_err)
             }
@@ -80,12 +82,19 @@ macro_rules! impl_py_state_backend {
                 invocation_id: &str,
                 result: &str,
             ) -> pyo3::PyResult<()> {
-                use rustvello_core::state_backend::StateBackendCore;
                 let id = crate::utils::parse_invocation_id(invocation_id)?;
                 let backend = std::sync::Arc::clone(&self.inner);
+                let payloads = std::sync::Arc::clone(&self.payloads);
                 let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| rt.block_on(backend.store_result(&id, result)))
-                    .map_err(crate::error::to_py_err)
+                py.detach(|| {
+                    rt.block_on(crate::payloads::store_result(
+                        backend.as_ref(),
+                        &payloads,
+                        &id,
+                        result,
+                    ))
+                })
+                .map_err(crate::error::to_py_err)
             }
 
             fn get_result(
@@ -96,9 +105,15 @@ macro_rules! impl_py_state_backend {
                 use rustvello_core::state_backend::StateBackendCore;
                 let id = crate::utils::parse_invocation_id(invocation_id)?;
                 let backend = std::sync::Arc::clone(&self.inner);
+                let payloads = std::sync::Arc::clone(&self.payloads);
                 let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| rt.block_on(backend.get_result(&id)))
-                    .map_err(crate::error::to_py_err)
+                py.detach(|| {
+                    rt.block_on(async {
+                        let result = backend.get_result(&id).await?;
+                        crate::payloads::open_optional(&payloads, result).await
+                    })
+                })
+                .map_err(crate::error::to_py_err)
             }
 
             /// JSON text the last `Retry` handed to the next attempt, if any.
@@ -110,9 +125,15 @@ macro_rules! impl_py_state_backend {
                 use rustvello_core::state_backend::StateBackendCore;
                 let id = crate::utils::parse_invocation_id(invocation_id)?;
                 let backend = std::sync::Arc::clone(&self.inner);
+                let payloads = std::sync::Arc::clone(&self.payloads);
                 let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| rt.block_on(backend.get_retry_carry(&id)))
-                    .map_err(crate::error::to_py_err)
+                py.detach(|| {
+                    rt.block_on(async {
+                        let carry = backend.get_retry_carry(&id).await?;
+                        crate::payloads::open_optional(&payloads, carry).await
+                    })
+                })
+                .map_err(crate::error::to_py_err)
             }
 
             #[pyo3(signature = (invocation_id, error_type, message, traceback=None))]
@@ -175,16 +196,24 @@ macro_rules! impl_py_state_backend {
                 }
             }
 
+            /// Delete every state record and every stored payload.
             fn purge(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
                 use rustvello_core::state_backend::StateBackendCore;
                 let backend = std::sync::Arc::clone(&self.inner);
+                let payloads = std::sync::Arc::clone(&self.payloads);
                 let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| rt.block_on(backend.purge()))
-                    .map_err(crate::error::to_py_err)
+                py.detach(|| {
+                    rt.block_on(async {
+                        backend.purge().await?;
+                        payloads.purge().await
+                    })
+                })
+                .map_err(crate::error::to_py_err)
             }
 
-            /// Remove every state record of one finished invocation; returns
-            /// the client-data keys its removed call and result held.
+            /// Remove every state record of one finished invocation and
+            /// release its payloads (a later sweep deletes the unused ones).
+            /// Returns an empty list (kept for compatibility).
             fn purge_invocation(
                 &self,
                 py: pyo3::Python<'_>,
@@ -192,10 +221,25 @@ macro_rules! impl_py_state_backend {
             ) -> pyo3::PyResult<Vec<String>> {
                 use rustvello_core::state_backend::StateBackendCore;
                 let backend = std::sync::Arc::clone(&self.inner);
+                let payloads = std::sync::Arc::clone(&self.payloads);
                 let id = crate::utils::parse_invocation_id(invocation_id)?;
                 let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| rt.block_on(backend.purge_invocation(&id)))
-                    .map(|purged| purged.client_data_keys)
+                py.detach(|| {
+                    rt.block_on(async {
+                        backend.purge_invocation(&id).await?;
+                        payloads.release(id.as_str()).await
+                    })
+                })
+                .map(|()| Vec::new())
+                .map_err(crate::error::to_py_err)
+            }
+
+            /// Delete stored payloads nobody holds and nobody used for the
+            /// grace period. Returns how many were deleted.
+            fn sweep_payloads(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<usize> {
+                let payloads = std::sync::Arc::clone(&self.payloads);
+                let rt = crate::runtime::shared_runtime()?;
+                py.detach(|| rt.block_on(payloads.sweep()))
                     .map_err(crate::error::to_py_err)
             }
 
@@ -304,9 +348,15 @@ macro_rules! impl_py_state_backend {
                     .parse::<rustvello_proto::identifiers::CallId>()
                     .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
                 let backend = std::sync::Arc::clone(&self.inner);
+                let payloads = std::sync::Arc::clone(&self.payloads);
                 let rt = crate::runtime::shared_runtime()?;
                 let call = py
-                    .detach(|| rt.block_on(backend.get_call(&cid)))
+                    .detach(|| {
+                        rt.block_on(async {
+                            let call = backend.get_call(&cid).await?;
+                            crate::payloads::open_call(&payloads, call).await
+                        })
+                    })
                     .map_err(crate::error::to_py_err)?;
                 serde_json::to_string(&call)
                     .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
@@ -384,12 +434,20 @@ macro_rules! impl_py_state_backend {
                 key: &str,
                 value: &str,
             ) -> pyo3::PyResult<()> {
-                use rustvello_core::state_backend::StateBackendQuery;
                 let id = crate::utils::parse_invocation_id(workflow_invocation_id)?;
                 let backend = std::sync::Arc::clone(&self.inner);
+                let payloads = std::sync::Arc::clone(&self.payloads);
                 let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| rt.block_on(backend.set_workflow_data(&id, key, value)))
-                    .map_err(crate::error::to_py_err)
+                py.detach(|| {
+                    rt.block_on(crate::payloads::set_workflow_data(
+                        backend.as_ref(),
+                        &payloads,
+                        &id,
+                        key,
+                        value,
+                    ))
+                })
+                .map_err(crate::error::to_py_err)
             }
 
             fn get_workflow_data(
@@ -401,9 +459,15 @@ macro_rules! impl_py_state_backend {
                 use rustvello_core::state_backend::StateBackendQuery;
                 let id = crate::utils::parse_invocation_id(workflow_invocation_id)?;
                 let backend = std::sync::Arc::clone(&self.inner);
+                let payloads = std::sync::Arc::clone(&self.payloads);
                 let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| rt.block_on(backend.get_workflow_data(&id, key)))
-                    .map_err(crate::error::to_py_err)
+                py.detach(|| {
+                    rt.block_on(async {
+                        let value = backend.get_workflow_data(&id, key).await?;
+                        crate::payloads::open_optional(&payloads, value).await
+                    })
+                })
+                .map_err(crate::error::to_py_err)
             }
 
             fn get_workflow_invocations(

@@ -1,30 +1,52 @@
-"""Tests for RustMemClientDataStore."""
+"""Tests for RustMemClientDataStore: values kept by key (pynenc's client data store)."""
 
-from rustvello import RustMemClientDataStore
+import pytest
+
+from rustvello import PayloadTooLargeError, RustMemClientDataStore, RustSqliteClientDataStore, RustSqliteDatabase
 
 
 class TestRustMemClientDataStore:
-    def test_small_data_stays_inline(self):
-        store = RustMemClientDataStore(min_size_to_cache=1024)
-        result = store.store_if_large("small")
-        assert result == "small"
+    def test_store_and_retrieve_by_key(self):
+        store = RustMemClientDataStore()
+        store.store("k1", "small")
+        assert store.retrieve("k1") == "small"
 
-    def test_resolve_inline_data(self):
-        store = RustMemClientDataStore(min_size_to_cache=1024)
-        assert store.resolve("hello") == "hello"
+    def test_large_value_round_trips(self):
+        store = RustMemClientDataStore()
+        large = "a" * 1_000_000
+        store.store("big", large)
+        assert store.retrieve("big") == large
 
-    def test_large_data_externalized_and_resolved(self):
-        # Set threshold low so even short strings get externalized
-        store = RustMemClientDataStore(min_size_to_cache=10)
-        large = "a" * 100
-        stored = store.store_if_large(large)
-        # Resolve should return original data
-        resolved = store.resolve(stored)
-        assert resolved == large
+    def test_old_size_arguments_are_accepted(self):
+        store = RustMemClientDataStore(min_size_to_cache=10, max_size_to_cache=0, local_cache_size=8)
+        store.store("k", "value")
+        assert store.retrieve("k") == "value"
+
+    def test_missing_key_says_key_not_found(self):
+        store = RustMemClientDataStore()
+        with pytest.raises(Exception, match="key not found"):
+            store.retrieve("missing")
 
     def test_purge_clears_store(self):
-        store = RustMemClientDataStore(min_size_to_cache=10)
-        large = "b" * 100
-        store.store_if_large(large)
+        store = RustMemClientDataStore()
+        store.store("k", "b" * 100)
         store.purge()
-        # After purge, store is empty
+        with pytest.raises(Exception, match="key not found"):
+            store.retrieve("k")
+
+    def test_value_over_max_payload_size_is_refused(self):
+        store = RustMemClientDataStore(max_payload_size=10)
+        with pytest.raises(PayloadTooLargeError):
+            store.store("k", "x" * 11)
+
+    def test_backend_name(self):
+        assert RustMemClientDataStore().backend_name()
+
+
+def test_sqlite_keyed_store(tmp_path):
+    db = RustSqliteDatabase(str(tmp_path / "cds.db"), "cds_app")
+    store = RustSqliteClientDataStore(db)
+    store.store("k", "value" * 100_000)
+    assert store.retrieve("k") == "value" * 100_000
+    with pytest.raises(Exception, match="key not found"):
+        store.retrieve("missing")

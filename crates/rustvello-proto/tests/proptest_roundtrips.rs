@@ -7,6 +7,7 @@ use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskLanguage};
 use rustvello_proto::invocation::{InvocationHistory, WorkflowIdentity};
+use rustvello_proto::payload::{digest_of, Codec, Payload, PayloadRef};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
 use rustvello_proto::trigger::{
     ConditionContext, CronCondition, EventCondition, EventContext, StatusCondition,
@@ -114,7 +115,7 @@ proptest! {
             0..16,
         ),
     ) {
-        let args = SerializedArguments(entries.clone());
+        let args = SerializedArguments::from_inline(entries.clone());
         let json = serde_json::to_string(&args).unwrap();
         let decoded: SerializedArguments = serde_json::from_str(&json).unwrap();
         prop_assert_eq!(&decoded, &args);
@@ -127,6 +128,42 @@ proptest! {
     }
 
     #[test]
+    fn stored_arguments_keep_the_call_id_and_round_trip(
+        entries in proptest::collection::btree_map(
+            "[a-zA-Z_][a-zA-Z0-9_]{0,12}",
+            ".{0,40}",
+            0..16,
+        ),
+        stored_mask in proptest::collection::vec(any::<bool>(), 16),
+    ) {
+        let inline = SerializedArguments::from_inline(entries.clone());
+        let mut mixed = SerializedArguments::new();
+        for (i, (key, value)) in entries.iter().enumerate() {
+            if stored_mask[i] {
+                mixed.insert(key.clone(), Payload::Stored(PayloadRef {
+                    digest: digest_of(value.as_bytes()),
+                    size: value.len() as u64,
+                    stored_size: value.len() as u64,
+                    codec: Codec::None,
+                }));
+            } else {
+                mixed.insert(key.clone(), value.clone());
+            }
+        }
+        // Moving a value to the payload store never changes the call id.
+        prop_assert_eq!(inline.compute_args_id(), mixed.compute_args_id());
+
+        let json = serde_json::to_string(&mixed).unwrap();
+        let decoded: SerializedArguments = serde_json::from_str(&json).unwrap();
+        prop_assert_eq!(&decoded, &mixed);
+
+        for payload in mixed.0.values() {
+            let text = payload.encode_text();
+            prop_assert_eq!(&Payload::decode_text(&text).unwrap(), payload);
+        }
+    }
+
+    #[test]
     fn concurrency_pairs_preserve_every_argument(
         entries in proptest::collection::btree_map(
             "[a-z]{1,10}",
@@ -134,12 +171,17 @@ proptest! {
             0..12,
         ),
     ) {
-        let args = SerializedArguments(entries.clone());
+        let args = SerializedArguments::from_inline(entries.clone());
         let pairs = args.cc_arg_pairs();
         if entries.is_empty() {
             prop_assert_eq!(pairs, vec![(String::new(), String::new())]);
         } else {
-            prop_assert_eq!(pairs, entries.into_iter().collect::<Vec<_>>());
+            // Each value is represented by its digest, never by its text.
+            let expected: Vec<(String, String)> = entries
+                .into_iter()
+                .map(|(k, v)| (k, digest_of(v.as_bytes())))
+                .collect();
+            prop_assert_eq!(pairs, expected);
         }
     }
 
@@ -383,4 +425,67 @@ proptest! {
         let parsed = RunnerId::from_string(s.clone());
         prop_assert_eq!(parsed.to_string(), s);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Trigger filters and stored values
+// ---------------------------------------------------------------------------
+
+/// A reference to a stored copy of `text`.
+fn stored(text: &str) -> Payload {
+    Payload::Stored(PayloadRef {
+        digest: digest_of(text.as_bytes()),
+        size: text.len() as u64,
+        stored_size: text.len() as u64,
+        codec: Codec::None,
+    })
+}
+
+/// Argument and result filters never match a stored value, even one whose
+/// content would match: a filter never loads a large value.
+#[test]
+fn trigger_filters_never_match_stored_values() {
+    use rustvello_proto::trigger::{ResultCondition, ResultContext, StatusContext};
+
+    let task_id = TaskId::new("filters", "load");
+    let filter = BTreeMap::from([("n".to_owned(), serde_json::json!(1))]);
+    let status = TriggerCondition::Status(StatusCondition {
+        task_id: task_id.clone(),
+        statuses: vec![InvocationStatus::Success],
+        argument_filter: Some(filter.clone()),
+    });
+    let status_context = |n: Payload| {
+        ConditionContext::Status(StatusContext {
+            invocation_id: InvocationId::new(),
+            task_id: task_id.clone(),
+            status: InvocationStatus::Success,
+            arguments: BTreeMap::from([("n".to_owned(), n)]),
+        })
+    };
+    assert!(status.is_satisfied_by(&status_context(Payload::inline("1"))));
+    assert!(!status.is_satisfied_by(&status_context(stored("1"))));
+
+    let result = TriggerCondition::Result(ResultCondition {
+        task_id: task_id.clone(),
+        argument_filter: None,
+        result_filter: Some(serde_json::json!("done")),
+    });
+    let result_context = |value: Payload| {
+        ConditionContext::Result(ResultContext {
+            invocation_id: InvocationId::new(),
+            task_id: task_id.clone(),
+            result: value,
+            arguments: BTreeMap::new(),
+        })
+    };
+    assert!(result.is_satisfied_by(&result_context(Payload::inline("\"done\""))));
+    assert!(!result.is_satisfied_by(&result_context(stored("\"done\""))));
+
+    // Without a filter, a stored result still fires the condition.
+    let any_result = TriggerCondition::Result(ResultCondition {
+        task_id: task_id.clone(),
+        argument_filter: None,
+        result_filter: None,
+    });
+    assert!(any_result.is_satisfied_by(&result_context(stored("\"done\""))));
 }

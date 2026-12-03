@@ -9,13 +9,12 @@ use pyo3::prelude::*;
 use std::sync::Arc;
 
 use rustvello_core::broker::Broker;
-use rustvello_core::client_data_store::ClientDataStoreManager;
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::payload::PayloadManager;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::trigger::TriggerManager;
 
 use crate::broker::PyMemBroker;
-use crate::client_data_store::PyMemClientDataStore;
 use crate::orchestrator::PyMemOrchestrator;
 use crate::state_backend::PyMemStateBackend;
 use crate::trigger::PyMemTriggerStore;
@@ -140,31 +139,34 @@ pub fn extract_trigger_manager(obj: &Bound<'_, PyAny>) -> PyResult<TriggerManage
     ))
 }
 
-pub fn extract_client_data_store(obj: &Bound<'_, PyAny>) -> PyResult<Arc<ClientDataStoreManager>> {
-    if let Ok(r) = obj.extract::<PyRef<'_, PyMemClientDataStore>>() {
-        return Ok(Arc::clone(&r.inner));
+/// The payload manager of a state backend wrapper: references in its
+/// records point into this store, so everything that reads or writes
+/// payloads for that state (app, runner, monitor) uses it.
+pub fn extract_payloads(state_backend: &Bound<'_, PyAny>) -> PyResult<Arc<PayloadManager>> {
+    if let Ok(r) = state_backend.extract::<PyRef<'_, PyMemStateBackend>>() {
+        return Ok(Arc::clone(&r.payloads));
     }
     #[cfg(feature = "sqlite")]
-    if let Ok(r) = obj.extract::<PyRef<'_, crate::sqlite::PySqliteClientDataStore>>() {
-        return Ok(Arc::clone(&r.inner));
+    if let Ok(r) = state_backend.extract::<PyRef<'_, crate::sqlite::PySqliteStateBackend>>() {
+        return Ok(Arc::clone(&r.payloads));
     }
     #[cfg(feature = "postgres")]
-    if let Ok(r) = obj.extract::<PyRef<'_, crate::postgres::PyPostgresClientDataStore>>() {
-        return Ok(Arc::clone(&r.inner));
+    if let Ok(r) = state_backend.extract::<PyRef<'_, crate::postgres::PyPostgresStateBackend>>() {
+        return Ok(Arc::clone(&r.payloads));
     }
     #[cfg(feature = "redis")]
-    if let Ok(r) = obj.extract::<PyRef<'_, crate::redis::PyRedisClientDataStore>>() {
-        return Ok(Arc::clone(&r.inner));
+    if let Ok(r) = state_backend.extract::<PyRef<'_, crate::redis::PyRedisStateBackend>>() {
+        return Ok(Arc::clone(&r.payloads));
     }
     #[cfg(feature = "mongodb")]
-    if let Ok(r) = obj.extract::<PyRef<'_, crate::mongo::PyMongoClientDataStore>>() {
-        return Ok(Arc::clone(&r.inner));
+    if let Ok(r) = state_backend.extract::<PyRef<'_, crate::mongo::PyMongoStateBackend>>() {
+        return Ok(Arc::clone(&r.payloads));
     }
     #[cfg(feature = "mongodb3")]
-    if let Ok(r) = obj.extract::<PyRef<'_, crate::mongo3::PyMongo3ClientDataStore>>() {
-        return Ok(Arc::clone(&r.inner));
+    if let Ok(r) = state_backend.extract::<PyRef<'_, crate::mongo3::PyMongo3StateBackend>>() {
+        return Ok(Arc::clone(&r.payloads));
     }
     Err(pyo3::exceptions::PyTypeError::new_err(
-        "unsupported client data store backend type",
+        "unsupported state backend type",
     ))
 }

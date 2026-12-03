@@ -58,7 +58,7 @@ impl RustvelloApp {
         status: InvocationStatus,
         runner_id: &RunnerId,
         task_id: &TaskId,
-        arguments: std::collections::BTreeMap<String, String>,
+        arguments: std::collections::BTreeMap<String, rustvello_proto::payload::Payload>,
     ) -> RustvelloResult<InvocationStatusRecord> {
         self.orchestrator
             .set_invocation_status_with_context(
@@ -105,7 +105,7 @@ impl RustvelloApp {
         result: &str,
         runner_id: &RunnerId,
         task_id: &TaskId,
-        arguments: std::collections::BTreeMap<String, String>,
+        arguments: std::collections::BTreeMap<String, rustvello_proto::payload::Payload>,
     ) -> RustvelloResult<()> {
         self.orchestrator
             .set_invocation_result_with_context(
@@ -139,7 +139,7 @@ impl RustvelloApp {
         error_message: &str,
         runner_id: &RunnerId,
         task_id: &TaskId,
-        arguments: std::collections::BTreeMap<String, String>,
+        arguments: std::collections::BTreeMap<String, rustvello_proto::payload::Payload>,
     ) -> RustvelloResult<()> {
         self.orchestrator
             .set_invocation_exception_with_context(
@@ -170,7 +170,7 @@ impl RustvelloApp {
         invocation_id: &InvocationId,
         runner_id: &RunnerId,
         task_id: &TaskId,
-        arguments: std::collections::BTreeMap<String, String>,
+        arguments: std::collections::BTreeMap<String, rustvello_proto::payload::Payload>,
     ) -> RustvelloResult<()> {
         let (queue_name, priority) = self.task_routing(task_id)?;
         self.orchestrator

@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use rustvello::orchestration::RouteCallResult;
 use rustvello::prelude::*;
 use rustvello_core::broker::Broker;
-use rustvello_core::client_data_store::ClientDataStoreManager;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::payload::PayloadManager;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
@@ -126,9 +126,9 @@ async fn route_call_retries_the_same_id_after_publish_failure() {
         Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new());
     let state_backend: Arc<dyn StateBackend> =
         Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
-    let client_data_store = Arc::new(ClientDataStoreManager::new(
-        Arc::new(rustvello_mem::client_data_store::MemClientDataStore::new()),
-        ClientDataStoreConfig::default(),
+    let payloads = Arc::new(PayloadManager::new(
+        Arc::new(rustvello_mem::payload_store::MemPayloadStore::new()),
+        PayloadConfig::default(),
     ));
 
     let mut app = RustvelloApp::with_backends(
@@ -136,7 +136,7 @@ async fn route_call_retries_the_same_id_after_publish_failure() {
         Arc::clone(&broker),
         Arc::clone(&invocation_control),
         Arc::clone(&state_backend),
-        client_data_store,
+        payloads,
     );
     let task_id = TaskId::for_language(TaskLanguage::Python, "failure", "target");
     app.register_foreign_task(task_id.clone(), TaskConfig::default())

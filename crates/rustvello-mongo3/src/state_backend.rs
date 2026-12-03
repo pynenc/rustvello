@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mongodb::bson::doc;
+use mongodb::bson::{doc, Bson, Document};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_core::state_backend::{
     StateBackendCore, StateBackendQuery, StateBackendRunner, StoredRunnerContext,
 };
-use rustvello_proto::call::CallDTO;
+use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
+use rustvello_proto::payload::Payload;
 
 use crate::connection::{mongo_err, MongoPool};
 
@@ -25,11 +26,73 @@ const APP_INFOS_COL: &str = "state_app_infos";
 const WF_SUB_COL: &str = "state_workflow_sub_invocations";
 const RUNNER_CTX_COL: &str = "state_runner_contexts";
 
+fn serialization(e: impl std::fmt::Display) -> RustvelloError {
+    RustvelloError::Serialization {
+        message: e.to_string(),
+    }
+}
+
+/// A payload as BSON: a string when inline, a reference document when stored.
+fn payload_bson(payload: &Payload) -> RustvelloResult<Bson> {
+    mongodb::bson::to_bson(payload).map_err(serialization)
+}
+
+/// The payload in `field` of `document`, if any.
+fn payload_field(document: &Document, field: &str) -> RustvelloResult<Option<Payload>> {
+    document
+        .get(field)
+        .map(|value| mongodb::bson::from_bson(value.clone()).map_err(serialization))
+        .transpose()
+}
+
+/// A call as a native document: `{_id, task_id, arguments: [{n, v}, ..]}`.
+///
+/// Arguments are a list in name order, not a sub-document keyed by name, so
+/// any name works (MongoDB 3.6 refuses field names with `.` or a leading `$`).
+pub(crate) fn call_document(call: &CallDTO) -> RustvelloResult<Document> {
+    let mut arguments = Vec::with_capacity(call.serialized_arguments.0.len());
+    for (name, value) in &call.serialized_arguments.0 {
+        let value = payload_bson(value)?;
+        arguments.push(Bson::Document(doc! { "n": name, "v": value }));
+    }
+    Ok(doc! {
+        "_id": call.call_id.to_string(),
+        "task_id": call.task_id.to_string(),
+        "arguments": arguments,
+    })
+}
+
+/// The call stored by [`call_document`].
+pub(crate) fn call_from_document(document: &Document) -> RustvelloResult<CallDTO> {
+    let call_id: CallId = document
+        .get_str("_id")
+        .map_err(serialization)?
+        .parse()
+        .map_err(serialization)?;
+    let mut serialized_arguments = SerializedArguments::default();
+    if let Ok(arguments) = document.get_array("arguments") {
+        for argument in arguments {
+            let argument = argument
+                .as_document()
+                .ok_or_else(|| serialization("call argument is not a document"))?;
+            let name = argument.get_str("n").map_err(serialization)?;
+            let value = payload_field(argument, "v")?
+                .ok_or_else(|| serialization(format!("call argument {name:?} has no value")))?;
+            serialized_arguments.0.insert(name.to_owned(), value);
+        }
+    }
+    Ok(CallDTO {
+        task_id: call_id.task_id.clone(),
+        call_id,
+        serialized_arguments,
+    })
+}
+
 /// MongoDB-backed state backend.
 ///
 /// Uses separate collections for invocations, calls, results, errors,
-/// and history entries. Documents are stored as JSON strings within
-/// BSON documents keyed by their IDs.
+/// and history entries. Calls, results, carries and workflow data are
+/// native BSON; the other records are JSON strings keyed by their IDs.
 #[non_exhaustive]
 pub struct Mongo3StateBackend {
     pub(crate) pool: Arc<MongoPool>,
@@ -58,9 +121,6 @@ impl StateBackendCore for Mongo3StateBackend {
             serde_json::to_string(invocation).map_err(|e| RustvelloError::Serialization {
                 message: e.to_string(),
             })?;
-        let call_json = serde_json::to_string(call).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
 
         // Upsert invocation
         let inv_col = db.collection::<mongodb::bson::Document>(INV_COL);
@@ -86,16 +146,15 @@ impl StateBackendCore for Mongo3StateBackend {
             .await
             .map_err(mongo_err)?;
 
-        // Upsert call
+        // Upsert call (same id, same arguments)
         let call_col = db.collection::<mongodb::bson::Document>(CALL_COL);
         let filter = doc! { "_id": call.call_id.to_string() };
-        let update = doc! { "$set": { "data": &call_json } };
         call_col
-            .update_one(
+            .replace_one(
                 filter,
-                update,
+                call_document(call)?,
                 Some(
-                    mongodb::options::UpdateOptions::builder()
+                    mongodb::options::ReplaceOptions::builder()
                         .upsert(true)
                         .build(),
                 ),
@@ -132,14 +191,7 @@ impl StateBackendCore for Mongo3StateBackend {
         let filter = doc! { "_id": call_id.to_string() };
         let result = col.find_one(filter, None).await.map_err(mongo_err)?;
         match result {
-            Some(d) => {
-                let s = d
-                    .get_str("data")
-                    .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-                serde_json::from_str(s).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })
-            }
+            Some(d) => call_from_document(&d),
             None => Err(RustvelloError::state_backend(format!(
                 "call not found: {}",
                 call_id
@@ -150,12 +202,12 @@ impl StateBackendCore for Mongo3StateBackend {
     async fn store_result(
         &self,
         invocation_id: &InvocationId,
-        result: &str,
+        result: &Payload,
     ) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(RESULT_COL);
         let filter = doc! { "_id": invocation_id.to_string() };
-        let update = doc! { "$set": { "result": result } };
+        let update = doc! { "$set": { "result": payload_bson(result)? } };
         col.update_one(
             filter,
             update,
@@ -170,12 +222,15 @@ impl StateBackendCore for Mongo3StateBackend {
         Ok(())
     }
 
-    async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<String>> {
+    async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<Payload>> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(RESULT_COL);
         let filter = doc! { "_id": invocation_id.to_string() };
         let result = col.find_one(filter, None).await.map_err(mongo_err)?;
-        Ok(result.and_then(|d| d.get_str("result").ok().map(ToString::to_string)))
+        match result {
+            Some(d) => payload_field(&d, "result"),
+            None => Ok(None),
+        }
     }
 
     async fn store_error(
@@ -275,7 +330,7 @@ impl StateBackendCore for Mongo3StateBackend {
     async fn set_retry_carry(
         &self,
         invocation_id: &InvocationId,
-        carry: Option<&str>,
+        carry: Option<&Payload>,
     ) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(RETRY_CARRY_COL);
@@ -284,7 +339,7 @@ impl StateBackendCore for Mongo3StateBackend {
             Some(carry) => {
                 col.update_one(
                     filter,
-                    doc! { "$set": { "carry": carry } },
+                    doc! { "$set": { "carry": payload_bson(carry)? } },
                     Some(
                         mongodb::options::UpdateOptions::builder()
                             .upsert(true)
@@ -304,12 +359,15 @@ impl StateBackendCore for Mongo3StateBackend {
     async fn get_retry_carry(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Option<String>> {
+    ) -> RustvelloResult<Option<Payload>> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(RETRY_CARRY_COL);
         let filter = doc! { "_id": invocation_id.to_string() };
         let result = col.find_one(filter, None).await.map_err(mongo_err)?;
-        Ok(result.and_then(|d| d.get_str("carry").ok().map(ToString::to_string)))
+        match result {
+            Some(d) => payload_field(&d, "carry"),
+            None => Ok(None),
+        }
     }
 
     async fn purge_invocation(
@@ -319,45 +377,23 @@ impl StateBackendCore for Mongo3StateBackend {
         let db = self.pool.db().await?;
         let id = invocation_id.to_string();
         let inv_col = db.collection::<mongodb::bson::Document>(INV_COL);
-        let invocation: Option<InvocationDTO> = inv_col
+        let call_id = inv_col
             .find_one(doc! { "_id": &id }, None)
             .await
             .map_err(mongo_err)?
-            .and_then(|d| d.get_str("data").ok().map(ToString::to_string))
-            .and_then(|data| serde_json::from_str(&data).ok());
-        let mut held: Vec<String> = Vec::new();
-        if let Some(invocation) = &invocation {
-            let call_id = invocation.call_id.to_string();
+            .and_then(|d| d.get_str("call_id").ok().map(ToString::to_string));
+        if let Some(call_id) = call_id {
             let shared = inv_col
                 .find_one(doc! { "call_id": &call_id, "_id": { "$ne": &id } }, None)
                 .await
                 .map_err(mongo_err)?
                 .is_some();
             if !shared {
-                let call_col = db.collection::<mongodb::bson::Document>(CALL_COL);
-                if let Some(call) = call_col
-                    .find_one(doc! { "_id": &call_id }, None)
-                    .await
-                    .map_err(mongo_err)?
-                    .and_then(|d| d.get_str("data").ok().map(ToString::to_string))
-                    .and_then(|data| serde_json::from_str::<CallDTO>(&data).ok())
-                {
-                    held.extend(call.serialized_arguments.0.into_values());
-                }
-                call_col
+                db.collection::<mongodb::bson::Document>(CALL_COL)
                     .delete_one(doc! { "_id": &call_id }, None)
                     .await
                     .map_err(mongo_err)?;
             }
-        }
-        if let Some(result) = db
-            .collection::<mongodb::bson::Document>(RESULT_COL)
-            .find_one(doc! { "_id": &id }, None)
-            .await
-            .map_err(mongo_err)?
-            .and_then(|d| d.get_str("result").ok().map(ToString::to_string))
-        {
-            held.push(result);
         }
         // PURGE RECORDS (state, MongoDB 3.6): `(collection, field holding the
         // invocation id)`, deleted in order; the invocation document is last.
@@ -377,9 +413,7 @@ impl StateBackendCore for Mongo3StateBackend {
                 .await
                 .map_err(mongo_err)?;
         }
-        Ok(rustvello_core::purge::PurgedState::with_client_data(
-            held.iter().map(String::as_str),
-        ))
+        Ok(rustvello_core::purge::PurgedState::default())
     }
 
     async fn purge(&self) -> RustvelloResult<()> {
@@ -619,14 +653,17 @@ impl StateBackendQuery for Mongo3StateBackend {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-        value: &str,
+        value: &Payload,
     ) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(WF_DATA_COL);
         let doc_id = format!("{}:{}", workflow_id.as_str(), key);
         let filter = doc! { "_id": &doc_id };
-        let update =
-            doc! { "$set": { "workflow_id": workflow_id.as_str(), "key": key, "value": value } };
+        let update = doc! { "$set": {
+            "workflow_id": workflow_id.as_str(),
+            "key": key,
+            "value": payload_bson(value)?,
+        } };
         col.update_one(
             filter,
             update,
@@ -645,13 +682,16 @@ impl StateBackendQuery for Mongo3StateBackend {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-    ) -> RustvelloResult<Option<String>> {
+    ) -> RustvelloResult<Option<Payload>> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(WF_DATA_COL);
         let doc_id = format!("{}:{}", workflow_id.as_str(), key);
         let filter = doc! { "_id": &doc_id };
         let result = col.find_one(filter, None).await.map_err(mongo_err)?;
-        Ok(result.and_then(|d| d.get_str("value").ok().map(ToString::to_string)))
+        match result {
+            Some(d) => payload_field(&d, "value"),
+            None => Ok(None),
+        }
     }
 
     async fn store_app_info(&self, app_id: &str, info_json: &str) -> RustvelloResult<()> {
@@ -966,5 +1006,54 @@ impl StateBackendRunner for Mongo3StateBackend {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustvello_proto::payload::{Codec, PayloadRef};
+
+    #[test]
+    fn call_document_round_trips_any_argument_name() {
+        let mut args = SerializedArguments::default();
+        args.insert("a.b", "1");
+        args.insert("$c", "\"text\"");
+        args.insert(
+            "rows",
+            PayloadRef {
+                digest: "ab".repeat(32),
+                size: 14_000_000,
+                stored_size: 2_000_000,
+                codec: Codec::Zstd,
+            },
+        );
+        let call = CallDTO::new(TaskId::new("module", "task"), args);
+        let document = call_document(&call).unwrap();
+        assert!(document.get_array("arguments").is_ok());
+        let back = call_from_document(&document).unwrap();
+        assert_eq!(back.call_id, call.call_id);
+        assert_eq!(back.task_id, call.task_id);
+        assert_eq!(back.serialized_arguments, call.serialized_arguments);
+    }
+
+    #[test]
+    fn payload_field_reads_inline_and_stored() {
+        let stored = Payload::Stored(PayloadRef {
+            digest: "cd".repeat(32),
+            size: 10,
+            stored_size: 5,
+            codec: Codec::None,
+        });
+        let document = doc! {
+            "inline": payload_bson(&Payload::inline("42")).unwrap(),
+            "stored": payload_bson(&stored).unwrap(),
+        };
+        assert_eq!(
+            payload_field(&document, "inline").unwrap(),
+            Some(Payload::inline("42"))
+        );
+        assert_eq!(payload_field(&document, "stored").unwrap(), Some(stored));
+        assert_eq!(payload_field(&document, "missing").unwrap(), None);
     }
 }

@@ -13,6 +13,7 @@ use crate::navigation::{
     parse_datetime, MonitoringDestination, MonitoringLink, MonitoringScope, TimeWindow,
 };
 use crate::query::{load_invocation_rows, PageRequest, TotalCount};
+use crate::routes::payloads::{payload_json, PayloadView};
 use crate::state::AppState;
 use crate::util::status_colors;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
@@ -93,9 +94,9 @@ struct InvocationDetailTemplate {
     completed_at: Option<String>,
     duration: Option<String>,
     history: Vec<HistoryEntry>,
-    result: Option<String>,
+    result: Option<PayloadView>,
     error: Option<String>,
-    arguments: Vec<(String, String)>,
+    arguments: Vec<(String, PayloadView)>,
     timeline_url: String,
     workflow_timeline_url: Option<String>,
 }
@@ -947,12 +948,14 @@ async fn detail(
         None
     };
 
+    // Stored values show as a reference with a link; never loaded here.
     let result = app
         .state_backend
         .get_result(&inv_id_typed)
         .await
         .ok()
-        .flatten();
+        .flatten()
+        .map(|payload| PayloadView::of(&payload, usize::MAX));
     let error = app
         .state_backend
         .get_error(&inv_id_typed)
@@ -962,7 +965,7 @@ async fn detail(
         .map(|e| e.to_string());
 
     // Arguments from call
-    let arguments: Vec<(String, String)> = if let Some(inv_data) = &inv {
+    let arguments: Vec<(String, PayloadView)> = if let Some(inv_data) = &inv {
         app.state_backend
             .get_call(&inv_data.call_id)
             .await
@@ -971,7 +974,7 @@ async fn detail(
                 call.serialized_arguments
                     .0
                     .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .map(|(k, v)| (k.clone(), PayloadView::of(v, usize::MAX)))
                     .collect()
             })
             .unwrap_or_default()
@@ -1689,15 +1692,32 @@ async fn invocation_investigation_json(
             })
         });
     // Value the last `Retry` handed to the next attempt (JSON), if any.
+    // Stored values appear as a reference with a link; never loaded here.
     let retry_carry = app
         .state_backend
         .get_retry_carry(&invocation_id)
         .await
         .ok()
         .flatten()
-        .map(|carry| {
-            serde_json::from_str::<serde_json::Value>(&carry)
-                .unwrap_or(serde_json::Value::String(carry))
+        .map(|carry| payload_json(&carry));
+    let result = app
+        .state_backend
+        .get_result(&invocation_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|result| payload_json(&result));
+    let arguments = app
+        .state_backend
+        .get_call(&invocation.call_id)
+        .await
+        .ok()
+        .map(|call| {
+            call.serialized_arguments
+                .0
+                .iter()
+                .map(|(name, value)| (name.clone(), payload_json(value)))
+                .collect::<serde_json::Map<_, _>>()
         });
     // Stored joins (group, chain, chord) that wait on this invocation.
     let member_of_joins = app
@@ -1731,6 +1751,8 @@ async fn invocation_investigation_json(
             })),
             "member_of_joins": member_of_joins,
         },
+        "arguments": arguments,
+        "result": result,
         "error": error,
         "retry_carry": retry_carry,
         "registration": {

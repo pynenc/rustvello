@@ -240,17 +240,24 @@ impl RuntimePublication for PostgresPublication {
                 &[&id.as_str(), &IDENTITY_KEY],
             )
             .await?;
+        // Stored like any workflow value: an inline payload in text form.
         let previous = encoded
             .map(|row| {
-                serde_json::from_str::<rustvello_proto::invocation::ExecutionAttemptIdentity>(
-                    row.get::<_, &str>(0),
-                )
+                let text = row.get::<_, &str>(0);
+                let payload = rustvello_proto::payload::Payload::decode_text(text)
+                    .map_err(|_| invalid("invalid persisted execution identity"))?;
+                let json = payload
+                    .as_inline()
+                    .ok_or_else(|| invalid("invalid persisted execution identity"))?;
+                serde_json::from_str::<rustvello_proto::invocation::ExecutionAttemptIdentity>(json)
+                    .map_err(|_| invalid("invalid persisted execution identity"))
             })
-            .transpose()
-            .map_err(|_| invalid("invalid persisted execution identity"))?;
+            .transpose()?;
         let identity = next_execution_identity(previous, retries, incoming)?;
-        let value =
-            serde_json::to_string(&identity).map_err(|_| invalid("invalid execution identity"))?;
+        let value = rustvello_proto::payload::Payload::Inline(
+            serde_json::to_string(&identity).map_err(|_| invalid("invalid execution identity"))?,
+        )
+        .encode_text();
         tx.execute("INSERT INTO workflow_data (workflow_id,data_key,data_value) VALUES ($1,$2,$3) ON CONFLICT (workflow_id,data_key) DO UPDATE SET data_value=$3",
             &[&id.as_str(),&IDENTITY_KEY,&value]).await?;
         boundary("execution.before_commit", id.as_str()).await?;
@@ -490,10 +497,11 @@ impl RuntimePublication for PostgresPublication {
                 boundary("retry.counter", id.as_str()).await?;
             }
             PublicationChange::Success(result) => {
+                let result = result.encode_text();
                 if result.len() > self.db.options.max_payload_bytes as usize {
                     return Err(invalid("result exceeds payload limit"));
                 }
-                tx.execute("INSERT INTO results (invocation_id,result) VALUES ($1,$2) ON CONFLICT (invocation_id) DO UPDATE SET result=$2", &[&id.as_str(),result]).await?;
+                tx.execute("INSERT INTO results (invocation_id,result) VALUES ($1,$2) ON CONFLICT (invocation_id) DO UPDATE SET result=$2", &[&id.as_str(),&result]).await?;
                 boundary("complete.payload", id.as_str()).await?;
             }
             PublicationChange::Failure(error) => {

@@ -299,7 +299,7 @@ fn process_entry() {
                         application.orchestrator(),
                         application.state_backend(),
                         application.broker(),
-                        application.client_data_store(),
+                        std::sync::Arc::clone(application.payloads()),
                         None,
                         0.0,
                     );
@@ -477,7 +477,7 @@ async fn app_separation_survives_foreign_process_purge() {
         .unwrap();
     application
         .state_backend()
-        .store_result(&id, "tenant-a-result")
+        .store_result(&id, &Payload::inline("tenant-a-result"))
         .await
         .unwrap();
     application
@@ -530,13 +530,13 @@ async fn stale_process_cannot_overwrite_replacement_payload_or_status() {
     }
     let state = application.state_backend();
     state
-        .store_result_for_runner(&id, "winner", &new)
+        .store_result_for_runner(&id, &Payload::inline("winner"), &new)
         .await
         .unwrap();
     fixture.spawn("stale_completion", APP, "old").finish();
     assert_eq!(
-        state.get_result(&id).await.unwrap().as_deref(),
-        Some("winner")
+        state.get_result(&id).await.unwrap(),
+        Some(Payload::inline("winner"))
     );
     assert!(state.get_error(&id).await.unwrap().is_none());
     assert_eq!(
@@ -549,8 +549,8 @@ async fn stale_process_cannot_overwrite_replacement_payload_or_status() {
         .unwrap();
     fixture.spawn("stale_completion", APP, "late").finish();
     assert_eq!(
-        state.get_result(&id).await.unwrap().as_deref(),
-        Some("winner")
+        state.get_result(&id).await.unwrap(),
+        Some(Payload::inline("winner"))
     );
     assert!(state.get_error(&id).await.unwrap().is_none());
     assert_eq!(

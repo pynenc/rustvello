@@ -177,7 +177,10 @@ pub fn serialized_args_to_json(
     use std::borrow::Cow;
     if args.0.len() == 1 && args.0.contains_key("__args__") {
         // Non-struct params (primitives, tuples) stored under __args__
-        return Ok(Cow::Borrowed(&args.0["__args__"]));
+        return Ok(Cow::Borrowed(crate::payload::expect_inline(
+            &args.0["__args__"],
+            "argument \"__args__\"",
+        )?));
     }
     // Struct params: build a JSON object string directly
     use std::fmt::Write;
@@ -192,6 +195,7 @@ pub fn serialized_args_to_json(
             serde_json::to_string(k.as_str()).map_err(|e| RustvelloError::Serialization {
                 message: format!("failed to escape JSON key: {e}"),
             })?;
+        let v = crate::payload::expect_inline(v, &format!("argument {k:?}"))?;
         // Validate that the value is valid JSON to prevent structural injection
         serde_json::from_str::<serde_json::Value>(v).map_err(|e| {
             RustvelloError::Serialization {

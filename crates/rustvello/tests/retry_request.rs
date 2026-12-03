@@ -27,7 +27,7 @@ fn apps(config: TaskConfig, body: TaskFn) -> (RustvelloApp, RustvelloApp) {
         worker.broker(),
         worker.orchestrator(),
         worker.state_backend(),
-        worker.client_data_store(),
+        std::sync::Arc::clone(worker.payloads()),
     );
     client
         .register_task(task_id(), config, Arc::new(|_| Ok("null".into())))

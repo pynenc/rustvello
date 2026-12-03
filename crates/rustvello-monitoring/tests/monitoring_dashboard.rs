@@ -347,7 +347,7 @@ async fn setup_with_runner() -> (TestServer, reqwest::Client) {
     let orchestrator = setup.orchestrator.clone();
     let state_backend = setup.state_backend.clone();
     let trigger_store = setup.trigger_store.clone();
-    let client_data_store = setup.client_data_store.clone();
+    let payloads = setup.payloads.clone();
     let config = setup.config.clone();
     let task_ids = setup.task_ids.clone();
 
@@ -368,14 +368,14 @@ async fn setup_with_runner() -> (TestServer, reqwest::Client) {
             broker.clone(),
             orchestrator.clone(),
             state_backend.clone(),
-            client_data_store.clone(),
+            payloads.clone(),
         ),
         config,
         broker,
         orchestrator,
         state_backend,
         trigger_store,
-        client_data_store,
+        payloads,
         task_ids,
     };
     // Re-register the task so the monitoring server knows about it
@@ -523,31 +523,116 @@ async fn test_state_backend_page() {
 }
 
 #[tokio::test]
-async fn test_client_data_store_page() {
-    let setup = create_test_app("test-cds");
+async fn test_payloads_page() {
+    let setup = create_test_app("test-payloads");
     let server = start_test_server(setup).await;
     let client = server.client();
 
     let resp = client
-        .get(format!("{}/client-data-store", server.url))
+        .get(format!("{}/payloads", server.url))
         .send()
         .await
-        .expect("client-data-store request");
+        .expect("payloads request");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
+    assert!(body.contains("Payloads"), "should have Payloads heading");
+    assert!(body.contains("Payload Store"), "should show type banner");
+    assert!(body.contains("Inline Threshold"), "should show config");
     assert!(
-        body.contains("Client Data Store"),
-        "should have Client Data Store heading"
-    );
-    assert!(body.contains("Data Store Type"), "should show type banner");
-    assert!(
-        body.contains("Compression"),
+        body.contains("zstd level"),
         "should show compression config"
     );
+    assert!(body.contains("Sweep Now"), "should offer a sweep");
     assert!(
         body.contains("Danger Zone"),
         "should show Danger Zone purge section"
     );
+
+    let resp = client
+        .get(format!("{}/payloads/{}", server.url, "0".repeat(64)))
+        .send()
+        .await
+        .expect("missing payload request");
+    assert_eq!(resp.status(), 404);
+
+    handle_keep_alive(server).await;
+}
+
+/// A large argument and result show as a reference on the detail page and
+/// in the investigation API; the full text loads only from `/payloads/{digest}`.
+#[tokio::test]
+async fn test_stored_payloads_show_as_references() {
+    let setup = create_test_app("test-payload-refs");
+    let state_backend = setup.state_backend.clone();
+    let payloads = setup.payloads.clone();
+    let task_id = rustvello_proto::identifiers::TaskId::new("test", "process_order");
+    let big = format!("\"{}\"", "x".repeat(200_000));
+    let mut args = SerializedArguments::new();
+    args.insert("order_id", big.clone());
+    let inv_id = setup
+        .app
+        .submit(&task_id, args)
+        .await
+        .expect("submit with a large argument");
+    let result = payloads
+        .seal("result", big.clone())
+        .await
+        .expect("seal result");
+    let digest = result.digest().into_owned();
+    assert!(result.is_stored(), "200 KB is above the inline threshold");
+    rustvello_core::state_backend::StateBackendCore::store_result(
+        state_backend.as_ref(),
+        &inv_id,
+        &result,
+    )
+    .await
+    .expect("store result");
+
+    let server = start_test_server(setup).await;
+    let client = server.client();
+
+    let detail = client
+        .get(format!("{}/invocations/{inv_id}", server.url))
+        .send()
+        .await
+        .expect("detail request")
+        .text()
+        .await
+        .expect("detail body");
+    // The preview, HTML-escaped (`<` becomes an entity).
+    assert!(detail.contains("stored 200.0 KB"));
+    assert!(detail.contains(&format!("/payloads/{digest}")));
+    assert!(
+        !detail.contains(&"x".repeat(1000)),
+        "the value is never loaded"
+    );
+
+    let api: serde_json::Value = client
+        .get(format!("{}/invocations/{inv_id}/investigation", server.url))
+        .send()
+        .await
+        .expect("investigation request")
+        .json()
+        .await
+        .expect("investigation json");
+    assert_eq!(
+        api["result"]["stored_payload"]["link"],
+        format!("/payloads/{digest}")
+    );
+    assert!(api["arguments"]["order_id"]["stored_payload"]["size"].is_u64());
+
+    let full = client
+        .get(format!("{}/payloads/{digest}", server.url))
+        .send()
+        .await
+        .expect("payload request");
+    assert_eq!(full.status(), 200);
+    assert!(full
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/plain")));
+    assert_eq!(full.text().await.expect("payload body"), big);
 
     handle_keep_alive(server).await;
 }
@@ -962,6 +1047,7 @@ async fn test_timeline_renders_complete_invocation_history() {
         workflow: None,
         is_workflow_defining: false,
         state_backend: Some(Arc::clone(&setup.state_backend)),
+        payloads: Some(Arc::clone(&setup.payloads)),
         parent_invocation_id: None,
         num_retries: 0,
         trace_context: Default::default(),
@@ -1803,7 +1889,7 @@ async fn test_health_reports_every_component() {
         "broker",
         "orchestrator",
         "state_backend",
-        "client_data_store",
+        "payload_store",
         "trigger_store",
     ] {
         assert_eq!(body["components"][component]["status"], "ok", "{component}");
@@ -2086,7 +2172,7 @@ async fn setup_hierarchical_with_runners() -> (TestServer, reqwest::Client) {
     let orchestrator = setup.orchestrator.clone();
     let state_backend = setup.state_backend.clone();
     let trigger_store = setup.trigger_store.clone();
-    let client_data_store = setup.client_data_store.clone();
+    let payloads = setup.payloads.clone();
     // Use short intervals so atomic service fires during the 3-second test run
     setup.config.heartbeat_interval_seconds = 1;
     setup.config.atomic_service_check_interval_minutes = 0.01; // ~600ms
@@ -2107,7 +2193,7 @@ async fn setup_hierarchical_with_runners() -> (TestServer, reqwest::Client) {
         |b: std::sync::Arc<dyn rustvello_core::broker::Broker>,
          o: std::sync::Arc<dyn rustvello_core::orchestrator::InvocationControlBackend>,
          s: std::sync::Arc<dyn rustvello_core::state_backend::StateBackend>,
-         c: std::sync::Arc<rustvello_core::client_data_store::ClientDataStoreManager>,
+         c: std::sync::Arc<rustvello_core::payload::PayloadManager>,
          cfg: rustvello_proto::config::AppConfig| {
             let mut app = rustvello::prelude::RustvelloApp::with_backends(
                 cfg,
@@ -2135,7 +2221,7 @@ async fn setup_hierarchical_with_runners() -> (TestServer, reqwest::Client) {
         broker.clone(),
         orchestrator.clone(),
         state_backend.clone(),
-        client_data_store.clone(),
+        payloads.clone(),
         config.clone(),
     );
     let runner2 = app2.into_runner().with_num_workers(10).with_idle_sleep(20);
@@ -2148,7 +2234,7 @@ async fn setup_hierarchical_with_runners() -> (TestServer, reqwest::Client) {
         broker.clone(),
         orchestrator.clone(),
         state_backend.clone(),
-        client_data_store.clone(),
+        payloads.clone(),
         config.clone(),
     );
     let runner3 = app3.into_runner().with_num_workers(4).with_idle_sleep(20);
@@ -2161,7 +2247,7 @@ async fn setup_hierarchical_with_runners() -> (TestServer, reqwest::Client) {
         broker.clone(),
         orchestrator.clone(),
         state_backend.clone(),
-        client_data_store.clone(),
+        payloads.clone(),
         config.clone(),
     );
     let task_reg4 = std::sync::Arc::new(std::mem::take(app4.task_registry_mut()));
@@ -2195,7 +2281,7 @@ async fn setup_hierarchical_with_runners() -> (TestServer, reqwest::Client) {
         broker.clone(),
         orchestrator.clone(),
         state_backend.clone(),
-        client_data_store.clone(),
+        payloads.clone(),
     );
     let monitor_setup = common::TestAppSetup {
         app: monitor_app,
@@ -2204,7 +2290,7 @@ async fn setup_hierarchical_with_runners() -> (TestServer, reqwest::Client) {
         orchestrator,
         state_backend,
         trigger_store,
-        client_data_store,
+        payloads,
         task_ids,
     };
     let server = start_test_server(monitor_setup).await;
@@ -2486,7 +2572,7 @@ async fn test_every_history_entry_has_runner_context() {
     let broker = setup.broker.clone();
     let orchestrator = setup.orchestrator.clone();
     let state_backend = setup.state_backend.clone();
-    let client_data_store = setup.client_data_store.clone();
+    let payloads = setup.payloads.clone();
 
     // Seed only grandparents — children are created by running task bodies
     let gp_ids = seed_grandparents_only(&setup.app)
@@ -2522,7 +2608,7 @@ async fn test_every_history_entry_has_runner_context() {
         |b: std::sync::Arc<dyn rustvello_core::broker::Broker>,
          o: std::sync::Arc<dyn rustvello_core::orchestrator::InvocationControlBackend>,
          s: std::sync::Arc<dyn rustvello_core::state_backend::StateBackend>,
-         c: std::sync::Arc<rustvello_core::client_data_store::ClientDataStoreManager>,
+         c: std::sync::Arc<rustvello_core::payload::PayloadManager>,
          cfg: rustvello_proto::config::AppConfig| {
             let mut app = rustvello::prelude::RustvelloApp::with_backends(
                 cfg,
@@ -2548,7 +2634,7 @@ async fn test_every_history_entry_has_runner_context() {
         broker.clone(),
         orchestrator.clone(),
         state_backend.clone(),
-        client_data_store.clone(),
+        payloads.clone(),
         config.clone(),
     );
     let runner2 = app2.into_runner().with_num_workers(10).with_idle_sleep(20);
@@ -2973,7 +3059,7 @@ async fn test_atomic_service_recovery() {
     let orchestrator = setup.orchestrator.clone();
     let state_backend = setup.state_backend.clone();
     let trigger_store = setup.trigger_store.clone();
-    let client_data_store = setup.client_data_store.clone();
+    let payloads = setup.payloads.clone();
     let task_ids = setup.task_ids.clone();
 
     // Seed invocations but do NOT process them → they stay Pending
@@ -3029,7 +3115,7 @@ async fn test_atomic_service_recovery() {
         broker.clone(),
         orchestrator.clone(),
         state_backend.clone(),
-        client_data_store.clone(),
+        payloads.clone(),
     );
     let monitor_setup = common::TestAppSetup {
         app: monitor_app,
@@ -3038,7 +3124,7 @@ async fn test_atomic_service_recovery() {
         orchestrator,
         state_backend,
         trigger_store,
-        client_data_store,
+        payloads,
         task_ids,
     };
     let server = start_test_server(monitor_setup).await;

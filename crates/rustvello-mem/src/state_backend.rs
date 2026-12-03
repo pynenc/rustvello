@@ -13,16 +13,17 @@ use rustvello_core::state_backend::{
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
+use rustvello_proto::payload::Payload;
 
 struct BackendState {
     invocations: HashMap<Arc<str>, InvocationDTO>,
     calls: HashMap<String, CallDTO>,
     /// call_id → invocations using that call (a call is removed with its last user)
     call_users: HashMap<String, HashSet<Arc<str>>>,
-    results: HashMap<Arc<str>, String>,
+    results: HashMap<Arc<str>, Payload>,
     errors: HashMap<Arc<str>, TaskError>,
-    /// invocation_id → retry carry (JSON text)
-    retry_carries: HashMap<Arc<str>, String>,
+    /// invocation_id → retry carry
+    retry_carries: HashMap<Arc<str>, Payload>,
     histories: HashMap<Arc<str>, Vec<InvocationHistory>>,
     /// workflow_id → member invocation IDs
     workflow_members: HashMap<Arc<str>, Vec<InvocationId>>,
@@ -36,7 +37,7 @@ struct BackendState {
     workflow_types: Vec<TaskId>,
     workflow_runs: HashMap<String, Vec<WorkflowIdentity>>,
     /// workflow_id → { key → value }
-    workflow_data: HashMap<Arc<str>, HashMap<String, String>>,
+    workflow_data: HashMap<Arc<str>, HashMap<String, Payload>>,
     /// app_id → info_json
     app_infos: HashMap<String, String>,
     /// workflow_id → sub-invocation IDs
@@ -157,17 +158,17 @@ impl StateBackendCore for MemStateBackend {
     async fn store_result(
         &self,
         invocation_id: &InvocationId,
-        result: &str,
+        result: &Payload,
     ) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
         state
             .results
-            .insert(Arc::from(invocation_id.as_str()), result.to_string());
+            .insert(Arc::from(invocation_id.as_str()), result.clone());
         Ok(())
     }
 
     #[instrument(skip(self), fields(%invocation_id))]
-    async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<String>> {
+    async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<Payload>> {
         let state = self.state.lock().await;
         Ok(state.results.get(invocation_id.as_str()).cloned())
     }
@@ -226,14 +227,14 @@ impl StateBackendCore for MemStateBackend {
     async fn set_retry_carry(
         &self,
         invocation_id: &InvocationId,
-        carry: Option<&str>,
+        carry: Option<&Payload>,
     ) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
         match carry {
             Some(c) => {
                 state
                     .retry_carries
-                    .insert(Arc::from(invocation_id.as_str()), c.to_string());
+                    .insert(Arc::from(invocation_id.as_str()), c.clone());
             }
             None => {
                 state.retry_carries.remove(invocation_id.as_str());
@@ -245,7 +246,7 @@ impl StateBackendCore for MemStateBackend {
     async fn get_retry_carry(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Option<String>> {
+    ) -> RustvelloResult<Option<Payload>> {
         let state = self.state.lock().await;
         Ok(state.retry_carries.get(invocation_id.as_str()).cloned())
     }
@@ -278,10 +279,10 @@ impl StateBackendCore for MemStateBackend {
         let state = &mut *guard;
         let id = invocation_id.as_str();
         // PURGE RECORDS (state, in-memory): every per-invocation record below.
+        // Stored payloads are released by holder, not here.
         let Some(invocation) = state.invocations.remove(id) else {
             return Ok(PurgedState::default());
         };
-        let mut held: Vec<String> = Vec::new();
         let call_key = invocation.call_id.to_string();
         let call_unused = state.call_users.get_mut(&call_key).is_none_or(|users| {
             users.remove(id);
@@ -289,13 +290,9 @@ impl StateBackendCore for MemStateBackend {
         });
         if call_unused {
             state.call_users.remove(&call_key);
-            if let Some(call) = state.calls.remove(&call_key) {
-                held.extend(call.serialized_arguments.0.into_values());
-            }
+            state.calls.remove(&call_key);
         }
-        if let Some(result) = state.results.remove(id) {
-            held.push(result);
-        }
+        state.results.remove(id);
         state.errors.remove(id);
         state.retry_carries.remove(id);
         if let Some(history) = state.histories.remove(id) {
@@ -340,9 +337,7 @@ impl StateBackendCore for MemStateBackend {
         state.workflow_sub_invocations.remove(id);
         state.workflow_data.remove(id);
         state.children.remove(id);
-        Ok(PurgedState::with_client_data(
-            held.iter().map(String::as_str),
-        ))
+        Ok(PurgedState::default())
     }
 
     fn backend_name(&self) -> &'static str {
@@ -505,14 +500,14 @@ impl StateBackendQuery for MemStateBackend {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-        value: &str,
+        value: &Payload,
     ) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
         state
             .workflow_data
             .entry(Arc::from(workflow_id.as_str()))
             .or_default()
-            .insert(key.to_string(), value.to_string());
+            .insert(key.to_string(), value.clone());
         Ok(())
     }
 
@@ -520,7 +515,7 @@ impl StateBackendQuery for MemStateBackend {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-    ) -> RustvelloResult<Option<String>> {
+    ) -> RustvelloResult<Option<Payload>> {
         let state = self.state.lock().await;
         Ok(state
             .workflow_data
@@ -792,9 +787,12 @@ mod tests {
 
         assert!(backend.get_result(&inv_id).await.unwrap().is_none());
 
-        backend.store_result(&inv_id, "42").await.unwrap();
+        backend
+            .store_result(&inv_id, &Payload::inline("42"))
+            .await
+            .unwrap();
         let result = backend.get_result(&inv_id).await.unwrap();
-        assert_eq!(result, Some("42".to_string()));
+        assert_eq!(result, Some(Payload::inline("42")));
     }
 
     #[tokio::test]
@@ -963,11 +961,11 @@ mod tests {
 
         // Set and get
         backend
-            .set_workflow_data(&wf_id, "key1", "value1")
+            .set_workflow_data(&wf_id, "key1", &Payload::inline("value1"))
             .await
             .unwrap();
         let val = backend.get_workflow_data(&wf_id, "key1").await.unwrap();
-        assert_eq!(val, Some("value1".to_string()));
+        assert_eq!(val, Some(Payload::inline("value1")));
 
         // Non-existent key returns None
         let val = backend.get_workflow_data(&wf_id, "missing").await.unwrap();
@@ -980,15 +978,15 @@ mod tests {
         let wf_id = InvocationId::from_string("wf-data-2");
 
         backend
-            .set_workflow_data(&wf_id, "counter", "1")
+            .set_workflow_data(&wf_id, "counter", &Payload::inline("1"))
             .await
             .unwrap();
         backend
-            .set_workflow_data(&wf_id, "counter", "2")
+            .set_workflow_data(&wf_id, "counter", &Payload::inline("2"))
             .await
             .unwrap();
         let val = backend.get_workflow_data(&wf_id, "counter").await.unwrap();
-        assert_eq!(val, Some("2".to_string()));
+        assert_eq!(val, Some(Payload::inline("2")));
     }
 
     #[tokio::test]
@@ -998,21 +996,21 @@ mod tests {
         let wf2 = InvocationId::from_string("wf-iso-2");
 
         backend
-            .set_workflow_data(&wf1, "key", "val1")
+            .set_workflow_data(&wf1, "key", &Payload::inline("val1"))
             .await
             .unwrap();
         backend
-            .set_workflow_data(&wf2, "key", "val2")
+            .set_workflow_data(&wf2, "key", &Payload::inline("val2"))
             .await
             .unwrap();
 
         assert_eq!(
             backend.get_workflow_data(&wf1, "key").await.unwrap(),
-            Some("val1".to_string())
+            Some(Payload::inline("val1"))
         );
         assert_eq!(
             backend.get_workflow_data(&wf2, "key").await.unwrap(),
-            Some("val2".to_string())
+            Some(Payload::inline("val2"))
         );
     }
 
@@ -1022,7 +1020,7 @@ mod tests {
         let wf_id = InvocationId::from_string("wf-purge");
 
         backend
-            .set_workflow_data(&wf_id, "key", "val")
+            .set_workflow_data(&wf_id, "key", &Payload::inline("val"))
             .await
             .unwrap();
         backend.purge().await.unwrap();

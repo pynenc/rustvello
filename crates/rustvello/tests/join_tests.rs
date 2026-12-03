@@ -71,7 +71,12 @@ async fn argument(app: &RustvelloApp, id: &InvocationId, name: &str) -> serde_js
         .get_call(&invocation.call_id)
         .await
         .unwrap();
-    serde_json::from_str(call.serialized_arguments.0.get(name).unwrap()).unwrap()
+    let text = app
+        .payloads()
+        .open(&call.serialized_arguments.0[name])
+        .await
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
 }
 
 async fn callbacks(app: &RustvelloApp, name: &str) -> Vec<InvocationId> {
@@ -346,7 +351,7 @@ async fn sweep_completes_a_join_whose_report_was_lost_exactly_once() {
             .unwrap();
     }
     app.state_backend()
-        .store_result(&member, "5")
+        .store_result(&member, &Payload::inline("5"))
         .await
         .unwrap();
     assert_eq!(handle.outcome(&app).await.unwrap(), JoinOutcome::Waiting);

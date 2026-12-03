@@ -4,6 +4,76 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.12.0 - 2026-12-03
+
+Breaking release: large arguments and results. The stored layout and call ids
+change on every backend. There is no migration code.
+
+### Upgrading from 0.11
+
+1. Stop the producers and let the workers drain the queues, or accept that
+   queued and retrying runs are lost.
+2. Upgrade every process at once (producers, workers, the monitor, scheduled
+   jobs), and upgrade `pynenc_rustvello` to its matching release at the same
+   time.
+3. Start with empty Rustvello collections, tables or keys (drop them, or use a
+   new database, prefix or `app_id`). The old client data store tables and
+   collections are no longer used and can be dropped.
+4. Rust code: replace the client data store API (list below).
+
+### Changes
+
+- New payload layer ([Large arguments and results](payloads.md)): every
+  argument, result, retry carry and workflow value of 64 KiB (kibibytes) or
+  more is compressed with zstd (Zstandard) when that saves at least a tenth,
+  named by its SHA-256 (Secure Hash Algorithm, 256 bits) digest, stored once in
+  chunks of 1 MiB in the backend's own database, and the record keeps a small
+  reference. Smaller values stay inline. A value shared by many tasks is
+  stored once. Before, every value was stored inline, so a 14 MB argument
+  failed on MongoDB's 16 MB document limit.
+- A chunked payload store for every backend: MongoDB, MongoDB 3.6,
+  PostgreSQL, SQLite, Redis and memory. Chunks are written first and the
+  manifest last, so a reader never sees half a value; a stored value is never
+  rewritten; a read checks the chunk count and length. Tables and collections:
+  [Storage layout and permissions](storage-and-permissions.md).
+- Stored values are cleaned up: purging an invocation releases what it held,
+  and the sweep (in the workers' maintenance slot) deletes values nobody holds
+  and nobody used for `sweep_grace_secs` (one hour by default).
+- `RustvelloError::PayloadTooLarge` (Python `PayloadTooLargeError`): a value
+  over `max_payload_size` (1 GiB by default) is refused at submit, before
+  anything is written. A result over the limit fails its invocation.
+- Task errors are bounded: the message and the traceback are each cut to
+  64 KiB, the cut marked.
+- Trigger filters on argument or result values never match a stored (large)
+  value.
+- Join steps (group, chain and chord callbacks): their extra arguments go
+  through the payload layer too, so `max_payload_size` is their only size
+  limit.
+- Redis: `RedisOptions::max_payload_bytes` (the largest single record) now
+  defaults to 1 MiB, as on PostgreSQL; inline values are under 64 KiB.
+- Call ids hash the digests of the argument values, so a call id is the same
+  whether a value is inline or stored. Ids differ from 0.11.
+- The guarantee matrix has a "largest payload" column: 1 GiB by default on
+  every backend.
+- Breaking, Rust API:
+  - The client data store is removed: `ClientDataStore`,
+    `ClientDataStoreManager`, `ClientDataStoreConfig` and references with a
+    prefix. Use `PayloadStore`, `PayloadManager` and `PayloadConfig`.
+  - Builder: `.client_data_store(..)` and `.client_data_store_config(..)` are
+    replaced by `.payload_store(Arc<dyn PayloadStore>)` and
+    `.payload_config(PayloadConfig)`. `RustvelloApp::client_data_store()` is
+    replaced by `RustvelloApp::payloads()`.
+  - State backend methods take and return `Payload`: `store_result`,
+    `get_result`, `set_retry_carry`, `get_retry_carry`, `set_workflow_data`,
+    `get_workflow_data`.
+  - `SerializedArguments` holds `Payload` values.
+  - `InvocationHandle::new` takes a payload manager.
+- Breaking, Python API: the keyed client data classes
+  (`RustSqliteClientDataStore` and the others) keep their names and
+  `store`, `retrieve` and `purge`, now backed by the payload store, so
+  pynenc's client data store keeps working. `store_if_large` and `resolve` are
+  removed.
+
 ## 0.11.0 - 2026-12-02
 
 ### Upgrading from 0.10

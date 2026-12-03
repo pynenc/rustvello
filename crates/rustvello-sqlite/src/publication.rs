@@ -226,9 +226,22 @@ impl RuntimePublication for SqlitePublication {
                 return Err(configuration("execution identity requires current Running ownership"));
             }
             let encoded: Option<String> = tx.query_row("SELECT data_value FROM workflow_data WHERE workflow_id=?1 AND data_key=?2", params![id.as_str(),IDENTITY_KEY], |r| r.get(0)).optional().map_err(sql_err)?;
-            let previous = encoded.map(|s| serde_json::from_str(&s)).transpose().map_err(|e| configuration(&e.to_string()))?;
+            // Stored like any workflow value: an inline payload in text form.
+            let previous = encoded
+                .map(|text| {
+                    let payload = rustvello_proto::payload::Payload::decode_text(&text)
+                        .map_err(|e| configuration(&e.to_string()))?;
+                    let json = payload
+                        .as_inline()
+                        .ok_or_else(|| configuration("invalid persisted execution identity"))?;
+                    serde_json::from_str(json).map_err(|e| configuration(&e.to_string()))
+                })
+                .transpose()?;
             let identity = next_execution_identity(previous, retries, &incoming)?;
-            let value = serde_json::to_string(&identity).map_err(|e| configuration(&e.to_string()))?;
+            let value = rustvello_proto::payload::Payload::Inline(
+                serde_json::to_string(&identity).map_err(|e| configuration(&e.to_string()))?,
+            )
+            .encode_text();
             tx.execute("INSERT OR REPLACE INTO workflow_data (workflow_id,data_key,data_value) VALUES (?1,?2,?3)", params![id.as_str(),IDENTITY_KEY,value]).map_err(sql_err)?;
             boundary("execution.before_commit", id.as_str())?;
             tx.commit().map_err(sql_err)?;
@@ -387,7 +400,7 @@ impl RuntimePublication for SqlitePublication {
                     point("counter")?;
                 }
                 PublicationChange::Success(result) => {
-                    tx.execute("INSERT OR REPLACE INTO results (invocation_id,result) VALUES (?1,?2)", params![id.as_str(),result]).map_err(sql_err)?;
+                    tx.execute("INSERT OR REPLACE INTO results (invocation_id,result) VALUES (?1,?2)", params![id.as_str(),result.encode_text()]).map_err(sql_err)?;
                     point("payload")?;
                 }
                 PublicationChange::Failure(error) => {

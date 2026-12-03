@@ -3,6 +3,8 @@
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+use crate::payload::Payload;
+
 /// Compute the filter-id string for an optional argument filter.
 ///
 /// Matches pynenc's `StaticArgumentFilter.filter_id`:
@@ -94,28 +96,35 @@ fn python_compatible_json(map: &BTreeMap<String, serde_json::Value>) -> String {
 ///
 /// Each value in `filter` is compared to the corresponding arg after parsing
 /// it from its JSON string representation.  `None` filter matches everything.
+///
+/// A value kept in the payload store (over the inline threshold) never
+/// matches: filters compare small values.
 pub(super) fn check_argument_filter(
     filter: &Option<BTreeMap<String, serde_json::Value>>,
-    args: &BTreeMap<String, String>,
+    args: &BTreeMap<String, Payload>,
 ) -> bool {
     match filter {
         None => true,
         Some(expected) => expected.iter().all(|(k, v)| {
             args.get(k)
+                .and_then(Payload::as_inline)
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
                 .is_some_and(|actual| &actual == v)
         }),
     }
 }
 
-/// Check whether a JSON result value matches an optional exact-equality filter.
-pub(super) fn check_result_filter(
-    filter: &Option<serde_json::Value>,
-    result: &serde_json::Value,
-) -> bool {
+/// Check whether a result matches an optional exact-equality filter.
+///
+/// A result kept in the payload store never matches (see
+/// [`check_argument_filter`]).
+pub(super) fn check_result_filter(filter: &Option<serde_json::Value>, result: &Payload) -> bool {
     match filter {
         None => true,
-        Some(expected) => expected == result,
+        Some(expected) => result
+            .as_inline()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .is_some_and(|actual| &actual == expected),
     }
 }
 

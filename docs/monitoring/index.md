@@ -29,6 +29,12 @@ see the full status history, call arguments, result, error, runner assignment, a
 workflow parent/child relationships.
 ::::
 
+::::{grid-item-card} Large Values
+A large argument or result shows its size, digest, codec and a preview; the full
+value loads only on request (`/payloads/<digest>`). `/payloads` shows what the
+payload store holds. See {doc}`../payloads`.
+::::
+
 ::::{grid-item-card} Workflow View
 Parent-child invocation trees rendered as interactive family graphs. Useful for
 debugging fan-out patterns and understanding orchestration chains.
@@ -137,7 +143,7 @@ let instance = AppInstance {
     orchestrator: app.orchestrator(),
     state_backend: app.state_backend(),
     trigger_store: app.trigger_manager().map(|manager| Arc::clone(manager.store())),
-    client_data_store: app.client_data_store(),
+    payloads: Arc::clone(app.payloads()),
     task_ids: app.registered_task_ids(),
 };
 
@@ -203,7 +209,7 @@ component answered, 503 otherwise, with one JSON body:
       "implementation": "MongoDB 3.6",
       "error": "state backend error: not authorized on rustvello_shop ..."
     },
-    "client_data_store": { "status": "ok", "implementation": "MongoDB 3.6" },
+    "payload_store": { "status": "ok", "implementation": "MongoDB 3.6" },
     "trigger_store": { "status": "ok", "implementation": "Trigger store" }
   },
   "runners": { "active": 0, "dead_after_seconds": 300 },

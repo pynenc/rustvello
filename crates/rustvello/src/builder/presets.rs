@@ -130,7 +130,7 @@ impl RustvelloBuilder {
 
     /// Use a RabbitMQ broker with the given AMQP URI and queue prefix.
     ///
-    /// Only sets the broker — orchestrator, state backend, client data store,
+    /// Only sets the broker — orchestrator, state backend, payload store,
     /// and trigger store must be provided separately (e.g. via `.redis()` or
     /// `.sqlite()`). This matches the Python `pynenc_rabbitmq` plugin which
     /// only provides a broker implementation.

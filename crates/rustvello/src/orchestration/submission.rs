@@ -43,6 +43,10 @@ impl Orchestrator {
                 &config.key_arguments,
                 &args,
             );
+            // Compare digests: a stored value equals its inline text.
+            let requested_key = requested_key
+                .as_ref()
+                .map(SerializedArguments::cc_arg_pairs);
 
             for invocation_id in self
                 .backends
@@ -68,7 +72,7 @@ impl Orchestrator {
                     &config.key_arguments,
                     &call.serialized_arguments,
                 );
-                if existing_key == requested_key {
+                if existing_key.as_ref().map(SerializedArguments::cc_arg_pairs) == requested_key {
                     return Ok(invocation_id);
                 }
             }
@@ -123,8 +127,14 @@ impl Orchestrator {
                     task_id: call.task_id.clone(),
                 })?;
         let task_config = task_catalog.resolve_config(app_config, &call.task_id, task.config());
-
+        // Large arguments go to the payload store before any record; a
+        // too-large one fails here with nothing written.
         let invocation_id = requested_id.unwrap_or_default();
+        let call = self
+            .backends
+            .payloads
+            .seal_call_for(invocation_id.as_str(), call)
+            .await?;
         let (parent_id, workflow) =
             Self::resolve_workflow(&invocation_id, &call.task_id, task_config.is_workflow_task);
         let trace_context = Self::resolve_trace_context(explicit_trace_context)?;
@@ -143,7 +153,7 @@ impl Orchestrator {
             caller.app_id = app_config.app_id.clone().into();
         }
         let created = if let Some(publication) = publication {
-            publication
+            let created = publication
                 .submit(rustvello_core::publication::SubmissionPublication {
                     invocation: invocation.clone(),
                     call: call.clone(),
@@ -156,7 +166,8 @@ impl Orchestrator {
                         priority: task_config.priority,
                     },
                 })
-                .await?
+                .await?;
+            created
         } else {
             self.backends
                 .invocation_control

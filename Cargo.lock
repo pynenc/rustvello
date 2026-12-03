@@ -3713,7 +3713,7 @@ dependencies = [
 
 [[package]]
 name = "py-rustvello"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "pyo3",
  "rustvello-python",
@@ -4364,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4400,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-cli"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -4417,7 +4417,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4435,11 +4435,12 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
 name = "rustvello-macros"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4448,7 +4449,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-mem"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4463,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-mongo"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4482,7 +4483,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-mongo3"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4500,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-monitoring"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "askama",
  "async-trait",
@@ -4528,7 +4529,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-otel"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "opentelemetry",
@@ -4545,7 +4546,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-postgres"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4568,7 +4569,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-proto"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "cistell-core",
@@ -4582,7 +4583,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-python"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "cistell-core",
@@ -4607,7 +4608,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-rabbitmq"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "lapin",
@@ -4624,7 +4625,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-redis"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4644,7 +4645,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-sqlite"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4661,7 +4662,7 @@ dependencies = [
 
 [[package]]
 name = "rustvello-test-suite"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6704,3 +6705,31 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

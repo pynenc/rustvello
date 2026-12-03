@@ -51,6 +51,10 @@ impl PyRustvello {
             crate::runtime::shared_runtime()?
                 .block_on(async {
                     let app = app.lock().await;
+                    let args = crate::payloads::context_arguments(
+                        args,
+                        app.payloads().config().inline_threshold,
+                    );
                     app.set_invocation_status_with_context(
                         &inv_id, inv_status, &runner, &task_id, args,
                     )
@@ -138,6 +142,10 @@ impl PyRustvello {
             crate::runtime::shared_runtime()?
                 .block_on(async {
                     let app = app.lock().await;
+                    let args = crate::payloads::context_arguments(
+                        args,
+                        app.payloads().config().inline_threshold,
+                    );
                     app.set_invocation_result_with_context(&inv_id, result, &runner, &task_id, args)
                         .await
                 })
@@ -174,6 +182,10 @@ impl PyRustvello {
             crate::runtime::shared_runtime()?
                 .block_on(async {
                     let app = app.lock().await;
+                    let args = crate::payloads::context_arguments(
+                        args,
+                        app.payloads().config().inline_threshold,
+                    );
                     app.set_invocation_exception_with_context(
                         &inv_id,
                         error_type,
@@ -214,6 +226,10 @@ impl PyRustvello {
             crate::runtime::shared_runtime()?
                 .block_on(async {
                     let app = app.lock().await;
+                    let args = crate::payloads::context_arguments(
+                        args,
+                        app.payloads().config().inline_threshold,
+                    );
                     app.set_invocation_retry_with_context(&inv_id, &runner, &task_id, args)
                         .await
                 })

@@ -63,6 +63,8 @@
     "JOIN_ERROR_KEY",
     "JoinHandle",
     "MonitorServer",
+    "PayloadTooLarge",
+    "PayloadTooLargeError",
     "Retry",
     "RustMemBroker",
     "RustMemClientDataStore",
@@ -136,6 +138,7 @@
       "db_path",
       "dev_mode_force_sync",
       "import_path",
+      "max_payload_size",
       "mongo_auth_source",
       "mongo_db",
       "mongo_db_verbatim",
@@ -146,6 +149,7 @@
       "mongo_username",
       "otlp_bearer_token",
       "otlp_endpoint",
+      "payload_inline_threshold",
       "postgres_url",
       "rabbitmq_prefix",
       "rabbitmq_url",
@@ -235,5 +239,5 @@
       "skip_if_running"
     ]
   },
-  "version": "0.11.0"
+  "version": "0.12.0"
 }

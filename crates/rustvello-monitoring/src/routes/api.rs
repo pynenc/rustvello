@@ -260,7 +260,7 @@ async fn config(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
             "broker": app.broker.backend_name(),
             "orchestrator": app.orchestrator.backend_name(),
             "state_backend": app.state_backend.backend_name(),
-            "client_data_store": app.client_data_store.backend_name(),
+            "payload_store": app.payloads.backend_name(),
         },
         "tasks": app.task_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "retention": crate::health::Retention::from_config(&app.config),

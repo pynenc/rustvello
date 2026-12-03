@@ -35,6 +35,7 @@ use tokio::sync::{Mutex, Semaphore};
 
 use rustvello_core::context::{current_attempt_signal, InvocationContext, RunnerContext};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::payload::expect_inline;
 use rustvello_core::task::DynTask;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::ExecutorKind;
@@ -206,13 +207,15 @@ impl SubprocessExecutor {
         args: &SerializedArguments,
         invocation: &InvocationContext,
         deadline_ms: Option<u64>,
-    ) -> String {
+    ) -> RustvelloResult<String> {
         let task_id = task.task_id();
-        let args: serde_json::Map<String, serde_json::Value> = args
-            .0
-            .iter()
-            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-            .collect();
+        // The runner opened the arguments before this call.
+        let mut opened = serde_json::Map::new();
+        for (name, value) in &args.0 {
+            let text = expect_inline(value, &format!("argument {name:?}"))?;
+            opened.insert(name.clone(), serde_json::Value::String(text.to_owned()));
+        }
+        let args = opened;
         let workflow = invocation.workflow.as_ref().map(|workflow| {
             serde_json::json!({
                 "workflow_id": workflow.workflow_id.to_string(),
@@ -220,7 +223,7 @@ impl SubprocessExecutor {
                 "parent_id": workflow.parent_id.as_ref().map(ToString::to_string),
             })
         });
-        serde_json::json!({
+        Ok(serde_json::json!({
             "protocol": 1,
             "invocation_id": invocation.invocation_id.to_string(),
             "task_id": task_id.to_string(),
@@ -236,7 +239,7 @@ impl SubprocessExecutor {
             "is_workflow_defining": invocation.is_workflow_defining,
             "deadline_ms": deadline_ms,
         })
-        .to_string()
+        .to_string())
     }
 
     async fn round_trip(worker: &mut WorkerProcess, request: &str) -> RustvelloResult<String> {
@@ -316,7 +319,14 @@ impl TaskExecutor for SubprocessExecutor {
                 let left = at.saturating_duration_since(std::time::Instant::now());
                 u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)
             });
-        let request = Self::request_json(task.as_ref(), &args, &invocation_context, deadline_ms);
+        let request =
+            match Self::request_json(task.as_ref(), &args, &invocation_context, deadline_ms) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.idle.lock().await.push(worker);
+                    return Err(error);
+                }
+            };
         let outcome = Self::round_trip(&mut worker, &request).await;
         match &outcome {
             // Protocol or process failures leave the worker unusable: drop it (kill_on_drop).
@@ -390,6 +400,7 @@ mod tests {
             workflow: None,
             is_workflow_defining: false,
             state_backend: None,
+            payloads: None,
             parent_invocation_id: None,
             num_retries,
             trace_context: Default::default(),

@@ -554,38 +554,82 @@ impl AppConfig {
     }
 }
 
-/// Configuration for the client data store subsystem.
+/// Configuration of the payload layer: where values go and how big they
+/// may be.
 ///
-/// Controls when serialized values are stored externally vs. returned inline,
-/// local LRU caching behavior, and size monitoring thresholds.
-///
-/// Mirrors pynenc's `ConfigClientDataStore`.
+/// A value (argument, result, retry carry, workflow data) whose serialized
+/// form is at least `inline_threshold` bytes is compressed and kept in the
+/// payload store; the record holds a reference. Nothing larger than
+/// `max_payload_size` is accepted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct ClientDataStoreConfig {
-    /// Bypass entirely — always return inline serialized strings.
-    pub disabled: bool,
-    /// Minimum serialized string length (bytes) to store externally.
-    /// Values shorter than this are returned inline.
-    pub min_size_to_cache: usize,
-    /// Maximum serialized string length (bytes) to store externally.
-    /// Values longer than this are returned inline with a warning.
-    /// 0 = unlimited (no maximum).
-    pub max_size_to_cache: usize,
-    /// Maximum number of entries in the process-local LRU cache.
-    pub local_cache_size: usize,
-    /// Log a warning when any single value exceeds this size (bytes).
-    pub warn_threshold: usize,
+pub struct PayloadConfig {
+    /// Values of this many bytes or more go to the payload store (default
+    /// 64 KiB).
+    pub inline_threshold: usize,
+    /// Largest value accepted, in bytes (default 1 GiB). A larger one fails
+    /// before anything is written.
+    pub max_payload_size: usize,
+    /// Bytes of opened values each process keeps in memory (default 256 MiB).
+    pub cache_bytes: usize,
+    /// Zstandard compression level (default 3).
+    pub compression_level: i32,
+    /// A stored value no record holds is deleted once it has not been used
+    /// for this long (default one hour). Covers a value stored just before
+    /// the record that holds it.
+    pub sweep_grace_secs: u64,
 }
 
-impl Default for ClientDataStoreConfig {
+impl PayloadConfig {
+    /// Default `inline_threshold`: 64 KiB.
+    pub const DEFAULT_INLINE_THRESHOLD: usize = 64 * 1024;
+    /// Default `max_payload_size`: 1 GiB.
+    pub const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1024 * 1024 * 1024;
+
+    /// Builder-style setter for `inline_threshold`.
+    #[must_use]
+    pub fn with_inline_threshold(mut self, bytes: usize) -> Self {
+        self.inline_threshold = bytes;
+        self
+    }
+
+    /// Builder-style setter for `max_payload_size`.
+    #[must_use]
+    pub fn with_max_payload_size(mut self, bytes: usize) -> Self {
+        self.max_payload_size = bytes;
+        self
+    }
+
+    /// Builder-style setter for `cache_bytes`.
+    #[must_use]
+    pub fn with_cache_bytes(mut self, bytes: usize) -> Self {
+        self.cache_bytes = bytes;
+        self
+    }
+
+    /// Builder-style setter for `compression_level`.
+    #[must_use]
+    pub fn with_compression_level(mut self, level: i32) -> Self {
+        self.compression_level = level;
+        self
+    }
+
+    /// Builder-style setter for `sweep_grace_secs`.
+    #[must_use]
+    pub fn with_sweep_grace_secs(mut self, secs: u64) -> Self {
+        self.sweep_grace_secs = secs;
+        self
+    }
+}
+
+impl Default for PayloadConfig {
     fn default() -> Self {
         Self {
-            disabled: false,
-            min_size_to_cache: 1024,
-            max_size_to_cache: 0,
-            local_cache_size: 1024,
-            warn_threshold: 10_485_760,
+            inline_threshold: Self::DEFAULT_INLINE_THRESHOLD,
+            max_payload_size: Self::DEFAULT_MAX_PAYLOAD_SIZE,
+            cache_bytes: 256 * 1024 * 1024,
+            compression_level: 3,
+            sweep_grace_secs: 3600,
         }
     }
 }
@@ -775,30 +819,19 @@ mod tests {
     }
 
     #[test]
-    fn client_data_store_config_defaults() {
-        let c = ClientDataStoreConfig::default();
-        assert!(!c.disabled);
-        assert_eq!(c.min_size_to_cache, 1024);
-        assert_eq!(c.max_size_to_cache, 0);
-        assert_eq!(c.local_cache_size, 1024);
-        assert_eq!(c.warn_threshold, 10_485_760);
+    fn payload_config_defaults() {
+        let c = PayloadConfig::default();
+        assert_eq!(c.inline_threshold, 64 * 1024);
+        assert_eq!(c.max_payload_size, 1024 * 1024 * 1024);
+        assert_eq!(c.compression_level, 3);
+        assert_eq!(c.sweep_grace_secs, 3600);
     }
 
     #[test]
-    fn serde_round_trip_client_data_store_config() {
-        let c = ClientDataStoreConfig {
-            disabled: true,
-            min_size_to_cache: 512,
-            max_size_to_cache: 1_000_000,
-            local_cache_size: 256,
-            warn_threshold: 5_000_000,
-        };
+    fn serde_round_trip_payload_config() {
+        let c = PayloadConfig::default().with_inline_threshold(512);
         let json = serde_json::to_string(&c).unwrap();
-        let back: ClientDataStoreConfig = serde_json::from_str(&json).unwrap();
-        assert!(back.disabled);
-        assert_eq!(back.min_size_to_cache, 512);
-        assert_eq!(back.max_size_to_cache, 1_000_000);
-        assert_eq!(back.local_cache_size, 256);
-        assert_eq!(back.warn_threshold, 5_000_000);
+        let back: PayloadConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.inline_threshold, 512);
     }
 }

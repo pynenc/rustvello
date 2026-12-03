@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use cistell_core::{ConfigValue, MapSource};
 use rustvello_core::broker::Broker;
-use rustvello_core::client_data_store::ClientDataStore;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::payload::PayloadStore;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::task::TaskModule;
 use rustvello_core::trigger::TriggerStore;
-use rustvello_proto::config::{ArgumentPrintMode, ClientDataStoreConfig, LogFormat};
+use rustvello_proto::config::{ArgumentPrintMode, LogFormat, PayloadConfig};
 
 use crate::task_config::TaskConfigOverride;
 
@@ -109,9 +109,9 @@ pub struct RustvelloBuilder {
     pub(super) broker: Option<Arc<dyn Broker>>,
     pub(super) orchestrator: Option<Arc<dyn InvocationControlBackend>>,
     pub(super) state_backend: Option<Arc<dyn StateBackend>>,
-    pub(super) client_data_store: Option<Arc<dyn ClientDataStore>>,
+    pub(super) payload_store: Option<Arc<dyn PayloadStore>>,
     pub(super) trigger_store: Option<Arc<dyn TriggerStore>>,
-    pub(super) client_data_store_config: ClientDataStoreConfig,
+    pub(super) payload_config: PayloadConfig,
     /// Per-task config overrides from TOML [tasks.<name>] sections.
     pub(super) task_config_overrides: HashMap<String, TaskConfigOverride>,
     /// Global task defaults from TOML [task_defaults] section.
@@ -154,9 +154,9 @@ impl RustvelloBuilder {
             broker: None,
             orchestrator: None,
             state_backend: None,
-            client_data_store: None,
+            payload_store: None,
             trigger_store: None,
-            client_data_store_config: ClientDataStoreConfig::default(),
+            payload_config: PayloadConfig::default(),
             task_config_overrides: HashMap::new(),
             task_defaults_override: TaskConfigOverride::default(),
             task_modules: Vec::new(),
@@ -359,15 +359,17 @@ impl RustvelloBuilder {
         self
     }
 
-    /// Use a custom client data store backend.
-    pub fn client_data_store(mut self, cds: Arc<dyn ClientDataStore>) -> Self {
-        self.client_data_store = Some(cds);
+    /// Use a custom payload store (where large arguments and results go).
+    /// By default the backend preset's own store is used.
+    pub fn payload_store(mut self, store: Arc<dyn PayloadStore>) -> Self {
+        self.payload_store = Some(store);
         self
     }
 
-    /// Configure the client data store manager.
-    pub fn client_data_store_config(mut self, config: ClientDataStoreConfig) -> Self {
-        self.client_data_store_config = config;
+    /// Configure the payload layer: inline threshold, size limit, cache,
+    /// compression and sweep grace period.
+    pub fn payload_config(mut self, config: PayloadConfig) -> Self {
+        self.payload_config = config;
         self
     }
 

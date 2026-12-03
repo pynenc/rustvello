@@ -95,6 +95,7 @@ pub mod prelude {
     pub use rustvello_proto::identifiers::*;
     pub use rustvello_proto::invocation::*;
     pub use rustvello_proto::join::{JoinFailurePolicy, JoinId};
+    pub use rustvello_proto::payload::{Payload, PayloadRef};
     pub use rustvello_proto::status::*;
     pub use rustvello_proto::trigger::*;
 }

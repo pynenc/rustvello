@@ -229,7 +229,10 @@ Rustvello Monitor{% endblock %} {% block content %}
                       <tr>
                         <th>{{ arg.0 }}:</th>
                         <td>
-                          <code style="font-size: 11px">{{ arg.1 }}</code>
+                          <code style="font-size: 11px">{{ arg.1.text }}</code>
+                          {% if let Some(link) = arg.1.link %}
+                          <a href="{{ link }}" target="_blank" rel="noopener" class="small ms-1">load full value</a>
+                          {% endif %}
                         </td>
                       </tr>
                       {% endfor %}
@@ -251,8 +254,11 @@ Rustvello Monitor{% endblock %} {% block content %}
                   {% if let Some(r) = result %}
                   <h6 class="text-success">Result:</h6>
                   <div class="result-container">
-                    <pre class="result-content mb-0"><code>{{ r }}</code></pre>
+                    <pre class="result-content mb-0"><code>{{ r.text }}</code></pre>
                   </div>
+                  {% if let Some(link) = r.link %}
+                  <a href="{{ link }}" target="_blank" rel="noopener" class="small">load full value</a>
+                  {% endif %}
                   {% endif %} {% if let Some(e) = error %}
                   <h6 class="text-danger">Exception:</h6>
                   <div class="result-container">

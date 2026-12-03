@@ -255,12 +255,8 @@ impl PyRustvello {
     ) -> PyResult<PyInvocationId> {
         let task_id = TaskId::try_for_language(TaskLanguage::Python, module, name)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        let mut args = SerializedArguments::new();
-        if let Some(kw) = kwargs {
-            for (k, v) in kw {
-                args.insert(k, v);
-            }
-        }
+        // Each value is already JSON text; the app stores large ones.
+        let args = SerializedArguments::from_inline(kwargs.unwrap_or_default());
 
         let app = Arc::clone(&self.inner);
         let inv_id = py.detach(|| {
@@ -295,12 +291,8 @@ impl PyRustvello {
         invocation_id: Option<&PyInvocationId>,
     ) -> PyResult<PyInvocationId> {
         let task_id = parse_task_id(language, module, name)?;
-        let mut args = SerializedArguments::new();
-        if let Some(kw) = kwargs {
-            for (k, v) in kw {
-                args.insert(k, v);
-            }
-        }
+        // Each value is already JSON text; the app stores large ones.
+        let args = SerializedArguments::from_inline(kwargs.unwrap_or_default());
 
         let app = Arc::clone(&self.inner);
         let requested_id = invocation_id.map(|id| id.inner.clone());
@@ -369,12 +361,8 @@ impl PyRustvello {
     ) -> PyResult<Option<String>> {
         let task_id = TaskId::try_for_language(TaskLanguage::Python, module, name)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        let mut args = SerializedArguments::new();
-        if let Some(kw) = kwargs {
-            for (k, v) in kw {
-                args.insert(k, v);
-            }
-        }
+        // Each value is already JSON text; the app stores large ones.
+        let args = SerializedArguments::from_inline(kwargs.unwrap_or_default());
 
         let app = Arc::clone(&self.inner);
         let result = py.detach(|| {
@@ -442,7 +430,10 @@ impl PyRustvello {
             shared_runtime()?
                 .block_on(async {
                     let app = app.lock().await;
-                    app.get_result(&inv_id).await
+                    match app.state_backend().get_result(&inv_id).await? {
+                        Some(payload) => app.payloads().open(&payload).await.map(Some),
+                        None => Ok(None),
+                    }
                 })
                 .map_err(to_py_err)
         })
@@ -463,18 +454,22 @@ impl PyRustvello {
     /// `_RustvelloNativeOrchestrator` therefore does **not** override
     /// `get_invocations_to_run` and falls back to pynenc's Python CC
     /// logic.
+    ///
+    /// Large values go to the state backend's payload store (its
+    /// `inline_threshold` and `max_payload_size` apply). `client_data_store`
+    /// is accepted for compatibility and not used.
     #[staticmethod]
-    #[pyo3(signature = (orchestrator, state_backend, broker, trigger, client_data_store, config=None))]
+    #[pyo3(signature = (orchestrator, state_backend, broker, trigger, client_data_store=None, config=None))]
     fn from_backends(
         orchestrator: &Bound<'_, PyAny>,
         state_backend: &Bound<'_, PyAny>,
         broker: &Bound<'_, PyAny>,
         trigger: &Bound<'_, PyAny>,
-        client_data_store: &Bound<'_, PyAny>,
+        client_data_store: Option<&Bound<'_, PyAny>>,
         config: Option<PyAppConfig>,
     ) -> PyResult<Self> {
         use crate::backend_extract::{
-            extract_broker, extract_client_data_store, extract_orchestrator, extract_state_backend,
+            extract_broker, extract_orchestrator, extract_payloads, extract_state_backend,
             extract_trigger_manager,
         };
 
@@ -482,11 +477,12 @@ impl PyRustvello {
         let orch = extract_orchestrator(orchestrator)?;
         let sb = extract_state_backend(state_backend)?;
         let br = extract_broker(broker)?;
-        let cds = extract_client_data_store(client_data_store)?;
+        let payloads = extract_payloads(state_backend)?;
+        let _ = client_data_store;
         let tm = Some(extract_trigger_manager(trigger)?);
 
         shared_runtime()?;
-        let app = RustvelloApp::with_backends_and_triggers(app_config, br, orch, sb, cds, tm);
+        let app = RustvelloApp::with_backends_and_triggers(app_config, br, orch, sb, payloads, tm);
         Ok(Self {
             inner: Arc::new(tokio::sync::Mutex::new(app)),
             telemetry: None,

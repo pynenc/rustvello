@@ -21,7 +21,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 rust-version = "1.99"
 homepage = "https://rustvello.readthedocs.io"
@@ -33,21 +33,21 @@ license = "MIT"
 readme = "README.md"
 
 [workspace.dependencies]
-rustvello = { version = "0.11.0", path = "crates/rustvello" }
-rustvello-core = { version = "0.11.0", path = "crates/rustvello-core" }
-rustvello-proto = { version = "0.11.0", path = "crates/rustvello-proto" }
-rustvello-mem = { version = "0.11.0", path = "crates/rustvello-mem" }
-rustvello-sqlite = { version = "0.11.0", path = "crates/rustvello-sqlite" }
-rustvello-python = { version = "0.11.0", path = "crates/rustvello-python" }
-rustvello-macros = { version = "0.11.0", path = "crates/rustvello-macros" }
-rustvello-redis = { version = "0.11.0", path = "crates/rustvello-redis" }
-rustvello-mongo = { version = "0.11.0", path = "crates/rustvello-mongo" }
-rustvello-mongo3 = { version = "0.11.0", path = "crates/rustvello-mongo3" }
-rustvello-rabbitmq = { version = "0.11.0", path = "crates/rustvello-rabbitmq" }
-rustvello-postgres = { version = "0.11.0", path = "crates/rustvello-postgres" }
-rustvello-monitoring = { version = "0.11.0", path = "crates/rustvello-monitoring" }
-rustvello-otel = { version = "0.11.0", path = "crates/rustvello-otel" }
-rustvello-test-suite = { version = "0.11.0", path = "crates/rustvello-test-suite" }
+rustvello = { version = "0.12.0", path = "crates/rustvello" }
+rustvello-core = { version = "0.12.0", path = "crates/rustvello-core" }
+rustvello-proto = { version = "0.12.0", path = "crates/rustvello-proto" }
+rustvello-mem = { version = "0.12.0", path = "crates/rustvello-mem" }
+rustvello-sqlite = { version = "0.12.0", path = "crates/rustvello-sqlite" }
+rustvello-python = { version = "0.12.0", path = "crates/rustvello-python" }
+rustvello-macros = { version = "0.12.0", path = "crates/rustvello-macros" }
+rustvello-redis = { version = "0.12.0", path = "crates/rustvello-redis" }
+rustvello-mongo = { version = "0.12.0", path = "crates/rustvello-mongo" }
+rustvello-mongo3 = { version = "0.12.0", path = "crates/rustvello-mongo3" }
+rustvello-rabbitmq = { version = "0.12.0", path = "crates/rustvello-rabbitmq" }
+rustvello-postgres = { version = "0.12.0", path = "crates/rustvello-postgres" }
+rustvello-monitoring = { version = "0.12.0", path = "crates/rustvello-monitoring" }
+rustvello-otel = { version = "0.12.0", path = "crates/rustvello-otel" }
+rustvello-test-suite = { version = "0.12.0", path = "crates/rustvello-test-suite" }
 cistell-core   = { version = "0.1.2", features = ["toml", "tracing"] }
 cistell-macros = "0.1.2"
 
@@ -72,6 +72,7 @@ tokio = { version = "1.53.2", features = ["full"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+zstd = "0.13"
 uuid = { version = "1.28.0", features = ["v4", "v5", "serde"] }
 croner = "=4.0.1"
 # ring and native certs, as lapin 2 had: lapin 4 defaults to aws-lc-rs, and two rustls
@@ -112,6 +113,14 @@ clone_on_ref_ptr = "warn"
 redundant_closure_for_method_calls = "warn"
 unnecessary_wraps = "warn"
 map_unwrap_or = "warn"
+
+# Hashing and compression of large payloads stay fast in debug builds and
+# tests (a 64 MiB value is hashed and compressed on every seal).
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.zstd-sys]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

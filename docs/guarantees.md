@@ -10,15 +10,15 @@ release gate (`make test-fault`, `make test-fault-postgres` and the backend
 suites in `release-gate.yml`), which also runs on pull requests that touch
 a backend, so a failing one blocks the release.
 
-| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry |
-| --- | --- | --- | --- | --- | --- | --- |
-| sqlite | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed |
-| postgres | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed |
-| redis | best effort | best effort | best effort | guaranteed | best effort | best effort |
-| mongodb | not supported | best effort | best effort | guaranteed | best effort | best effort |
-| mongodb3 | not supported | best effort | best effort | guaranteed | best effort | best effort |
-| rabbitmq | not supported | n/a | n/a | guaranteed | best effort | best effort |
-| memory | not supported | guaranteed | n/a | guaranteed | not supported | best effort |
+| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Largest payload |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| sqlite | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
+| postgres | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
+| redis | best effort | best effort | best effort | guaranteed | best effort | best effort | 1 GiB |
+| mongodb | not supported | best effort | best effort | guaranteed | best effort | best effort | 1 GiB |
+| mongodb3 | not supported | best effort | best effort | guaranteed | best effort | best effort | 1 GiB |
+| rabbitmq | not supported | n/a | n/a | guaranteed | best effort | best effort | n/a |
+| memory | not supported | guaranteed | n/a | guaranteed | not supported | best effort | 1 GiB |
 
 *Mixed backends* (for example a RabbitMQ broker with another control
 backend) never qualify for atomic publication: every port must share one
@@ -26,6 +26,11 @@ database transaction domain. *Delayed retry* follows the component that
 queues the retry: the transactional publication when the backend has one,
 otherwise the broker; see
 [Retries, timeouts and cancellation](retries-timeouts-cancellation.md).
+
+*Largest payload* is the default `max_payload_size` (`PayloadConfig`): a
+larger value is refused before anything is written. Every backend keeps
+large values in 1 MiB chunks, so the limit is the same everywhere and can be
+raised; see [Large arguments and results](payloads.md).
 
 ## sqlite
 

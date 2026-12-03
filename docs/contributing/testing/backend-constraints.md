@@ -7,7 +7,7 @@ required operation into a no-op, an empty result, or `NotSupported`.
 
 The shared suites apply to Memory, SQLite, Redis, PostgreSQL, MongoDB, and
 MongoDB 3.6. That includes broker routing, state, triggers and trigger
-evidence, client data, orchestration recovery, and atomic-service timelines.
+evidence, payload stores, orchestration recovery, and atomic-service timelines.
 RabbitMQ is a deliberately specialized broker backend; it implements the full
 broker contract, but it is not an orchestrator, state backend, or trigger
 store.

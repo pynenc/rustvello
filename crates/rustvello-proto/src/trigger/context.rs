@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 use crate::identifiers::TaskId;
+use crate::payload::Payload;
 use crate::status::InvocationStatus;
 
 /// Context data for a cron evaluation.
@@ -20,9 +21,10 @@ pub struct StatusContext {
     pub invocation_id: crate::identifiers::InvocationId,
     pub task_id: TaskId,
     pub status: InvocationStatus,
-    /// Serialized invocation arguments (kwargs as key→JSON-string).
+    /// The invocation's arguments as stored: inline JSON text, or a
+    /// reference for a large value (never copied into the context).
     #[serde(default)]
-    pub arguments: BTreeMap<String, String>,
+    pub arguments: BTreeMap<String, Payload>,
 }
 
 /// Context for a custom application event.
@@ -38,11 +40,13 @@ pub struct EventContext {
 pub struct ResultContext {
     pub invocation_id: crate::identifiers::InvocationId,
     pub task_id: TaskId,
-    /// The task result as a JSON value.
-    pub result: serde_json::Value,
-    /// Serialized invocation arguments (kwargs as key→JSON-string).
+    /// The task result as stored: inline JSON text, or a reference for a
+    /// large result (never copied into the context).
+    pub result: Payload,
+    /// The invocation's arguments as stored: inline JSON text, or a
+    /// reference for a large value (never copied into the context).
     #[serde(default)]
-    pub arguments: BTreeMap<String, String>,
+    pub arguments: BTreeMap<String, Payload>,
 }
 
 /// Context for a task failure.
@@ -52,9 +56,10 @@ pub struct ExceptionContext {
     pub task_id: TaskId,
     pub error_type: String,
     pub error_message: String,
-    /// Serialized invocation arguments (kwargs as key→JSON-string).
+    /// The invocation's arguments as stored: inline JSON text, or a
+    /// reference for a large value (never copied into the context).
     #[serde(default)]
-    pub arguments: BTreeMap<String, String>,
+    pub arguments: BTreeMap<String, Payload>,
 }
 
 /// Polymorphic condition context — matches condition variants 1:1.

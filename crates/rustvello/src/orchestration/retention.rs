@@ -2,9 +2,10 @@
 //!
 //! One pass reads the oldest finished invocations from the purge schedule,
 //! a bounded number per batch, and removes every stored record of each one:
-//! state first (with the finished joins it was a member of), then control
-//! records (the schedule entry last), then client data and runner contexts
-//! nothing refers to any more. See
+//! state first (with the finished joins it was a member of), then its holds
+//! on stored payloads, then control records (the schedule entry last), then
+//! runner contexts nothing refers to any more. Each pass also sweeps stored
+//! payloads that nobody holds (see [`rustvello_core::payload`]). See
 //! [`rustvello_core::purge`] for the rules and the per-backend record lists.
 //!
 //! An invocation is kept, and checked again one retention period later, when
@@ -36,6 +37,13 @@ impl Orchestrator {
     ///
     /// Returns how many invocations were removed.
     pub(crate) async fn run_auto_purge(&self) -> RustvelloResult<usize> {
+        // Payloads left by a crash between their write and their hold are
+        // removed even when retention is off.
+        match self.backends.payloads.sweep().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("payload sweep: removed {n} unused stored value(s)"),
+            Err(error) => tracing::warn!(%error, "payload sweep failed; retried next pass"),
+        }
         if self.auto_purge_delay_secs == 0 {
             return Ok(0);
         }
@@ -108,12 +116,13 @@ impl Orchestrator {
                 }
             }
         }
-        // Large values in the client data store are shared by content: an
-        // older run that is still waiting (a long delayed retry, a parked
-        // run) may hold the same key, and nothing indexes who uses a key. The
-        // pass keeps them until the store can tell; `ClientDataStore::
-        // remove_unused` exists for that day.
         let _removed = state.purge_invocation(invocation_id).await?;
+        // Its stored values go at a later sweep, unless another invocation
+        // holds the same content.
+        self.backends
+            .payloads
+            .release(invocation_id.as_str())
+            .await?;
         // Finished joins it belonged to; open ones still need their members.
         if let Err(error) = state.remove_finished_joins_of(invocation_id).await {
             tracing::warn!(%invocation_id, %error, "purge of finished joins failed");
@@ -193,15 +202,15 @@ impl Orchestrator {
 mod tests {
     use std::sync::Arc;
 
-    use rustvello_core::client_data_store::ClientDataStoreManager;
     use rustvello_core::orchestrator::{InvocationControlBackend, OrchestratorStatus};
+    use rustvello_core::payload::PayloadManager;
     use rustvello_core::state_backend::{StateBackend, StateBackendCore};
     use rustvello_mem::broker::MemBroker;
-    use rustvello_mem::client_data_store::MemClientDataStore;
     use rustvello_mem::orchestrator::MemOrchestrator;
+    use rustvello_mem::payload_store::MemPayloadStore;
     use rustvello_mem::state_backend::MemStateBackend;
     use rustvello_proto::call::{CallDTO, SerializedArguments};
-    use rustvello_proto::config::ClientDataStoreConfig;
+    use rustvello_proto::config::PayloadConfig;
     use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
     use rustvello_proto::invocation::InvocationDTO;
     use rustvello_proto::status::InvocationStatus;
@@ -216,17 +225,21 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with(PayloadConfig::default())
+    }
+
+    fn fixture_with(config: PayloadConfig) -> Fixture {
         let control = Arc::new(MemOrchestrator::new());
         let state = Arc::new(MemStateBackend::new());
-        let cds = Arc::new(ClientDataStoreManager::new(
-            Arc::new(MemClientDataStore::new()),
-            ClientDataStoreConfig::default(),
+        let payloads = Arc::new(PayloadManager::new(
+            Arc::new(MemPayloadStore::new()),
+            config,
         ));
         let orchestrator = Orchestrator::new(
             Arc::clone(&control) as Arc<dyn InvocationControlBackend>,
             Arc::clone(&state) as Arc<dyn StateBackend>,
             Arc::new(MemBroker::new()),
-            cds,
+            payloads,
             None,
             168.0,
         );
@@ -303,6 +316,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn purge_releases_stored_arguments_for_the_sweep() {
+        let f = fixture_with(PayloadConfig::default().with_inline_threshold(16));
+        let payloads = Arc::clone(f.orchestrator.payloads());
+        let mut args = SerializedArguments::new();
+        args.insert("rows", format!("\"{}\"", "r".repeat(100)));
+        let call = payloads
+            .seal_call(CallDTO::new(TaskId::new("tests", "work"), args))
+            .await
+            .unwrap();
+        assert!(call.serialized_arguments.has_stored());
+
+        let id = InvocationId::new();
+        f.control
+            .register_invocation_with_id(&id, &call, None)
+            .await
+            .unwrap();
+        let invocation = InvocationDTO::new(id.clone(), call.task_id.clone(), call.call_id.clone());
+        f.state.upsert_invocation(&invocation, &call).await.unwrap();
+        payloads.hold_call(id.as_str(), &call).await.unwrap();
+        for status in [InvocationStatus::Pending, InvocationStatus::Running] {
+            f.control
+                .set_invocation_status(&id, status, Some(&f.runner))
+                .await
+                .unwrap();
+        }
+        finish(&f, &id).await;
+
+        // A cutoff in the future: only the holder protects the value.
+        let later = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
+        assert_eq!(payloads.store().sweep(later).await.unwrap(), 0);
+        let purged = f
+            .orchestrator
+            .purge_finished_before(chrono::Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(purged, 1);
+        assert_eq!(payloads.store().sweep(later).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn retention_zero_purges_nothing() {
         let f = fixture();
         let id = add(&f, None, true).await;
@@ -310,9 +363,9 @@ mod tests {
             Arc::clone(&f.control) as Arc<dyn InvocationControlBackend>,
             Arc::clone(&f.state) as Arc<dyn StateBackend>,
             Arc::new(MemBroker::new()),
-            Arc::new(ClientDataStoreManager::new(
-                Arc::new(MemClientDataStore::new()),
-                ClientDataStoreConfig::default(),
+            Arc::new(PayloadManager::new(
+                Arc::new(MemPayloadStore::new()),
+                PayloadConfig::default(),
             )),
             None,
             0.0,

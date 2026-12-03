@@ -206,7 +206,7 @@ pub struct PyTaskRunnerBuilder {
     orchestrator: Option<Arc<dyn InvocationControlBackend>>,
     state_backend: Option<Arc<dyn StateBackend>>,
     trigger_manager: Option<TriggerManager>,
-    client_data_store: Option<Arc<rustvello_core::client_data_store::ClientDataStoreManager>>,
+    payloads: Option<Arc<rustvello_core::payload::PayloadManager>>,
     task_registry: TaskRegistry,
     num_workers: Option<usize>,
     /// Worker command and extra env for the subprocess executor (one interpreter per worker).
@@ -227,7 +227,7 @@ impl PyTaskRunnerBuilder {
             orchestrator: None,
             state_backend: None,
             trigger_manager: None,
-            client_data_store: None,
+            payloads: None,
             task_registry: TaskRegistry::new(),
             num_workers: None,
             process_pool: None,
@@ -243,6 +243,10 @@ impl PyTaskRunnerBuilder {
         slf.state_backend = Some(Arc::new(
             rustvello_mem::state_backend::MemStateBackend::new(),
         ));
+        slf.payloads = Some(crate::payloads::manager(
+            rustvello_mem::payload_store::MemPayloadStore::new(),
+            rustvello_proto::config::PayloadConfig::default(),
+        ));
         let store = Arc::new(rustvello_mem::trigger::MemTriggerStore::new());
         slf.trigger_manager = Some(TriggerManager::new(store as Arc<dyn TriggerStore>));
         slf
@@ -252,8 +256,9 @@ impl PyTaskRunnerBuilder {
     ///
     /// This shares the same backend instances that the Python adapters use,
     /// so the runner operates on the same state as the orchestrator/broker/etc.
-    /// `client_data_store` lets the retention purge remove client data that
-    /// only purged invocations held.
+    /// Large values are read and written through the state backend's
+    /// payload store. `client_data_store` is accepted for compatibility and
+    /// not used.
     #[pyo3(signature = (broker, orchestrator, state_backend, trigger_store=None, client_data_store=None))]
     fn with_backends<'a>(
         mut slf: PyRefMut<'a, Self>,
@@ -266,12 +271,11 @@ impl PyTaskRunnerBuilder {
         slf.broker = Some(extract_broker(broker)?);
         slf.orchestrator = Some(extract_orchestrator(orchestrator)?);
         slf.state_backend = Some(extract_state_backend(state_backend)?);
+        slf.payloads = Some(crate::backend_extract::extract_payloads(state_backend)?);
         if let Some(ts) = trigger_store {
             slf.trigger_manager = Some(extract_trigger_manager(ts)?);
         }
-        if let Some(cds) = client_data_store {
-            slf.client_data_store = Some(crate::backend_extract::extract_client_data_store(cds)?);
-        }
+        let _ = client_data_store;
         Ok(slf)
     }
 
@@ -492,8 +496,8 @@ impl PyTaskRunnerBuilder {
             self.trigger_manager.clone(),
         );
 
-        if let Some(cds) = &self.client_data_store {
-            runner = runner.with_client_data_store(Arc::clone(cds));
+        if let Some(payloads) = &self.payloads {
+            runner = runner.with_payloads(Arc::clone(payloads));
         }
 
         if let Some(n) = self.num_workers {

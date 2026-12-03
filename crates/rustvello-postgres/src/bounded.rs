@@ -113,6 +113,10 @@ impl Client {
         &self.poisoned
     }
     queries!();
+    /// Give this checkout `extra` more time (large payload transfers).
+    pub(crate) fn extend_deadline(&mut self, extra: std::time::Duration) {
+        self.deadline += extra;
+    }
     pub(crate) async fn transaction(&mut self) -> RustvelloResult<Transaction<'_>> {
         let inner = bounded(
             self.deadline,
@@ -146,6 +150,10 @@ impl Transaction<'_> {
         self.poisoned
     }
     queries!();
+    /// Give this transaction `extra` more time (large payload transfers).
+    pub(crate) fn extend_deadline(&mut self, extra: std::time::Duration) {
+        self.deadline += extra;
+    }
     pub(crate) async fn commit(self) -> RustvelloResult<()> {
         bounded(self.deadline, self.poisoned, self.inner.commit()).await
     }

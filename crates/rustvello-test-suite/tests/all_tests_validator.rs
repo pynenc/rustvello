@@ -26,6 +26,14 @@ fn extract_test_functions(path: &Path) -> Vec<String> {
     names
 }
 
+/// The identifier at the start of `text` (`test_x` of `test_x(&b)` or
+/// `test_x);`).
+fn leading_ident(text: &str) -> String {
+    text.chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect()
+}
+
 /// Collect all test function names referenced in a consumer test file.
 /// Looks for patterns like `::test_xxx(` or `test_xxx(&` which is how
 /// the suite macros and manual invocations reference the shared functions.
@@ -37,9 +45,7 @@ fn extract_referenced_tests(path: &Path) -> HashSet<String> {
         let haystack = line.trim();
         if let Some(idx) = haystack.find("::test_") {
             let after = &haystack[idx + 2..]; // skip "::"
-            if let Some(name) = after.split('(').next() {
-                refs.insert(name.to_string());
-            }
+            refs.insert(leading_ident(after));
         }
     }
     refs
@@ -64,7 +70,7 @@ fn all_shared_tests_are_consumed() {
         "orchestrator.rs",
         "state_backend.rs",
         "trigger.rs",
-        "client_data_store.rs",
+        "payload_store.rs",
         "lifecycle.rs",
         "purge.rs",
     ];
@@ -97,9 +103,7 @@ fn all_shared_tests_are_consumed() {
                 if line.contains("$crate::") && line.contains("::test_") {
                     if let Some(idx) = line.find("::test_") {
                         let after = &line[idx + 2..];
-                        if let Some(name) = after.split('(').next() {
-                            macro_tests.insert(name.to_string());
-                        }
+                        macro_tests.insert(leading_ident(after));
                     }
                 }
             }

@@ -61,8 +61,8 @@ rustvello-proto              Pure data types — DTOs, identifiers, config, stat
     │
 rustvello-core               Trait definitions + business logic managers
     │                        Broker, InvocationControlBackend, StateBackend, TriggerStore,
-    │                        ClientDataStore, Task, DynTask, InvocationHandle,
-    │                        TriggerManager, Context system
+    │                        PayloadStore, PayloadManager, Task, DynTask,
+    │                        InvocationHandle, TriggerManager, Context system
     │
     ├── rustvello-mem         In-memory implementations (dev/testing)
     ├── rustvello-sqlite      SQLite implementations (single-host production)
@@ -231,11 +231,11 @@ Mermaid source: [`_static/invocation-status-fsm.mmd`](_static/invocation-status-
 
 ### Configuration
 
-| Struct                  | Key Fields                                                                                                                                                            |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AppConfig`             | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`                  |
-| `TaskConfig`            | `max_retries`, `concurrency_control`, `running_concurrency`, `registration_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `on_concurrency_limit` |
-| `ClientDataStoreConfig` | `disabled`, `min_size_to_cache`, `max_size_to_cache`, `local_cache_size`, `warn_threshold`                                                                            |
+| Struct          | Key Fields                                                                                                                                                            |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AppConfig`     | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`                  |
+| `TaskConfig`    | `max_retries`, `concurrency_control`, `running_concurrency`, `registration_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `on_concurrency_limit` |
+| `PayloadConfig` | `inline_threshold`, `max_payload_size`, `cache_bytes`, `compression_level`, `sweep_grace_secs` (see {doc}`payloads`)                                                  |
 
 ---
 
@@ -288,16 +288,31 @@ pub trait InvocationControlBackend: Send + Sync {
 
 ### StateBackend
 
-Stores and retrieves task results and errors.
+Stores and retrieves calls, task results and errors (simplified).
 
 ```rust
-pub trait StateBackend: Send + Sync {
-    async fn set_result(&self, id: &InvocationId, result: &str) -> RustvelloResult<()>;
-    async fn get_result(&self, id: &InvocationId) -> RustvelloResult<Option<String>>;
-    async fn set_error(&self, id: &InvocationId, error: &str) -> RustvelloResult<()>;
-    async fn get_error(&self, id: &InvocationId) -> RustvelloResult<Option<String>>;
+pub trait StateBackendCore: Send + Sync {
+    async fn store_result(&self, id: &InvocationId, result: &Payload) -> RustvelloResult<()>;
+    async fn get_result(&self, id: &InvocationId) -> RustvelloResult<Option<Payload>>;
+    async fn store_error(&self, id: &InvocationId, error: &TaskError) -> RustvelloResult<()>;
+    async fn get_error(&self, id: &InvocationId) -> RustvelloResult<Option<TaskError>>;
 }
 ```
+
+A `Payload` is either inline text or a reference to a stored value. The
+payload layer seals values before the state backend sees them, so a backend
+never stores a large value in a record.
+
+### PayloadStore
+
+Keeps large values (64 KiB or more by default) in chunks of 1 MiB, named by
+the SHA-256 digest of their text, with the invocations that hold them. One
+implementation per backend, in the same database as the state. Chunks are
+written first and the manifest last; a stored value is never rewritten; a
+read checks the chunk count and length; the sweep deletes values nobody holds
+after a grace period. `PayloadManager` sits on top: size routing, zstd
+(Zstandard) compression, a cache bounded in bytes, holds and the sweep. See
+{doc}`payloads`.
 
 ### TriggerStore
 
@@ -351,7 +366,7 @@ RustvelloApp (public facade and composition root)
           |-- InvocationControlBackend  atomic control-state operations
           |-- StateBackend              calls, outcomes, and history
           |-- Broker                    language/queue work delivery
-          |-- ClientDataStore           large argument/result payloads
+          |-- PayloadManager            large arguments, results, carries
           `-- TriggerManager            trigger evidence and evaluation
 
 Runner process
@@ -523,9 +538,12 @@ result state.
 
 ### Wire Format
 
-Cross-language calls use a canonical `BTreeMap<String, String>` format (JSON-encoded
+Cross-language calls use a canonical `BTreeMap<String, Payload>` format (JSON-encoded
 values, deterministic key order) that both languages produce and consume identically.
-The SHA-256 `args_id` algorithm is identical in both runtimes.
+A value of 64 KiB or more is a reference to the payload store; task code always
+receives the whole value. The SHA-256 `args_id` hashes the digests of the
+values, so it is identical in both runtimes and the same whether a value is
+inline or stored.
 
 ---
 
@@ -718,6 +736,9 @@ enables Rust-native evaluation without Python callbacks:
 - **`argument_filter`** — static JSON values provided at trigger definition time
 - **`result_filter`** — JSON object matched against the task result
 
+Filters compare inline values only: a stored (large) argument or result never
+matches a filter.
+
 ### `CompositeCondition`
 
 Composite conditions combine multiple conditions with boolean logic:
@@ -768,6 +789,7 @@ The `RustvelloError` enum defines all error variants in the Rust engine:
 | `OwnershipViolation`                                       | Runner ownership rules were violated                                    |
 | `StatusRaceCondition`                                      | Optimistic status write detected a race                                 |
 | `Serialization`                                            | JSON serialization/deserialization failed                               |
+| `PayloadTooLarge`                                          | A value is over `max_payload_size`; raised before anything is written   |
 | `Infrastructure`                                           | Backend/infrastructure failure (`connection`, `timeout`, `query`, etc.) |
 | `Configuration`                                            | Configuration parsing or validation error                               |
 | `Internal`                                                 | Internal engine error                                                   |
@@ -785,6 +807,7 @@ RustvelloError::InvalidStatusTransition→ StatusTransitionError
 RustvelloError::OwnershipViolation     → StatusOwnershipError
 RustvelloError::StatusRaceCondition    → StatusRaceConditionError
 RustvelloError::Serialization          → SerializationError
+RustvelloError::PayloadTooLarge        → PayloadTooLargeError
 RustvelloError::Infrastructure         → StateBackendError or RunnerError
 RustvelloError::Configuration          → ConfigurationError
 RustvelloError::Internal               → InternalError
@@ -842,6 +865,6 @@ flag between iterations. Python's `signal.signal()` cooperates via registration 
 To add a new backend (e.g., Redis):
 
 1. Create a new crate `crates/rustvello-redis/`
-2. Implement the `Broker`, `InvocationControlBackend`, and `StateBackend` traits from `rustvello-core`
+2. Implement the `Broker`, `InvocationControlBackend`, `StateBackend` and `PayloadStore` traits from `rustvello-core`
 3. Add its dependency to the workspace and wire it into `App` construction
 4. Keep any build-time feature flags separate from the required trait contract

@@ -289,7 +289,6 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         ("state_workflow_data", "workflow_id"),
         ("state_workflow_sub_invocations", "workflow_id"),
         ("state_workflow_sub_invocations", "sub_invocation_id"),
-        ("client_data_store", "stored_at"),
     ] {
         db.collection::<mongodb::bson::Document>(collection)
             .create_index(
@@ -298,6 +297,36 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
                     .build(),
                 None,
             )
+            .await?;
+    }
+
+    // Payload store: last-used time for the sweep; chunks by payload in
+    // order, and by age for orphan cleanup; holders by holder (release) and
+    // by payload (sweep).
+    for (collection, keys) in [
+        (
+            crate::payload_store::PAYLOADS_COL,
+            mongodb::bson::doc! { "used_at": 1 },
+        ),
+        (
+            crate::payload_store::CHUNKS_COL,
+            mongodb::bson::doc! { "d": 1, "n": 1 },
+        ),
+        (
+            crate::payload_store::CHUNKS_COL,
+            mongodb::bson::doc! { "at": 1 },
+        ),
+        (
+            crate::payload_store::HOLDERS_COL,
+            mongodb::bson::doc! { "h": 1 },
+        ),
+        (
+            crate::payload_store::HOLDERS_COL,
+            mongodb::bson::doc! { "d": 1 },
+        ),
+    ] {
+        db.collection::<mongodb::bson::Document>(collection)
+            .create_index(IndexModel::builder().keys(keys).build(), None)
             .await?;
     }
 

@@ -150,6 +150,14 @@ impl RayonRunner {
         self
     }
 
+    /// The payload layer of the backends: opens stored arguments and stores
+    /// large results. Without it the runner handles only values under the
+    /// inline threshold (64 KiB).
+    pub fn with_payloads(mut self, payloads: Arc<rustvello_core::payload::PayloadManager>) -> Self {
+        self.control_plane.payloads = Some(payloads);
+        self
+    }
+
     pub fn with_event_emitter(
         mut self,
         level: EventLevel,
@@ -613,7 +621,10 @@ mod tests {
         assert_eq!(status.status, InvocationStatus::Success);
 
         let result = state_backend.get_result(&inv_id).await.unwrap();
-        assert_eq!(result, Some("42".to_string()));
+        assert_eq!(
+            result,
+            Some(rustvello_proto::payload::Payload::inline("42"))
+        );
     }
 
     #[test]

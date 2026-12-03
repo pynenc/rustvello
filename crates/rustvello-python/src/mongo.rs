@@ -3,10 +3,10 @@
 use pyo3::prelude::*;
 use std::sync::Arc;
 
-use rustvello_core::client_data_store::{ClientDataStore, ClientDataStoreManager};
+use rustvello_core::payload::PayloadManager;
 use rustvello_core::trigger::{TriggerManager, TriggerStore};
+use rustvello_mongo::payload_store::MongoPayloadStore;
 use rustvello_mongo::prelude::*;
-use rustvello_proto::config::ClientDataStoreConfig;
 
 // ─── Connection Pool ───────────────────────────────────────────
 
@@ -87,14 +87,27 @@ impl_py_orchestrator!(PyMongoOrchestrator);
 #[pyclass(name = "RustMongoStateBackend")]
 pub struct PyMongoStateBackend {
     pub(crate) inner: Arc<MongoStateBackend>,
+    pub(crate) payloads: Arc<PayloadManager>,
 }
 
 #[pymethods]
 impl PyMongoStateBackend {
+    /// Values of `inline_threshold` bytes or more go to the payload store;
+    /// `max_payload_size` is the largest value accepted (`None`: defaults).
     #[new]
-    fn new(pool: &PyMongoPool) -> Self {
+    #[pyo3(signature = (pool, *, inline_threshold=None, max_payload_size=None))]
+    fn new(
+        pool: &PyMongoPool,
+        inline_threshold: Option<usize>,
+        max_payload_size: Option<usize>,
+    ) -> Self {
+        let config = crate::payloads::payload_config(inline_threshold, max_payload_size);
         Self {
             inner: Arc::new(MongoStateBackend::new(Arc::clone(&pool.inner))),
+            payloads: crate::payloads::manager(
+                MongoPayloadStore::new(Arc::clone(&pool.inner)),
+                config,
+            ),
         }
     }
 }
@@ -123,30 +136,34 @@ impl_py_trigger_store!(PyMongoTriggerStore);
 
 // ─── Client Data Store ─────────────────────────────────────────
 
+/// Keyed store for pynenc's client data, in the backend's payload store.
+///
+/// `min_size_to_cache`, `max_size_to_cache` and `local_cache_size` are
+/// accepted for compatibility and have no effect: Rustvello routes large
+/// values itself.
 #[pyclass(name = "RustMongoClientDataStore")]
 pub struct PyMongoClientDataStore {
-    pub(crate) inner: Arc<ClientDataStoreManager>,
+    pub(crate) inner: Arc<PayloadManager>,
 }
 
 #[pymethods]
 impl PyMongoClientDataStore {
     #[new]
-    #[pyo3(signature = (pool, min_size_to_cache=1024, max_size_to_cache=0, local_cache_size=128))]
+    #[pyo3(signature = (pool, min_size_to_cache=1024, max_size_to_cache=0, local_cache_size=128, *, max_payload_size=None))]
     fn new(
         pool: &PyMongoPool,
         min_size_to_cache: usize,
         max_size_to_cache: usize,
         local_cache_size: usize,
+        max_payload_size: Option<usize>,
     ) -> Self {
-        let backend: Arc<dyn ClientDataStore> =
-            Arc::new(MongoClientDataStore::new(Arc::clone(&pool.inner)));
-        let mut config = ClientDataStoreConfig::default();
-        config.min_size_to_cache = min_size_to_cache;
-        config.max_size_to_cache = max_size_to_cache;
-        config.local_cache_size = local_cache_size;
-        let manager = ClientDataStoreManager::new(backend, config);
+        let _ = (min_size_to_cache, max_size_to_cache, local_cache_size);
+        let config = crate::payloads::payload_config(None, max_payload_size);
         Self {
-            inner: Arc::new(manager),
+            inner: crate::payloads::manager(
+                MongoPayloadStore::new(Arc::clone(&pool.inner)),
+                config,
+            ),
         }
     }
 }

@@ -12,6 +12,7 @@ use std::time::Duration;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::publication::{PublicationChange, PublicationRoute};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
+use rustvello_proto::payload::Payload;
 use rustvello_proto::status::InvocationStatus;
 
 use super::Orchestrator;
@@ -61,7 +62,7 @@ impl Orchestrator {
         invocation_id: &InvocationId,
         runner_id: &RunnerId,
         task_id: &TaskId,
-        arguments: BTreeMap<String, String>,
+        arguments: BTreeMap<String, Payload>,
         queue_name: &str,
         priority: f64,
         delay: Duration,

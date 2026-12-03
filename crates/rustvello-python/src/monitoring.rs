@@ -11,7 +11,7 @@ use rustvello_monitoring::{serve_with_options, AppInstance, MonitorOptions};
 use rustvello_proto::config::AppConfig;
 
 use crate::backend_extract::{
-    extract_broker, extract_client_data_store, extract_orchestrator, extract_state_backend,
+    extract_broker, extract_orchestrator, extract_payloads, extract_state_backend,
     extract_trigger_manager,
 };
 use crate::config::PyAppConfig;
@@ -75,7 +75,6 @@ fn build_instance(
     broker: &Bound<'_, PyAny>,
     orchestrator: &Bound<'_, PyAny>,
     state_backend: &Bound<'_, PyAny>,
-    client_data_store: &Bound<'_, PyAny>,
     trigger: Option<&Bound<'_, PyAny>>,
     task_ids: &[(String, String)],
     config: Option<PyAppConfig>,
@@ -93,7 +92,7 @@ fn build_instance(
         orchestrator: extract_orchestrator(orchestrator)?,
         state_backend: extract_state_backend(state_backend)?,
         trigger_store,
-        client_data_store: extract_client_data_store(client_data_store)?,
+        payloads: extract_payloads(state_backend)?,
         task_ids: task_ids
             .iter()
             .map(|(module, name)| parse_task_id("python", module, name))
@@ -106,15 +105,17 @@ fn build_instance(
 /// Returns immediately; the server runs on the shared runtime until `stop()`.
 /// With `check_backends` (the default) every backend is probed first and a
 /// refused read raises `RuntimeError` naming the backend and its error.
+/// Large values are read from the state backend's payload store;
+/// `client_data_store` is accepted for compatibility and not used.
 #[pyfunction]
-#[pyo3(signature = (app_id, broker, orchestrator, state_backend, client_data_store, trigger=None, task_ids=vec![], host="127.0.0.1", port=8000, log_level="info", config=None, read_only=false, check_backends=true))]
+#[pyo3(signature = (app_id, broker, orchestrator, state_backend, client_data_store=None, trigger=None, task_ids=vec![], host="127.0.0.1", port=8000, log_level="info", config=None, read_only=false, check_backends=true))]
 #[allow(clippy::too_many_arguments)]
 pub fn start_monitor(
     app_id: &str,
     broker: &Bound<'_, PyAny>,
     orchestrator: &Bound<'_, PyAny>,
     state_backend: &Bound<'_, PyAny>,
-    client_data_store: &Bound<'_, PyAny>,
+    client_data_store: Option<&Bound<'_, PyAny>>,
     trigger: Option<&Bound<'_, PyAny>>,
     task_ids: Vec<(String, String)>,
     host: &str,
@@ -125,7 +126,7 @@ pub fn start_monitor(
     check_backends: bool,
 ) -> PyResult<PyMonitorServer> {
     // Logging is configured process-wide (`init_logging`); kept for compatibility.
-    let _ = log_level;
+    let _ = (log_level, client_data_store);
     let bind: SocketAddr = format!("{host}:{port}").parse().map_err(|error| {
         pyo3::exceptions::PyValueError::new_err(format!(
             "invalid bind address {host}:{port}: {error}"
@@ -136,7 +137,6 @@ pub fn start_monitor(
         broker,
         orchestrator,
         state_backend,
-        client_data_store,
         trigger,
         &task_ids,
         config,
@@ -180,7 +180,7 @@ pub fn start_monitor(
 /// `status`, per-component `components`, `runners.active`, `queues`, `retention`,
 /// `problems`.
 #[pyfunction]
-#[pyo3(signature = (app_id, broker, orchestrator, state_backend, client_data_store, trigger=None, config=None))]
+#[pyo3(signature = (app_id, broker, orchestrator, state_backend, client_data_store=None, trigger=None, config=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn backend_health(
     py: Python<'_>,
@@ -188,16 +188,16 @@ pub fn backend_health(
     broker: &Bound<'_, PyAny>,
     orchestrator: &Bound<'_, PyAny>,
     state_backend: &Bound<'_, PyAny>,
-    client_data_store: &Bound<'_, PyAny>,
+    client_data_store: Option<&Bound<'_, PyAny>>,
     trigger: Option<&Bound<'_, PyAny>>,
     config: Option<PyAppConfig>,
 ) -> PyResult<String> {
+    let _ = client_data_store;
     let instance = build_instance(
         app_id,
         broker,
         orchestrator,
         state_backend,
-        client_data_store,
         trigger,
         &[],
         config,

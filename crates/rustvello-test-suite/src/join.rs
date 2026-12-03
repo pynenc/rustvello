@@ -11,7 +11,10 @@ use crate::helpers::test_task_id;
 fn step(name: &str) -> JoinStep {
     JoinStep {
         task_id: test_task_id(name),
-        kwargs: BTreeMap::from([("currency".to_owned(), "\"EUR\"".to_owned())]),
+        kwargs: BTreeMap::from([(
+            "currency".to_owned(),
+            rustvello_proto::payload::Payload::inline("\"EUR\""),
+        )]),
         arg_name: "results".into(),
         queue: "default".into(),
         priority: 1.5,

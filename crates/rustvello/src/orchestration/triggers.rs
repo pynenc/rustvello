@@ -195,6 +195,11 @@ impl Orchestrator {
             run.task_id.clone(),
             json_value_to_serialized_args(&run.arguments),
         );
+        let call_dto = self
+            .backends
+            .payloads
+            .seal_call_for(invocation_id.as_str(), call_dto)
+            .await?;
         let existing = match self
             .backends
             .invocation_control
@@ -217,7 +222,7 @@ impl Orchestrator {
                 publication
                     .submit(rustvello_core::publication::SubmissionPublication {
                         invocation: inv_dto,
-                        call: call_dto,
+                        call: call_dto.clone(),
                         runner_id: runner_id.clone(),
                         runner_context: None,
                         workflow_root: false,

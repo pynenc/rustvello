@@ -106,8 +106,9 @@ backend: its status, history, result and error, its task and call index
 entries, retries, concurrency and waiting records, its submission record and
 the workflow data it owns. Its call (the arguments) goes too when no other
 invocation shares it. A runner's stored context goes once no invocation refers
-to that runner. Large values in the client data store are kept: they are
-shared by content, and a run that is still waiting may use the same value. Stored joins (group, chain,
+to that runner. Its holds on large stored values are released; a value nobody
+holds any more is deleted by the payload sweep after `sweep_grace_secs` (see
+{doc}`../payloads`), so a value another run still uses is kept. Stored joins (group, chain,
 chord) it was a member of go too once they are finished (callback submitted,
 or failed), with their member index; a join still waiting keeps them.
 
@@ -119,6 +120,34 @@ checked again one retention period later.
 `atomic_service_interval_minutes`, 5 minutes by default), at most 10 batches
 of 500 invocations per pass, oldest first. Each pass reads an index of
 finished invocations by time, so its cost does not grow with history.
+
+---
+
+## PayloadConfig
+
+Large arguments and results: what stays inline, what is stored, and how large
+a value may be. See {doc}`../payloads` for how the payload layer works.
+
+| Field               | Type    | Default               | Description                                                                                  |
+| ------------------- | ------- | --------------------- | -------------------------------------------------------------------------------------------- |
+| `inline_threshold`  | `usize` | `65536` (64 KiB)      | Values of this many bytes or more go to the payload store; smaller ones stay in their record |
+| `max_payload_size`  | `usize` | `1073741824` (1 GiB)  | Largest value accepted; a larger one fails with `PayloadTooLarge` before anything is written |
+| `cache_bytes`       | `usize` | `268435456` (256 MiB) | Bytes of opened values each process keeps in memory                                          |
+| `compression_level` | `i32`   | `3`                   | zstd (Zstandard) compression level                                                           |
+| `sweep_grace_secs`  | `u64`   | `3600` (1 hour)       | An unheld stored value is deleted once it has not been used for this long                    |
+
+Set it with the builder; each field has a `with_*` setter:
+
+```rust
+let app = Rustvello::builder()
+    .app_id("shop")
+    .payload_config(PayloadConfig::default().with_max_payload_size(256 * 1024 * 1024))
+    .build().await?;
+```
+
+`.payload_store(Arc<dyn PayloadStore>)` replaces the payload store the backend
+preset chose. These settings have no environment variable or TOML key; set
+them in code.
 
 ---
 

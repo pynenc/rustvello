@@ -18,19 +18,19 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use rustvello::prelude::*;
-use rustvello_core::client_data_store::{ClientDataStore, ClientDataStoreManager};
 use rustvello_core::context::get_or_create_runner_context;
 use rustvello_core::error::RustvelloResult;
+use rustvello_core::payload::PayloadManager;
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_core::trigger::{TriggerManager, TriggerStore};
 use rustvello_mem::broker::MemBroker;
-use rustvello_mem::client_data_store::MemClientDataStore;
 use rustvello_mem::orchestrator::MemOrchestrator;
+use rustvello_mem::payload_store::MemPayloadStore;
 use rustvello_mem::state_backend::MemStateBackend;
 use rustvello_mem::trigger::MemTriggerStore;
 use rustvello_monitoring::AppInstance;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
-use rustvello_proto::config::{AppConfig, ClientDataStoreConfig, TaskConfig};
+use rustvello_proto::config::{AppConfig, PayloadConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
@@ -92,8 +92,16 @@ pub struct TestAppSetup {
     pub orchestrator: Arc<dyn rustvello_core::orchestrator::InvocationControlBackend>,
     pub state_backend: Arc<dyn rustvello_core::state_backend::StateBackend>,
     pub trigger_store: Arc<dyn TriggerStore>,
-    pub client_data_store: Arc<ClientDataStoreManager>,
+    pub payloads: Arc<PayloadManager>,
     pub task_ids: Vec<TaskId>,
+}
+
+/// An in-memory payload store with the default settings.
+pub fn mem_payloads() -> Arc<PayloadManager> {
+    Arc::new(PayloadManager::new(
+        Arc::new(MemPayloadStore::new()),
+        PayloadConfig::default(),
+    ))
 }
 
 /// Create a fresh in-memory app with a simple `process_order` task registered.
@@ -108,11 +116,7 @@ pub fn create_test_app_with_config(config: AppConfig) -> TestAppSetup {
         Arc::new(MemOrchestrator::new());
     let state_backend: Arc<dyn rustvello_core::state_backend::StateBackend> =
         Arc::new(MemStateBackend::new());
-    let cds: Arc<dyn ClientDataStore> = Arc::new(MemClientDataStore::new());
-    let client_data_store = Arc::new(ClientDataStoreManager::new(
-        cds,
-        ClientDataStoreConfig::default(),
-    ));
+    let payloads = mem_payloads();
     let trigger_store: Arc<dyn TriggerStore> = Arc::new(MemTriggerStore::new());
 
     let mut app = RustvelloApp::with_backends(
@@ -120,7 +124,7 @@ pub fn create_test_app_with_config(config: AppConfig) -> TestAppSetup {
         Arc::clone(&broker),
         Arc::clone(&orchestrator),
         Arc::clone(&state_backend),
-        Arc::clone(&client_data_store),
+        Arc::clone(&payloads),
     );
     app.set_trigger_manager(TriggerManager::new(Arc::clone(&trigger_store)));
 
@@ -154,7 +158,7 @@ pub fn create_test_app_with_config(config: AppConfig) -> TestAppSetup {
         orchestrator,
         state_backend,
         trigger_store,
-        client_data_store,
+        payloads,
         task_ids,
     }
 }
@@ -198,7 +202,7 @@ pub async fn start_test_server_with(setup: TestAppSetup, read_only: bool) -> Tes
         orchestrator: setup.orchestrator,
         state_backend: setup.state_backend,
         trigger_store: Some(setup.trigger_store),
-        client_data_store: setup.client_data_store,
+        payloads: setup.payloads,
         task_ids: setup.task_ids,
     };
 
@@ -472,11 +476,7 @@ pub fn create_hierarchical_test_app(app_id: &str) -> TestAppSetup {
         Arc::new(MemOrchestrator::new());
     let state_backend: Arc<dyn rustvello_core::state_backend::StateBackend> =
         Arc::new(MemStateBackend::new());
-    let cds: Arc<dyn ClientDataStore> = Arc::new(MemClientDataStore::new());
-    let client_data_store = Arc::new(ClientDataStoreManager::new(
-        cds,
-        ClientDataStoreConfig::default(),
-    ));
+    let payloads = mem_payloads();
     let trigger_store: Arc<dyn TriggerStore> = Arc::new(MemTriggerStore::new());
 
     let mut app = RustvelloApp::with_backends(
@@ -484,7 +484,7 @@ pub fn create_hierarchical_test_app(app_id: &str) -> TestAppSetup {
         Arc::clone(&broker),
         Arc::clone(&orchestrator),
         Arc::clone(&state_backend),
-        Arc::clone(&client_data_store),
+        Arc::clone(&payloads),
     );
     app.set_trigger_manager(TriggerManager::new(Arc::clone(&trigger_store)));
 
@@ -504,7 +504,7 @@ pub fn create_hierarchical_test_app(app_id: &str) -> TestAppSetup {
         orchestrator,
         state_backend,
         trigger_store,
-        client_data_store,
+        payloads,
         task_ids,
     }
 }

@@ -37,10 +37,10 @@ mod trigger_suite {
     rustvello_test_suite::trigger_suite!(SqliteTriggerStore::new(make_db()));
 }
 
-mod client_data_store_suite {
+mod payload_store_suite {
     use super::*;
-    use rustvello_sqlite::client_data_store::SqliteClientDataStore;
-    rustvello_test_suite::client_data_store_suite!(SqliteClientDataStore::new(make_db()));
+    use rustvello_sqlite::payload_store::SqlitePayloadStore;
+    rustvello_test_suite::payload_store_suite!(SqlitePayloadStore::new(make_db()));
 }
 
 mod concurrency_suite {
@@ -68,8 +68,8 @@ mod lifecycle_suite {
 
 mod purge_suite {
     use super::*;
-    use rustvello_sqlite::client_data_store::SqliteClientDataStore;
     use rustvello_sqlite::orchestrator::SqliteOrchestrator;
+    use rustvello_sqlite::payload_store::SqlitePayloadStore;
     use rustvello_sqlite::state_backend::SqliteStateBackend;
     use rustvello_test_suite::purge::PurgeBackends;
 
@@ -78,7 +78,7 @@ mod purge_suite {
         PurgeBackends {
             orchestrator: Arc::new(SqliteOrchestrator::new(Arc::clone(&db))),
             state_backend: Arc::new(SqliteStateBackend::new(Arc::clone(&db))),
-            client_data_store: Arc::new(SqliteClientDataStore::new(db)),
+            payload_store: Arc::new(SqlitePayloadStore::new(db)),
         }
     });
 }
@@ -88,8 +88,8 @@ mod purge_suite {
 mod isolation_suite {
     use super::*;
     use rustvello_sqlite::broker::SqliteBroker;
-    use rustvello_sqlite::client_data_store::SqliteClientDataStore;
     use rustvello_sqlite::orchestrator::SqliteOrchestrator;
+    use rustvello_sqlite::payload_store::SqlitePayloadStore;
     use rustvello_sqlite::state_backend::SqliteStateBackend;
     use rustvello_sqlite::trigger::SqliteTriggerStore;
 
@@ -103,8 +103,8 @@ mod isolation_suite {
         SqliteStateBackend,
         SqliteTriggerStore,
         SqliteTriggerStore,
-        SqliteClientDataStore,
-        SqliteClientDataStore,
+        SqlitePayloadStore,
+        SqlitePayloadStore,
     ) {
         // A unique temp dir per test avoids lock contention; it is removed
         // when the test drops it (callers keep it alive as `_dir`).
@@ -127,8 +127,8 @@ mod isolation_suite {
             SqliteStateBackend::new(Arc::clone(&db_b)),
             SqliteTriggerStore::new(Arc::clone(&db_a)),
             SqliteTriggerStore::new(Arc::clone(&db_b)),
-            SqliteClientDataStore::new(Arc::clone(&db_a)),
-            SqliteClientDataStore::new(Arc::clone(&db_b)),
+            SqlitePayloadStore::new(Arc::clone(&db_a)),
+            SqlitePayloadStore::new(Arc::clone(&db_b)),
         )
     }
 
@@ -157,9 +157,9 @@ mod isolation_suite {
     }
 
     #[tokio::test]
-    async fn suite_isolation_client_data_store() {
-        let (_dir, _, _, _, _, _, _, _, _, ca, cb) = make_isolation_pair();
-        rustvello_test_suite::isolation::test_client_data_store_isolation(&ca, &cb).await;
+    async fn suite_isolation_payload_store() {
+        let (_dir, _, _, _, _, _, _, _, _, pa, pb) = make_isolation_pair();
+        rustvello_test_suite::isolation::test_payload_store_isolation(&pa, &pb).await;
     }
 }
 

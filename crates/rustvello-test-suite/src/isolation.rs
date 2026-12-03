@@ -5,13 +5,14 @@
 //! cannot see each other's data.
 
 use rustvello_core::broker::Broker;
-use rustvello_core::client_data_store::ClientDataStore;
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::payload::PayloadStore;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::trigger::TriggerStore;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::InvocationId;
 use rustvello_proto::invocation::InvocationDTO;
+use rustvello_proto::payload::{digest_of, Codec, PayloadRef};
 use rustvello_proto::status::InvocationStatus;
 use rustvello_proto::trigger::{EventCondition, TriggerCondition};
 
@@ -84,17 +85,32 @@ pub async fn test_state_backend_isolation(a: &dyn StateBackend, b: &dyn StateBac
     a.get_invocation(&inv_id).await.unwrap();
 }
 
-// ── Client data store ───────────────────────────────────────────────
+// ── Payload store ───────────────────────────────────────────────────
 
-/// Data stored by CDS A must not be visible to CDS B.
-pub async fn test_client_data_store_isolation(a: &dyn ClientDataStore, b: &dyn ClientDataStore) {
-    a.store("iso_key", "iso_value").await.unwrap();
+/// Payloads stored by store A must not be visible to store B, and B's sweep
+/// and purge must not touch them.
+pub async fn test_payload_store_isolation(a: &dyn PayloadStore, b: &dyn PayloadStore) {
+    let bytes = b"\"iso_value\"".to_vec();
+    let meta = PayloadRef {
+        digest: digest_of(&bytes),
+        size: bytes.len() as u64,
+        stored_size: bytes.len() as u64,
+        codec: Codec::None,
+    };
+    a.put(&meta, &bytes).await.unwrap();
 
-    let got_b = b.retrieve("iso_key").await;
-    assert!(got_b.is_err(), "CDS B must not see CDS A's data");
+    assert!(
+        b.get(&meta.digest).await.is_err(),
+        "store B must not see store A's data"
+    );
+    assert_eq!(b.meta(&meta.digest).await.unwrap(), None);
 
-    let got_a = a.retrieve("iso_key").await.unwrap();
-    assert_eq!(got_a, "iso_value");
+    let later = chrono::Utc::now() + chrono::TimeDelta::seconds(5);
+    b.sweep(later).await.unwrap();
+    b.purge().await.unwrap();
+
+    let got = a.get(&meta.digest).await.unwrap();
+    assert_eq!(got.bytes, bytes);
 }
 
 // ── Trigger store ───────────────────────────────────────────────────
@@ -133,7 +149,7 @@ pub async fn test_trigger_store_isolation(a: &dyn TriggerStore, b: &dyn TriggerS
 ///
 /// The `$setup` expression must return
 /// `(container, broker_a, broker_b, orch_a, orch_b, state_a, state_b,
-///   trigger_a, trigger_b, cds_a, cds_b)`.
+///   trigger_a, trigger_b, payload_store_a, payload_store_b)`.
 #[macro_export]
 macro_rules! async_isolation_suite {
     ($setup:expr) => {
@@ -167,9 +183,9 @@ macro_rules! async_isolation_suite {
 
         #[tokio::test]
         #[ignore = "requires Docker"]
-        async fn suite_isolation_client_data_store() {
-            let (_c, _, _, _, _, _, _, _, _, ca, cb) = $setup.await;
-            $crate::isolation::test_client_data_store_isolation(&ca, &cb).await;
+        async fn suite_isolation_payload_store() {
+            let (_c, _, _, _, _, _, _, _, _, pa, pb) = $setup.await;
+            $crate::isolation::test_payload_store_isolation(&pa, &pb).await;
         }
     };
 }

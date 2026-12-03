@@ -10,6 +10,7 @@ use rustvello_core::state_backend::StateBackend;
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
+use rustvello_proto::payload::Payload;
 use rustvello_proto::status::InvocationStatus;
 
 use super::MonitorDataSource;
@@ -71,7 +72,7 @@ impl MonitorDataSource for BackendDataSource {
         self.state_backend.get_history(id).await
     }
 
-    async fn get_result(&self, id: &InvocationId) -> RustvelloResult<Option<String>> {
+    async fn get_result(&self, id: &InvocationId) -> RustvelloResult<Option<Payload>> {
         self.state_backend.get_result(id).await
     }
 

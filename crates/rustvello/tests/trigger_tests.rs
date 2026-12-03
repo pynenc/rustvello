@@ -140,7 +140,7 @@ async fn result_trigger_fires() {
     let ctx = ResultContext {
         invocation_id: rustvello_proto::identifiers::InvocationId::new(),
         task_id: source.clone(),
-        result: serde_json::json!("42"),
+        result: rustvello_proto::payload::Payload::inline(r#""42""#),
         arguments: std::collections::BTreeMap::new(),
     };
     let valid = tm.report_result(&ctx).await.unwrap();
@@ -322,7 +322,7 @@ async fn and_trigger_requires_all_conditions() {
     let ctx_b = ResultContext {
         invocation_id: rustvello_proto::identifiers::InvocationId::new(),
         task_id: source_b.clone(),
-        result: serde_json::json!("ok"),
+        result: rustvello_proto::payload::Payload::inline(r#""ok""#),
         arguments: std::collections::BTreeMap::new(),
     };
     tm.report_result(&ctx_b).await.unwrap();

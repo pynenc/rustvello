@@ -17,6 +17,7 @@ use rustvello_core::observability::{
     WorkerTelemetryContext,
 };
 use rustvello_core::state_backend::StateBackend;
+use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::InvocationStatus;
@@ -188,6 +189,7 @@ pub(crate) async fn execute_invocation_common(
         workflow: inv_dto.workflow.clone(),
         is_workflow_defining: task.config().is_workflow_task,
         state_backend: Some(Arc::clone(&deps.state_backend)),
+        payloads: Some(Arc::clone(deps.lifecycle.payloads())),
         parent_invocation_id: inv_dto.parent_invocation_id.clone(),
         num_retries,
         trace_context: identity.execution_trace_context.clone(),
@@ -221,6 +223,52 @@ pub(crate) async fn execute_invocation_common(
         }
     }
 
+    // Open stored arguments right before the run. A value that is gone or
+    // corrupt, or a runner without a payload store, fails the invocation;
+    // any other error (the store is unreachable) leaves it to recovery.
+    let arguments = match deps
+        .lifecycle
+        .payloads()
+        .open_arguments(&call_dto.serialized_arguments)
+        .await
+    {
+        Ok(opened) => SerializedArguments::from_inline(opened),
+        Err(error) if is_permanent_payload_error(&error) => {
+            let message =
+                format!("arguments of invocation {invocation_id} cannot be read: {error}");
+            tracing::error!("Invocation status:failed permanently: {message}");
+            let written = deps
+                .lifecycle
+                .set_invocation_exception_with_context(
+                    invocation_id,
+                    "PayloadUnavailable",
+                    &message,
+                    worker_runner_id,
+                    &inv_dto.task_id,
+                    call_dto.serialized_arguments.0.clone(),
+                )
+                .await;
+            let discarded =
+                discarded_outcome(deps, invocation_id, worker_runner_id, written).await?;
+            if !matches!(
+                discarded,
+                Some(Discarded::TakenOver {
+                    holder_running: true
+                })
+            ) {
+                if let Err(e) = deps
+                    .lifecycle
+                    .release_nontransactional_concurrency_slot(invocation_id)
+                    .await
+                {
+                    tracing::warn!("Failed to remove from CC index: {}", e);
+                }
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+
     let exec_start = Instant::now();
 
     for mw in &deps.middlewares {
@@ -237,12 +285,7 @@ pub(crate) async fn execute_invocation_common(
     let (exec_result, interruption) = supervise(
         ATTEMPT_SIGNAL.scope(
             attempt_signal.clone(),
-            executor.execute(
-                Arc::clone(&task),
-                call_dto.serialized_arguments.clone(),
-                inv_ctx,
-                run_ctx,
-            ),
+            executor.execute(Arc::clone(&task), arguments, inv_ctx, run_ctx),
         ),
         &limits,
         &attempt_signal,
@@ -374,8 +417,23 @@ pub(crate) async fn execute_invocation_common(
                 // Saved before the Retry status, so the next attempt (which
                 // may start as soon as the retry is queued) always sees it.
                 if let Some(carry) = &planned.carry {
+                    // Seal and hold, then store: a large carry goes to the
+                    // payload store like a result.
+                    let payloads = deps.lifecycle.payloads();
+                    let sealed = match carry {
+                        Some(text) => Some(
+                            payloads
+                                .seal_for(
+                                    invocation_id.as_str(),
+                                    &format!("retry carry of task {}", inv_dto.task_id),
+                                    text.clone(),
+                                )
+                                .await?,
+                        ),
+                        None => None,
+                    };
                     deps.state_backend
-                        .set_retry_carry(invocation_id, carry.as_deref())
+                        .set_retry_carry(invocation_id, sealed.as_ref())
                         .await?;
                     rustvello_core::failpoints::boundary(
                         "retry.carry_saved",
@@ -481,6 +539,18 @@ pub(crate) async fn execute_invocation_common(
     }
 
     Ok(())
+}
+
+/// Whether a failure to open arguments will never go away by retrying: the
+/// value is missing or corrupt, or this runner has no payload store.
+fn is_permanent_payload_error(error: &RustvelloError) -> bool {
+    matches!(
+        error,
+        RustvelloError::Infrastructure {
+            kind: rustvello_core::error::InfraErrorKind::DataCorruption,
+            ..
+        } | RustvelloError::Configuration { .. }
+    )
 }
 
 /// `Ok(true)` when a lifecycle write failed only because a user cancelled the

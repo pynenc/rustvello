@@ -86,12 +86,8 @@ impl OrchestratorConcurrency for MemOrchestrator {
         // Collect candidates by intersecting per-arg-pair sets
         let candidates: HashSet<&Arc<str>> = match cc_args {
             Some(args) => {
-                // Arg-level CC: use per-pair index (sentinel for empty args)
-                let pairs: Vec<(String, String)> = if args.0.is_empty() {
-                    vec![(String::new(), String::new())]
-                } else {
-                    args.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                };
+                // Arg-level CC: per-pair index of digests (sentinel for empty args)
+                let pairs: Vec<(String, String)> = args.cc_arg_pairs();
                 let mut iter = pairs.iter();
                 let Some((k, v)) = iter.next() else {
                     return Ok(true);
@@ -155,10 +151,7 @@ impl OrchestratorConcurrency for MemOrchestrator {
         // Index each argument pair individually (matching pynenc's per-pair design)
         // For Some(empty_args), use a sentinel pair to allow removal from cc_index
         let pairs: Vec<(String, String)> = match cc_args {
-            Some(args) if !args.0.is_empty() => {
-                args.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-            }
-            Some(_) => vec![(String::new(), String::new())],
+            Some(args) => args.cc_arg_pairs(),
             None => vec![],
         };
         let mut triples = Vec::with_capacity(pairs.len());

@@ -307,12 +307,31 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_parked_order
                 ON parked_invocations(task_id, cc_key, parked_at_us, seq);
 
-            -- Client data store
-            CREATE TABLE IF NOT EXISTS client_data (
-                data_key TEXT PRIMARY KEY,
-                data_value TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            -- Payload store: manifests, chunks and holders of large values.
+            -- used_at is microseconds since the epoch.
+            CREATE TABLE IF NOT EXISTS payloads (
+                digest TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                stored_size INTEGER NOT NULL,
+                codec TEXT NOT NULL,
+                chunks INTEGER NOT NULL,
+                used_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_payloads_used_at
+                ON payloads(used_at);
+            CREATE TABLE IF NOT EXISTS payload_chunks (
+                digest TEXT NOT NULL,
+                n INTEGER NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY (digest, n)
+            );
+            CREATE TABLE IF NOT EXISTS payload_holders (
+                digest TEXT NOT NULL,
+                holder TEXT NOT NULL,
+                PRIMARY KEY (digest, holder)
+            );
+            CREATE INDEX IF NOT EXISTS idx_payload_holders_holder
+                ON payload_holders(holder);
 
             -- Runner heartbeats
             CREATE TABLE IF NOT EXISTS runner_heartbeats (
