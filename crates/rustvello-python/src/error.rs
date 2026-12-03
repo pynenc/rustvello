@@ -16,6 +16,8 @@ create_exception!(rustvello, ConcurrencyRetryError, RetryError);
 
 // Serialization
 create_exception!(rustvello, SerializationError, RustvelloError);
+// A value is larger than the configured `max_payload_size`.
+create_exception!(rustvello, PayloadTooLargeError, RustvelloError);
 
 // Task hierarchy
 create_exception!(rustvello, TaskError, RustvelloError);
@@ -58,6 +60,16 @@ pub fn to_py_err(e: CoreError) -> PyErr {
 }
 
 fn to_py_err_impl(py: Python<'_>, e: CoreError) -> PyErr {
+    if let CoreError::PayloadTooLarge { what, size, limit } = &e {
+        let err = PayloadTooLargeError::new_err(e.to_string());
+        {
+            let val = err.value(py);
+            let _ = val.setattr("what", what.as_str());
+            let _ = val.setattr("size", *size);
+            let _ = val.setattr("limit", *limit);
+        }
+        return err;
+    }
     match e {
         // ── Retry ───────────────────────────────────────────────
         CoreError::Retry(request) => {
@@ -257,6 +269,10 @@ pub fn register_exceptions(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<
 
     // Serialization
     m.add("SerializationError", py.get_type::<SerializationError>())?;
+    m.add(
+        "PayloadTooLargeError",
+        py.get_type::<PayloadTooLargeError>(),
+    )?;
 
     // Task
     m.add("TaskError", py.get_type::<TaskError>())?;
@@ -356,6 +372,23 @@ mod tests {
             });
             assert!(err.is_instance_of::<SerializationError>(py));
             assert!(err.is_instance_of::<RustvelloError>(py));
+        });
+    }
+
+    #[test]
+    fn payload_too_large_maps_to_payload_too_large_error() {
+        Python::attach(|py| {
+            let err = to_py_err(CoreError::PayloadTooLarge {
+                what: "argument \"rows\" of task app.load".into(),
+                size: 20,
+                limit: 10,
+            });
+            assert!(err.is_instance_of::<PayloadTooLargeError>(py));
+            assert!(err.is_instance_of::<RustvelloError>(py));
+            let val = err.value(py);
+            let limit: u64 = val.getattr("limit").unwrap().extract().unwrap();
+            assert_eq!(limit, 10);
+            assert!(err.to_string().contains("max_payload_size"));
         });
     }
 

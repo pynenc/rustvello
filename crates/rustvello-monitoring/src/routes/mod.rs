@@ -4,13 +4,13 @@ pub mod api;
 pub mod atomic_service;
 pub mod broker;
 pub mod calls;
-pub mod client_data_store;
 pub mod events;
 pub mod family_tree;
 pub mod home;
 pub mod invocations;
 pub mod log_explorer;
 pub mod orchestrator;
+pub mod payloads;
 pub mod runners;
 pub mod state_backend;
 pub mod tasks;
@@ -30,7 +30,7 @@ pub fn router() -> Router<AppState> {
         .nest("/orchestrator", orchestrator::router())
         .nest("/atomic-service", atomic_service::router())
         .nest("/state-backend", state_backend::router())
-        .nest("/client-data-store", client_data_store::router())
+        .nest("/payloads", payloads::router())
         .nest("/tasks", tasks::router())
         .nest("/runners", runners::router())
         .nest("/invocations", invocations::router())

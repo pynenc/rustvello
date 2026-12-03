@@ -28,6 +28,8 @@ def create_backends(
     broker: str | None = None,
     rabbitmq_url: str = "",
     rabbitmq_prefix: str = "",
+    payload_inline_threshold: int | None = None,
+    max_payload_size: int | None = None,
 ) -> dict[str, Any]:
     """Instantiate backend component objects for the given backend type.
 
@@ -37,6 +39,10 @@ def create_backends(
 
     ``broker`` overrides only the broker component (``"rabbitmq"``), keeping the
     other components on *backend*.
+
+    ``payload_inline_threshold`` and ``max_payload_size`` (bytes, ``None`` for the
+    defaults of 64 KiB and 1 GiB) go to the state backend, which keeps values of
+    the threshold or more in the backend's payload store and refuses larger ones.
 
     Raises:
         ValueError: If *backend* or *broker* is not a recognised name.
@@ -56,6 +62,7 @@ def create_backends(
         mongo_url=mongo_url,
         mongo_db=mongo_db,
         mongo_db_verbatim=mongo_db_verbatim,
+        payloads={"inline_threshold": payload_inline_threshold, "max_payload_size": max_payload_size},
     )
     if broker == "rabbitmq":
         from rustvello.rustvello import RustRabbitmqBroker
@@ -76,6 +83,7 @@ def _create_component_backends(
     mongo_url: str,
     mongo_db: str,
     mongo_db_verbatim: bool,
+    payloads: dict[str, int | None],
 ) -> dict[str, Any]:
     if backend == "sqlite":
         from rustvello.rustvello import (
@@ -91,7 +99,7 @@ def _create_component_backends(
         return {
             "database": db,
             "orchestrator": RustSqliteOrchestrator(db),
-            "state_backend": RustSqliteStateBackend(db),
+            "state_backend": RustSqliteStateBackend(db, **payloads),
             "broker": RustSqliteBroker(db),
             "trigger": RustSqliteTriggerStore(db),
             "client_data_store": RustSqliteClientDataStore(db),
@@ -110,7 +118,7 @@ def _create_component_backends(
         pool = RustRedisPool(redis_url, app_id)
         return {
             "orchestrator": RustRedisOrchestrator(pool),
-            "state_backend": RustRedisStateBackend(pool),
+            "state_backend": RustRedisStateBackend(pool, **payloads),
             "broker": RustRedisBroker(pool),
             "trigger": RustRedisTriggerStore(pool),
             "client_data_store": RustRedisClientDataStore(pool),
@@ -129,7 +137,7 @@ def _create_component_backends(
         pg_db = RustPostgresDatabase(postgres_url, app_id)
         return {
             "orchestrator": RustPostgresOrchestrator(pg_db),
-            "state_backend": RustPostgresStateBackend(pg_db),
+            "state_backend": RustPostgresStateBackend(pg_db, **payloads),
             "broker": RustPostgresBroker(pg_db),
             "trigger": RustPostgresTriggerStore(pg_db),
             "client_data_store": RustPostgresClientDataStore(pg_db),
@@ -148,7 +156,7 @@ def _create_component_backends(
         mongo_pool = RustMongoPool(mongo_url, mongo_db, app_id, verbatim=mongo_db_verbatim)
         return {
             "orchestrator": RustMongoOrchestrator(mongo_pool),
-            "state_backend": RustMongoStateBackend(mongo_pool),
+            "state_backend": RustMongoStateBackend(mongo_pool, **payloads),
             "broker": RustMongoBroker(mongo_pool),
             "trigger": RustMongoTriggerStore(mongo_pool),
             "client_data_store": RustMongoClientDataStore(mongo_pool),
@@ -168,7 +176,7 @@ def _create_component_backends(
         mongo3_pool = RustMongo3Pool(mongo_url, mongo_db, app_id, verbatim=mongo_db_verbatim)
         return {
             "orchestrator": RustMongo3Orchestrator(mongo3_pool),
-            "state_backend": RustMongo3StateBackend(mongo3_pool),
+            "state_backend": RustMongo3StateBackend(mongo3_pool, **payloads),
             "broker": RustMongo3Broker(mongo3_pool),
             "trigger": RustMongo3TriggerStore(mongo3_pool),
             "client_data_store": RustMongo3ClientDataStore(mongo3_pool),
@@ -185,7 +193,7 @@ def _create_component_backends(
 
     return {
         "orchestrator": RustMemOrchestrator(),
-        "state_backend": RustMemStateBackend(),
+        "state_backend": RustMemStateBackend(**payloads),
         "broker": RustMemBroker(),
         "trigger": RustMemTriggerStore(),
         "client_data_store": RustMemClientDataStore(),

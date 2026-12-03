@@ -19,6 +19,7 @@ import rustvello.rustvello as rv
         ("ConcurrencyRetryError", ["RetryError", "RustvelloError"]),
         # Serialization
         ("SerializationError", ["RustvelloError"]),
+        ("PayloadTooLargeError", ["RustvelloError"]),
         # Task
         ("TaskError", ["RustvelloError"]),
         ("TaskNotFoundError", ["TaskError", "RustvelloError"]),

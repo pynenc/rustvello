@@ -21,9 +21,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use rustvello_core::broker::Broker;
-use rustvello_core::client_data_store::ClientDataStoreManager;
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::payload::PayloadManager;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::trigger::TriggerStore;
 use rustvello_proto::config::AppConfig;
@@ -110,7 +110,9 @@ pub struct AppInstance {
     pub state_backend: Arc<dyn StateBackend>,
     /// Trigger evidence for full stores; absent only for broker-only apps.
     pub trigger_store: Option<Arc<dyn TriggerStore>>,
-    pub client_data_store: Arc<ClientDataStoreManager>,
+    /// Large arguments and results: the monitor shows their reference and
+    /// loads the full text only on request (`/payloads/{digest}`).
+    pub payloads: Arc<PayloadManager>,
     pub task_ids: Vec<TaskId>,
 }
 

@@ -7,6 +7,7 @@ use rustvello_core::error::RustvelloResult;
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
+use rustvello_proto::payload::Payload;
 use rustvello_proto::status::InvocationStatus;
 
 use rustvello_core::error::TaskError;
@@ -33,8 +34,9 @@ pub trait MonitorDataSource: Send + Sync {
     /// Get the full status history for an invocation.
     async fn get_history(&self, id: &InvocationId) -> RustvelloResult<Vec<InvocationHistory>>;
 
-    /// Get the result of a completed invocation.
-    async fn get_result(&self, id: &InvocationId) -> RustvelloResult<Option<String>>;
+    /// Get the result of a completed invocation, as stored: inline text or a
+    /// reference to the payload store (never loaded here).
+    async fn get_result(&self, id: &InvocationId) -> RustvelloResult<Option<Payload>>;
 
     /// Get error info for a failed invocation.
     async fn get_error(&self, id: &InvocationId) -> RustvelloResult<Option<TaskError>>;

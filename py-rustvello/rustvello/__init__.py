@@ -8,6 +8,7 @@ from rustvello.rustvello import (
     InvocationResult,
     InvocationStatus,
     MonitorServer,
+    PayloadTooLargeError,
     RustMemBroker,
     RustMemClientDataStore,
     RustMemOrchestrator,
@@ -72,6 +73,9 @@ from rustvello.rustvello import (
 
 __version__: str = get_version()
 
+# A value is larger than ``max_payload_size``; raised before anything is written.
+PayloadTooLarge = PayloadTooLargeError
+
 from rustvello.app import (
     App,
     CurrentInvocation,
@@ -105,6 +109,8 @@ __all__ = [
     "InvocationResult",
     "InvocationStatus",
     "MonitorServer",
+    "PayloadTooLarge",
+    "PayloadTooLargeError",
     "Rustvello",
     "TaskConfig",
     "TaskId",

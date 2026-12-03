@@ -1,22 +1,30 @@
 use pyo3::prelude::*;
 use std::sync::Arc;
 
+use rustvello_core::payload::PayloadManager;
+use rustvello_mem::payload_store::MemPayloadStore;
 use rustvello_mem::state_backend::MemStateBackend;
 
 /// Rust in-memory state backend exposed to Python.
 ///
-/// Wraps `MemStateBackend` for fast invocation and result storage.
+/// Wraps `MemStateBackend` for fast invocation and result storage. Large
+/// values (at least `inline_threshold` bytes) go to an in-memory payload
+/// store; `max_payload_size` is the largest value accepted.
 #[pyclass(name = "RustMemStateBackend")]
 pub struct PyMemStateBackend {
     pub(crate) inner: Arc<MemStateBackend>,
+    pub(crate) payloads: Arc<PayloadManager>,
 }
 
 #[pymethods]
 impl PyMemStateBackend {
     #[new]
-    fn new() -> Self {
+    #[pyo3(signature = (*, inline_threshold=None, max_payload_size=None))]
+    fn new(inline_threshold: Option<usize>, max_payload_size: Option<usize>) -> Self {
+        let config = crate::payloads::payload_config(inline_threshold, max_payload_size);
         Self {
             inner: Arc::new(MemStateBackend::new()),
+            payloads: crate::payloads::manager(MemPayloadStore::new(), config),
         }
     }
 }
@@ -42,7 +50,7 @@ mod tests {
     #[test]
     fn upsert_and_get_result() {
         Python::attach(|py| {
-            let sb = PyMemStateBackend::new();
+            let sb = PyMemStateBackend::new(None, None);
             sb.upsert_invocation(py, UUID1, "mod", "func", sample_args(), None, None)
                 .unwrap();
 
@@ -58,7 +66,7 @@ mod tests {
     #[test]
     fn store_and_get_error() {
         Python::attach(|py| {
-            let sb = PyMemStateBackend::new();
+            let sb = PyMemStateBackend::new(None, None);
             sb.upsert_invocation(py, UUID1, "mod", "func", sample_args(), None, None)
                 .unwrap();
 
@@ -77,7 +85,7 @@ mod tests {
     #[test]
     fn store_error_without_traceback() {
         Python::attach(|py| {
-            let sb = PyMemStateBackend::new();
+            let sb = PyMemStateBackend::new(None, None);
             sb.upsert_invocation(py, UUID1, "mod", "func", sample_args(), None, None)
                 .unwrap();
             sb.store_error(py, UUID1, "RuntimeError", "oops", None)
@@ -90,7 +98,7 @@ mod tests {
     #[test]
     fn purge_clears_data() {
         Python::attach(|py| {
-            let sb = PyMemStateBackend::new();
+            let sb = PyMemStateBackend::new(None, None);
             sb.upsert_invocation(py, UUID1, "mod", "func", sample_args(), None, None)
                 .unwrap();
             sb.store_result(py, UUID1, "result").unwrap();
@@ -101,9 +109,51 @@ mod tests {
     }
 
     #[test]
+    fn large_values_are_stored_and_read_back_as_text() {
+        Python::attach(|py| {
+            let sb = PyMemStateBackend::new(Some(16), None);
+            let big = format!("\"{}\"", "x".repeat(1000));
+            let mut args = BTreeMap::new();
+            args.insert("x".to_owned(), big.clone());
+            sb.upsert_invocation(py, UUID1, "mod", "func", args.clone(), None, None)
+                .unwrap();
+            sb.store_result(py, UUID1, &big).unwrap();
+            assert_eq!(
+                sb.get_result(py, UUID1).unwrap().as_deref(),
+                Some(big.as_str())
+            );
+            let task_id = rustvello_proto::identifiers::TaskId::try_for_language(
+                rustvello_proto::identifiers::TaskLanguage::Python,
+                "mod",
+                "func",
+            )
+            .unwrap();
+            let expected = rustvello_proto::call::CallDTO::new(
+                task_id,
+                rustvello_proto::call::SerializedArguments::from_inline(args),
+            );
+            let call: serde_json::Value =
+                serde_json::from_str(&sb.get_call(py, &expected.call_id.to_string()).unwrap())
+                    .unwrap();
+            assert_eq!(call["serialized_arguments"]["x"], serde_json::json!(big));
+        });
+    }
+
+    #[test]
+    fn too_large_result_is_refused() {
+        Python::attach(|py| {
+            let sb = PyMemStateBackend::new(None, Some(8));
+            sb.upsert_invocation(py, UUID1, "mod", "func", BTreeMap::new(), None, None)
+                .unwrap();
+            let err = sb.store_result(py, UUID1, "0123456789").unwrap_err();
+            assert!(err.is_instance_of::<crate::error::PayloadTooLargeError>(py));
+        });
+    }
+
+    #[test]
     fn multiple_invocations() {
         Python::attach(|py| {
-            let sb = PyMemStateBackend::new();
+            let sb = PyMemStateBackend::new(None, None);
             sb.upsert_invocation(py, UUID1, "mod", "func", sample_args(), None, None)
                 .unwrap();
             sb.upsert_invocation(py, UUID2, "mod", "func", sample_args(), None, None)

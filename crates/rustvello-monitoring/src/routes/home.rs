@@ -119,10 +119,10 @@ async fn index(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
             href: "/state-backend",
         },
         ComponentCard {
-            label: "Data Store",
-            type_name: app.client_data_store.backend_name().to_owned(),
-            icon: "cached",
-            href: "/client-data-store",
+            label: "Payloads",
+            type_name: app.payloads.backend_name().to_owned(),
+            icon: "inventory_2",
+            href: "/payloads",
         },
         ComponentCard {
             label: "Tasks",

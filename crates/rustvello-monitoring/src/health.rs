@@ -185,11 +185,16 @@ pub async fn health_report(app: &AppInstance) -> HealthReport {
     }
     components.insert("state_backend", state_backend);
 
-    let data_store_name = app.client_data_store.backend_name();
-    // `retrieve` of an unknown key is a NotFound-style error on most backends;
-    // `usage_stats` is the read every store answers.
-    app.client_data_store.usage_stats().await;
-    components.insert("client_data_store", ComponentHealth::ok(data_store_name));
+    // Looking up a digest that does not exist is a real read that answers
+    // `None` on a healthy store.
+    let payload_store = ComponentHealth::from_result(
+        app.payloads.backend_name(),
+        app.payloads.meta("health-check").await,
+    );
+    if let Some(error) = &payload_store.error {
+        problems.push(format!("payload_store: {error}"));
+    }
+    components.insert("payload_store", payload_store);
 
     if let Some(store) = &app.trigger_store {
         let trigger =

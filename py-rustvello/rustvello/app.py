@@ -620,6 +620,12 @@ class App:
             same name.
         otlp_endpoint: OTLP/HTTP endpoint for lifecycle telemetry.
         otlp_bearer_token: Bearer token paired with ``otlp_endpoint``.
+        payload_inline_threshold: Arguments and results of this many bytes
+            (serialized) or more are compressed and kept in the backend's payload
+            store; records hold a reference. ``None``: 64 KiB.
+        max_payload_size: Largest argument or result accepted, in bytes. A larger
+            argument fails the submit with ``PayloadTooLargeError`` before anything
+            is written. ``None``: 1 GiB.
 
     Example::
 
@@ -664,6 +670,8 @@ class App:
         import_path: str | None = None,
         otlp_endpoint: str | None = None,
         otlp_bearer_token: str | None = None,
+        payload_inline_threshold: int | None = None,
+        max_payload_size: int | None = None,
     ) -> None:
         if (otlp_endpoint is None) != (otlp_bearer_token is None):
             raise ValueError("otlp_endpoint and otlp_bearer_token must be provided together")
@@ -719,6 +727,8 @@ class App:
             broker=self._broker_name,
             rabbitmq_url=rabbitmq_url,
             rabbitmq_prefix=rabbitmq_prefix or app_id,
+            payload_inline_threshold=payload_inline_threshold,
+            max_payload_size=max_payload_size,
         )
         self._backend_objects = backends
         self._engine = Rustvello.from_backends(

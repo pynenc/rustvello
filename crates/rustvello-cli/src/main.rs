@@ -145,6 +145,7 @@ type SqliteBackends = (
     Arc<rustvello_sqlite::broker::SqliteBroker>,
     Arc<rustvello_sqlite::orchestrator::SqliteOrchestrator>,
     Arc<rustvello_sqlite::state_backend::SqliteStateBackend>,
+    Arc<rustvello_core::payload::PayloadManager>,
 );
 
 fn make_sqlite_backends(
@@ -166,7 +167,13 @@ fn make_sqlite_backends_for(
         Arc::new(rustvello_sqlite::orchestrator::SqliteOrchestrator::new(
             Arc::clone(&db),
         )),
-        Arc::new(rustvello_sqlite::state_backend::SqliteStateBackend::new(db)),
+        Arc::new(rustvello_sqlite::state_backend::SqliteStateBackend::new(
+            Arc::clone(&db),
+        )),
+        Arc::new(rustvello_core::payload::PayloadManager::new(
+            Arc::new(rustvello_sqlite::payload_store::SqlitePayloadStore::new(db)),
+            rustvello_proto::config::PayloadConfig::default(),
+        )),
     ))
 }
 
@@ -176,7 +183,7 @@ async fn print_investigation(
     db_path: &Option<String>,
     format: InvestigationFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_, orchestrator, state_backend) = make_sqlite_backends_for(db_path, app_id)?;
+    let (_, orchestrator, state_backend, _) = make_sqlite_backends_for(db_path, app_id)?;
     let inv_id = InvocationId::try_from_string(invocation_id.to_owned())?;
     let invocation = state_backend.get_invocation(&inv_id).await?;
     let history = state_backend.get_history(&inv_id).await.unwrap_or_default();
@@ -382,8 +389,8 @@ async fn main() {
             invocation_id,
             db_path,
         } => {
-            let (_, orchestrator, state_backend) =
-                make_sqlite_backends(&db_path).unwrap_or_else(|e| {
+            let (_, orchestrator, state_backend, payloads) = make_sqlite_backends(&db_path)
+                .unwrap_or_else(|e| {
                     eprintln!("Failed to open database: {}", e);
                     std::process::exit(1);
                 });
@@ -407,7 +414,10 @@ async fn main() {
                     // Show result or error if terminal
                     if record.status == InvocationStatus::Success {
                         match state_backend.get_result(&inv_id).await {
-                            Ok(Some(result)) => println!("Result:     {}", result),
+                            Ok(Some(result)) => match payloads.open(&result).await {
+                                Ok(text) => println!("Result:     {}", text),
+                                Err(e) => eprintln!("Warning: failed to open result: {}", e),
+                            },
                             Ok(None) => {}
                             Err(e) => eprintln!("Warning: failed to fetch result: {}", e),
                         }
@@ -431,7 +441,7 @@ async fn main() {
             task,
             db_path,
         } => {
-            let (_, orchestrator, _) = make_sqlite_backends(&db_path).unwrap_or_else(|e| {
+            let (_, orchestrator, _, _) = make_sqlite_backends(&db_path).unwrap_or_else(|e| {
                 eprintln!("Failed to open database: {}", e);
                 std::process::exit(1);
             });
@@ -536,7 +546,7 @@ async fn main() {
                 std::process::exit(0);
             }
 
-            let (broker, orchestrator, state_backend) = make_sqlite_backends(&db_path)
+            let (broker, orchestrator, state_backend, payloads) = make_sqlite_backends(&db_path)
                 .unwrap_or_else(|e| {
                     eprintln!("Failed to open database: {}", e);
                     std::process::exit(1);
@@ -551,6 +561,10 @@ async fn main() {
             }
             if let Err(e) = state_backend.purge().await {
                 eprintln!("Failed to purge state backend: {}", e);
+                std::process::exit(1);
+            }
+            if let Err(e) = payloads.purge().await {
+                eprintln!("Failed to purge payload store: {}", e);
                 std::process::exit(1);
             }
             println!("All data purged.");

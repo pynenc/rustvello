@@ -71,6 +71,7 @@ pub fn set_current_invocation_context(
         workflow: None,
         is_workflow_defining: false,
         state_backend: None,
+        payloads: None,
         parent_invocation_id: parent_invocation_id.map(InvocationId::from_string),
         num_retries,
         trace_context: TraceContextCarrier {
@@ -216,18 +217,11 @@ pub fn get_current_workflow_info() -> Option<(String, String, Option<String>)> {
 /// Compute a deterministic argument hash from serialized arguments.
 ///
 /// Takes a dict of `{arg_name: serialized_value}` and returns the SHA-256
-/// hash string using Rust's canonical algorithm (JSON-escaped keys/values
-/// with `=` and `;` delimiters).
+/// hash string using Rust's canonical algorithm (each value hashed by its
+/// digest, so the id is the same whether a value is inline or stored).
 #[pyfunction]
 pub fn compute_args_id(serialized_args: BTreeMap<String, String>) -> String {
-    if serialized_args.is_empty() {
-        return "no_args".to_string();
-    }
-    let mut args = SerializedArguments::new();
-    for (k, v) in serialized_args {
-        args.insert(k, v);
-    }
-    args.compute_args_id()
+    SerializedArguments::from_inline(serialized_args).compute_args_id()
 }
 
 /// The error of a failed Python task attempt.

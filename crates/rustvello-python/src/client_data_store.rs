@@ -1,34 +1,36 @@
-//! PyO3 wrapper for the client data store subsystem.
+//! PyO3 wrapper for the in-memory keyed store.
 
 use pyo3::prelude::*;
 use std::sync::Arc;
 
-use rustvello_core::client_data_store::{ClientDataStore, ClientDataStoreManager};
-use rustvello_mem::client_data_store::MemClientDataStore;
-use rustvello_proto::config::ClientDataStoreConfig;
+use rustvello_core::payload::PayloadManager;
+use rustvello_mem::payload_store::MemPayloadStore;
 
-/// Rust in-memory client data store exposed to Python.
+/// In-memory keyed store exposed to Python (pynenc's client data store).
 ///
-/// Wraps `ClientDataStoreManager` with a `MemClientDataStore` backend.
-/// Provides SHA-256 content-hash dedup and LRU caching.
+/// Values are kept by key, compressed, in a process-local payload store.
+/// `min_size_to_cache`, `max_size_to_cache` and `local_cache_size` are
+/// accepted for compatibility and have no effect: Rustvello routes large
+/// values itself.
 #[pyclass(name = "RustMemClientDataStore")]
 pub struct PyMemClientDataStore {
-    pub(crate) inner: Arc<ClientDataStoreManager>,
+    pub(crate) inner: Arc<PayloadManager>,
 }
 
 #[pymethods]
 impl PyMemClientDataStore {
     #[new]
-    #[pyo3(signature = (min_size_to_cache=1024, max_size_to_cache=0, local_cache_size=128))]
-    fn new(min_size_to_cache: usize, max_size_to_cache: usize, local_cache_size: usize) -> Self {
-        let backend: Arc<dyn ClientDataStore> = Arc::new(MemClientDataStore::new());
-        let mut config = ClientDataStoreConfig::default();
-        config.min_size_to_cache = min_size_to_cache;
-        config.max_size_to_cache = max_size_to_cache;
-        config.local_cache_size = local_cache_size;
-        let manager = ClientDataStoreManager::new(backend, config);
+    #[pyo3(signature = (min_size_to_cache=1024, max_size_to_cache=0, local_cache_size=128, *, max_payload_size=None))]
+    fn new(
+        min_size_to_cache: usize,
+        max_size_to_cache: usize,
+        local_cache_size: usize,
+        max_payload_size: Option<usize>,
+    ) -> Self {
+        let _ = (min_size_to_cache, max_size_to_cache, local_cache_size);
+        let config = crate::payloads::payload_config(None, max_payload_size);
         Self {
-            inner: Arc::new(manager),
+            inner: crate::payloads::manager(MemPayloadStore::new(), config),
         }
     }
 }
@@ -41,51 +43,42 @@ mod tests {
     use pyo3::Python;
 
     #[test]
-    fn small_data_inline() {
+    fn store_and_retrieve_by_key() {
         Python::attach(|py| {
-            // Default min_size_to_cache is 1024, so small data stays inline
-            let store = PyMemClientDataStore::new(1024, 0, 128);
-            let input = "small";
-            let stored = store.store_if_large(py, input).unwrap();
-            // Should return the data as-is (not externalized)
-            assert_eq!(stored, input);
+            let store = PyMemClientDataStore::new(1024, 0, 128, None);
+            store.store(py, "k1", "small").unwrap();
+            assert_eq!(store.retrieve(py, "k1").unwrap(), "small");
+            let large = "ab".repeat(100_000);
+            store.store(py, "k2", &large).unwrap();
+            assert_eq!(store.retrieve(py, "k2").unwrap(), large);
         });
     }
 
     #[test]
-    fn resolve_inline_data() {
+    fn missing_key_says_key_not_found() {
         Python::attach(|py| {
-            let store = PyMemClientDataStore::new(1024, 0, 128);
-            // Non-reference data should resolve to itself
-            let resolved = store.resolve(py, "hello").unwrap();
-            assert_eq!(resolved, "hello");
-        });
-    }
-
-    #[test]
-    fn large_data_externalized_and_resolved() {
-        Python::attach(|py| {
-            // Set min_size_to_cache to 10 so even short strings get externalized
-            let store = PyMemClientDataStore::new(10, 0, 128);
-            let large = "a]".repeat(20); // 40 chars, above threshold
-            let stored = store.store_if_large(py, &large).unwrap();
-            // The stored value should be a reference key (different from original)
-            // or the original depending on implementation
-
-            // Resolve should return the original value
-            let resolved = store.resolve(py, &stored).unwrap();
-            assert_eq!(resolved, large);
+            let store = PyMemClientDataStore::new(1024, 0, 128, None);
+            let err = store.retrieve(py, "nope").unwrap_err();
+            assert!(err.to_string().contains("key not found"), "{err}");
         });
     }
 
     #[test]
     fn purge_clears_store() {
         Python::attach(|py| {
-            let store = PyMemClientDataStore::new(10, 0, 128);
-            let large = "b".repeat(100);
-            store.store_if_large(py, &large).unwrap();
+            let store = PyMemClientDataStore::new(1024, 0, 128, None);
+            store.store(py, "k", "value").unwrap();
             store.purge(py).unwrap();
-            // After purge, the store is empty (externalized references won't resolve)
+            assert!(store.retrieve(py, "k").is_err());
+        });
+    }
+
+    #[test]
+    fn too_large_value_is_refused() {
+        Python::attach(|py| {
+            let store = PyMemClientDataStore::new(1024, 0, 128, Some(10));
+            let err = store.store(py, "k", "01234567890").unwrap_err();
+            assert!(err.is_instance_of::<crate::error::PayloadTooLargeError>(py));
         });
     }
 }

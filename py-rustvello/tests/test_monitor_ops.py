@@ -38,7 +38,7 @@ class TestHealth:
         report = app.health()
         assert report["status"] == "ok"
         assert report["app_id"] == "health_app"
-        for component in ("broker", "orchestrator", "state_backend", "client_data_store", "trigger_store"):
+        for component in ("broker", "orchestrator", "state_backend", "payload_store", "trigger_store"):
             assert report["components"][component]["status"] == "ok", component
         assert report["components"]["state_backend"]["implementation"] == "In-Memory"
         assert report["runners"]["active"] == 0

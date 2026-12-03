@@ -50,7 +50,7 @@ impl PyRustvello {
         let mut specs = Vec::with_capacity(steps.len());
         for (language, module, name, kwargs, arg_name, single_result) in steps {
             let mut spec = JoinStepSpec::new(parse_task_id(&language, &module, &name)?, arg_name);
-            spec.kwargs = SerializedArguments(kwargs);
+            spec.kwargs = SerializedArguments::from_inline(kwargs);
             spec.single_result = single_result;
             specs.push(spec);
         }
