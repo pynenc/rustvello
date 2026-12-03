@@ -343,7 +343,7 @@ async fn leases_competing_recovery_completion_fencing_and_identity() {
         .is_err());
     assert!(f
         .state()
-        .store_result_for_runner(&f.id, "stale-secret", &runner())
+        .store_result_for_runner(&f.id, &"stale-secret".into(), &runner())
         .await
         .is_err());
     assert!(f
@@ -369,7 +369,12 @@ async fn leases_competing_recovery_completion_fencing_and_identity() {
     .await
     .unwrap();
     assert_eq!(
-        f.state().get_result(&f.id).await.unwrap().as_deref(),
+        f.state()
+            .get_result(&f.id)
+            .await
+            .unwrap()
+            .as_ref()
+            .and_then(rustvello_proto::payload::Payload::as_inline),
         Some("\"current\"")
     );
     assert_eq!(f.count("auto_purge_schedule").await, 1);
@@ -754,7 +759,12 @@ async fn process_kills_at_every_publication_boundary() {
                     assert_eq!(f.count("auto_purge_schedule").await, i64::from(committed));
                     if committed && role == "success" {
                         assert_eq!(
-                            f.state().get_result(&f.id).await.unwrap().as_deref(),
+                            f.state()
+                                .get_result(&f.id)
+                                .await
+                                .unwrap()
+                                .as_ref()
+                                .and_then(rustvello_proto::payload::Payload::as_inline),
                             Some("\"complete\"")
                         );
                     }

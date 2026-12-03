@@ -109,7 +109,10 @@ async fn test_full_invocation_cycle() {
     assert_eq!(status.status, InvocationStatus::Success);
 
     let result = state_backend.get_result(&inv_id).await.unwrap();
-    assert_eq!(result, Some("42".to_string()));
+    assert_eq!(
+        result,
+        Some(rustvello_proto::payload::Payload::inline("42".to_string()))
+    );
 }
 
 #[tokio::test]
@@ -501,7 +504,7 @@ async fn test_concurrent_workers_process_invocations() {
     let mut inv_ids = Vec::new();
     for i in 0..8 {
         let mut args = SerializedArguments::new();
-        args.insert("x", &i.to_string());
+        args.insert("x", i.to_string());
         let call = CallDTO::new(task_id.clone(), args);
         let inv_id = orchestrator.register_invocation(&call).await.unwrap();
         let inv_dto = InvocationDTO::new(inv_id.clone(), task_id.clone(), call.call_id.clone());
@@ -638,7 +641,10 @@ async fn test_blocking_priority_over_fifo() {
     );
 
     let result = state_backend.get_result(&blocking_inv).await.unwrap();
-    assert_eq!(result, Some("42".to_string()));
+    assert_eq!(
+        result,
+        Some(rustvello_proto::payload::Payload::inline("42".to_string()))
+    );
 }
 
 #[tokio::test]
@@ -669,7 +675,10 @@ async fn test_no_blocking_falls_back_to_fifo() {
     let status = orchestrator.get_invocation_status(&inv_id).await.unwrap();
     assert_eq!(status.status, InvocationStatus::Success);
     let result = state_backend.get_result(&inv_id).await.unwrap();
-    assert_eq!(result, Some("10".to_string()));
+    assert_eq!(
+        result,
+        Some(rustvello_proto::payload::Payload::inline("10".to_string()))
+    );
 }
 
 #[tokio::test]
@@ -1089,7 +1098,7 @@ async fn test_cc_wait_many_waiters_run_in_arrival_order_without_bounces() {
     let mut ids = Vec::new();
     for i in 0..12 {
         let mut args = SerializedArguments::new();
-        args.insert("x", &i.to_string());
+        args.insert("x", i.to_string());
         ids.push(
             submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args).await,
         );
@@ -1234,7 +1243,7 @@ async fn test_cc_index_cleanup_on_success() {
 
     for i in 0..3 {
         let mut args = SerializedArguments::new();
-        args.insert("x", &i.to_string());
+        args.insert("x", i.to_string());
         let inv =
             submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args).await;
 
@@ -1318,7 +1327,12 @@ async fn test_trigger_static_string_args_are_json_serialized_for_tasks() {
     assert!(runner.run_one().await.unwrap());
 
     let result = state_backend.get_result(&invocations[0]).await.unwrap();
-    assert_eq!(result, Some("\"hello\"".to_owned()));
+    assert_eq!(
+        result,
+        Some(rustvello_proto::payload::Payload::inline(
+            "\"hello\"".to_owned()
+        ))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

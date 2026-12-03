@@ -9,10 +9,10 @@ pub use joins::{
 use std::sync::Arc;
 
 use rustvello_core::broker::Broker;
-use rustvello_core::client_data_store::ClientDataStoreManager;
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::observability::{CompositeEmitter, EventEmitter, EventLevel};
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::payload::PayloadManager;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::task::{DynTask, ForeignTask, Task, TaskFn, TaskRegistry};
 use rustvello_core::trigger::TriggerManager;
@@ -70,25 +70,20 @@ impl RustvelloApp {
     /// Create a new app with the given config and default in-memory backends.
     #[cfg(feature = "mem")]
     pub fn new(config: AppConfig) -> Self {
-        use rustvello_core::client_data_store::ClientDataStore;
-        use rustvello_proto::config::ClientDataStoreConfig;
-
         let broker: Arc<dyn Broker> = Arc::new(rustvello_mem::broker::MemBroker::new());
         let invocation_control: Arc<dyn InvocationControlBackend> =
             Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new());
         let state_backend: Arc<dyn StateBackend> =
             Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
-        let mem_cds: Arc<dyn ClientDataStore> =
-            Arc::new(rustvello_mem::client_data_store::MemClientDataStore::new());
-        let client_data_store = Arc::new(ClientDataStoreManager::new(
-            mem_cds,
-            ClientDataStoreConfig::default(),
+        let payloads = Arc::new(PayloadManager::new(
+            Arc::new(rustvello_mem::payload_store::MemPayloadStore::new()),
+            rustvello_proto::config::PayloadConfig::default(),
         ));
         let orchestrator = Orchestrator::new(
             invocation_control,
             state_backend,
             broker,
-            client_data_store,
+            payloads,
             None,
             config.auto_final_invocation_purge_hours,
         );
@@ -105,14 +100,14 @@ impl RustvelloApp {
         broker: Arc<dyn Broker>,
         invocation_control: Arc<dyn InvocationControlBackend>,
         state_backend: Arc<dyn StateBackend>,
-        client_data_store: Arc<ClientDataStoreManager>,
+        payloads: Arc<PayloadManager>,
     ) -> Self {
         Self::with_backends_and_triggers(
             config,
             broker,
             invocation_control,
             state_backend,
-            client_data_store,
+            payloads,
             None,
         )
     }
@@ -123,14 +118,14 @@ impl RustvelloApp {
         broker: Arc<dyn Broker>,
         invocation_control: Arc<dyn InvocationControlBackend>,
         state_backend: Arc<dyn StateBackend>,
-        client_data_store: Arc<ClientDataStoreManager>,
+        payloads: Arc<PayloadManager>,
         trigger_manager: Option<TriggerManager>,
     ) -> Self {
         let orchestrator = Orchestrator::new(
             invocation_control,
             state_backend,
             broker,
-            client_data_store,
+            payloads,
             trigger_manager,
             config.auto_final_invocation_purge_hours,
         );
@@ -236,8 +231,9 @@ impl RustvelloApp {
         self.orchestrator.state_backend()
     }
 
-    pub fn client_data_store(&self) -> Arc<ClientDataStoreManager> {
-        self.orchestrator.client_data_store()
+    /// The payload layer: where large arguments and results are stored.
+    pub fn payloads(&self) -> &Arc<PayloadManager> {
+        self.orchestrator.payloads()
     }
 
     /// Get a reference to the trigger manager (if configured).
@@ -271,7 +267,8 @@ impl RustvelloApp {
         self.orchestrator.set_event_emitter(Arc::new(composite));
     }
 
-    /// Purge all data from all backends (orchestrator, broker, state backend).
+    /// Purge all data from all backends (orchestrator, broker, state backend,
+    /// payload store).
     ///
     /// Equivalent to pynenc's `Pynenc.purge()`.
     pub async fn purge(&self) -> RustvelloResult<()> {
@@ -282,7 +279,7 @@ impl RustvelloApp {
     pub fn into_runner(self) -> crate::runner::TaskRunner {
         let crate::orchestration::RunnerPorts {
             broker,
-            client_data_store,
+            payloads,
             invocation_control,
             state_backend,
             trigger_manager,
@@ -298,7 +295,7 @@ impl RustvelloApp {
             trigger_manager,
         )
         .with_shared_event_emitter(event_emitter)
-        .with_client_data_store(client_data_store)
+        .with_payloads(payloads)
     }
 }
 
@@ -429,6 +426,7 @@ mod tests {
             workflow: None,
             is_workflow_defining: false,
             state_backend: Some(app.state_backend()),
+            payloads: Some(Arc::clone(app.payloads())),
             parent_invocation_id: None,
             num_retries: 0,
             trace_context: trace_context.clone(),
@@ -476,6 +474,7 @@ mod tests {
             workflow: None,
             is_workflow_defining: false,
             state_backend: Some(app.state_backend()),
+            payloads: Some(Arc::clone(app.payloads())),
             parent_invocation_id: None,
             num_retries: 0,
             trace_context: persisted,
@@ -544,6 +543,47 @@ mod tests {
         // Result not yet available (task not executed)
         let result = app.get_result(&inv_id).await.unwrap();
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn large_argument_and_result_go_through_the_payload_store() {
+        use rustvello_proto::identifiers::RunnerId;
+
+        let app = make_app();
+        let large = format!("\"{}\"", "x".repeat(200 * 1024));
+        let mut args = SerializedArguments::new();
+        args.insert("x", large.clone());
+        let inv_id = app
+            .submit(&TaskId::new("test", "double"), args)
+            .await
+            .unwrap();
+
+        let invocation = app.state_backend().get_invocation(&inv_id).await.unwrap();
+        let call = app
+            .state_backend()
+            .get_call(&invocation.call_id)
+            .await
+            .unwrap();
+        assert!(call.serialized_arguments.has_stored());
+        let opened = app
+            .payloads()
+            .open_arguments(&call.serialized_arguments)
+            .await
+            .unwrap();
+        assert_eq!(opened["x"], large);
+
+        let runner = RunnerId::new();
+        for status in [InvocationStatus::Pending, InvocationStatus::Running] {
+            app.set_invocation_status(&inv_id, status, &runner)
+                .await
+                .unwrap();
+        }
+        app.set_invocation_result(&inv_id, &large, &runner)
+            .await
+            .unwrap();
+        let stored = app.state_backend().get_result(&inv_id).await.unwrap();
+        assert!(stored.is_some_and(|p| p.is_stored()));
+        assert_eq!(app.get_result(&inv_id).await.unwrap(), Some(large));
     }
 
     #[tokio::test]

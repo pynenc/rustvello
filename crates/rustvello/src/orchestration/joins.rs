@@ -274,13 +274,14 @@ impl Orchestrator {
             .is_ok_and(|record| record.status.is_terminal())
     }
 
+    /// A member's result, opened from the payload store when stored.
     async fn member_result(&self, member: &InvocationId) -> RustvelloResult<serde_json::Value> {
-        Ok(
-            match self.backends.state_backend.get_result(member).await? {
-                Some(raw) => serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw)),
-                None => serde_json::Value::Null,
-            },
-        )
+        let Some(payload) = self.backends.state_backend.get_result(member).await? else {
+            return Ok(serde_json::Value::Null);
+        };
+        let raw = self.backends.payloads.open_shared(&payload).await?;
+        Ok(serde_json::from_str(&raw)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.to_string())))
     }
 
     /// Error description passed to a `call` callback in place of a result.
@@ -327,7 +328,12 @@ impl Orchestrator {
         invocation_id: &InvocationId,
         arguments: SerializedArguments,
     ) -> RustvelloResult<()> {
-        let call = CallDTO::new(step.task_id.clone(), arguments);
+        // The joined results can be large: sealed like any argument.
+        let call = self
+            .backends
+            .payloads
+            .seal_call(CallDTO::new(step.task_id.clone(), arguments))
+            .await?;
         let existing = match self
             .backends
             .invocation_control
@@ -357,6 +363,10 @@ impl Orchestrator {
                             priority: step.priority,
                         },
                     })
+                    .await?;
+                self.backends
+                    .payloads
+                    .hold_call(invocation_id.as_str(), &call)
                     .await?;
                 if created {
                     self.report_published_status(
@@ -412,6 +422,10 @@ impl Orchestrator {
         self.backends
             .state_backend
             .upsert_invocation(invocation, call)
+            .await?;
+        self.backends
+            .payloads
+            .hold_call(invocation_id.as_str(), call)
             .await?;
         if let Some(workflow) = invocation.workflow.as_ref().filter(|_| step.workflow_root) {
             self.backends
@@ -503,7 +517,11 @@ impl Orchestrator {
             for (key, value) in &step.kwargs {
                 arguments.insert(key.clone(), value.clone());
             }
-            let call = CallDTO::new(step.task_id.clone(), arguments);
+            let call = self
+                .backends
+                .payloads
+                .seal_call(CallDTO::new(step.task_id.clone(), arguments))
+                .await?;
             if existing.is_none() {
                 self.backends
                     .invocation_control

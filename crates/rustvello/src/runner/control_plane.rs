@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use rustvello_core::broker::Broker;
-use rustvello_core::client_data_store::ClientDataStoreManager;
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::payload::PayloadManager;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::task::TaskRegistry;
 use rustvello_core::trigger::TriggerManager;
@@ -30,8 +30,9 @@ pub(crate) struct RunnerControlPlane {
     pub(crate) state_backend: Arc<dyn StateBackend>,
     pub(crate) task_catalog: Arc<TaskCatalog>,
     pub(crate) trigger_manager: Option<Arc<TriggerManager>>,
-    /// Client data store the retention purge cleans; `None` skips that step.
-    pub(crate) client_data_store: Option<Arc<ClientDataStoreManager>>,
+    /// Payload layer of the backends. `None` (a runner built without one)
+    /// handles only values under the inline threshold.
+    pub(crate) payloads: Option<Arc<PayloadManager>>,
     shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
@@ -58,7 +59,7 @@ impl RunnerControlPlane {
             state_backend,
             task_catalog: Arc::new(TaskCatalog::from_registry((*task_registry).clone())),
             trigger_manager: trigger_manager.map(Arc::new),
-            client_data_store: None,
+            payloads: None,
             shutdown_tx: Arc::new(shutdown_tx),
         }
     }
@@ -85,7 +86,7 @@ impl RunnerControlPlane {
             state_backend,
             task_catalog,
             trigger_manager: trigger_manager.map(Arc::new),
-            client_data_store: None,
+            payloads: None,
             shutdown_tx: Arc::new(shutdown_tx),
         }
     }
@@ -258,7 +259,7 @@ impl RunnerControlPlane {
             Arc::clone(&self.state_backend),
             Arc::clone(&self.broker),
             self.trigger_manager.as_deref().cloned(),
-            self.client_data_store.clone(),
+            self.payloads.clone(),
             self.config.auto_final_invocation_purge_hours,
         )
     }

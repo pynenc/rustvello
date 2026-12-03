@@ -140,15 +140,21 @@ impl RustvelloApp {
             .await
     }
 
-    /// Get the result of a completed invocation.
+    /// Get the result of a completed invocation (opened from the payload
+    /// store when it is large).
     pub async fn get_result(
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<Option<String>> {
-        self.orchestrator
+        let Some(payload) = self
+            .orchestrator
             .state_backend()
             .get_result(invocation_id)
-            .await
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.payloads().open(&payload).await?))
     }
 
     /// Submit a typed task for distributed execution, returning a typed handle.
@@ -182,6 +188,7 @@ impl RustvelloApp {
             invocation_id,
             self.orchestrator.invocation_control(),
             self.orchestrator.state_backend(),
+            std::sync::Arc::clone(self.payloads()),
         ))
     }
 
@@ -206,6 +213,7 @@ impl RustvelloApp {
             id,
             self.orchestrator.invocation_control(),
             self.orchestrator.state_backend(),
+            std::sync::Arc::clone(self.payloads()),
         ))
     }
 
@@ -251,6 +259,7 @@ impl RustvelloApp {
             invocation_id,
             self.orchestrator.invocation_control(),
             self.orchestrator.state_backend(),
+            std::sync::Arc::clone(self.payloads()),
         ))
     }
 

@@ -318,7 +318,7 @@ impl RustvelloApp {
         }
         let mut resolved = Vec::with_capacity(steps.len());
         for spec in steps {
-            resolved.push(self.resolve_join_step(spec)?);
+            resolved.push(self.resolve_join_step(spec).await?);
         }
         let mut steps = resolved.into_iter();
         let Some(callback) = steps.next() else {
@@ -339,13 +339,22 @@ impl RustvelloApp {
             remaining,
         );
         self.orchestrator.register_join(&join).await?;
+        // Each step's stored arguments are held by the invocation id the step
+        // will run as (known now), so they live until that run is purged.
+        let steps = std::iter::once(&join.callback).chain(&join.remaining_steps);
+        for (link, step) in steps.enumerate() {
+            let holder = join.join_id.nth_in_chain(link).callback_invocation_id();
+            self.payloads()
+                .hold(holder.as_str(), step.kwargs.values())
+                .await?;
+        }
         Ok(JoinHandle {
             join_id,
             invocation_id,
         })
     }
 
-    fn resolve_join_step(&self, spec: JoinStepSpec) -> RustvelloResult<JoinStep> {
+    async fn resolve_join_step(&self, spec: JoinStepSpec) -> RustvelloResult<JoinStep> {
         let task = self.task_catalog.get(&spec.task_id).ok_or_else(|| {
             RustvelloError::TaskNotRegistered {
                 task_id: spec.task_id.clone(),
@@ -362,9 +371,16 @@ impl RustvelloApp {
                 ),
             });
         }
+        // Extra arguments are sealed: a large one goes to the payload store
+        // and the join record keeps its reference.
+        let kwargs = self
+            .payloads()
+            .seal_arguments(&spec.task_id, spec.kwargs)
+            .await?
+            .0;
         Ok(JoinStep {
             task_id: spec.task_id,
-            kwargs: spec.kwargs.0,
+            kwargs,
             arg_name: spec.arg_name,
             queue: config.queue,
             priority: config.priority,

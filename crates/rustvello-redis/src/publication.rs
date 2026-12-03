@@ -17,6 +17,7 @@ use rustvello_proto::{
     call::SerializedArguments,
     identifiers::{InvocationId, RunnerId},
     invocation::{ExecutionAttemptIdentity, InvocationDTO, InvocationHistory, TraceContextCarrier},
+    payload::Payload,
     status::{status_record_transition, InvocationStatus, InvocationStatusRecord},
 };
 
@@ -135,12 +136,22 @@ impl RuntimePublication for RedisPublication {
             let mut conn = self.pool.conn().await?;
             let prior_json: Option<String> =
                 conn.hget(&key, IDENTITY_KEY).await.map_err(redis_err)?;
+            // Workflow data holds payload text; the identity is always inline.
             let prior = prior_json
                 .as_deref()
-                .map(|value| decode(value, "execution identity"))
+                .map(|value| {
+                    let payload = Payload::decode_text(value).map_err(|error| {
+                        RustvelloError::Serialization {
+                            message: format!("execution identity: {error}"),
+                        }
+                    })?;
+                    let text = rustvello_core::payload::expect_inline(&payload, IDENTITY_KEY)?;
+                    decode(text, "execution identity")
+                })
                 .transpose()?;
             let identity = next_execution_identity(prior, retries, incoming)?;
-            let identity_json = encode(&identity, "execution identity")?;
+            let identity_json =
+                Payload::Inline(encode(&identity, "execution identity")?).encode_text();
             let script = redis::Script::new(
                 r#"
                 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -465,7 +476,7 @@ impl RuntimePublication for RedisPublication {
                 .map(|record| history_json(id, record, runner))
                 .collect::<RustvelloResult<Vec<_>>>()?;
             let (payload_mode, payload) = match &change {
-                PublicationChange::Success(result) => ("result", result.clone()),
+                PublicationChange::Success(result) => ("result", result.encode_text()),
                 PublicationChange::Failure(error) => ("error", encode(error, "task error")?),
                 _ => ("none", String::new()),
             };

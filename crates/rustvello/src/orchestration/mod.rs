@@ -29,10 +29,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rustvello_core::broker::Broker;
-use rustvello_core::client_data_store::ClientDataStoreManager;
 use rustvello_core::error::{RustvelloResult, TaskError};
 use rustvello_core::observability::{EventEmitter, NoopEmitter};
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::payload::PayloadManager;
 use rustvello_core::publication::{PublicationChange, PublicationRoute, RuntimePublication};
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::trigger::TriggerManager;
@@ -40,6 +40,7 @@ use rustvello_proto::call::CallDTO;
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
+use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::task_catalog::TaskCatalog;
@@ -60,7 +61,7 @@ pub struct Orchestrator {
 /// Named ports transferred from the application composition root to a runner.
 pub(crate) struct RunnerPorts {
     pub(crate) broker: Arc<dyn Broker>,
-    pub(crate) client_data_store: Arc<ClientDataStoreManager>,
+    pub(crate) payloads: Arc<PayloadManager>,
     pub(crate) invocation_control: Arc<dyn InvocationControlBackend>,
     pub(crate) state_backend: Arc<dyn StateBackend>,
     pub(crate) trigger_manager: Option<TriggerManager>,
@@ -153,7 +154,7 @@ impl Orchestrator {
         orchestrator: Arc<dyn InvocationControlBackend>,
         state_backend: Arc<dyn StateBackend>,
         broker: Arc<dyn Broker>,
-        client_data_store: Arc<ClientDataStoreManager>,
+        payloads: Arc<PayloadManager>,
         trigger_manager: Option<TriggerManager>,
         auto_purge_hours: f64,
     ) -> Self {
@@ -162,7 +163,7 @@ impl Orchestrator {
                 orchestrator,
                 state_backend,
                 broker,
-                client_data_store,
+                payloads,
                 trigger_manager,
             ),
             stored_runner_cache: Arc::new(
@@ -178,7 +179,7 @@ impl Orchestrator {
         state_backend: Arc<dyn StateBackend>,
         broker: Arc<dyn Broker>,
         trigger_manager: Option<TriggerManager>,
-        client_data_store: Option<Arc<ClientDataStoreManager>>,
+        payloads: Option<Arc<PayloadManager>>,
         auto_purge_hours: f64,
     ) -> Self {
         Self {
@@ -187,7 +188,7 @@ impl Orchestrator {
                 state_backend,
                 broker,
                 trigger_manager,
-                client_data_store,
+                payloads,
             ),
             stored_runner_cache: Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
@@ -209,8 +210,9 @@ impl Orchestrator {
         Arc::clone(&self.backends.state_backend)
     }
 
-    pub(crate) fn client_data_store(&self) -> Arc<ClientDataStoreManager> {
-        Arc::clone(&self.backends.client_data_store)
+    /// The payload layer every stored value goes through.
+    pub fn payloads(&self) -> &Arc<PayloadManager> {
+        &self.backends.payloads
     }
 
     pub(crate) fn trigger_manager(&self) -> Option<&TriggerManager> {
@@ -233,6 +235,7 @@ impl Orchestrator {
         self.backends.invocation_control.purge().await?;
         self.backends.broker.purge(None).await?;
         self.backends.state_backend.purge().await?;
+        self.backends.payloads.purge().await?;
         if let Some(trigger_manager) = &self.backends.trigger_manager {
             trigger_manager.store().purge().await?;
         }
@@ -242,7 +245,7 @@ impl Orchestrator {
     pub(crate) fn into_runner_ports(self) -> RunnerPorts {
         RunnerPorts {
             broker: self.backends.broker,
-            client_data_store: self.backends.client_data_store,
+            payloads: self.backends.payloads,
             invocation_control: self.backends.invocation_control,
             state_backend: self.backends.state_backend,
             trigger_manager: self.backends.trigger_manager,
@@ -349,7 +352,7 @@ impl Orchestrator {
         status: InvocationStatus,
         runner_id: &RunnerId,
         task_id: &TaskId,
-        arguments: BTreeMap<String, String>,
+        arguments: BTreeMap<String, Payload>,
     ) -> RustvelloResult<InvocationStatusRecord> {
         if let Some(publication) = self.publication()? {
             let record = publication
@@ -435,6 +438,14 @@ impl Orchestrator {
                 message: "invocation and routing counts differ".to_owned(),
             });
         }
+        // Seal every call before anything is written: a too-large argument
+        // fails the whole registration.
+        let mut sealed = Vec::with_capacity(invocations.len());
+        for (invocation, call) in invocations {
+            let call = self.backends.payloads.seal_call(call.clone()).await?;
+            sealed.push((invocation.clone(), call));
+        }
+        let invocations = sealed.as_slice();
         if let Some(publication) = self.publication()? {
             for ((invocation, call), (queue, priority)) in invocations.iter().zip(routes) {
                 let created = publication
@@ -454,6 +465,10 @@ impl Orchestrator {
                         },
                     })
                     .await?;
+                self.backends
+                    .payloads
+                    .hold_call(invocation.invocation_id.as_str(), call)
+                    .await?;
                 if created {
                     self.report_published_status(
                         &invocation.invocation_id,
@@ -471,6 +486,10 @@ impl Orchestrator {
             self.backends
                 .state_backend
                 .upsert_invocation(inv_dto, call_dto)
+                .await?;
+            self.backends
+                .payloads
+                .hold_call(inv_dto.invocation_id.as_str(), call_dto)
                 .await?;
 
             let record = self
@@ -546,16 +565,50 @@ impl Orchestrator {
         result: &str,
         runner_id: &RunnerId,
         task_id: &TaskId,
-        arguments: BTreeMap<String, String>,
+        arguments: BTreeMap<String, Payload>,
     ) -> RustvelloResult<()> {
+        // Seal first: a result over the size limit, or a large one where no
+        // payload store is configured, fails the invocation.
+        let what = result_what(task_id, invocation_id);
+        let payload = match self.backends.payloads.seal(&what, result.to_owned()).await {
+            Ok(payload) => payload,
+            Err(
+                error @ (rustvello_core::error::RustvelloError::PayloadTooLarge { .. }
+                | rustvello_core::error::RustvelloError::Configuration { .. }),
+            ) => {
+                let error_type = if matches!(
+                    error,
+                    rustvello_core::error::RustvelloError::PayloadTooLarge { .. }
+                ) {
+                    "PayloadTooLarge"
+                } else {
+                    "PayloadStoreMissing"
+                };
+                return self
+                    .set_invocation_exception_with_context(
+                        invocation_id,
+                        error_type,
+                        &error.to_string(),
+                        runner_id,
+                        task_id,
+                        arguments,
+                    )
+                    .await;
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(publication) = self.publication()? {
             publication
                 .change(
                     invocation_id,
                     runner_id,
-                    PublicationChange::Success(result.to_owned()),
+                    PublicationChange::Success(payload.clone()),
                     self.auto_purge_delay_secs > 0,
                 )
+                .await?;
+            self.backends
+                .payloads
+                .hold(invocation_id.as_str(), [&payload])
                 .await?;
             self.report_published_status(
                 invocation_id,
@@ -569,7 +622,11 @@ impl Orchestrator {
         } else {
             self.backends
                 .state_backend
-                .store_result_for_runner(invocation_id, result, runner_id)
+                .store_result_for_runner(invocation_id, &payload, runner_id)
+                .await?;
+            self.backends
+                .payloads
+                .hold(invocation_id.as_str(), [&payload])
                 .await?;
 
             self.set_invocation_status_with_context(
@@ -582,20 +639,12 @@ impl Orchestrator {
             .await?;
         }
 
-        // Trigger result notification
+        // Trigger result notification: the payload as stored, never opened.
         if let Some(ref tm) = self.backends.trigger_manager {
-            let result_value: serde_json::Value =
-                serde_json::from_str(result).unwrap_or_else(|e| {
-                    tracing::warn!(
-                        invocation_id = %invocation_id,
-                        "Failed to parse result as JSON for trigger: {e}; wrapping as string"
-                    );
-                    serde_json::Value::String(result.to_owned())
-                });
             let ctx = rustvello_proto::trigger::ResultContext {
                 invocation_id: invocation_id.clone(),
                 task_id: task_id.clone(),
-                result: result_value,
+                result: payload,
                 arguments,
             };
             tm.report_result(&ctx).await?;
@@ -644,19 +693,20 @@ impl Orchestrator {
         error_message: &str,
         runner_id: &RunnerId,
         task_id: &TaskId,
-        arguments: BTreeMap<String, String>,
+        arguments: BTreeMap<String, Payload>,
     ) -> RustvelloResult<()> {
         let task_error = TaskError {
             error_type: error_type.to_owned(),
             message: error_message.to_owned(),
             traceback: None,
-        };
+        }
+        .bounded(self.backends.payloads.config().inline_threshold);
         if let Some(publication) = self.publication()? {
             publication
                 .change(
                     invocation_id,
                     runner_id,
-                    PublicationChange::Failure(task_error),
+                    PublicationChange::Failure(task_error.clone()),
                     self.auto_purge_delay_secs > 0,
                 )
                 .await?;
@@ -689,8 +739,8 @@ impl Orchestrator {
             let ctx = rustvello_proto::trigger::ExceptionContext {
                 invocation_id: invocation_id.clone(),
                 task_id: task_id.clone(),
-                error_type: error_type.to_owned(),
-                error_message: error_message.to_owned(),
+                error_type: task_error.error_type.clone(),
+                error_message: task_error.message.clone(),
                 arguments,
             };
             tm.report_failure(&ctx).await?;
@@ -739,7 +789,7 @@ impl Orchestrator {
         invocation_id: &InvocationId,
         runner_id: &RunnerId,
         task_id: &TaskId,
-        arguments: BTreeMap<String, String>,
+        arguments: BTreeMap<String, Payload>,
         queue_name: &str,
         priority: f64,
     ) -> RustvelloResult<()> {
@@ -794,7 +844,7 @@ impl Orchestrator {
     pub(crate) async fn get_invocation_arguments(
         &self,
         invocation_id: &InvocationId,
-    ) -> BTreeMap<String, String> {
+    ) -> BTreeMap<String, Payload> {
         let inv_dto = match self
             .backends
             .state_backend
@@ -814,7 +864,7 @@ impl Orchestrator {
     pub async fn get_trigger_context(
         &self,
         invocation_id: &InvocationId,
-    ) -> (TaskId, BTreeMap<String, String>) {
+    ) -> (TaskId, BTreeMap<String, Payload>) {
         let inv_dto = match self
             .backends
             .state_backend
@@ -836,7 +886,7 @@ impl Orchestrator {
         _runner_id: &RunnerId,
         status: InvocationStatus,
         task_id: &TaskId,
-        arguments: BTreeMap<String, String>,
+        arguments: BTreeMap<String, Payload>,
     ) -> RustvelloResult<()> {
         if let Some(tm) = &self.backends.trigger_manager {
             tm.report_status_change(&rustvello_proto::trigger::StatusContext {
@@ -848,5 +898,15 @@ impl Orchestrator {
             .await?;
         }
         Ok(())
+    }
+}
+
+/// Names a result in a size error; the task id is a placeholder when the
+/// caller did not look it up.
+fn result_what(task_id: &TaskId, invocation_id: &InvocationId) -> String {
+    if task_id.module() == "_" && task_id.name() == "_" {
+        format!("result of invocation {invocation_id}")
+    } else {
+        format!("result of task {task_id}")
     }
 }

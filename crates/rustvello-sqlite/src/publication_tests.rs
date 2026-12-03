@@ -64,10 +64,14 @@ fn explicit_sync_applies_to_every_open_without_resetting_data() {
         .unwrap();
         assert_eq!(db.synchronization().unwrap(), ("wal".into(), expected, 40));
         let conn = db.conn.lock().unwrap();
-        conn.execute("INSERT OR IGNORE INTO client_data (data_key,data_value) VALUES ('preserved','original')", []).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO app_infos (app_id,info_json) VALUES ('preserved','original')",
+            [],
+        )
+        .unwrap();
         assert_eq!(
             conn.query_row(
-                "SELECT data_value FROM client_data WHERE data_key='preserved'",
+                "SELECT info_json FROM app_infos WHERE app_id='preserved'",
                 [],
                 |r| r.get::<_, String>(0)
             )

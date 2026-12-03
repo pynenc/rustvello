@@ -2,7 +2,8 @@
 //!
 //! Layout under the key prefix `p`:
 //! - `p orch:parked:<task>\x1f<cc_key>`: sorted set of parked ids, scored by park time;
-//! - `p orch:parked_rec`: hash id -> JSON [`ParkedInvocation`];
+//! - `p orch:parked_rec`: hash id -> JSON [`ParkedInvocation`], plus
+//!   `cc_pairs` (the `(name, digest)` pairs its concurrency keys use);
 //! - `p orch:parked_keys`: set of `<task>\x1f<cc_key>` with parked runs.
 //!
 //! Shared by the orchestrator and the publication.
@@ -40,9 +41,19 @@ fn decode(json: &str) -> RustvelloResult<ParkedInvocation> {
 pub(crate) async fn park(pool: &RedisPool, parked: &ParkedInvocation) -> RustvelloResult<()> {
     let prefix = pool.prefix();
     let task = parked.task_id.to_string();
-    let json = serde_json::to_string(parked).map_err(|error| RustvelloError::Serialization {
-        message: format!("parked invocation: {error}"),
-    })?;
+    // The wake script builds index keys from digests, which Lua cannot
+    // compute: store the pairs with the record.
+    let mut record =
+        serde_json::to_value(parked).map_err(|error| RustvelloError::Serialization {
+            message: format!("parked invocation: {error}"),
+        })?;
+    if let Some(fields) = record.as_object_mut() {
+        fields.insert(
+            "cc_pairs".into(),
+            serde_json::json!(parked.cc_args.cc_arg_pairs()),
+        );
+    }
+    let json = record.to_string();
     let mut conn = pool.conn().await?;
     let mut pipe = redis::pipe();
     pipe.atomic()
@@ -95,12 +106,10 @@ pub(crate) async fn reserve_next(
             else
                 local parked = cjson.decode(record)
                 local pair_keys = {}
-                local empty = true
-                for k, v in pairs(parked['cc_args']) do
-                    empty = false
-                    table.insert(pair_keys, p .. 'orch:cc:' .. task .. '\31' .. k .. '\31' .. v)
+                for _, pair in ipairs(parked['cc_pairs'] or {}) do
+                    table.insert(pair_keys, p .. 'orch:cc:' .. task .. '\31' .. pair[1] .. '\31' .. pair[2])
                 end
-                if empty then
+                if #pair_keys == 0 then
                     table.insert(pair_keys, p .. 'orch:cc:' .. task .. '\31\31')
                 end
                 local intersection = nil

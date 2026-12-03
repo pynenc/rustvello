@@ -199,7 +199,7 @@ impl PayloadManager {
         self.store.usage_stats().await
     }
 
-    fn check_size(&self, what: &dyn Fn() -> String, size: usize) -> RustvelloResult<()> {
+    fn check_size(&self, what: &(dyn Fn() -> String + Sync), size: usize) -> RustvelloResult<()> {
         if size > self.config.max_payload_size {
             return Err(RustvelloError::PayloadTooLarge {
                 what: what(),
@@ -216,7 +216,11 @@ impl PayloadManager {
         self.seal_with(&|| what.to_owned(), text).await
     }
 
-    async fn seal_with(&self, what: &dyn Fn() -> String, text: String) -> RustvelloResult<Payload> {
+    async fn seal_with(
+        &self,
+        what: &(dyn Fn() -> String + Sync),
+        text: String,
+    ) -> RustvelloResult<Payload> {
         self.check_size(what, text.len())?;
         if text.len() < self.config.inline_threshold {
             return Ok(Payload::Inline(text));
@@ -410,8 +414,14 @@ impl PayloadManager {
             .await
     }
 
-    /// The text stored by [`Self::put_keyed`].
+    /// The text stored by [`Self::put_keyed`]. A missing key is an error
+    /// whose message contains `key not found` (clients match on it).
     pub async fn get_keyed(&self, key: &str) -> RustvelloResult<String> {
+        if self.store.meta(key).await?.is_none() {
+            return Err(RustvelloError::state_backend(format!(
+                "key not found: {key}"
+            )));
+        }
         let stored = self.store.get(key).await?;
         tokio::task::spawn_blocking(move || unpack(&stored, None))
             .await
@@ -748,6 +758,8 @@ mod tests {
             m.get_keyed("__pynenc__client_data__:abc").await.unwrap(),
             "value"
         );
+        let missing = m.get_keyed("nope").await.unwrap_err().to_string();
+        assert!(missing.contains("key not found"), "{missing}");
     }
 
     #[tokio::test]

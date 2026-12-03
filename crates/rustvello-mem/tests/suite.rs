@@ -25,9 +25,9 @@ mod trigger_suite {
     rustvello_test_suite::trigger_suite!(MemTriggerStore::new());
 }
 
-mod client_data_store_suite {
-    use rustvello_mem::client_data_store::MemClientDataStore;
-    rustvello_test_suite::client_data_store_suite!(MemClientDataStore::new());
+mod payload_store_suite {
+    use rustvello_mem::payload_store::MemPayloadStore;
+    rustvello_test_suite::payload_store_suite!(MemPayloadStore::new());
 }
 
 mod concurrency_suite {
@@ -55,15 +55,15 @@ mod lifecycle_suite {
 mod purge_suite {
     use std::sync::Arc;
 
-    use rustvello_mem::client_data_store::MemClientDataStore;
     use rustvello_mem::orchestrator::MemOrchestrator;
+    use rustvello_mem::payload_store::MemPayloadStore;
     use rustvello_mem::state_backend::MemStateBackend;
     use rustvello_test_suite::purge::PurgeBackends;
 
     rustvello_test_suite::purge_suite!(PurgeBackends {
         orchestrator: Arc::new(MemOrchestrator::new()),
         state_backend: Arc::new(MemStateBackend::new()),
-        client_data_store: Arc::new(MemClientDataStore::new()),
+        payload_store: Arc::new(MemPayloadStore::new()),
     });
 }
 

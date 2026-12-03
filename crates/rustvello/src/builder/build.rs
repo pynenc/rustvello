@@ -5,9 +5,9 @@ use std::sync::Arc;
 use cistell_core::Resolver;
 use rustvello_core::broker::Broker;
 use rustvello_core::broker::{validate_routing, DEFAULT_QUEUE};
-use rustvello_core::client_data_store::{ClientDataStore, ClientDataStoreManager};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::payload::{PayloadManager, PayloadStore};
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::trigger::{TriggerManager, TriggerStore};
 use rustvello_proto::config::AppConfig;
@@ -21,7 +21,7 @@ struct ResolvedBackends {
     broker: Arc<dyn Broker>,
     orchestrator: Arc<dyn InvocationControlBackend>,
     state_backend: Arc<dyn StateBackend>,
-    client_data_store: Arc<dyn ClientDataStore>,
+    payload_store: Arc<dyn PayloadStore>,
     trigger_store: Arc<dyn TriggerStore>,
 }
 
@@ -111,8 +111,8 @@ impl RustvelloBuilder {
             if self.state_backend.is_none() {
                 self.state_backend = Some(pb.state_backend);
             }
-            if self.client_data_store.is_none() {
-                self.client_data_store = Some(pb.client_data_store);
+            if self.payload_store.is_none() {
+                self.payload_store = Some(pb.payload_store);
             }
             if self.trigger_store.is_none() {
                 self.trigger_store = Some(pb.trigger_store);
@@ -131,14 +131,14 @@ impl RustvelloBuilder {
         let broker = self.resolve_broker()?;
         let orchestrator = self.resolve_orchestrator()?;
         let state_backend = self.resolve_state_backend()?;
-        let cds_backend = self.resolve_client_data_store()?;
-        let cds_manager = Arc::new(ClientDataStoreManager::new(
-            cds_backend,
-            self.client_data_store_config,
+        let payload_store = self.resolve_payload_store()?;
+        let payloads = Arc::new(PayloadManager::new(
+            payload_store,
+            self.payload_config.clone(),
         ));
 
         let mut app =
-            RustvelloApp::with_backends(config, broker, orchestrator, state_backend, cds_manager);
+            RustvelloApp::with_backends(config, broker, orchestrator, state_backend, payloads);
         app.set_task_config_overrides(self.task_config_overrides, self.task_defaults_override);
 
         // Auto-discover tasks from inventory (compile-time registration)
@@ -180,9 +180,7 @@ impl RustvelloBuilder {
                 broker: Arc::new(rustvello_mem::broker::MemBroker::new()),
                 orchestrator: Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new()),
                 state_backend: Arc::new(rustvello_mem::state_backend::MemStateBackend::new()),
-                client_data_store: Arc::new(
-                    rustvello_mem::client_data_store::MemClientDataStore::new(),
-                ),
+                payload_store: Arc::new(rustvello_mem::payload_store::MemPayloadStore::new()),
                 trigger_store: Arc::new(rustvello_mem::trigger::MemTriggerStore::new()),
             })),
             #[cfg(feature = "sqlite")]
@@ -204,10 +202,8 @@ impl RustvelloBuilder {
                     state_backend: Arc::new(
                         rustvello_sqlite::state_backend::SqliteStateBackend::new(Arc::clone(&db)),
                     ),
-                    client_data_store: Arc::new(
-                        rustvello_sqlite::client_data_store::SqliteClientDataStore::new(
-                            Arc::clone(&db),
-                        ),
+                    payload_store: Arc::new(
+                        rustvello_sqlite::payload_store::SqlitePayloadStore::new(Arc::clone(&db)),
                     ),
                     trigger_store: Arc::new(rustvello_sqlite::trigger::SqliteTriggerStore::new(db)),
                 }))
@@ -245,9 +241,9 @@ impl RustvelloBuilder {
                     state_backend: Arc::new(rustvello_redis::prelude::RedisStateBackend::new(
                         Arc::clone(&pool),
                     )),
-                    client_data_store: Arc::new(
-                        rustvello_redis::prelude::RedisClientDataStore::new(Arc::clone(&pool)),
-                    ),
+                    payload_store: Arc::new(rustvello_redis::prelude::RedisPayloadStore::new(
+                        Arc::clone(&pool),
+                    )),
                     trigger_store: Arc::new(rustvello_redis::prelude::RedisTriggerStore::new(pool)),
                 }))
             }
@@ -275,8 +271,8 @@ impl RustvelloBuilder {
                     state_backend: Arc::new(
                         rustvello_postgres::prelude::PostgresStateBackend::new(Arc::clone(&db)),
                     ),
-                    client_data_store: Arc::new(
-                        rustvello_postgres::prelude::PostgresClientDataStore::new(Arc::clone(&db)),
+                    payload_store: Arc::new(
+                        rustvello_postgres::prelude::PostgresPayloadStore::new(Arc::clone(&db)),
                     ),
                     trigger_store: Arc::new(
                         rustvello_postgres::prelude::PostgresTriggerStore::new(db),
@@ -320,8 +316,8 @@ impl RustvelloBuilder {
                     state_backend: Arc::new(
                         rustvello_postgres::prelude::PostgresStateBackend::new(Arc::clone(&db)),
                     ),
-                    client_data_store: Arc::new(
-                        rustvello_postgres::prelude::PostgresClientDataStore::new(Arc::clone(&db)),
+                    payload_store: Arc::new(
+                        rustvello_postgres::prelude::PostgresPayloadStore::new(Arc::clone(&db)),
                     ),
                     trigger_store: Arc::new(
                         rustvello_postgres::prelude::PostgresTriggerStore::new(db),
@@ -347,9 +343,9 @@ impl RustvelloBuilder {
                     state_backend: Arc::new(rustvello_mongo::prelude::MongoStateBackend::new(
                         Arc::clone(&pool),
                     )),
-                    client_data_store: Arc::new(
-                        rustvello_mongo::prelude::MongoClientDataStore::new(Arc::clone(&pool)),
-                    ),
+                    payload_store: Arc::new(rustvello_mongo::prelude::MongoPayloadStore::new(
+                        Arc::clone(&pool),
+                    )),
                     trigger_store: Arc::new(rustvello_mongo::prelude::MongoTriggerStore::new(pool)),
                 }))
             }
@@ -372,9 +368,9 @@ impl RustvelloBuilder {
                     state_backend: Arc::new(rustvello_mongo3::prelude::Mongo3StateBackend::new(
                         Arc::clone(&pool),
                     )),
-                    client_data_store: Arc::new(
-                        rustvello_mongo3::prelude::Mongo3ClientDataStore::new(Arc::clone(&pool)),
-                    ),
+                    payload_store: Arc::new(rustvello_mongo3::prelude::Mongo3PayloadStore::new(
+                        Arc::clone(&pool),
+                    )),
                     trigger_store: Arc::new(rustvello_mongo3::prelude::Mongo3TriggerStore::new(
                         pool,
                     )),
@@ -431,20 +427,19 @@ impl RustvelloBuilder {
         })
     }
 
-    fn resolve_client_data_store(&self) -> RustvelloResult<Arc<dyn ClientDataStore>> {
-        if let Some(ref cds) = self.client_data_store {
-            return Ok(Arc::clone(cds));
+    fn resolve_payload_store(&self) -> RustvelloResult<Arc<dyn PayloadStore>> {
+        if let Some(ref store) = self.payload_store {
+            return Ok(Arc::clone(store));
         }
         #[cfg(feature = "mem")]
         {
             return Ok(Arc::new(
-                rustvello_mem::client_data_store::MemClientDataStore::new(),
+                rustvello_mem::payload_store::MemPayloadStore::new(),
             ));
         }
         #[allow(unreachable_code)]
         Err(RustvelloError::Configuration {
-            message: "no client data store configured and no default backend feature enabled"
-                .into(),
+            message: "no payload store configured and no default backend feature enabled".into(),
         })
     }
 }

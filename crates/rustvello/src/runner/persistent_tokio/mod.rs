@@ -262,13 +262,11 @@ impl PersistentTokioRunner {
         self
     }
 
-    /// Client data store whose entries the retention purge removes once no
-    /// finished invocation holds them. Without it, client data is kept.
-    pub fn with_client_data_store(
-        mut self,
-        client_data_store: Arc<rustvello_core::client_data_store::ClientDataStoreManager>,
-    ) -> Self {
-        self.control_plane.client_data_store = Some(client_data_store);
+    /// The payload layer of the backends: opens stored arguments, stores
+    /// large results and lets the retention purge release them. Without it
+    /// the runner handles only values under the inline threshold (64 KiB).
+    pub fn with_payloads(mut self, payloads: Arc<rustvello_core::payload::PayloadManager>) -> Self {
+        self.control_plane.payloads = Some(payloads);
         self
     }
 

@@ -8,22 +8,22 @@
 //! - [`Mongo3Broker`] — FIFO invocation queue via MongoDB collections
 //! - [`Mongo3Orchestrator`] — Invocation lifecycle management
 //! - [`Mongo3StateBackend`] — Invocation/call persistence in MongoDB documents
-//! - [`Mongo3ClientDataStore`] — Content-hash key-value store
+//! - [`Mongo3PayloadStore`] — Large arguments and results, in chunks
 //! - [`Mongo3TriggerStore`] — Trigger and condition persistence
 
 pub mod broker;
-pub mod client_data_store;
 mod connection;
 mod join;
 pub mod orchestrator;
+pub mod payload_store;
 pub mod state_backend;
 pub mod trigger;
 
 pub mod prelude {
     pub use crate::broker::Mongo3Broker;
-    pub use crate::client_data_store::Mongo3ClientDataStore;
     pub use crate::connection::MongoPool;
     pub use crate::orchestrator::Mongo3Orchestrator;
+    pub use crate::payload_store::Mongo3PayloadStore;
     pub use crate::state_backend::Mongo3StateBackend;
     pub use crate::trigger::Mongo3TriggerStore;
 }

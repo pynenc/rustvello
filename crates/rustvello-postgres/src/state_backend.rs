@@ -16,6 +16,7 @@ use rustvello_proto::identifiers::{
 use rustvello_proto::invocation::{
     InvocationDTO, InvocationHistory, TraceContextCarrier, WorkflowIdentity,
 };
+use rustvello_proto::payload::Payload;
 use rustvello_proto::status::InvocationStatusRecord;
 
 use crate::db::{parse_status, pg_err, Database};
@@ -35,6 +36,13 @@ const STATE_RECORDS: &[(&str, &str)] = &[
     ("workflow_sub_invocations", "sub_invocation_id"),
     ("invocations", "invocation_id"),
 ];
+
+/// Read a payload stored with [`Payload::encode_text`].
+pub(crate) fn decode_payload(text: &str) -> RustvelloResult<Payload> {
+    Payload::decode_text(text).map_err(|e| RustvelloError::Serialization {
+        message: e.to_string(),
+    })
+}
 
 /// PostgreSQL-backed state backend implementation.
 pub struct PostgresStateBackend {
@@ -231,8 +239,8 @@ impl StateBackendCore for PostgresStateBackend {
             RustvelloError::state_backend(format!("invalid task_id in database: {e}"))
         })?;
 
-        let args_map: std::collections::BTreeMap<String, String> = serde_json::from_str(&args_json)
-            .map_err(|e| RustvelloError::Serialization {
+        let args_map: std::collections::BTreeMap<String, Payload> =
+            serde_json::from_str(&args_json).map_err(|e| RustvelloError::Serialization {
                 message: e.to_string(),
             })?;
 
@@ -248,9 +256,10 @@ impl StateBackendCore for PostgresStateBackend {
     async fn store_result(
         &self,
         invocation_id: &InvocationId,
-        result: &str,
+        result: &Payload,
     ) -> RustvelloResult<()> {
         let client = self.db.conn().await?;
+        let result = result.encode_text();
         client
             .execute(
                 "INSERT INTO results (invocation_id, result) VALUES ($1, $2)
@@ -265,9 +274,10 @@ impl StateBackendCore for PostgresStateBackend {
     async fn store_result_for_runner(
         &self,
         invocation_id: &InvocationId,
-        result: &str,
+        result: &Payload,
         runner_id: &RunnerId,
     ) -> RustvelloResult<()> {
+        let result = result.encode_text();
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
         assert_owned(&tx, invocation_id, runner_id).await?;
@@ -300,7 +310,7 @@ impl StateBackendCore for PostgresStateBackend {
         tx.commit().await
     }
 
-    async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<String>> {
+    async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<Payload>> {
         let client = self.db.conn().await?;
         let row = client
             .query_opt(
@@ -309,7 +319,7 @@ impl StateBackendCore for PostgresStateBackend {
             )
             .await
             .map_err(pg_err)?;
-        Ok(row.map(|r| r.get(0)))
+        row.map(|r| decode_payload(r.get(0))).transpose()
     }
 
     async fn store_error(
@@ -419,10 +429,10 @@ impl StateBackendCore for PostgresStateBackend {
     async fn set_retry_carry(
         &self,
         invocation_id: &InvocationId,
-        carry: Option<&str>,
+        carry: Option<&Payload>,
     ) -> RustvelloResult<()> {
         let client = self.db.conn().await?;
-        match carry {
+        match carry.map(Payload::encode_text) {
             Some(carry) => client
                 .execute(
                     "INSERT INTO retry_carries (invocation_id, carry) VALUES ($1, $2)
@@ -445,7 +455,7 @@ impl StateBackendCore for PostgresStateBackend {
     async fn get_retry_carry(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Option<String>> {
+    ) -> RustvelloResult<Option<Payload>> {
         let client = self.db.conn().await?;
         let row = client
             .query_opt(
@@ -454,7 +464,7 @@ impl StateBackendCore for PostgresStateBackend {
             )
             .await
             .map_err(pg_err)?;
-        Ok(row.map(|r| r.get(0)))
+        row.map(|r| decode_payload(r.get(0))).transpose()
     }
 
     async fn purge_invocation(
@@ -466,7 +476,6 @@ impl StateBackendCore for PostgresStateBackend {
         let tx = client.transaction().await.map_err(pg_err)?;
         // Same fence as submission: a replay cannot interleave with the purge.
         tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':submission:' || $1, 0))", &[&id]).await?;
-        let mut held: Vec<String> = Vec::new();
         let call_id: Option<String> = tx
             .query_opt(
                 "SELECT call_id FROM invocations WHERE invocation_id = $1",
@@ -477,14 +486,12 @@ impl StateBackendCore for PostgresStateBackend {
             .map(|row| row.get(0));
         if let Some(call_id) = call_id {
             // Lock the call row so a concurrent registration of the same call waits.
-            let args: Option<String> = tx
-                .query_opt(
-                    "SELECT serialized_arguments FROM calls WHERE call_id = $1 FOR UPDATE",
-                    &[&call_id],
-                )
-                .await
-                .map_err(pg_err)?
-                .map(|row| row.get(0));
+            tx.query_opt(
+                "SELECT 1 FROM calls WHERE call_id = $1 FOR UPDATE",
+                &[&call_id],
+            )
+            .await
+            .map_err(pg_err)?;
             let shared: bool = tx
                 .query_one(
                     "SELECT EXISTS(SELECT 1 FROM invocations
@@ -495,25 +502,11 @@ impl StateBackendCore for PostgresStateBackend {
                 .map_err(pg_err)?
                 .get(0);
             if !shared {
-                if let Some(map) = args.and_then(|args| {
-                    serde_json::from_str::<std::collections::BTreeMap<String, String>>(&args).ok()
-                }) {
-                    held.extend(map.into_values());
-                }
                 tx.execute("DELETE FROM calls WHERE call_id = $1", &[&call_id])
                     .await
                     .map_err(pg_err)?;
             }
         }
-        let result: Option<String> = tx
-            .query_opt(
-                "SELECT result FROM results WHERE invocation_id = $1",
-                &[&id],
-            )
-            .await
-            .map_err(pg_err)?
-            .map(|row| row.get(0));
-        held.extend(result);
         for (table, column) in STATE_RECORDS {
             tx.execute(
                 format!("DELETE FROM {table} WHERE {column} = $1").as_str(),
@@ -523,9 +516,8 @@ impl StateBackendCore for PostgresStateBackend {
             .map_err(pg_err)?;
         }
         tx.commit().await.map_err(pg_err)?;
-        Ok(rustvello_core::purge::PurgedState::with_client_data(
-            held.iter().map(String::as_str),
-        ))
+        // Payload holds are released by the caller (by holder).
+        Ok(rustvello_core::purge::PurgedState::default())
     }
 
     async fn purge(&self) -> RustvelloResult<()> {
@@ -776,11 +768,11 @@ impl StateBackendQuery for PostgresStateBackend {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-        value: &str,
+        value: &Payload,
     ) -> RustvelloResult<()> {
         let client = self.db.conn().await?;
         let key_s = key.to_string();
-        let value_s = value.to_string();
+        let value_s = value.encode_text();
         client
             .execute(
                 "INSERT INTO workflow_data (workflow_id, data_key, data_value)
@@ -797,7 +789,7 @@ impl StateBackendQuery for PostgresStateBackend {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-    ) -> RustvelloResult<Option<String>> {
+    ) -> RustvelloResult<Option<Payload>> {
         let client = self.db.conn().await?;
         let key_s = key.to_string();
         let row = client
@@ -807,7 +799,7 @@ impl StateBackendQuery for PostgresStateBackend {
             )
             .await
             .map_err(pg_err)?;
-        Ok(row.map(|r| r.get(0)))
+        row.map(|r| decode_payload(r.get(0))).transpose()
     }
 
     async fn store_app_info(&self, app_id: &str, info_json: &str) -> RustvelloResult<()> {

@@ -590,12 +590,32 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_parked_order
                 ON parked_invocations(task_id, cc_key, parked_at, seq);
 
-            -- Client data store
-            CREATE TABLE IF NOT EXISTS client_data (
-                data_key TEXT PRIMARY KEY,
-                data_value TEXT NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            -- Payload store: manifests, chunks and holders of large values
+            CREATE TABLE IF NOT EXISTS payloads (
+                digest TEXT PRIMARY KEY,
+                size BIGINT NOT NULL,
+                stored_size BIGINT NOT NULL,
+                codec TEXT NOT NULL,
+                chunks INTEGER NOT NULL,
+                used_at TIMESTAMPTZ NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_payloads_used_at
+                ON payloads(used_at);
+            CREATE TABLE IF NOT EXISTS payload_chunks (
+                digest TEXT NOT NULL,
+                n INTEGER NOT NULL,
+                data BYTEA NOT NULL,
+                PRIMARY KEY (digest, n)
+            );
+            -- Chunks are already compressed: skip TOAST compression.
+            ALTER TABLE payload_chunks ALTER COLUMN data SET STORAGE EXTERNAL;
+            CREATE TABLE IF NOT EXISTS payload_holders (
+                digest TEXT NOT NULL,
+                holder TEXT NOT NULL,
+                PRIMARY KEY (digest, holder)
+            );
+            CREATE INDEX IF NOT EXISTS idx_payload_holders_holder
+                ON payload_holders(holder);
 
             -- Runner heartbeats
             CREATE TABLE IF NOT EXISTS runner_heartbeats (
@@ -830,7 +850,7 @@ impl Database {
 }
 
 /// Version of the DDL batch in `apply_schema_ddl`; bump it whenever that batch changes.
-const SCHEMA_DDL_VERSION: i32 = 3;
+const SCHEMA_DDL_VERSION: i32 = 4;
 
 pub(crate) fn pg_err(e: RustvelloError) -> RustvelloError {
     e

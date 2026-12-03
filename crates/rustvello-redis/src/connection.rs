@@ -21,7 +21,9 @@ pub struct RedisOptions {
     pub delivery_lease_ms: u64,
     /// Maximum queued plus leased invocations in this application namespace.
     pub max_queue_rows: u32,
-    /// Maximum serialized submission/result/error payload size.
+    /// Maximum size of one record: a submission (call with its inline
+    /// arguments), a result or an error. Large values go to the payload store
+    /// and count here only as a reference.
     pub max_payload_bytes: u32,
     /// Verify server-side non-eviction and persistence before accepting work.
     pub require_durable_server: bool,
@@ -34,7 +36,7 @@ impl Default for RedisOptions {
             operation_timeout_ms: 1_000,
             delivery_lease_ms: 5_000,
             max_queue_rows: 10_000,
-            max_payload_bytes: 64 * 1024,
+            max_payload_bytes: 1024 * 1024,
             require_durable_server: false,
         }
     }

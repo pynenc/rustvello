@@ -197,12 +197,8 @@ impl OrchestratorQuery for MemOrchestrator {
         // Determine candidate invocation IDs based on cc_args
         let candidates: HashSet<&Arc<str>> = match cc_args {
             Some(args) => {
-                // Arg-level CC: use per-pair index (sentinel for empty args)
-                let pairs: Vec<(String, String)> = if args.0.is_empty() {
-                    vec![(String::new(), String::new())]
-                } else {
-                    args.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                };
+                // Arg-level CC: per-pair index of digests (sentinel for empty args)
+                let pairs: Vec<(String, String)> = args.cc_arg_pairs();
                 let mut iter = pairs.iter();
                 let Some((k, v)) = iter.next() else {
                     return Ok(Vec::new());

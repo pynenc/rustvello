@@ -7,6 +7,7 @@ use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::invocation::{
     InvocationDTO, InvocationHistory, TraceContextCarrier, WorkflowIdentity,
 };
+use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use rustvello_core::error::TaskError;
@@ -83,10 +84,13 @@ async fn test_results() {
 
     assert!(backend.get_result(&inv_id).await.unwrap().is_none());
 
-    backend.store_result(&inv_id, "42").await.unwrap();
+    backend
+        .store_result(&inv_id, &Payload::inline("42"))
+        .await
+        .unwrap();
     assert_eq!(
         backend.get_result(&inv_id).await.unwrap(),
-        Some("42".to_string())
+        Some(Payload::inline("42"))
     );
 }
 
@@ -154,7 +158,10 @@ async fn test_purge() {
     let inv_id = inv.invocation_id.clone();
 
     backend.upsert_invocation(&inv, &call).await.unwrap();
-    backend.store_result(&inv_id, "42").await.unwrap();
+    backend
+        .store_result(&inv_id, &Payload::inline("42"))
+        .await
+        .unwrap();
     backend.purge().await.unwrap();
 
     // After purge, result should be gone
@@ -354,11 +361,11 @@ async fn test_workflow_data_set_get() {
     let wf_id = InvocationId::from_string("wf-data-1");
 
     backend
-        .set_workflow_data(&wf_id, "key1", "value1")
+        .set_workflow_data(&wf_id, "key1", &Payload::inline("value1"))
         .await
         .unwrap();
     let val = backend.get_workflow_data(&wf_id, "key1").await.unwrap();
-    assert_eq!(val, Some("value1".to_string()));
+    assert_eq!(val, Some(Payload::inline("value1")));
 
     let val = backend.get_workflow_data(&wf_id, "missing").await.unwrap();
     assert!(val.is_none());
@@ -370,15 +377,15 @@ async fn test_workflow_data_update() {
     let wf_id = InvocationId::from_string("wf-data-2");
 
     backend
-        .set_workflow_data(&wf_id, "counter", "1")
+        .set_workflow_data(&wf_id, "counter", &Payload::inline("1"))
         .await
         .unwrap();
     backend
-        .set_workflow_data(&wf_id, "counter", "2")
+        .set_workflow_data(&wf_id, "counter", &Payload::inline("2"))
         .await
         .unwrap();
     let val = backend.get_workflow_data(&wf_id, "counter").await.unwrap();
-    assert_eq!(val, Some("2".to_string()));
+    assert_eq!(val, Some(Payload::inline("2")));
 }
 
 #[tokio::test]
@@ -388,21 +395,21 @@ async fn test_workflow_data_isolation() {
     let wf2 = InvocationId::from_string("wf-iso-2");
 
     backend
-        .set_workflow_data(&wf1, "key", "val1")
+        .set_workflow_data(&wf1, "key", &Payload::inline("val1"))
         .await
         .unwrap();
     backend
-        .set_workflow_data(&wf2, "key", "val2")
+        .set_workflow_data(&wf2, "key", &Payload::inline("val2"))
         .await
         .unwrap();
 
     assert_eq!(
         backend.get_workflow_data(&wf1, "key").await.unwrap(),
-        Some("val1".to_string())
+        Some(Payload::inline("val1"))
     );
     assert_eq!(
         backend.get_workflow_data(&wf2, "key").await.unwrap(),
-        Some("val2".to_string())
+        Some(Payload::inline("val2"))
     );
 }
 
@@ -412,11 +419,54 @@ async fn test_workflow_data_purge() {
     let wf_id = InvocationId::from_string("wf-purge");
 
     backend
-        .set_workflow_data(&wf_id, "key", "val")
+        .set_workflow_data(&wf_id, "key", &Payload::inline("val"))
         .await
         .unwrap();
     backend.purge().await.unwrap();
 
     let val = backend.get_workflow_data(&wf_id, "key").await.unwrap();
     assert!(val.is_none());
+}
+
+#[tokio::test]
+async fn stored_payloads_round_trip_in_records() {
+    use rustvello_proto::payload::{digest_of, Codec, PayloadRef};
+    let backend = make_backend();
+    let stored = Payload::Stored(PayloadRef {
+        digest: digest_of(b"big"),
+        size: 3_000_000,
+        stored_size: 200_000,
+        codec: Codec::Zstd,
+    });
+    let mut args = SerializedArguments::new();
+    args.insert("rows", stored.clone());
+    args.insert("n", "1");
+    let call = CallDTO::new(TaskId::new("test", "load"), args);
+    let inv_id = InvocationId::new();
+    let inv = InvocationDTO::new(inv_id.clone(), call.task_id.clone(), call.call_id.clone());
+    backend.upsert_invocation(&inv, &call).await.unwrap();
+    let got = backend.get_call(&call.call_id).await.unwrap();
+    assert_eq!(got.serialized_arguments, call.serialized_arguments);
+
+    backend.store_result(&inv_id, &stored).await.unwrap();
+    assert_eq!(
+        backend.get_result(&inv_id).await.unwrap(),
+        Some(stored.clone())
+    );
+    backend
+        .set_retry_carry(&inv_id, Some(&stored))
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.get_retry_carry(&inv_id).await.unwrap(),
+        Some(stored.clone())
+    );
+    backend
+        .set_workflow_data(&inv_id, "big", &stored)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.get_workflow_data(&inv_id, "big").await.unwrap(),
+        Some(stored)
+    );
 }

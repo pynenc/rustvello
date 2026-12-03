@@ -7,6 +7,7 @@ use rustvello_core::state_backend::StateBackendQuery;
 
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::invocation::WorkflowIdentity;
+use rustvello_proto::payload::Payload;
 
 use crate::db::{blocking, lock_err, sql_err};
 
@@ -271,12 +272,12 @@ impl StateBackendQuery for SqliteStateBackend {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-        value: &str,
+        value: &Payload,
     ) -> RustvelloResult<()> {
         let db = Arc::clone(&self.db);
         let workflow_id = workflow_id.clone();
         let key = key.to_owned();
-        let value = value.to_owned();
+        let value = value.encode_text();
         blocking(move || {
 
             let conn = db.conn.lock().map_err(lock_err)?;
@@ -295,7 +296,7 @@ impl StateBackendQuery for SqliteStateBackend {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-    ) -> RustvelloResult<Option<String>> {
+    ) -> RustvelloResult<Option<Payload>> {
         let db = Arc::clone(&self.db);
         let workflow_id = workflow_id.clone();
         let key = key.to_owned();
@@ -308,7 +309,7 @@ impl StateBackendQuery for SqliteStateBackend {
                     |row| row.get(0),
                 )
                 .ok();
-            Ok(result)
+            result.as_deref().map(super::decode_payload).transpose()
         })
         .await
     }

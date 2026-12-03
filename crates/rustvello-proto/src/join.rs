@@ -124,9 +124,10 @@ impl FromStr for JoinFailurePolicy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JoinStep {
     pub task_id: TaskId,
-    /// Extra keyword arguments; each value is JSON, like `SerializedArguments`.
+    /// Extra keyword arguments, sealed like any argument: a large one is a
+    /// reference to the payload store, held by this step's invocation id.
     #[serde(default)]
-    pub kwargs: BTreeMap<String, String>,
+    pub kwargs: BTreeMap<String, crate::payload::Payload>,
     /// Parameter that receives the joined results.
     pub arg_name: String,
     pub queue: String,

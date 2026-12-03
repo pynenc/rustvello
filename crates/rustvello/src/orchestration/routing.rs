@@ -167,6 +167,12 @@ impl Orchestrator {
         queue_name: &str,
         priority: f64,
     ) -> RustvelloResult<InvocationId> {
+        // Seal before any write; concurrency arguments reuse the sealed
+        // values so a large one is never copied into an index record.
+        let sealed = self.backends.payloads.seal_call(call_dto.clone()).await?;
+        let call_dto = &sealed;
+        let sealed_cc = cc_args.map(|args| sealed_cc_arguments(args, call_dto));
+        let cc_args = sealed_cc.as_ref();
         let inv_dto = InvocationDTO::new(
             invocation_id.clone(),
             call_dto.task_id.clone(),
@@ -188,6 +194,10 @@ impl Orchestrator {
                     },
                 })
                 .await?;
+            self.backends
+                .payloads
+                .hold_call(invocation_id.as_str(), call_dto)
+                .await?;
             if created {
                 self.report_published_status(
                     invocation_id,
@@ -204,6 +214,10 @@ impl Orchestrator {
         self.backends
             .state_backend
             .upsert_invocation(&inv_dto, call_dto)
+            .await?;
+        self.backends
+            .payloads
+            .hold_call(invocation_id.as_str(), call_dto)
             .await?;
 
         let record = self
@@ -324,4 +338,18 @@ impl Orchestrator {
         }
         Ok(())
     }
+}
+
+/// Concurrency arguments with each value taken from the sealed call when it
+/// has the same name and digest, so a large value is a reference there too.
+fn sealed_cc_arguments(cc_args: &SerializedArguments, call: &CallDTO) -> SerializedArguments {
+    let mut aligned = SerializedArguments::new();
+    for (name, value) in &cc_args.0 {
+        let value = match call.serialized_arguments.0.get(name) {
+            Some(sealed) if sealed.digest() == value.digest() => sealed.clone(),
+            _ => value.clone(),
+        };
+        aligned.0.insert(name.clone(), value);
+    }
+    aligned
 }
