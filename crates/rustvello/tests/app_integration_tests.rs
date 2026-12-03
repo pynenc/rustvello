@@ -50,6 +50,7 @@ fn make_runner_for(app: &RustvelloApp, registry: Arc<TaskRegistry>) -> Persisten
         registry,
         None,
     )
+    .with_payloads(Arc::clone(app.payloads()))
 }
 
 // ===========================================================================

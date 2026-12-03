@@ -417,13 +417,14 @@ pub(crate) async fn execute_invocation_common(
                 // Saved before the Retry status, so the next attempt (which
                 // may start as soon as the retry is queued) always sees it.
                 if let Some(carry) = &planned.carry {
-                    // Seal, store, then hold: a large carry goes to the
+                    // Seal and hold, then store: a large carry goes to the
                     // payload store like a result.
                     let payloads = deps.lifecycle.payloads();
                     let sealed = match carry {
                         Some(text) => Some(
                             payloads
-                                .seal(
+                                .seal_for(
+                                    invocation_id.as_str(),
                                     &format!("retry carry of task {}", inv_dto.task_id),
                                     text.clone(),
                                 )
@@ -434,7 +435,6 @@ pub(crate) async fn execute_invocation_common(
                     deps.state_backend
                         .set_retry_carry(invocation_id, sealed.as_ref())
                         .await?;
-                    payloads.hold(invocation_id.as_str(), sealed.iter()).await?;
                     rustvello_core::failpoints::boundary(
                         "retry.carry_saved",
                         invocation_id.as_str(),

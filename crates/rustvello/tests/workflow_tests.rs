@@ -10,6 +10,7 @@ use rustvello::prelude::*;
 use rustvello_core::context::{InvocationContext, INVOCATION_CTX};
 use rustvello_core::state_backend::{StateBackend, StateBackendCore, StateBackendQuery};
 use rustvello_core::workflow::WorkflowRoot;
+use rustvello_proto::payload::Payload;
 
 #[rustvello::workflow]
 fn deterministic_root_values() -> RustvelloResult<String> {
@@ -32,10 +33,12 @@ async fn workflow_data_set_get() {
     let sb = rustvello_mem::state_backend::MemStateBackend::new();
     let wf_id = InvocationId::new();
 
-    sb.set_workflow_data(&wf_id, "counter", "42").await.unwrap();
+    sb.set_workflow_data(&wf_id, "counter", &Payload::inline("42"))
+        .await
+        .unwrap();
 
     let val = sb.get_workflow_data(&wf_id, "counter").await.unwrap();
-    assert_eq!(val.as_deref(), Some("42"));
+    assert_eq!(val, Some(Payload::inline("42")));
 }
 
 /// Updating workflow data overwrites previous value.
@@ -44,11 +47,15 @@ async fn workflow_data_update() {
     let sb = rustvello_mem::state_backend::MemStateBackend::new();
     let wf_id = InvocationId::new();
 
-    sb.set_workflow_data(&wf_id, "key", "v1").await.unwrap();
-    sb.set_workflow_data(&wf_id, "key", "v2").await.unwrap();
+    sb.set_workflow_data(&wf_id, "key", &Payload::inline("v1"))
+        .await
+        .unwrap();
+    sb.set_workflow_data(&wf_id, "key", &Payload::inline("v2"))
+        .await
+        .unwrap();
 
     let val = sb.get_workflow_data(&wf_id, "key").await.unwrap();
-    assert_eq!(val.as_deref(), Some("v2"));
+    assert_eq!(val, Some(Payload::inline("v2")));
 }
 
 /// Getting non-existent key returns None.
@@ -68,20 +75,20 @@ async fn workflow_data_isolation() {
     let wf1 = InvocationId::new();
     let wf2 = InvocationId::new();
 
-    sb.set_workflow_data(&wf1, "name", "workflow_one")
+    sb.set_workflow_data(&wf1, "name", &Payload::inline("workflow_one"))
         .await
         .unwrap();
-    sb.set_workflow_data(&wf2, "name", "workflow_two")
+    sb.set_workflow_data(&wf2, "name", &Payload::inline("workflow_two"))
         .await
         .unwrap();
 
     assert_eq!(
-        sb.get_workflow_data(&wf1, "name").await.unwrap().as_deref(),
-        Some("workflow_one")
+        sb.get_workflow_data(&wf1, "name").await.unwrap(),
+        Some(Payload::inline("workflow_one"))
     );
     assert_eq!(
-        sb.get_workflow_data(&wf2, "name").await.unwrap().as_deref(),
-        Some("workflow_two")
+        sb.get_workflow_data(&wf2, "name").await.unwrap(),
+        Some(Payload::inline("workflow_two"))
     );
 }
 
@@ -207,6 +214,7 @@ fn workflow_context(
         )),
         is_workflow_defining,
         state_backend: Some(sb),
+        payloads: None,
         parent_invocation_id: None,
         num_retries: 0,
         trace_context: Default::default(),
@@ -358,6 +366,7 @@ async fn workflow_root_rejects_ordinary_task() {
         workflow: None,
         is_workflow_defining: false,
         state_backend: Some(sb),
+        payloads: None,
         parent_invocation_id: None,
         num_retries: 0,
         trace_context: Default::default(),

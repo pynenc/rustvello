@@ -89,7 +89,9 @@ trait aliases used by the application are:
 OrchestratorConcurrency + OrchestratorBlocking + OrchestratorQuery +
 OrchestratorRecovery`
 - `StateBackend = StateBackendCore + StateBackendQuery + StateBackendRunner`
-- `TriggerStore` and `ClientDataStore` provide their own persistence contracts.
+- `TriggerStore` and `PayloadStore` provide their own persistence contracts.
+  `PayloadStore` keeps large arguments and results in chunks; the
+  `PayloadManager` decides what goes there ([payloads](docs/payloads.md)).
 
 Concrete backends may support different combinations. Unsupported behavior
 must return a typed `RustvelloError::NotSupported` or be excluded by an explicit
@@ -102,7 +104,7 @@ The current implementation families are:
 | ------------------- | ------------------------------------------------------------------ |
 | Memory              | Complete local development and test stack                          |
 | SQLite              | Persistent single-host stack                                       |
-| Redis               | Distributed broker, orchestration, state, trigger, and client data |
+| Redis               | Distributed broker, orchestration, state, trigger, and payloads    |
 | PostgreSQL          | Persistent database-backed components                              |
 | MongoDB / MongoDB 3 | Current and legacy-driver database-backed components               |
 | RabbitMQ            | Broker transport; other components must be supplied separately     |
@@ -157,7 +159,7 @@ driven; it does not call Python callbacks.
 
 `rustvello-monitoring` is a read-oriented Axum application. `AppInstance`
 contains trait objects for the broker, orchestrator, state backend, optional
-trigger store, and client data store. Route handlers query those interfaces and
+trigger store, and payload manager. Route handlers query those interfaces and
 render Askama/HTMX views, tables, event and trigger-run evidence, family trees,
 and SVG timelines. Mutating routes such as rerun or purge must use the same
 backend contracts as the engine; monitoring never bypasses the status machine.

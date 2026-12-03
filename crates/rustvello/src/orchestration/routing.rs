@@ -169,7 +169,11 @@ impl Orchestrator {
     ) -> RustvelloResult<InvocationId> {
         // Seal before any write; concurrency arguments reuse the sealed
         // values so a large one is never copied into an index record.
-        let sealed = self.backends.payloads.seal_call(call_dto.clone()).await?;
+        let sealed = self
+            .backends
+            .payloads
+            .seal_call_for(invocation_id.as_str(), call_dto.clone())
+            .await?;
         let call_dto = &sealed;
         let sealed_cc = cc_args.map(|args| sealed_cc_arguments(args, call_dto));
         let cc_args = sealed_cc.as_ref();
@@ -194,10 +198,6 @@ impl Orchestrator {
                     },
                 })
                 .await?;
-            self.backends
-                .payloads
-                .hold_call(invocation_id.as_str(), call_dto)
-                .await?;
             if created {
                 self.report_published_status(
                     invocation_id,
@@ -214,10 +214,6 @@ impl Orchestrator {
         self.backends
             .state_backend
             .upsert_invocation(&inv_dto, call_dto)
-            .await?;
-        self.backends
-            .payloads
-            .hold_call(invocation_id.as_str(), call_dto)
             .await?;
 
         let record = self

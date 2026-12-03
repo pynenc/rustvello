@@ -304,14 +304,21 @@ pub fn render_markdown() -> String {
          suites in `release-gate.yml`), which also runs on pull requests that touch\n\
          a backend, so a failing one blocks the release.\n\n",
     );
-    out.push_str("| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry |\n");
-    out.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+    out.push_str("| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Largest payload |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for row in &matrix {
         out.push_str(&format!("| {} ", row.backend));
         for (_, guarantee) in row.properties() {
             out.push_str(&format!("| {} ", guarantee.level.label()));
         }
-        out.push_str("|\n");
+        // A broker stores no payloads; every other backend keeps them in
+        // chunks, so the default `max_payload_size` holds everywhere.
+        let largest = if row.backend == "rabbitmq" {
+            "n/a"
+        } else {
+            "1 GiB"
+        };
+        out.push_str(&format!("| {largest} |\n"));
     }
     out.push_str(
         "\n*Mixed backends* (for example a RabbitMQ broker with another control\n\
@@ -320,6 +327,12 @@ pub fn render_markdown() -> String {
          queues the retry: the transactional publication when the backend has one,\n\
          otherwise the broker; see\n\
          [Retries, timeouts and cancellation](retries-timeouts-cancellation.md).\n",
+    );
+    out.push_str(
+        "\n*Largest payload* is the default `max_payload_size` (`PayloadConfig`): a\n\
+         larger value is refused before anything is written. Every backend keeps\n\
+         large values in 1 MiB chunks, so the limit is the same everywhere and can be\n\
+         raised; see [Large arguments and results](payloads.md).\n",
     );
     for row in &matrix {
         out.push_str(&format!("\n## {}\n\n", row.backend));

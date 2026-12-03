@@ -129,9 +129,12 @@ impl Orchestrator {
         let task_config = task_catalog.resolve_config(app_config, &call.task_id, task.config());
         // Large arguments go to the payload store before any record; a
         // too-large one fails here with nothing written.
-        let call = self.backends.payloads.seal_call(call).await?;
-
         let invocation_id = requested_id.unwrap_or_default();
+        let call = self
+            .backends
+            .payloads
+            .seal_call_for(invocation_id.as_str(), call)
+            .await?;
         let (parent_id, workflow) =
             Self::resolve_workflow(&invocation_id, &call.task_id, task_config.is_workflow_task);
         let trace_context = Self::resolve_trace_context(explicit_trace_context)?;
@@ -164,11 +167,6 @@ impl Orchestrator {
                     },
                 })
                 .await?;
-            // Hold even when the id existed: holding twice is the same as once.
-            self.backends
-                .payloads
-                .hold_call(invocation_id.as_str(), &call)
-                .await?;
             created
         } else {
             self.backends
@@ -179,10 +177,6 @@ impl Orchestrator {
             self.backends
                 .state_backend
                 .upsert_invocation(&invocation, &call)
-                .await?;
-            self.backends
-                .payloads
-                .hold_call(invocation_id.as_str(), &call)
                 .await?;
             if task_config.is_workflow_task {
                 if let Some(workflow) = workflow.as_ref() {

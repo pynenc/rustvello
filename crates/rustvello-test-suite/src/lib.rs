@@ -19,13 +19,13 @@
 //! ```
 
 pub mod broker;
-pub mod client_data_store;
 pub mod concurrency;
 pub mod helpers;
 pub mod isolation;
 pub mod join;
 pub mod lifecycle;
 pub mod orchestrator;
+pub mod payload_store;
 pub mod purge;
 pub mod state_backend;
 pub mod trigger;

@@ -88,7 +88,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
       "/runners",
       "/atomic-service",
       "/state-backend",
-      "/client-data-store",
+      "/payloads",
       "/invocations",
       "/invocations/timeline",
       "/tasks",

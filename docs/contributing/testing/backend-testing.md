@@ -7,7 +7,7 @@ extending an existing one.
 
 When you create a new backend crate (e.g., `rustvello-dynamodb`) that implements
 one or more core traits (`Broker`, `InvocationControlBackend`, `StateBackend`,
-`TriggerStore`, `ClientDataStore`), follow these steps to wire up the shared
+`TriggerStore`, `PayloadStore`), follow these steps to wire up the shared
 test suite.
 
 ### Step 1: Add the test-suite dependency
@@ -59,9 +59,9 @@ mod trigger_suite {
     rustvello_test_suite::trigger_suite!(YourTriggerStore::new());
 }
 
-mod client_data_store_suite {
-    use your_crate::YourClientDataStore;
-    rustvello_test_suite::client_data_store_suite!(YourClientDataStore::new());
+mod payload_store_suite {
+    use your_crate::YourPayloadStore;
+    rustvello_test_suite::payload_store_suite!(YourPayloadStore::new());
 }
 
 mod lifecycle_suite {
@@ -119,6 +119,15 @@ mod broker_suite {
 }
 
 // ... similar modules for each suite
+
+// The payload store suite has one macro for both kinds: its argument is an
+// expression evaluated inside each async test (it may `.await`), and
+// `ignored:` marks the tests as needing Docker. `make_payload_store` returns
+// the store itself, connected to a shared container.
+mod payload_store_suite {
+    use super::*;
+    rustvello_test_suite::payload_store_suite!(ignored: make_payload_store().await);
+}
 ````
 
 ### Step 3: Implement only the traits you support
@@ -201,7 +210,7 @@ it and fail with a clear error message listing the missing test.
 
 ## Current Backend Coverage
 
-| Backend  | Broker | Orchestrator | StateBackend | TriggerStore | ClientDataStore | Lifecycle |
+| Backend  | Broker | Orchestrator | StateBackend | TriggerStore |  PayloadStore   | Lifecycle |
 | -------- | :----: | :----------: | :----------: | :----------: | :-------------: | :-------: |
 | mem      |   ✅   |      ✅      |      ✅      |      ✅      |       ✅        |    ✅     |
 | sqlite   |   ✅   |      ✅      |      ✅      |      ✅      |       ✅        |    ✅     |

@@ -27,13 +27,24 @@ Every process checks its backends at start-up:
 exits non-zero on a refused read or when no runner is alive
 ([CLI](cli/index.md)).
 
+## Large values
+
+Values of 64 KiB (kibibytes) or more (arguments, results, retry carries,
+workflow data) are kept in chunks of 1 MiB in the same database as the rest of
+the state, in the tables, collections or keys listed for each backend below.
+They need no other rights. How they are written and cleaned up:
+[Large arguments and results](payloads.md).
+
+Since 0.12.0 the client data store tables and collections of earlier versions
+are no longer used; they can be dropped.
+
 ## MongoDB (`backend="mongo"` and `backend="mongo3"`)
 
 | Setting            | Value                                                                                                                                                                                                                                |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Database name      | `<mongo_db>_<app_id>` (default `mongo_db="rustvello"`)                                                                                                                                                                               |
 | Exact name instead | `App(mongo_db="ops_tasks", mongo_db_verbatim=True)`                                                                                                                                                                                  |
-| Collections        | `broker_queue`, `orch_*` (status, retries, auto purge, atomic service timeline), `state_*` (invocations, history, runner contexts, workflow runs), `trg_*` (conditions, definitions, events, trigger runs) and the client data store |
+| Collections        | `broker_queue`, `orch_*` (status, retries, auto purge, atomic service timeline), `state_*` (invocations, history, runner contexts, workflow runs), `trg_*` (conditions, definitions, events, trigger runs), `payloads` and `payload_chunks` (large values) |
 | Minimal role       | `readWrite` on that database                                                                                                                                                                                                         |
 | Indexes            | Created on first connect; needs `readWrite` (a failure is logged and the app runs without them)                                                                                                                                      |
 | `purge()`          | `delete_many` on every collection: `readWrite` is enough; `dropDatabase` is never needed                                                                                                                                             |
@@ -72,7 +83,7 @@ The Python pool objects report the final name:
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Database     | The one in `postgres_url`                                                                                                                                      |
 | Schema       | One schema per application, named after the `app_id` (`CREATE SCHEMA IF NOT EXISTS "<app_id>"`); every connection sets `search_path` to it                     |
-| Tables       | `broker_queue`, `invocations`, `calls`, `results`, `errors`, `history` and the orchestrator, trigger and runner tables, created at first start                 |
+| Tables       | `broker_queue`, `invocations`, `calls`, `results`, `errors`, `history`, the orchestrator, trigger and runner tables, and `payloads`, `payload_chunks`, `payload_holders` (large values), created at first start |
 | Minimal role | `CREATE` on the database at first start (the schema and its tables); afterwards `USAGE` on the schema and `SELECT`, `INSERT`, `UPDATE`, `DELETE` on its tables |
 | `purge()`    | `DELETE` on the app's rows; no `DROP` needed                                                                                                                   |
 
@@ -80,13 +91,14 @@ The Python pool objects report the final name:
 
 | Setting        | Value                                                                                                                    |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Keys           | Prefixed with `rustvello:<app_id>:`                                                                                      |
+| Keys           | Prefixed with `rustvello:<app_id>:`; large values under `rustvello:<app_id>:payload:`                                     |
 | Minimal rights | Read and write on those keys (an ACL rule such as `~rustvello:<app_id>:*` with `+@all`, or a dedicated logical database) |
 | `purge()`      | Deletes the app's keys                                                                                                   |
 
 ## SQLite (`backend="sqlite"`)
 
-One file (`db_path`) holds everything; the process needs read and write
+One file (`db_path`) holds everything, large values included (tables
+`payloads`, `payload_chunks`, `payload_holders`); the process needs read and write
 access to the file and its directory (SQLite creates `-wal` and `-shm` files
 next to it). Every process of the app must use the same path.
 

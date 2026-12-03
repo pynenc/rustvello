@@ -66,7 +66,7 @@
   <text x="1210" y="242" text-anchor="middle" class="small">InvocationControlBackend</text>
   <text x="1210" y="272" text-anchor="middle" class="small">StateBackend</text>
   <text x="1210" y="302" text-anchor="middle" class="small">Broker</text>
-  <text x="1210" y="332" text-anchor="middle" class="small">ClientDataStore</text>
+  <text x="1210" y="332" text-anchor="middle" class="small">PayloadStore</text>
   <text x="1210" y="362" text-anchor="middle" class="small">TriggerManager</text>
 
   <rect x="1085" y="500" width="250" height="108" class="port"/>

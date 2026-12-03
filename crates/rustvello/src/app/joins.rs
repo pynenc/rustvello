@@ -338,9 +338,9 @@ impl RustvelloApp {
             on_member_failure,
             remaining,
         );
-        self.orchestrator.register_join(&join).await?;
         // Each step's stored arguments are held by the invocation id the step
-        // will run as (known now), so they live until that run is purged.
+        // will run as (known now), before the join record refers to them, so
+        // they live until that run is purged.
         let steps = std::iter::once(&join.callback).chain(&join.remaining_steps);
         for (link, step) in steps.enumerate() {
             let holder = join.join_id.nth_in_chain(link).callback_invocation_id();
@@ -348,6 +348,7 @@ impl RustvelloApp {
                 .hold(holder.as_str(), step.kwargs.values())
                 .await?;
         }
+        self.orchestrator.register_join(&join).await?;
         Ok(JoinHandle {
             join_id,
             invocation_id,

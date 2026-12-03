@@ -35,7 +35,7 @@ rustvello-test-suite/src/
 ├── orchestrator.rs         # 10 test functions + orchestrator_suite! + async_orchestrator_suite!
 ├── state_backend.rs        # 7 test functions + state_backend_suite! + async_state_backend_suite!
 ├── trigger.rs              # 11 test functions + trigger_suite! + async_trigger_suite!
-├── client_data_store.rs    # 7 test functions + client_data_store_suite! + async_client_data_store_suite!
+├── payload_store.rs        # payload store tests + payload_store_suite! (also payload_store_suite!(ignored: ..))
 └── lifecycle.rs            # 5 test functions + lifecycle_suite! + async_lifecycle_suite!
 ```
 

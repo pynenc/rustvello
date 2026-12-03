@@ -331,9 +331,9 @@ async fn dev_mode_call_awaits_async_body() {
         Arc::new(rustvello::mem::broker::MemBroker::new()),
         Arc::new(rustvello::mem::orchestrator::MemOrchestrator::new()),
         Arc::new(rustvello::mem::state_backend::MemStateBackend::new()),
-        Arc::new(ClientDataStoreManager::new(
-            Arc::new(rustvello::mem::client_data_store::MemClientDataStore::new()),
-            ClientDataStoreConfig::default(),
+        Arc::new(PayloadManager::new(
+            Arc::new(rustvello::mem::payload_store::MemPayloadStore::new()),
+            PayloadConfig::default(),
         )),
     );
     app.register(TcpEchoTask::new()).unwrap();

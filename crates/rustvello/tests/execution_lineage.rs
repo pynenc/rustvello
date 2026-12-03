@@ -71,7 +71,7 @@ async fn nested_submissions(executor: ExecutorKind, blocking: bool) {
         app.broker(),
         app.orchestrator(),
         app.state_backend(),
-        app.client_data_store(),
+        std::sync::Arc::clone(app.payloads()),
     );
     submitter
         .register_foreign_task(child_id.clone(), TaskConfig::default())

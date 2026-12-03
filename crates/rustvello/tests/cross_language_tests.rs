@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rustvello::prelude::*;
 use rustvello_core::broker::Broker;
-use rustvello_core::client_data_store::ClientDataStoreManager;
+use rustvello_core::payload::PayloadManager;
 use rustvello_core::runner::Runner;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::task::TaskFn;
@@ -23,15 +23,15 @@ struct SharedBackends {
     broker: Arc<dyn Broker>,
     orchestrator: Arc<dyn InvocationControlBackend>,
     state_backend: Arc<dyn StateBackend>,
-    client_data_store: Arc<ClientDataStoreManager>,
+    payloads: Arc<PayloadManager>,
     trigger_manager: TriggerManager,
 }
 
 impl SharedBackends {
     fn new() -> Self {
-        let client_data_store = Arc::new(ClientDataStoreManager::new(
-            Arc::new(rustvello_mem::client_data_store::MemClientDataStore::new()),
-            ClientDataStoreConfig::default(),
+        let payloads = Arc::new(PayloadManager::new(
+            Arc::new(rustvello_mem::payload_store::MemPayloadStore::new()),
+            PayloadConfig::default(),
         ));
         let trigger_manager =
             TriggerManager::new(Arc::new(rustvello_mem::trigger::MemTriggerStore::new()));
@@ -39,7 +39,7 @@ impl SharedBackends {
             broker: Arc::new(rustvello_mem::broker::MemBroker::new()),
             orchestrator: Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new()),
             state_backend: Arc::new(rustvello_mem::state_backend::MemStateBackend::new()),
-            client_data_store,
+            payloads,
             trigger_manager,
         }
     }
@@ -51,7 +51,7 @@ impl SharedBackends {
             Arc::clone(&self.broker),
             Arc::clone(&self.orchestrator),
             Arc::clone(&self.state_backend),
-            Arc::clone(&self.client_data_store),
+            Arc::clone(&self.payloads),
         );
         app.set_trigger_manager(self.trigger_manager.clone());
         app
@@ -219,7 +219,8 @@ async fn rust_and_python_workers_claim_only_their_language() {
             .get_result(&python_invocation)
             .await
             .unwrap()
-            .as_deref(),
+            .as_ref()
+            .and_then(Payload::as_inline),
         Some("\"python:two\"")
     );
 }
@@ -248,6 +249,7 @@ async fn rust_task_can_submit_and_wait_for_python_task() {
                     inv_id,
                     app.orchestrator(),
                     app.state_backend(),
+                    std::sync::Arc::clone(app.payloads()),
                 ))
             })?;
             let python_result = tokio::runtime::Handle::current()
@@ -315,7 +317,8 @@ async fn rust_task_can_submit_and_wait_for_python_task() {
             .get_result(&root)
             .await
             .unwrap()
-            .as_deref(),
+            .as_ref()
+            .and_then(Payload::as_inline),
         Some("\"rust saw python:alpha\"")
     );
 }
@@ -344,6 +347,7 @@ async fn python_task_can_submit_and_wait_for_rust_task() {
                     inv_id,
                     app.orchestrator(),
                     app.state_backend(),
+                    std::sync::Arc::clone(app.payloads()),
                 ))
             })?;
             let rust_result = tokio::runtime::Handle::current()
@@ -411,7 +415,8 @@ async fn python_task_can_submit_and_wait_for_rust_task() {
             .get_result(&root)
             .await
             .unwrap()
-            .as_deref(),
+            .as_ref()
+            .and_then(Payload::as_inline),
         Some("\"python saw rust:beta\"")
     );
 }
@@ -443,6 +448,7 @@ async fn waiting_python_task_records_dependency_on_rust_task() {
                     inv_id,
                     app.orchestrator(),
                     app.state_backend(),
+                    std::sync::Arc::clone(app.payloads()),
                 ))
             })?;
             let rust_result = tokio::runtime::Handle::current()
@@ -569,7 +575,8 @@ async fn rust_trigger_routes_python_task_only_to_python_worker() {
             .get_result(&created[0])
             .await
             .unwrap()
-            .as_deref(),
+            .as_ref()
+            .and_then(Payload::as_inline),
         Some("\"python:from-rust\"")
     );
 }
@@ -630,7 +637,8 @@ async fn python_trigger_routes_rust_task_only_to_rust_worker() {
             .get_result(&created[0])
             .await
             .unwrap()
-            .as_deref(),
+            .as_ref()
+            .and_then(Payload::as_inline),
         Some("\"rust:from-python\"")
     );
 }

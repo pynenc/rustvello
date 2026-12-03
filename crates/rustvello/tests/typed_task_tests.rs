@@ -704,20 +704,16 @@ async fn invocation_sync_failed_variant() {
 async fn call_sync_mode_returns_sync_invocation() {
     let mut config = AppConfig::new("sync-call");
     config.dev_mode_force_sync = true;
-    let cds_backend: std::sync::Arc<dyn rustvello_core::client_data_store::ClientDataStore> =
-        std::sync::Arc::new(rustvello::mem::client_data_store::MemClientDataStore::new());
-    let cds_mgr = std::sync::Arc::new(
-        rustvello_core::client_data_store::ClientDataStoreManager::new(
-            cds_backend,
-            rustvello_proto::config::ClientDataStoreConfig::default(),
-        ),
-    );
+    let payloads = std::sync::Arc::new(rustvello_core::payload::PayloadManager::new(
+        std::sync::Arc::new(rustvello::mem::payload_store::MemPayloadStore::new()),
+        rustvello_proto::config::PayloadConfig::default(),
+    ));
     let mut app = RustvelloApp::with_backends(
         config,
         std::sync::Arc::new(rustvello::mem::broker::MemBroker::new()),
         std::sync::Arc::new(rustvello::mem::orchestrator::MemOrchestrator::new()),
         std::sync::Arc::new(rustvello::mem::state_backend::MemStateBackend::new()),
-        cds_mgr,
+        payloads,
     );
     app.register(AddTask::new()).unwrap();
 
@@ -764,7 +760,7 @@ async fn call_distributed_mode_returns_distributed_invocation() {
         .await
         .unwrap()
         .unwrap();
-    let result: i32 = serde_json::from_str(&result_raw).unwrap();
+    let result: i32 = serde_json::from_str(result_raw.as_inline().unwrap()).unwrap();
     assert_eq!(result, 10);
 }
 
@@ -772,20 +768,16 @@ async fn call_distributed_mode_returns_distributed_invocation() {
 async fn call_sync_retry_loop_succeeds_on_success() {
     let mut config = AppConfig::new("retry");
     config.dev_mode_force_sync = true;
-    let cds_backend: std::sync::Arc<dyn rustvello_core::client_data_store::ClientDataStore> =
-        std::sync::Arc::new(rustvello::mem::client_data_store::MemClientDataStore::new());
-    let cds_mgr = std::sync::Arc::new(
-        rustvello_core::client_data_store::ClientDataStoreManager::new(
-            cds_backend,
-            rustvello_proto::config::ClientDataStoreConfig::default(),
-        ),
-    );
+    let payloads = std::sync::Arc::new(rustvello_core::payload::PayloadManager::new(
+        std::sync::Arc::new(rustvello::mem::payload_store::MemPayloadStore::new()),
+        rustvello_proto::config::PayloadConfig::default(),
+    ));
     let mut app = RustvelloApp::with_backends(
         config,
         std::sync::Arc::new(rustvello::mem::broker::MemBroker::new()),
         std::sync::Arc::new(rustvello::mem::orchestrator::MemOrchestrator::new()),
         std::sync::Arc::new(rustvello::mem::state_backend::MemStateBackend::new()),
-        cds_mgr,
+        payloads,
     );
     app.register(AddTask::new()).unwrap();
 
@@ -802,20 +794,16 @@ async fn call_sync_retry_loop_succeeds_on_success() {
 async fn call_sync_retry_loop_exhausts_retries() {
     let mut config = AppConfig::new("retry-fail");
     config.dev_mode_force_sync = true;
-    let cds_backend: std::sync::Arc<dyn rustvello_core::client_data_store::ClientDataStore> =
-        std::sync::Arc::new(rustvello::mem::client_data_store::MemClientDataStore::new());
-    let cds_mgr = std::sync::Arc::new(
-        rustvello_core::client_data_store::ClientDataStoreManager::new(
-            cds_backend,
-            rustvello_proto::config::ClientDataStoreConfig::default(),
-        ),
-    );
+    let payloads = std::sync::Arc::new(rustvello_core::payload::PayloadManager::new(
+        std::sync::Arc::new(rustvello::mem::payload_store::MemPayloadStore::new()),
+        rustvello_proto::config::PayloadConfig::default(),
+    ));
     let mut app = RustvelloApp::with_backends(
         config,
         std::sync::Arc::new(rustvello::mem::broker::MemBroker::new()),
         std::sync::Arc::new(rustvello::mem::orchestrator::MemOrchestrator::new()),
         std::sync::Arc::new(rustvello::mem::state_backend::MemStateBackend::new()),
-        cds_mgr,
+        payloads,
     );
     app.register(AlwaysFailTask::new()).unwrap();
 
@@ -1027,7 +1015,7 @@ async fn runner_handles_race_condition_gracefully() {
         .get_result(&inv_id)
         .await
         .unwrap()
-        .map(|r| serde_json::from_str(&r).unwrap())
+        .map(|r| serde_json::from_str(r.as_inline().unwrap()).unwrap())
         .unwrap();
     assert_eq!(result, 3);
 }
@@ -1090,130 +1078,81 @@ fn cc_args_argument_level_returns_all_via_call() {
 }
 
 // ---------------------------------------------------------------------------
-// Client Data Store integration tests
+// Payload layer integration tests
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn cds_builder_provides_accessible_manager() {
+async fn payloads_builder_provides_accessible_manager() {
     let app = Rustvello::builder()
-        .app_id("cds-test")
+        .app_id("payloads-test")
         .memory()
         .build()
         .await
         .unwrap();
-    let cds = app.client_data_store();
-    // Should be able to store and resolve
-    let small = "tiny";
-    let result = cds.store_if_large(small).await.unwrap();
-    assert_eq!(result, small); // Below threshold → inline
+    let payloads = app.payloads();
+    // Below the inline threshold a value stays inline.
+    let sealed = payloads.seal("small", "tiny".to_owned()).await.unwrap();
+    assert!(!sealed.is_stored());
+    assert_eq!(sealed, "tiny");
 }
 
 #[tokio::test]
-async fn cds_store_and_resolve_round_trip() {
-    use rustvello_core::client_data_store::is_reference;
-
+async fn payloads_seal_and_open_round_trip() {
     let app = Rustvello::builder()
-        .app_id("cds-round-trip")
+        .app_id("payloads-round-trip")
         .memory()
-        .client_data_store_config({
-            let mut cfg = rustvello_proto::config::ClientDataStoreConfig::default();
-            cfg.min_size_to_cache = 10;
-            cfg
-        })
+        .payload_config(rustvello_proto::config::PayloadConfig::default().with_inline_threshold(10))
         .build()
         .await
         .unwrap();
-    let cds = app.client_data_store();
+    let payloads = app.payloads();
 
-    let payload = "a]".repeat(20); // 40 bytes, above threshold of 10
-    let key = cds.store_if_large(&payload).await.unwrap();
-    assert!(is_reference(&key));
-
-    let resolved = cds.resolve(&key).await.unwrap();
-    assert_eq!(resolved, payload);
+    let value = "a]".repeat(20); // 40 bytes, above the threshold of 10
+    let sealed = payloads.seal("value", value.clone()).await.unwrap();
+    assert!(sealed.is_stored());
+    assert_eq!(payloads.open(&sealed).await.unwrap(), value);
 }
 
 #[tokio::test]
-async fn cds_disabled_returns_inline() {
-    use rustvello_core::client_data_store::is_reference;
-
+async fn payloads_purge_clears_data() {
     let app = Rustvello::builder()
-        .app_id("cds-disabled")
+        .app_id("payloads-purge")
         .memory()
-        .client_data_store_config({
-            let mut cfg = rustvello_proto::config::ClientDataStoreConfig::default();
-            cfg.disabled = true;
-            cfg.min_size_to_cache = 1;
-            cfg
-        })
+        .payload_config(rustvello_proto::config::PayloadConfig::default().with_inline_threshold(5))
         .build()
         .await
         .unwrap();
-    let cds = app.client_data_store();
+    let payloads = app.payloads();
 
-    let payload = "x".repeat(200);
-    let result = cds.store_if_large(&payload).await.unwrap();
-    assert!(!is_reference(&result));
-    assert_eq!(result, payload);
-}
+    let sealed = payloads.seal("value", "purge me".to_owned()).await.unwrap();
+    assert!(sealed.is_stored());
 
-#[tokio::test]
-async fn cds_purge_clears_data() {
-    use rustvello_core::client_data_store::is_reference;
-
-    let app = Rustvello::builder()
-        .app_id("cds-purge")
-        .memory()
-        .client_data_store_config({
-            let mut cfg = rustvello_proto::config::ClientDataStoreConfig::default();
-            cfg.min_size_to_cache = 5;
-            cfg
-        })
-        .build()
-        .await
-        .unwrap();
-    let cds = app.client_data_store();
-
-    let payload = "purge me";
-    let key = cds.store_if_large(payload).await.unwrap();
-    assert!(is_reference(&key));
-
-    cds.purge().await.unwrap();
-
-    let err = cds.resolve(&key).await;
-    assert!(err.is_err());
+    payloads.purge().await.unwrap();
+    assert!(payloads.open(&sealed).await.is_err());
 }
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn cds_sqlite_round_trip() {
-    use rustvello_core::client_data_store::is_reference;
-
+async fn payloads_sqlite_round_trip() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("cds_test.db");
+    let db_path = dir.path().join("payloads_test.db");
 
     let app = Rustvello::builder()
-        .app_id("cds-sqlite")
-        .sqlite(db_path.to_str().unwrap(), "cds-sqlite")
-        .client_data_store_config({
-            let mut cfg = rustvello_proto::config::ClientDataStoreConfig::default();
-            cfg.min_size_to_cache = 10;
-            cfg
-        })
+        .app_id("payloads-sqlite")
+        .sqlite(db_path.to_str().unwrap(), "payloads-sqlite")
+        .payload_config(rustvello_proto::config::PayloadConfig::default().with_inline_threshold(10))
         .build()
         .await
         .unwrap();
-    let cds = app.client_data_store();
+    let payloads = app.payloads();
 
-    let payload = "x".repeat(100);
-    let key = cds.store_if_large(&payload).await.unwrap();
-    assert!(is_reference(&key));
+    let value = "x".repeat(100);
+    let sealed = payloads.seal("value", value.clone()).await.unwrap();
+    assert!(sealed.is_stored());
+    assert_eq!(payloads.open(&sealed).await.unwrap(), value);
 
-    let resolved = cds.resolve(&key).await.unwrap();
-    assert_eq!(resolved, payload);
-
-    cds.purge().await.unwrap();
-    assert!(cds.resolve(&key).await.is_err());
+    payloads.purge().await.unwrap();
+    assert!(payloads.open(&sealed).await.is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,6 +1365,7 @@ async fn workflow_child_inherits_parent_workflow() {
         workflow: Some(parent_wf.clone()),
         is_workflow_defining: true,
         state_backend: Some(app.state_backend()),
+        payloads: None,
         parent_invocation_id: None,
         num_retries: 0,
         trace_context: Default::default(),
@@ -1490,6 +1430,7 @@ async fn workflow_chain_shares_identity() {
         workflow: Some(wf0.clone()),
         is_workflow_defining: true,
         state_backend: Some(app.state_backend()),
+        payloads: None,
         parent_invocation_id: None,
         num_retries: 0,
         trace_context: Default::default(),
@@ -1516,6 +1457,7 @@ async fn workflow_chain_shares_identity() {
         workflow: Some(wf1.clone()),
         is_workflow_defining: false,
         state_backend: Some(app.state_backend()),
+        payloads: None,
         parent_invocation_id: Some(inv0.clone()),
         num_retries: 0,
         trace_context: Default::default(),
@@ -1586,6 +1528,7 @@ async fn explicit_child_workflow_creates_sub_workflow() {
         workflow: Some(parent_wf.clone()),
         is_workflow_defining: true,
         state_backend: Some(app.state_backend()),
+        payloads: None,
         parent_invocation_id: None,
         num_retries: 0,
         trace_context: Default::default(),

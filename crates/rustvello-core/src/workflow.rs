@@ -163,20 +163,18 @@ impl DeterministicExecutor {
 
         // Generate new value and store
         let value = generator();
-        let sealed = crate::payload::seal_with(
-            self.payloads.as_deref(),
-            &format!("workflow value {operation_key:?}"),
-            value.clone(),
-        )
-        .await?;
+        let what = format!("workflow value {operation_key:?}");
+        let sealed = match &self.payloads {
+            Some(payloads) => {
+                payloads
+                    .seal_for(self.workflow_id.as_str(), &what, value.clone())
+                    .await?
+            }
+            None => Payload::Inline(value.clone()),
+        };
         self.state_backend
             .set_workflow_data(&self.workflow_id, &operation_key, &sealed)
             .await?;
-        if let Some(payloads) = &self.payloads {
-            payloads
-                .hold(self.workflow_id.as_str(), std::iter::once(&sealed))
-                .await?;
-        }
 
         // Update total count
         let total_count_key = format!("counter:{operation}");

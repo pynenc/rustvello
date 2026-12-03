@@ -20,6 +20,7 @@ retries-timeouts-cancellation
 idempotency
 configuration/index
 storage-and-permissions
+payloads
 monitoring/index
 guarantees
 migrating-from-celery

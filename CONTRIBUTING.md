@@ -238,7 +238,7 @@ let instance = AppInstance {
     broker: app.broker(),
     orchestrator: app.orchestrator(),
     state_backend: app.state_backend(),
-    client_data_store: app.client_data_store(),
+    payloads: std::sync::Arc::clone(app.payloads()),
     task_ids: vec![/* your task IDs */],
 };
 

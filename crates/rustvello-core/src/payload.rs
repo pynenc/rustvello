@@ -18,18 +18,21 @@
 //! also holds its workflow data) plus [`PINNED_HOLDER`] for values written
 //! by key ([`PayloadManager::put_keyed`]), which only a full purge removes.
 //!
-//! The order of writes makes a crash harmless:
+//! The order of writes never loses a value a record refers to:
 //!
 //! 1. [`PayloadManager::seal`] writes the value (or, when it exists, refreshes
 //!    its "last used" time);
-//! 2. the caller writes the record that holds the reference;
-//! 3. the caller calls [`PayloadManager::hold`] for the record's owner.
+//! 2. [`PayloadManager::hold`] records the owner (an invocation id) that will
+//!    refer to it ([`PayloadManager::seal_for`] and
+//!    [`PayloadManager::seal_call_for`] do 1 and 2);
+//! 3. the caller writes the record that holds the reference.
 //!
 //! [`PayloadManager::release`] drops an owner's holds when it is purged, and
 //! [`PayloadManager::sweep`] deletes values that nobody holds and that were
-//! not used for [`PayloadConfig::sweep_grace_secs`]. A crash between 1 and 3
+//! not used for [`PayloadConfig::sweep_grace_secs`]. A crash between 1 and 2
 //! leaves a value with no holder, which the sweep removes after the grace
-//! period; it can never delete a value a record still holds.
+//! period. A crash between 2 and 3 keeps the value until its owner's id is
+//! released (or a full purge): a small leak, never a lost value.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -241,6 +244,28 @@ impl PayloadManager {
         Ok(Payload::Stored(meta))
     }
 
+    /// [`Self::seal`], then hold the result for `holder`. Call it before
+    /// writing the record that will hold the value: a crash after the hold
+    /// keeps the value (until its holder is purged) rather than losing it.
+    pub async fn seal_for(
+        &self,
+        holder: &str,
+        what: &str,
+        text: String,
+    ) -> RustvelloResult<Payload> {
+        let payload = self.seal(what, text).await?;
+        self.hold(holder, std::iter::once(&payload)).await?;
+        Ok(payload)
+    }
+
+    /// [`Self::seal_call`], then hold its arguments for `holder` (the
+    /// invocation id), before the caller writes any record.
+    pub async fn seal_call_for(&self, holder: &str, call: CallDTO) -> RustvelloResult<CallDTO> {
+        let call = self.seal_call(call).await?;
+        self.hold_call(holder, &call).await?;
+        Ok(call)
+    }
+
     /// [`Self::seal`] for a payload: a large inline one is stored, a stored
     /// one is returned as is.
     pub async fn seal_payload(&self, what: &str, payload: Payload) -> RustvelloResult<Payload> {
@@ -256,6 +281,11 @@ impl PayloadManager {
         task_id: &TaskId,
         arguments: SerializedArguments,
     ) -> RustvelloResult<SerializedArguments> {
+        // Check every size first, so a refused call stores nothing.
+        for (name, payload) in &arguments.0 {
+            let what = || format!("argument {name:?} of task {task_id}");
+            self.check_size(&what, payload.size() as usize)?;
+        }
         let mut sealed = BTreeMap::new();
         for (name, payload) in arguments.0 {
             let payload = match payload {
@@ -645,6 +675,7 @@ impl PayloadStore for LocalPayloadStore {
 }
 
 #[cfg(test)]
+#[allow(clippy::clone_on_ref_ptr)]
 mod tests {
     use super::*;
 
@@ -695,10 +726,13 @@ mod tests {
         );
         let mut args = SerializedArguments::new();
         args.insert("rows", "x".repeat(11));
+        args.insert("first", "y".repeat(8));
         let err = m
             .seal_arguments(&TaskId::new("app", "load"), args)
             .await
             .unwrap_err();
+        // Nothing stored: the first argument was not written either.
+        assert_eq!(m.usage_stats().await[0].1, "0");
         let msg = err.to_string();
         assert!(msg.contains("argument \"rows\" of task"), "{msg}");
         assert!(msg.contains("11 bytes"), "{msg}");

@@ -3,7 +3,7 @@ name: rustvello
 description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, concurrency limits, group/chord/chain joins, running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
 license: MIT
 metadata:
-  rustvello-version: "0.11"
+  rustvello-version: "0.12"
 ---
 
 # Rustvello
@@ -15,7 +15,7 @@ the calls shown here exist in the version below.
 
 ## Requirements
 
-- `rustvello` **0.11.x** (`pip install "rustvello>=0.11,<0.12"`), CPython 3.12+.
+- `rustvello` **0.12.x** (`pip install "rustvello>=0.12,<0.13"`), CPython 3.12+.
   Check with `python -c "import rustvello; print(rustvello.__version__)"`.
 - SQLite needs nothing else. Other backends need their server (PostgreSQL,
   Redis, MongoDB, RabbitMQ).
@@ -34,6 +34,8 @@ investigate|status|list|cancel` against a SQLite file.
 - Calling a task submits it and returns an `Invocation` at once.
   `invocation.result(timeout=...)` waits until a worker finishes it.
   Arguments and results are JSON (dicts, lists, str, int, float, bool, None).
+  Large values are fine: from 64 KiB they are compressed and stored once in
+  the backend, up to `max_payload_size` (1 GiB by default).
 - Nothing runs unless a worker runs: `app.run()` in-process, or
   `python -m rustvello.worker module:app` as its own process.
 - Execution is **at least once**: a retry re-runs the whole body. Give external
@@ -268,6 +270,7 @@ has recipes for timelines, workflows and triggers.
 | `RuntimeError: Task failed: <YourError>: …`          | The task raised after all allowed retries | Fix the cause; add the class to `retry_for` only if a retry can succeed                                                                  |
 | `InvocationCancelledError`                           | Someone cancelled it                      | Not an error of the task; check who cancelled before resubmitting                                                                        |
 | `ValueError` from `register()` / `on_cron()`         | Invalid cron expression or a foreign task | Fix the expression (5 or 6 fields)                                                                                                       |
+| `PayloadTooLargeError`                               | An argument or result is over `max_payload_size` (1 GiB by default) | Pass a reference (a file path, an object key) instead of the data, or raise the limit                                   |
 | Status stays `RETRY`                                 | Waiting for its backoff                   | Expected; the not-before time is in the backend                                                                                          |
 
 ## Safe to run without asking

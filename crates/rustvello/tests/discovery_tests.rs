@@ -91,7 +91,7 @@ async fn auto_discover_tasks_are_executable() {
     let mut args = std::collections::BTreeMap::new();
     args.insert("a".to_string(), "3".to_string());
     args.insert("b".to_string(), "7".to_string());
-    let serialized = SerializedArguments(args);
+    let serialized = SerializedArguments::from_inline(args);
 
     let result = task.execute(&serialized).unwrap();
     assert_eq!(result, "10");
@@ -112,7 +112,7 @@ async fn auto_discover_noop_task_executable() {
     use rustvello_proto::call::SerializedArguments;
     let mut args = std::collections::BTreeMap::new();
     args.insert("__args__".to_string(), "null".to_string());
-    let serialized = SerializedArguments(args);
+    let serialized = SerializedArguments::from_inline(args);
     let result = task.execute(&serialized).unwrap();
     assert_eq!(result, "\"done\"");
 }

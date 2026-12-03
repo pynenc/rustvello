@@ -287,7 +287,7 @@ async fn assert_exactly_one_invocation(f: &Fixture, point: &str) {
         .await
         .unwrap();
     assert_eq!(
-        call.serialized_arguments.0.get("batch").map(String::as_str),
+        call.serialized_arguments.inline("batch"),
         Some("7"),
         "{point}: trigger arguments survive recovery"
     );

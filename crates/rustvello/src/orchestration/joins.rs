@@ -332,7 +332,10 @@ impl Orchestrator {
         let call = self
             .backends
             .payloads
-            .seal_call(CallDTO::new(step.task_id.clone(), arguments))
+            .seal_call_for(
+                invocation_id.as_str(),
+                CallDTO::new(step.task_id.clone(), arguments),
+            )
             .await?;
         let existing = match self
             .backends
@@ -363,10 +366,6 @@ impl Orchestrator {
                             priority: step.priority,
                         },
                     })
-                    .await?;
-                self.backends
-                    .payloads
-                    .hold_call(invocation_id.as_str(), &call)
                     .await?;
                 if created {
                     self.report_published_status(
@@ -422,10 +421,6 @@ impl Orchestrator {
         self.backends
             .state_backend
             .upsert_invocation(invocation, call)
-            .await?;
-        self.backends
-            .payloads
-            .hold_call(invocation_id.as_str(), call)
             .await?;
         if let Some(workflow) = invocation.workflow.as_ref().filter(|_| step.workflow_root) {
             self.backends
@@ -520,7 +515,10 @@ impl Orchestrator {
             let call = self
                 .backends
                 .payloads
-                .seal_call(CallDTO::new(step.task_id.clone(), arguments))
+                .seal_call_for(
+                    invocation_id.as_str(),
+                    CallDTO::new(step.task_id.clone(), arguments),
+                )
                 .await?;
             if existing.is_none() {
                 self.backends

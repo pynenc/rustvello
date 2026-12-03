@@ -13,6 +13,7 @@ use rustvello_core::state_backend::StateBackend;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::RunnerId;
 use rustvello_proto::invocation::InvocationDTO;
+use rustvello_proto::payload::Payload;
 use rustvello_proto::status::InvocationStatus;
 
 use crate::helpers::test_task_id;
@@ -65,7 +66,7 @@ pub async fn test_full_lifecycle_success(b: &BackendTriple) {
 
     // 6. Store result
     b.state_backend
-        .store_result(&inv_id, r#""done""#)
+        .store_result(&inv_id, &Payload::inline(r#""done""#))
         .await
         .unwrap();
 
@@ -74,7 +75,7 @@ pub async fn test_full_lifecycle_success(b: &BackendTriple) {
     assert_eq!(status.status, InvocationStatus::Success);
 
     let result = b.state_backend.get_result(&inv_id).await.unwrap();
-    assert_eq!(result, Some(r#""done""#.to_string()));
+    assert_eq!(result, Some(Payload::inline(r#""done""#)));
 }
 
 /// Lifecycle with failure: register → route → retrieve → fail → store error.
@@ -177,7 +178,7 @@ pub async fn test_purge_all_backends(b: &BackendTriple) {
         .await
         .unwrap();
     b.state_backend
-        .store_result(&inv_id, r#""purged""#)
+        .store_result(&inv_id, &Payload::inline(r#""purged""#))
         .await
         .unwrap();
 

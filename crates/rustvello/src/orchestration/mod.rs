@@ -442,7 +442,11 @@ impl Orchestrator {
         // fails the whole registration.
         let mut sealed = Vec::with_capacity(invocations.len());
         for (invocation, call) in invocations {
-            let call = self.backends.payloads.seal_call(call.clone()).await?;
+            let call = self
+                .backends
+                .payloads
+                .seal_call_for(invocation.invocation_id.as_str(), call.clone())
+                .await?;
             sealed.push((invocation.clone(), call));
         }
         let invocations = sealed.as_slice();
@@ -465,10 +469,6 @@ impl Orchestrator {
                         },
                     })
                     .await?;
-                self.backends
-                    .payloads
-                    .hold_call(invocation.invocation_id.as_str(), call)
-                    .await?;
                 if created {
                     self.report_published_status(
                         &invocation.invocation_id,
@@ -486,10 +486,6 @@ impl Orchestrator {
             self.backends
                 .state_backend
                 .upsert_invocation(inv_dto, call_dto)
-                .await?;
-            self.backends
-                .payloads
-                .hold_call(inv_dto.invocation_id.as_str(), call_dto)
                 .await?;
 
             let record = self
@@ -570,7 +566,12 @@ impl Orchestrator {
         // Seal first: a result over the size limit, or a large one where no
         // payload store is configured, fails the invocation.
         let what = result_what(task_id, invocation_id);
-        let payload = match self.backends.payloads.seal(&what, result.to_owned()).await {
+        let payload = match self
+            .backends
+            .payloads
+            .seal_for(invocation_id.as_str(), &what, result.to_owned())
+            .await
+        {
             Ok(payload) => payload,
             Err(
                 error @ (rustvello_core::error::RustvelloError::PayloadTooLarge { .. }
@@ -606,10 +607,6 @@ impl Orchestrator {
                     self.auto_purge_delay_secs > 0,
                 )
                 .await?;
-            self.backends
-                .payloads
-                .hold(invocation_id.as_str(), [&payload])
-                .await?;
             self.report_published_status(
                 invocation_id,
                 runner_id,
@@ -623,10 +620,6 @@ impl Orchestrator {
             self.backends
                 .state_backend
                 .store_result_for_runner(invocation_id, &payload, runner_id)
-                .await?;
-            self.backends
-                .payloads
-                .hold(invocation_id.as_str(), [&payload])
                 .await?;
 
             self.set_invocation_status_with_context(

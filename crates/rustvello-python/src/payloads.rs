@@ -38,7 +38,7 @@ pub(crate) fn manager<S: PayloadStore + 'static>(
     Arc::new(PayloadManager::new(Arc::new(store), config))
 }
 
-/// Seal the call's arguments, write the invocation, then hold its payloads.
+/// Seal and hold the call's arguments, then write the invocation.
 pub(crate) async fn upsert_invocation<B: StateBackend + ?Sized>(
     backend: &B,
     payloads: &PayloadManager,
@@ -46,18 +46,17 @@ pub(crate) async fn upsert_invocation<B: StateBackend + ?Sized>(
     call: CallDTO,
     workflow: Option<&WorkflowIdentity>,
 ) -> RustvelloResult<()> {
-    let call = payloads.seal_call(call).await?;
-    backend.upsert_invocation(invocation, &call).await?;
-    payloads
-        .hold_call(invocation.invocation_id.as_str(), &call)
+    let call = payloads
+        .seal_call_for(invocation.invocation_id.as_str(), call)
         .await?;
+    backend.upsert_invocation(invocation, &call).await?;
     if let Some(workflow) = workflow {
         backend.store_workflow_run(workflow).await?;
     }
     Ok(())
 }
 
-/// Seal a result, store it, then hold it by its invocation.
+/// Seal a result and hold it by its invocation, then store it.
 pub(crate) async fn store_result<B: StateBackend + ?Sized>(
     backend: &B,
     payloads: &PayloadManager,
@@ -65,14 +64,13 @@ pub(crate) async fn store_result<B: StateBackend + ?Sized>(
     result: &str,
 ) -> RustvelloResult<()> {
     let what = format!("result of invocation {invocation_id}");
-    let payload = payloads.seal(&what, result.to_owned()).await?;
-    backend.store_result(invocation_id, &payload).await?;
-    payloads
-        .hold(invocation_id.as_str(), std::iter::once(&payload))
-        .await
+    let payload = payloads
+        .seal_for(invocation_id.as_str(), &what, result.to_owned())
+        .await?;
+    backend.store_result(invocation_id, &payload).await
 }
 
-/// Seal a workflow value, store it, then hold it by the workflow root.
+/// Seal a workflow value and hold it by the workflow root, then store it.
 pub(crate) async fn set_workflow_data<B: StateBackend + ?Sized>(
     backend: &B,
     payloads: &PayloadManager,
@@ -81,13 +79,10 @@ pub(crate) async fn set_workflow_data<B: StateBackend + ?Sized>(
     value: &str,
 ) -> RustvelloResult<()> {
     let what = format!("workflow data {key:?} of workflow {workflow_id}");
-    let payload = payloads.seal(&what, value.to_owned()).await?;
-    backend
-        .set_workflow_data(workflow_id, key, &payload)
+    let payload = payloads
+        .seal_for(workflow_id.as_str(), &what, value.to_owned())
         .await?;
-    payloads
-        .hold(workflow_id.as_str(), std::iter::once(&payload))
-        .await
+    backend.set_workflow_data(workflow_id, key, &payload).await
 }
 
 /// The opened text of an optional payload.

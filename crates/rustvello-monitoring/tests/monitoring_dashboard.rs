@@ -599,7 +599,8 @@ async fn test_stored_payloads_show_as_references() {
         .text()
         .await
         .expect("detail body");
-    assert!(detail.contains("&lt;stored 200.0 KB") || detail.contains("<stored 200.0 KB"));
+    // The preview, HTML-escaped (`<` becomes an entity).
+    assert!(detail.contains("stored 200.0 KB"));
     assert!(detail.contains(&format!("/payloads/{digest}")));
     assert!(
         !detail.contains(&"x".repeat(1000)),

@@ -195,7 +195,11 @@ impl Orchestrator {
             run.task_id.clone(),
             json_value_to_serialized_args(&run.arguments),
         );
-        let call_dto = self.backends.payloads.seal_call(call_dto).await?;
+        let call_dto = self
+            .backends
+            .payloads
+            .seal_call_for(invocation_id.as_str(), call_dto)
+            .await?;
         let existing = match self
             .backends
             .invocation_control
@@ -226,10 +230,6 @@ impl Orchestrator {
                         route,
                     })
                     .await?;
-                self.backends
-                    .payloads
-                    .hold_call(invocation_id.as_str(), &call_dto)
-                    .await?;
             }
             return Ok(());
         }
@@ -258,10 +258,6 @@ impl Orchestrator {
         self.backends
             .state_backend
             .upsert_invocation(&inv_dto, &call_dto)
-            .await?;
-        self.backends
-            .payloads
-            .hold_call(invocation_id.as_str(), &call_dto)
             .await?;
         failpoints::boundary("trigger.fallback.stored", invocation_id.as_str()).await?;
         let registered_history = self
