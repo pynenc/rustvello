@@ -3,27 +3,51 @@ use std::collections::BTreeMap;
 
 use crate::config::ArgumentPrintMode;
 use crate::identifiers::{CallId, TaskId};
+use crate::payload::Payload;
 
 /// Serialized arguments for a task call.
 ///
-/// Arguments are stored as a sorted map of key-value pairs where
-/// values are JSON-serialized strings. Sorting ensures deterministic
-/// hashing for deduplication.
+/// A sorted map from argument name to its [`Payload`]: the serialized value
+/// inline, or a reference to the payload store for a large one. Sorting
+/// ensures deterministic hashing for deduplication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SerializedArguments(pub BTreeMap<String, String>);
+pub struct SerializedArguments(pub BTreeMap<String, Payload>);
 
 impl SerializedArguments {
     pub fn new() -> Self {
         Self(BTreeMap::new())
     }
 
-    pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
+    pub fn insert(&mut self, key: impl Into<String>, value: impl Into<Payload>) {
         self.0.insert(key.into(), value.into());
+    }
+
+    /// The inline text of an argument; `None` when it is missing or stored.
+    pub fn inline(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(Payload::as_inline)
+    }
+
+    /// Whether any argument is kept in the payload store.
+    pub fn has_stored(&self) -> bool {
+        self.0.values().any(Payload::is_stored)
+    }
+
+    /// Build from inline texts (what a caller serializes).
+    pub fn from_inline(values: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self(
+            values
+                .into_iter()
+                .map(|(k, v)| (k, Payload::Inline(v)))
+                .collect(),
+        )
     }
 
     /// Compute a deterministic hash of the serialized arguments.
     /// Used to generate the `args_id` component of `CallId`.
     /// Returns `"no_args"` for empty argument maps (matches pynenc convention).
+    ///
+    /// It hashes each value's digest, so the id is the same whether a value
+    /// is inline or in the payload store.
     pub fn compute_args_id(&self) -> String {
         if self.0.is_empty() {
             return "no_args".to_string();
@@ -31,12 +55,11 @@ impl SerializedArguments {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         for (k, v) in &self.0 {
-            // Use JSON-escaped keys and values to prevent delimiter collisions
+            // JSON-escaped key, then the value's digest: no delimiter collisions
             let ek = serde_json::to_string(k).unwrap_or_else(|_| k.clone());
-            let ev = serde_json::to_string(v).unwrap_or_else(|_| v.clone());
             hasher.update(ek.as_bytes());
             hasher.update(b"=");
-            hasher.update(ev.as_bytes());
+            hasher.update(v.digest().as_bytes());
             hasher.update(b";");
         }
         crate::hex::lower_hex(&hasher.finalize())
@@ -50,8 +73,9 @@ impl Default for SerializedArguments {
 }
 
 impl SerializedArguments {
-    /// Convert arguments into individual `(key, value)` pairs for per-pair
-    /// concurrency-control indexing.
+    /// Convert arguments into individual `(key, value digest)` pairs for
+    /// per-pair concurrency-control indexing. The digest stands for the value,
+    /// so a large argument never ends up in an index key.
     ///
     /// When the argument map is present but empty, a sentinel `("", "")` pair
     /// is returned so that `Some(empty_args)` is distinguishable from `None`
@@ -64,7 +88,10 @@ impl SerializedArguments {
         if self.0.is_empty() {
             vec![(String::new(), String::new())]
         } else {
-            self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            self.0
+                .iter()
+                .map(|(k, v)| (k.clone(), v.digest().into_owned()))
+                .collect()
         }
     }
 }
@@ -94,25 +121,18 @@ impl SerializedArguments {
                 format!("{{{}}}", keys.join(", "))
             }
             ArgumentPrintMode::Full => {
-                let pairs: Vec<String> = self.0.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+                let pairs: Vec<String> = self
+                    .0
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.preview(usize::MAX)))
+                    .collect();
                 format!("{{{}}}", pairs.join(", "))
             }
             ArgumentPrintMode::Truncated => {
                 let pairs: Vec<String> = self
                     .0
                     .iter()
-                    .map(|(k, v)| {
-                        if v.len() > truncate_length {
-                            // Safe UTF-8 truncation: find the last char boundary
-                            let end = v
-                                .char_indices()
-                                .nth(truncate_length)
-                                .map_or(v.len(), |(i, _)| i);
-                            format!("{k}: {}...", &v[..end])
-                        } else {
-                            format!("{k}: {v}")
-                        }
-                    })
+                    .map(|(k, v)| format!("{k}: {}", v.preview(truncate_length)))
                     .collect();
                 format!("{{{}}}", pairs.join(", "))
             }
@@ -236,6 +256,25 @@ mod tests {
         args2.insert("c", "d");
 
         assert_ne!(args1.compute_args_id(), args2.compute_args_id());
+    }
+
+    #[test]
+    fn args_id_is_the_same_inline_or_stored() {
+        use crate::payload::{digest_of, Codec, PayloadRef};
+        let mut inline = SerializedArguments::new();
+        inline.insert("x", "big value");
+        let mut stored = SerializedArguments::new();
+        stored.insert(
+            "x",
+            PayloadRef {
+                digest: digest_of(b"big value"),
+                size: 9,
+                stored_size: 9,
+                codec: Codec::None,
+            },
+        );
+        assert_eq!(inline.compute_args_id(), stored.compute_args_id());
+        assert_eq!(inline.cc_arg_pairs(), stored.cc_arg_pairs());
     }
 
     #[test]

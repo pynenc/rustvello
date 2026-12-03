@@ -18,7 +18,8 @@ pub async fn get_execution_identity(
         .get_workflow_data(invocation_id, IDENTITY_KEY)
         .await?
         .map(|value| {
-            serde_json::from_str(&value).map_err(|error| RustvelloError::Serialization {
+            let value = crate::payload::expect_inline(&value, IDENTITY_KEY)?;
+            serde_json::from_str(value).map_err(|error| RustvelloError::Serialization {
                 message: error.to_string(),
             })
         })
@@ -41,7 +42,11 @@ pub async fn begin_execution(
             message: error.to_string(),
         })?;
     backend
-        .set_workflow_data(invocation_id, IDENTITY_KEY, &encoded)
+        .set_workflow_data(
+            invocation_id,
+            IDENTITY_KEY,
+            &rustvello_proto::payload::Payload::Inline(encoded),
+        )
         .await?;
     Ok(identity)
 }

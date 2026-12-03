@@ -41,6 +41,7 @@ pub struct InvocationHandle<R: DeserializeOwned = String> {
     invocation_id: InvocationId,
     orchestrator: Arc<dyn InvocationControlBackend>,
     state_backend: Arc<dyn StateBackend>,
+    payloads: Arc<crate::payload::PayloadManager>,
     _result_type: PhantomData<R>,
 }
 
@@ -50,11 +51,13 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
         invocation_id: InvocationId,
         orchestrator: Arc<dyn InvocationControlBackend>,
         state_backend: Arc<dyn StateBackend>,
+        payloads: Arc<crate::payload::PayloadManager>,
     ) -> Self {
         Self {
             invocation_id,
             orchestrator,
             state_backend,
+            payloads,
             _result_type: PhantomData,
         }
     }
@@ -95,6 +98,7 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
                             self.invocation_id
                         ),
                     })?;
+                let raw = self.payloads.open_shared(&raw).await?;
                 serde_json::from_str(&raw).map_err(|e| RustvelloError::Serialization {
                     message: e.to_string(),
                 })
@@ -164,6 +168,7 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
             invocation_id: self.invocation_id,
             orchestrator: self.orchestrator,
             state_backend: self.state_backend,
+            payloads: self.payloads,
             _result_type: PhantomData,
         }
     }

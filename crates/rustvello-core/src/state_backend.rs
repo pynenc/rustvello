@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{CallId, ExecutorKind, InvocationId, RunnerId, TaskLanguage};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
+use rustvello_proto::payload::Payload;
 
 use crate::context::RunnerContext;
 
@@ -178,8 +179,14 @@ pub trait StateBackendCore: Send + Sync {
     // --- Result storage ---
 
     /// Store the result of a successful invocation.
-    async fn store_result(&self, invocation_id: &InvocationId, result: &str)
-        -> RustvelloResult<()>;
+    ///
+    /// The payload layer has already sealed `result`: a large one is a
+    /// reference to the payload store.
+    async fn store_result(
+        &self,
+        invocation_id: &InvocationId,
+        result: &Payload,
+    ) -> RustvelloResult<()>;
 
     /// Store runner completion data, with backend-specific ownership fencing.
     ///
@@ -188,14 +195,15 @@ pub trait StateBackendCore: Send + Sync {
     async fn store_result_for_runner(
         &self,
         invocation_id: &InvocationId,
-        result: &str,
+        result: &Payload,
         _runner_id: &RunnerId,
     ) -> RustvelloResult<()> {
         self.store_result(invocation_id, result).await
     }
 
     /// Retrieve the result of a completed invocation.
-    async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<String>>;
+    /// Open it with the payload layer when it is stored.
+    async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<Payload>>;
 
     /// Store error information for a failed invocation.
     async fn store_error(
@@ -231,19 +239,19 @@ pub trait StateBackendCore: Send + Sync {
     // --- Retry carry ---
 
     /// Store the value a task hands to its next attempt when it raises
-    /// `Retry` with a carry (JSON text). `None` removes it. Each call
+    /// `Retry` with a carry (sealed JSON text). `None` removes it. Each call
     /// replaces the previous value. [`Self::purge`] removes every carry.
     async fn set_retry_carry(
         &self,
         invocation_id: &InvocationId,
-        carry: Option<&str>,
+        carry: Option<&Payload>,
     ) -> RustvelloResult<()>;
 
     /// The carry stored by [`Self::set_retry_carry`], if any.
     async fn get_retry_carry(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Option<String>>;
+    ) -> RustvelloResult<Option<Payload>>;
 
     // --- Cleanup ---
 
@@ -257,8 +265,8 @@ pub trait StateBackendCore: Send + Sync {
     /// no other invocation shares it. Idempotent; transactional where the
     /// backend has transactions.
     ///
-    /// Returns the client-data keys the removed call and result held, so the
-    /// caller can remove those no one else uses. See [`crate::purge`].
+    /// The caller releases the invocation's payload holds. See
+    /// [`crate::purge`].
     async fn purge_invocation(
         &self,
         invocation_id: &InvocationId,
@@ -376,7 +384,7 @@ pub trait StateBackendQuery: Send + Sync {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-        value: &str,
+        value: &Payload,
     ) -> RustvelloResult<()>;
 
     /// Get a value from the workflow's key-value data store.
@@ -384,7 +392,7 @@ pub trait StateBackendQuery: Send + Sync {
         &self,
         workflow_id: &InvocationId,
         key: &str,
-    ) -> RustvelloResult<Option<String>>;
+    ) -> RustvelloResult<Option<Payload>>;
 
     // --- App info storage ---
 

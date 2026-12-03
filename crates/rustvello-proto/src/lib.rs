@@ -12,6 +12,7 @@ mod hex;
 pub mod identifiers;
 pub mod invocation;
 pub mod join;
+pub mod payload;
 pub mod status;
 pub mod trigger;
 
@@ -21,6 +22,7 @@ pub mod prelude {
     pub use crate::identifiers::*;
     pub use crate::invocation::*;
     pub use crate::join::*;
+    pub use crate::payload::*;
     pub use crate::status::*;
     pub use crate::trigger::*;
 }

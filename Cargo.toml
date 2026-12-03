@@ -72,6 +72,7 @@ tokio = { version = "1.53.2", features = ["full"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+zstd = "0.13"
 uuid = { version = "1.28.0", features = ["v4", "v5", "serde"] }
 croner = "=4.0.1"
 # ring and native certs, as lapin 2 had: lapin 4 defaults to aws-lc-rs, and two rustls

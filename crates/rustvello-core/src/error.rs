@@ -143,6 +143,17 @@ pub enum RustvelloError {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
+    // --- Payload errors ---
+    /// A value is larger than `PayloadConfig::max_payload_size`. Raised
+    /// before anything is written.
+    #[error("{what} is {size} bytes, more than the largest payload allowed ({limit} bytes, PayloadConfig::max_payload_size)")]
+    PayloadTooLarge {
+        /// What the value is, for example `argument "rows" of task app.load`.
+        what: String,
+        size: u64,
+        limit: u64,
+    },
+
     // --- Config errors ---
     /// Configuration error
     #[error("configuration error: {message}")]
@@ -197,6 +208,15 @@ impl RustvelloError {
     pub fn runner_err(message: impl Into<String>) -> Self {
         Self::Infrastructure {
             kind: InfraErrorKind::Other,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    /// A stored payload is missing, incomplete or does not match its digest.
+    pub fn payload_corrupt(message: impl Into<String>) -> Self {
+        Self::Infrastructure {
+            kind: InfraErrorKind::DataCorruption,
             message: message.into(),
             source: None,
         }

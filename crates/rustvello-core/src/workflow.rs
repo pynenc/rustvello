@@ -1,6 +1,8 @@
 //! Explicit workflow-root operations and deterministic replay support.
 
 use std::collections::HashMap;
+
+use rustvello_proto::payload::Payload;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -37,11 +39,13 @@ impl WorkflowRoot {
             });
         }
 
+        let payloads = ctx.payloads.clone();
         let state_backend = ctx
             .state_backend
             .ok_or(RustvelloError::WorkflowContextUnavailable)?;
         Ok(Self {
-            executor: DeterministicExecutor::new(workflow.workflow_id, state_backend),
+            executor: DeterministicExecutor::new(workflow.workflow_id, state_backend)
+                .with_payloads(payloads),
         })
     }
 
@@ -94,6 +98,9 @@ fn current_runtime_handle() -> RustvelloResult<tokio::runtime::Handle> {
 pub(crate) struct DeterministicExecutor {
     workflow_id: InvocationId,
     state_backend: Arc<dyn StateBackend>,
+    /// Seals and opens generated values (a large one goes to the payload
+    /// store). `None` keeps every value inline.
+    payloads: Option<Arc<crate::payload::PayloadManager>>,
     operation_counters: HashMap<String, u64>,
 }
 
@@ -103,8 +110,15 @@ impl DeterministicExecutor {
         Self {
             workflow_id,
             state_backend,
+            payloads: None,
             operation_counters: HashMap::new(),
         }
+    }
+
+    /// Use `payloads` to seal and open generated values.
+    fn with_payloads(mut self, payloads: Option<Arc<crate::payload::PayloadManager>>) -> Self {
+        self.payloads = payloads;
+        self
     }
 
     /// Get the next sequence number for an operation type.
@@ -144,14 +158,25 @@ impl DeterministicExecutor {
             .get_workflow_data(&self.workflow_id, &operation_key)
             .await?
         {
-            return Ok(value);
+            return crate::payload::open_with(self.payloads.as_deref(), &value).await;
         }
 
         // Generate new value and store
         let value = generator();
+        let sealed = crate::payload::seal_with(
+            self.payloads.as_deref(),
+            &format!("workflow value {operation_key:?}"),
+            value.clone(),
+        )
+        .await?;
         self.state_backend
-            .set_workflow_data(&self.workflow_id, &operation_key, &value)
+            .set_workflow_data(&self.workflow_id, &operation_key, &sealed)
             .await?;
+        if let Some(payloads) = &self.payloads {
+            payloads
+                .hold(self.workflow_id.as_str(), std::iter::once(&sealed))
+                .await?;
+        }
 
         // Update total count
         let total_count_key = format!("counter:{operation}");
@@ -159,13 +184,13 @@ impl DeterministicExecutor {
             .state_backend
             .get_workflow_data(&self.workflow_id, &total_count_key)
             .await?
-            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|s| s.as_inline().and_then(|s| s.parse::<u64>().ok()))
             .unwrap_or(0);
         self.state_backend
             .set_workflow_data(
                 &self.workflow_id,
                 &total_count_key,
-                &current_total.max(sequence).to_string(),
+                &Payload::Inline(current_total.max(sequence).to_string()),
             )
             .await?;
 
@@ -180,14 +205,18 @@ impl DeterministicExecutor {
             .get_workflow_data(&self.workflow_id, base_time_key)
             .await?
         {
-            let dt = DateTime::parse_from_rfc3339(&stored)
+            let dt = DateTime::parse_from_rfc3339(stored.as_inline().unwrap_or_default())
                 .map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc));
             return Ok(dt);
         }
 
         let base_time = Utc::now();
         self.state_backend
-            .set_workflow_data(&self.workflow_id, base_time_key, &base_time.to_rfc3339())
+            .set_workflow_data(
+                &self.workflow_id,
+                base_time_key,
+                &Payload::Inline(base_time.to_rfc3339()),
+            )
             .await?;
         Ok(base_time)
     }
@@ -262,7 +291,7 @@ mod tests {
     // We use a simple inline implementation to avoid depending on rustvello-mem
     // in the core crate.
     struct TestStateBackend {
-        data: std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
+        data: std::sync::Mutex<HashMap<String, HashMap<String, Payload>>>,
     }
 
     impl TestStateBackend {
@@ -298,10 +327,10 @@ mod tests {
                 message: format!("call not found: {id}"),
             })
         }
-        async fn store_result(&self, _id: &InvocationId, _r: &str) -> RustvelloResult<()> {
+        async fn store_result(&self, _id: &InvocationId, _r: &Payload) -> RustvelloResult<()> {
             Ok(())
         }
-        async fn get_result(&self, _id: &InvocationId) -> RustvelloResult<Option<String>> {
+        async fn get_result(&self, _id: &InvocationId) -> RustvelloResult<Option<Payload>> {
             Ok(None)
         }
         async fn store_error(
@@ -332,11 +361,11 @@ mod tests {
         async fn set_retry_carry(
             &self,
             _id: &InvocationId,
-            _carry: Option<&str>,
+            _carry: Option<&Payload>,
         ) -> RustvelloResult<()> {
             Ok(())
         }
-        async fn get_retry_carry(&self, _id: &InvocationId) -> RustvelloResult<Option<String>> {
+        async fn get_retry_carry(&self, _id: &InvocationId) -> RustvelloResult<Option<Payload>> {
             Ok(None)
         }
         async fn purge(&self) -> RustvelloResult<()> {
@@ -357,14 +386,14 @@ mod tests {
             &self,
             workflow_id: &InvocationId,
             key: &str,
-            value: &str,
+            value: &Payload,
         ) -> RustvelloResult<()> {
             self.data
                 .lock()
                 .unwrap()
                 .entry(workflow_id.as_str().to_string())
                 .or_default()
-                .insert(key.to_string(), value.to_string());
+                .insert(key.to_string(), value.clone());
             Ok(())
         }
 
@@ -372,7 +401,7 @@ mod tests {
             &self,
             workflow_id: &InvocationId,
             key: &str,
-        ) -> RustvelloResult<Option<String>> {
+        ) -> RustvelloResult<Option<Payload>> {
             Ok(self
                 .data
                 .lock()
@@ -655,7 +684,7 @@ mod tests {
         assert_eq!(result, "generated_value_1");
 
         let stored = backend.get_workflow_data(&wf_id, "test:1").await.unwrap();
-        assert_eq!(stored, Some("generated_value_1".to_string()));
+        assert_eq!(stored, Some(Payload::inline("generated_value_1")));
     }
 
     #[tokio::test]
@@ -692,15 +721,15 @@ mod tests {
 
         assert_eq!(
             backend.get_workflow_data(&wf_id, "test:1").await.unwrap(),
-            Some("value_1".to_string())
+            Some(Payload::inline("value_1"))
         );
         assert_eq!(
             backend.get_workflow_data(&wf_id, "test:2").await.unwrap(),
-            Some("value_2".to_string())
+            Some(Payload::inline("value_2"))
         );
         assert_eq!(
             backend.get_workflow_data(&wf_id, "test:3").await.unwrap(),
-            Some("value_3".to_string())
+            Some(Payload::inline("value_3"))
         );
     }
 
@@ -802,15 +831,15 @@ mod tests {
 
         assert_eq!(
             backend.get_workflow_data(&wf_id, "type_a:1").await.unwrap(),
-            Some("a_value".to_string())
+            Some(Payload::inline("a_value"))
         );
         assert_eq!(
             backend.get_workflow_data(&wf_id, "type_b:1").await.unwrap(),
-            Some("b_value".to_string())
+            Some(Payload::inline("b_value"))
         );
         assert_eq!(
             backend.get_workflow_data(&wf_id, "type_a:2").await.unwrap(),
-            Some("a_value_2".to_string())
+            Some(Payload::inline("a_value_2"))
         );
     }
 
@@ -1041,12 +1070,12 @@ mod tests {
         let backend = Arc::new(TestStateBackend::new());
 
         backend
-            .set_workflow_data(&wf_id, "test_key", "test_value")
+            .set_workflow_data(&wf_id, "test_key", &Payload::inline("test_value"))
             .await
             .unwrap();
 
         let retrieved = backend.get_workflow_data(&wf_id, "test_key").await.unwrap();
-        assert_eq!(retrieved, Some("test_value".to_string()));
+        assert_eq!(retrieved, Some(Payload::inline("test_value")));
 
         let non_existent = backend
             .get_workflow_data(&wf_id, "non_existent")

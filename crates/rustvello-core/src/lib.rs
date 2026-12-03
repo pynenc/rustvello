@@ -6,7 +6,8 @@
 //! - [`InvocationControlBackend`] — atomic invocation control-state persistence
 //! - [`StateBackend`] — persistence of invocations and results
 //! - [`Runner`] — task execution engine
-//! - [`ClientDataStore`] — external storage for large serialized values
+//! - [`PayloadStore`] — storage for large values (arguments, results), used
+//!   through [`payload::PayloadManager`]
 //!
 //! See `rustvello-mem` for in-memory implementations (testing),
 //! `rustvello-sqlite` for SQLite (single-host production),
@@ -16,7 +17,6 @@
 
 pub mod broker;
 pub mod call;
-pub mod client_data_store;
 pub mod context;
 pub mod error;
 pub mod execution;
@@ -28,6 +28,7 @@ pub mod logging;
 pub mod middleware;
 pub mod observability;
 pub mod orchestrator;
+pub mod payload;
 pub mod publication;
 pub mod purge;
 pub mod reconnectable;
@@ -41,7 +42,6 @@ pub mod workflow;
 pub mod prelude {
     pub use crate::broker::Broker;
     pub use crate::call::Call;
-    pub use crate::client_data_store::{ClientDataStore, ClientDataStoreManager};
     pub use crate::context::{
         current_attempt_signal, get_invocation_context, get_runner_context, AttemptSignal,
         InvocationContext, RunnerContext,
@@ -59,6 +59,7 @@ pub mod prelude {
         InvocationControlBackend, OrchestratorBlocking, OrchestratorConcurrency, OrchestratorQuery,
         OrchestratorRecovery, OrchestratorStatus, ParkedInvocation,
     };
+    pub use crate::payload::{PayloadManager, PayloadStore};
     pub use crate::runner::Runner;
     pub use crate::serializer::{SerdeSerializer, Serializer};
     pub use crate::state_backend::{StateBackend, StateBackendJoin};

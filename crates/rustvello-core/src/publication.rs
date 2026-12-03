@@ -54,7 +54,8 @@ pub enum PublicationChange {
         stale_after_seconds: u64,
         route: PublicationRoute,
     },
-    Success(String),
+    /// The sealed result (a reference when large).
+    Success(rustvello_proto::payload::Payload),
     Failure(TaskError),
 }
 
