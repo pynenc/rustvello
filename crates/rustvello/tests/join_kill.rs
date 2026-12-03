@@ -270,7 +270,7 @@ async fn assert_exactly_one_callback(f: &Fixture, point: &str) {
         call.serialized_arguments
             .0
             .get("results")
-            .map(String::as_str),
+            .and_then(|p| p.as_inline()),
         Some("[1,2]"),
         "{point}: results in member order"
     );
