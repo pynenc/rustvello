@@ -129,7 +129,7 @@ fn result_condition_satisfied() {
     let ctx = ConditionContext::Result(ResultContext {
         invocation_id: InvocationId::from_string("inv-1"),
         task_id: TaskId::new("mod", "task"),
-        result: serde_json::json!(42),
+        result: crate::payload::Payload::Inline(serde_json::json!(42).to_string()),
         arguments: BTreeMap::new(),
     });
     assert!(cond.is_satisfied_by(&ctx));
@@ -333,7 +333,7 @@ fn context_serde_round_trip() {
     let ctx = ConditionContext::Result(ResultContext {
         invocation_id: InvocationId::from_string("inv-1"),
         task_id: TaskId::new("mod", "task"),
-        result: serde_json::json!({"value": 42}),
+        result: crate::payload::Payload::Inline(serde_json::json!({"value": 42}).to_string()),
         arguments: BTreeMap::new(),
     });
     let json = serde_json::to_string(&ctx).unwrap();
@@ -371,8 +371,8 @@ fn status_argument_filter_matches() {
         argument_filter: Some(filter),
     });
     let mut args = BTreeMap::new();
-    args.insert("region".to_string(), r#""eu""#.to_string());
-    args.insert("extra".to_string(), r#""ignored""#.to_string());
+    args.insert("region".to_string(), r#""eu""#.into());
+    args.insert("extra".to_string(), r#""ignored""#.into());
     let ctx = ConditionContext::Status(StatusContext {
         invocation_id: InvocationId::from_string("inv-1"),
         task_id: TaskId::new("mod", "task"),
@@ -392,7 +392,7 @@ fn status_argument_filter_rejects() {
         argument_filter: Some(filter),
     });
     let mut args = BTreeMap::new();
-    args.insert("region".to_string(), r#""us""#.to_string());
+    args.insert("region".to_string(), r#""us""#.into());
     let ctx = ConditionContext::Status(StatusContext {
         invocation_id: InvocationId::from_string("inv-1"),
         task_id: TaskId::new("mod", "task"),
@@ -412,7 +412,9 @@ fn result_filter_matches() {
     let ctx = ConditionContext::Result(ResultContext {
         invocation_id: InvocationId::from_string("inv-1"),
         task_id: TaskId::new("mod", "task"),
-        result: serde_json::json!({"status": "approved"}),
+        result: crate::payload::Payload::Inline(
+            serde_json::json!({"status": "approved"}).to_string(),
+        ),
         arguments: BTreeMap::new(),
     });
     assert!(cond.is_satisfied_by(&ctx));
@@ -428,7 +430,7 @@ fn result_filter_rejects() {
     let ctx = ConditionContext::Result(ResultContext {
         invocation_id: InvocationId::from_string("inv-1"),
         task_id: TaskId::new("mod", "task"),
-        result: serde_json::json!(99),
+        result: crate::payload::Payload::Inline(serde_json::json!(99).to_string()),
         arguments: BTreeMap::new(),
     });
     assert!(!cond.is_satisfied_by(&ctx));

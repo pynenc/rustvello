@@ -380,6 +380,31 @@ pub struct TaskError {
     pub traceback: Option<String>,
 }
 
+impl TaskError {
+    /// The same error with `message` and `traceback` each cut to at most
+    /// `max_bytes` (on a character boundary), the cut marked with how much
+    /// was left out. Errors are diagnostics, not data: the runner bounds them
+    /// by `PayloadConfig::inline_threshold` before storing, so a huge
+    /// exception text can never make a record too large.
+    #[must_use]
+    pub fn bounded(mut self, max_bytes: usize) -> Self {
+        self.message = bound_text(self.message, max_bytes);
+        self.traceback = self.traceback.map(|t| bound_text(t, max_bytes));
+        self
+    }
+}
+
+fn bound_text(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes cut)", &text[..end], text.len() - end)
+}
+
 impl fmt::Display for TaskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.error_type, self.message)
@@ -419,6 +444,18 @@ pub fn status_machine_error_to_rustvello(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_task_error_cuts_on_char_boundaries() {
+        let e = TaskError {
+            error_type: "E".into(),
+            message: "日本語".into(),
+            traceback: Some("tb".into()),
+        }
+        .bounded(4);
+        assert_eq!(e.message, "日… (6 bytes cut)");
+        assert_eq!(e.traceback.as_deref(), Some("tb"));
+    }
 
     #[test]
     fn error_display_messages() {
