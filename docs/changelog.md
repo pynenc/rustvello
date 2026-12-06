@@ -4,6 +4,35 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.13.0 - 2026-12-06
+
+Additive release: no breaking change, no migration, no change to stored data.
+Upgrade in any order.
+
+### Changes
+
+- Two OpenTelemetry (OTel) events for a workflow run, so an alert can watch the
+  run instead of every task: `rustvello.workflow.started` and
+  `rustvello.workflow.finished`. They are OTLP (OpenTelemetry Protocol) log
+  records with an `eventName`. Each carries `rustvello.workflow.type` and
+  `rustvello.workflow.id`; the finish also carries `rustvello.workflow.outcome`
+  (`succeeded`, `failed` or `cancelled`). The task logs (`task.started`,
+  `task.succeeded`, `task.failed`, with the attribute `rustvello.event`) are
+  unchanged. See [Workflow run events](monitoring/index.md#opentelemetry-export).
+- One start and one end per run. The start comes with the first attempt of the
+  workflow's root task (a retry or a recovered attempt is the same run). The end
+  comes from the one write that moves the root invocation to `Success`,
+  `Failed` or `Cancelled`; the status machine refuses a second final status, so
+  a late attempt or a recovery pass cannot end a run twice. A sub-workflow is a
+  run of its own; a task inside a workflow adds no event.
+- Rust API (additive): `WorkflowLifecycleEvent`, `WorkflowLifecycleKind` and
+  `WorkflowOutcome` in `rustvello_core::observability`;
+  `EventEmitter::on_workflow_lifecycle` and `EventEmitter::wants_workflow_events`
+  (both with defaults, so existing emitters compile unchanged);
+  `LifecycleEvent::Workflow`. A custom `EventEmitter` that wants the events
+  implements both methods. Python applications get the events with
+  `otlp_endpoint`, with no code change.
+
 ## 0.12.0 - 2026-12-03
 
 Breaking release: large arguments and results. The stored layout and call ids

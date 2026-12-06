@@ -12,9 +12,10 @@ use prost::Message;
 use rustvello_core::context::RunnerContext;
 use rustvello_core::observability::{
     allocate_execution_trace_context, AsyncExportConfig, BoundedAsyncEmitter, EventEmitter,
-    TraceContextCarrier,
+    TraceContextCarrier, WorkflowLifecycleEvent, WorkflowOutcome,
 };
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
+use rustvello_proto::invocation::WorkflowIdentity;
 
 #[derive(Clone)]
 struct Request {
@@ -1202,4 +1203,191 @@ fn oversized_request_failure_reaches_outer_emitter_without_network_loss_claim() 
     assert_eq!(stats.logs.failed, 0);
     assert_eq!(stats.failed_events, 0);
     assert!(receiver.requests().is_empty());
+}
+
+fn workflow_identity(id: &str) -> WorkflowIdentity {
+    WorkflowIdentity::root(
+        InvocationId::from_string(id),
+        TaskId::new("shop", "checkout"),
+    )
+}
+
+fn workflow_event(event: WorkflowLifecycleEvent) -> LifecycleEvent {
+    LifecycleEvent::Workflow(Box::new(event))
+}
+
+fn string_attribute(log: &opentelemetry_proto::tonic::logs::v1::LogRecord, key: &str) -> String {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    log.attributes
+        .iter()
+        .find(|attribute| attribute.key == key)
+        .and_then(|attribute| attribute.value.as_ref())
+        .and_then(|value| match value.value.as_ref() {
+            Some(Value::StringValue(text)) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing string attribute {key}"))
+}
+
+/// The OTel fixture for workflow runs: two events with an `eventName`, the
+/// workflow type and id, and on finish the outcome.
+#[test]
+fn workflow_events_have_event_names_and_exact_attributes_for_every_outcome() {
+    let receiver = Receiver::new(|_| Reply::default());
+    let mut exporter = receiver.exporter();
+    let worker = attempt("shop", "unused", "worker", 0).worker;
+    let mut events = Vec::new();
+    for (id, outcome) in [
+        ("run-ok", WorkflowOutcome::Succeeded),
+        ("run-bad", WorkflowOutcome::Failed),
+        ("run-stop", WorkflowOutcome::Cancelled),
+    ] {
+        events.push(workflow_event(WorkflowLifecycleEvent::started(
+            worker.clone(),
+            workflow_identity(id),
+        )));
+        events.push(workflow_event(WorkflowLifecycleEvent::finished(
+            worker.clone(),
+            workflow_identity(id),
+            outcome,
+        )));
+    }
+    exporter.export(&events).unwrap();
+
+    let logs = receiver.logs();
+    assert_eq!(logs.len(), 6);
+    for (index, expected) in [
+        ("run-ok", None),
+        ("run-bad", Some("failed")),
+        ("run-stop", Some("cancelled")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (id, failed_or_cancelled) = expected;
+        let started = &logs[index * 2];
+        let finished = &logs[index * 2 + 1];
+        assert_eq!(started.event_name, "rustvello.workflow.started");
+        assert_eq!(finished.event_name, "rustvello.workflow.finished");
+        for log in [started, finished] {
+            assert_eq!(string_attribute(log, "rustvello.workflow.id"), id);
+            assert_eq!(
+                string_attribute(log, "rustvello.workflow.type"),
+                "rust::shop.checkout"
+            );
+            assert!(log.trace_id.is_empty() && log.span_id.is_empty());
+        }
+        let started_keys: HashSet<_> = started.attributes.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(
+            started_keys,
+            HashSet::from([
+                "telemetry.mapping.revision",
+                "rustvello.workflow.id",
+                "rustvello.workflow.type",
+            ])
+        );
+        let finished_keys: HashSet<_> =
+            finished.attributes.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(
+            finished_keys,
+            HashSet::from([
+                "telemetry.mapping.revision",
+                "rustvello.workflow.id",
+                "rustvello.workflow.type",
+                "rustvello.workflow.outcome",
+            ])
+        );
+        assert_eq!(
+            string_attribute(finished, "rustvello.workflow.outcome"),
+            failed_or_cancelled.unwrap_or("succeeded")
+        );
+    }
+    assert!(receiver.spans().is_empty(), "workflow events are not spans");
+}
+
+#[test]
+fn a_workflow_change_is_exported_once_even_if_observed_twice() {
+    let receiver = Receiver::new(|_| Reply::default());
+    let mut exporter = receiver.exporter();
+    let worker = attempt("shop", "unused", "worker", 0).worker;
+    let started = workflow_event(WorkflowLifecycleEvent::started(
+        worker.clone(),
+        workflow_identity("run-1"),
+    ));
+    let finished = workflow_event(WorkflowLifecycleEvent::finished(
+        worker.clone(),
+        workflow_identity("run-1"),
+        WorkflowOutcome::Succeeded,
+    ));
+    let other_app = attempt("other-shop", "unused", "worker", 0).worker;
+    let same_id_other_app = workflow_event(WorkflowLifecycleEvent::finished(
+        other_app,
+        workflow_identity("run-1"),
+        WorkflowOutcome::Succeeded,
+    ));
+    let error = exporter
+        .export(&[
+            started.clone(),
+            started,
+            finished.clone(),
+            finished,
+            same_id_other_app,
+        ])
+        .unwrap_err();
+    assert!(error.contains("duplicate workflow lifecycle event"));
+    let names: Vec<_> = receiver.logs().into_iter().map(|l| l.event_name).collect();
+    assert_eq!(
+        names,
+        vec![
+            "rustvello.workflow.started",
+            "rustvello.workflow.finished",
+            "rustvello.workflow.finished"
+        ],
+        "two duplicates dropped; the same id in another app is another run"
+    );
+    assert_eq!(exporter.export_stats().duplicate_events, 2);
+}
+
+#[test]
+fn task_logs_do_not_change_and_a_plain_task_has_no_workflow_event() {
+    let receiver = Receiver::new(|_| Reply::default());
+    let mut exporter = receiver.exporter();
+    let plain = attempt("shop", "plain-1", "worker", 0);
+    let mut in_workflow = attempt("shop", "run-1", "worker", 0);
+    in_workflow.workflow = Some(workflow_identity("run-1"));
+    let mut events = Vec::new();
+    events.extend(pair(plain));
+    events.extend(pair(in_workflow.clone()));
+    events.push(workflow_event(WorkflowLifecycleEvent::finished(
+        in_workflow.worker.clone(),
+        workflow_identity("run-1"),
+        WorkflowOutcome::Succeeded,
+    )));
+    exporter.export(&events).unwrap();
+
+    let logs = receiver.logs();
+    let names: Vec<_> = logs.iter().map(|l| l.event_name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "task.started",
+            "task.succeeded",
+            "task.started",
+            "task.succeeded",
+            "rustvello.workflow.finished"
+        ]
+    );
+    for log in &logs[..4] {
+        assert_eq!(string_attribute(log, "rustvello.event"), log.event_name);
+    }
+    assert!(logs[..2].iter().all(|log| log
+        .attributes
+        .iter()
+        .all(|a| !a.key.starts_with("rustvello.workflow"))));
+    assert_eq!(string_attribute(&logs[2], "rustvello.workflow.id"), "run-1");
+    assert!(logs[4]
+        .attributes
+        .iter()
+        .all(|a| a.key != "rustvello.event" && a.key != "rustvello.task.id"));
+    assert_eq!(receiver.spans().len(), 2, "one span per task attempt");
 }

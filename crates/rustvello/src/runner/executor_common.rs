@@ -9,12 +9,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rustvello_core::context::{AttemptSignal, InvocationContext, RunnerContext, ATTEMPT_SIGNAL};
+use rustvello_core::context::{
+    AttemptSignal, InvocationContext, RunnerContext, ATTEMPT_SIGNAL, RUNNER_CTX,
+};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::middleware::TaskMiddleware;
 use rustvello_core::observability::{
     EventEmitter, LastResult, TaskAttemptContext, TaskLifecycleEvent, WorkerState,
-    WorkerTelemetryContext,
+    WorkerTelemetryContext, WorkflowLifecycleEvent,
 };
 use rustvello_core::state_backend::StateBackend;
 use rustvello_proto::call::SerializedArguments;
@@ -22,6 +24,7 @@ use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::InvocationStatus;
 
+use crate::orchestration::workflow_events::is_workflow_root;
 use crate::orchestration::Orchestrator as InvocationOrchestrator;
 use crate::runner::attempt::{supervise, AttemptLimits, Interruption};
 use crate::runner::executor::TaskExecutor;
@@ -61,6 +64,31 @@ pub(crate) struct ExecutionDeps {
 /// The executor runs task code while this function owns the distributed
 /// invocation lifecycle around it.
 pub(crate) async fn execute_invocation_common(
+    deps: &ExecutionDeps,
+    invocation_id: &InvocationId,
+    worker_runner_id: &RunnerId,
+    runner_label: &str,
+    worker_ctx: &RunnerContext,
+    executor: &dyn TaskExecutor,
+) -> RustvelloResult<()> {
+    // The orchestrator describes the observing worker in workflow events
+    // from the current runner context: make it this worker's.
+    RUNNER_CTX
+        .scope(
+            worker_ctx.clone(),
+            execute_invocation_scoped(
+                deps,
+                invocation_id,
+                worker_runner_id,
+                runner_label,
+                worker_ctx,
+                executor,
+            ),
+        )
+        .await
+}
+
+async fn execute_invocation_scoped(
     deps: &ExecutionDeps,
     invocation_id: &InvocationId,
     worker_runner_id: &RunnerId,
@@ -212,6 +240,20 @@ pub(crate) async fn execute_invocation_common(
     // --- 5. Pre-execution bookkeeping ---
     deps.emitter
         .on_task_lifecycle(&TaskLifecycleEvent::started(telemetry_context.clone()));
+    // A workflow run starts with the first attempt of its root; a retry or a
+    // recovered attempt (attempt > 0) continues the same run.
+    if let Some(workflow) = inv_dto
+        .workflow
+        .as_ref()
+        .filter(|workflow| is_workflow_root(workflow, invocation_id))
+        .filter(|_| telemetry_context.attempt == 0)
+    {
+        deps.emitter
+            .on_workflow_lifecycle(&WorkflowLifecycleEvent::started(
+                telemetry_context.worker.clone(),
+                workflow.clone(),
+            ));
+    }
 
     if let Some(ref ws) = deps.worker_states {
         if let Ok(mut ws) = ws.lock() {

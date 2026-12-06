@@ -224,7 +224,10 @@ impl RayonRunner {
         _worker_ctx: &RunnerContext,
     ) -> RustvelloResult<()> {
         let deps = ExecutionDeps {
-            lifecycle: self.control_plane.lifecycle(),
+            lifecycle: self
+                .control_plane
+                .lifecycle()
+                .with_workflow_emitter(Arc::clone(&self.emitter)),
             state_backend: Arc::clone(&self.control_plane.state_backend),
             emitter: Arc::clone(&self.emitter),
             middlewares: self.middlewares.clone(),

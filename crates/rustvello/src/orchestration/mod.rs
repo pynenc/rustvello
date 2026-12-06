@@ -19,6 +19,7 @@ mod retrieval;
 mod routing;
 mod submission;
 mod triggers;
+pub(crate) mod workflow_events;
 
 pub use control::CancelOutcome;
 pub(crate) use dispatch::queue_names_for_retrieval;
@@ -56,6 +57,9 @@ pub struct Orchestrator {
     stored_runner_cache: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     auto_purge_delay_secs: u64,
     event_emitter: Arc<dyn EventEmitter>,
+    /// Receives workflow run events only. The app sets it with `event_emitter`;
+    /// a runner sets it alone, so its orchestrator sends no task events.
+    workflow_emitter: Arc<dyn EventEmitter>,
 }
 
 /// Named ports transferred from the application composition root to a runner.
@@ -171,6 +175,7 @@ impl Orchestrator {
             ),
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
+            workflow_emitter: Arc::new(NoopEmitter),
         }
     }
 
@@ -195,6 +200,7 @@ impl Orchestrator {
             ),
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
+            workflow_emitter: Arc::new(NoopEmitter),
         }
     }
 
@@ -228,6 +234,7 @@ impl Orchestrator {
     }
 
     pub(crate) fn set_event_emitter(&mut self, emitter: Arc<dyn EventEmitter>) {
+        self.workflow_emitter = Arc::clone(&emitter);
         self.event_emitter = emitter;
     }
 
@@ -368,6 +375,7 @@ impl Orchestrator {
                 .await?;
             if status.is_terminal() {
                 self.report_join_member_final(invocation_id).await;
+                self.report_workflow_finished(invocation_id, status).await;
             }
             return Ok(record);
         }
@@ -408,9 +416,10 @@ impl Orchestrator {
             tm.report_status_change(&ctx).await?;
         }
 
-        // 5. Joins waiting on this invocation
+        // 5. Joins waiting on this invocation, and the workflow run it ends
         if status.is_terminal() {
             self.report_join_member_final(invocation_id).await;
+            self.report_workflow_finished(invocation_id, status).await;
         }
 
         Ok(record)
@@ -616,6 +625,8 @@ impl Orchestrator {
             )
             .await?;
             self.report_join_member_final(invocation_id).await;
+            self.report_workflow_finished(invocation_id, InvocationStatus::Success)
+                .await;
         } else {
             self.backends
                 .state_backend
@@ -712,6 +723,8 @@ impl Orchestrator {
             )
             .await?;
             self.report_join_member_final(invocation_id).await;
+            self.report_workflow_finished(invocation_id, InvocationStatus::Failed)
+                .await;
         } else {
             self.backends
                 .state_backend

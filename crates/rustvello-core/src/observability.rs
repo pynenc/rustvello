@@ -17,6 +17,7 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator};
 use rustvello_proto::identifiers::{ExecutorKind, InvocationId, RunnerId, TaskId, TaskLanguage};
 use rustvello_proto::invocation::WorkflowIdentity;
+use rustvello_proto::status::InvocationStatus;
 use serde::{Deserialize, Serialize};
 
 use crate::context::RunnerContext;
@@ -323,6 +324,85 @@ impl TaskLifecycleEvent {
     }
 }
 
+/// How a workflow run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WorkflowOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl WorkflowOutcome {
+    /// The value of the `rustvello.workflow.outcome` attribute.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// The outcome of a final status of a workflow's root invocation, or
+    /// `None` for a status that does not end a run (a run refused by
+    /// concurrency control never started).
+    pub fn from_status(status: InvocationStatus) -> Option<Self> {
+        match status {
+            InvocationStatus::Success => Some(Self::Succeeded),
+            InvocationStatus::Failed => Some(Self::Failed),
+            InvocationStatus::Cancelled => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkflowLifecycleKind {
+    /// The workflow's root task began its first attempt.
+    Started,
+    /// The root invocation reached a final status.
+    Finished { outcome: WorkflowOutcome },
+}
+
+/// One run of a workflow, as a whole: it starts when its root task starts
+/// running and finishes when the root invocation reaches a final status.
+///
+/// Emitted once per run (see `docs/monitoring/index.md`). `worker` describes
+/// the process that observed the change, which is not always the one that ran
+/// the task (a cancellation comes from the client that cancelled).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowLifecycleEvent {
+    pub worker: WorkerTelemetryContext,
+    pub workflow: WorkflowIdentity,
+    pub kind: WorkflowLifecycleKind,
+    pub event_time: DateTime<Utc>,
+}
+
+impl WorkflowLifecycleEvent {
+    pub fn started(worker: WorkerTelemetryContext, workflow: WorkflowIdentity) -> Self {
+        Self {
+            worker,
+            workflow,
+            kind: WorkflowLifecycleKind::Started,
+            event_time: Utc::now(),
+        }
+    }
+
+    pub fn finished(
+        worker: WorkerTelemetryContext,
+        workflow: WorkflowIdentity,
+        outcome: WorkflowOutcome,
+    ) -> Self {
+        Self {
+            worker,
+            workflow,
+            kind: WorkflowLifecycleKind::Finished { outcome },
+            event_time: Utc::now(),
+        }
+    }
+}
+
 /// Receives Rustvello lifecycle events.
 ///
 /// Implementations called on task paths must do bounded, non-blocking work and
@@ -333,6 +413,16 @@ pub trait EventEmitter: Send + Sync {
     fn on_worker_lifecycle(&self, _event: &WorkerLifecycleEvent) {}
 
     fn on_task_lifecycle(&self, _event: &TaskLifecycleEvent) {}
+
+    /// A workflow run started or finished. Emitted once per run.
+    fn on_workflow_lifecycle(&self, _event: &WorkflowLifecycleEvent) {}
+
+    /// Whether this sink uses [`Self::on_workflow_lifecycle`]. Rustvello reads
+    /// the finished invocation to find its workflow only when a sink wants the
+    /// event, so a sink that implements the callback also returns `true` here.
+    fn wants_workflow_events(&self) -> bool {
+        false
+    }
 
     fn on_queue_depth(&self, _queue: &str, _depth: usize) {}
 
@@ -396,6 +486,18 @@ impl EventEmitter for CompositeEmitter {
         });
     }
 
+    fn on_workflow_lifecycle(&self, event: &WorkflowLifecycleEvent) {
+        self.for_level(EventLevel::TaskLifecycle, |sink| {
+            sink.on_workflow_lifecycle(event)
+        });
+    }
+
+    fn wants_workflow_events(&self) -> bool {
+        self.sinks.iter().any(|(max_level, sink)| {
+            *max_level >= EventLevel::TaskLifecycle && sink.wants_workflow_events()
+        })
+    }
+
     fn on_queue_depth(&self, queue: &str, depth: usize) {
         self.for_level(EventLevel::QueueConcurrency, |sink| {
             sink.on_queue_depth(queue, depth)
@@ -427,6 +529,7 @@ impl EventEmitter for CompositeEmitter {
 pub enum LifecycleEvent {
     Worker(WorkerLifecycleEvent),
     Task(Box<TaskLifecycleEvent>),
+    Workflow(Box<WorkflowLifecycleEvent>),
 }
 
 /// Transport-neutral batch exporter for native lifecycle events.
@@ -722,6 +825,14 @@ impl EventEmitter for BoundedAsyncEmitter {
     fn on_task_lifecycle(&self, event: &TaskLifecycleEvent) {
         self.enqueue(LifecycleEvent::Task(Box::new(event.clone())));
     }
+
+    fn on_workflow_lifecycle(&self, event: &WorkflowLifecycleEvent) {
+        self.enqueue(LifecycleEvent::Workflow(Box::new(event.clone())));
+    }
+
+    fn wants_workflow_events(&self) -> bool {
+        true
+    }
 }
 
 fn stats(counters: &ExportCounters) -> AsyncExportStats {
@@ -914,6 +1025,7 @@ mod tests {
         assert_eq!(decoded.context_version, LIFECYCLE_CONTEXT_VERSION);
     }
 
+    #[derive(Default)]
     struct CountingSink {
         workers: Arc<AtomicU32>,
         tasks: Arc<AtomicU32>,
@@ -1075,6 +1187,78 @@ mod tests {
         assert_eq!(task_tasks.load(Ordering::Relaxed), 1);
     }
 
+    struct WorkflowSink(Arc<AtomicU32>);
+
+    impl EventEmitter for WorkflowSink {
+        fn on_workflow_lifecycle(&self, _: &WorkflowLifecycleEvent) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn wants_workflow_events(&self) -> bool {
+            true
+        }
+    }
+
+    fn workflow() -> WorkflowIdentity {
+        WorkflowIdentity::root(
+            InvocationId::from_string("invocation-1"),
+            TaskId::new("orders", "checkout"),
+        )
+    }
+
+    #[test]
+    fn workflow_events_follow_the_task_lifecycle_level_and_the_wants_flag() {
+        let health = Arc::new(AtomicU32::new(0));
+        let tasks = Arc::new(AtomicU32::new(0));
+        let mut composite = CompositeEmitter::new();
+        assert!(!composite.wants_workflow_events());
+        composite.add_sink(EventLevel::WorkerHealth, WorkflowSink(Arc::clone(&health)));
+        composite.add_sink(EventLevel::TaskLifecycle, CountingSink::default());
+        assert!(
+            !composite.wants_workflow_events(),
+            "a sink below the task level or without the callback does not count"
+        );
+        composite.add_sink(EventLevel::TaskLifecycle, WorkflowSink(Arc::clone(&tasks)));
+        assert!(composite.wants_workflow_events());
+
+        composite.on_workflow_lifecycle(&WorkflowLifecycleEvent::started(worker(), workflow()));
+        composite.on_workflow_lifecycle(&WorkflowLifecycleEvent::finished(
+            worker(),
+            workflow(),
+            WorkflowOutcome::Cancelled,
+        ));
+
+        assert_eq!(health.load(Ordering::Relaxed), 0);
+        assert_eq!(tasks.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn workflow_outcome_maps_only_the_final_statuses_that_end_a_run() {
+        for (status, outcome, text) in [
+            (
+                InvocationStatus::Success,
+                WorkflowOutcome::Succeeded,
+                "succeeded",
+            ),
+            (InvocationStatus::Failed, WorkflowOutcome::Failed, "failed"),
+            (
+                InvocationStatus::Cancelled,
+                WorkflowOutcome::Cancelled,
+                "cancelled",
+            ),
+        ] {
+            assert_eq!(WorkflowOutcome::from_status(status), Some(outcome));
+            assert_eq!(outcome.as_str(), text);
+        }
+        for status in [
+            InvocationStatus::Running,
+            InvocationStatus::Retry,
+            InvocationStatus::ConcurrencyControlledFinal,
+        ] {
+            assert_eq!(WorkflowOutcome::from_status(status), None);
+        }
+    }
+
     #[test]
     fn one_exporter_failure_does_not_stop_other_sinks() {
         let workers = Arc::new(AtomicU32::new(0));
@@ -1135,13 +1319,18 @@ mod tests {
 
         emitter.on_task_lifecycle(&TaskLifecycleEvent::started(attempt()));
         emitter.on_worker_lifecycle(&WorkerLifecycleEvent::started(worker()));
+        assert!(emitter.wants_workflow_events());
+        emitter.on_workflow_lifecycle(&WorkflowLifecycleEvent::started(worker(), workflow()));
         let flushed = emitter.flush(Duration::from_secs(1)).unwrap();
-        assert_eq!(flushed.accepted, 2);
-        assert_eq!(flushed.exported, 2);
-        assert_eq!(events.lock().unwrap().len(), 2);
+        assert_eq!(flushed.accepted, 3);
+        assert_eq!(flushed.exported, 3);
+        let seen = events.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(matches!(seen[2], LifecycleEvent::Workflow(_)));
+        drop(seen);
 
         let stopped = emitter.shutdown(Duration::from_secs(1)).unwrap();
-        assert_eq!(stopped.exported, 2);
+        assert_eq!(stopped.exported, 3);
         assert_eq!(shutdowns.load(Ordering::Relaxed), 1);
     }
 
