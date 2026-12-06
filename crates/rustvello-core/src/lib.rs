@@ -53,7 +53,8 @@ pub mod prelude {
         AsyncExportConfig, AsyncExportStats, BoundedAsyncEmitter, CompositeEmitter, EventEmitter,
         EventLevel, LifecycleEvent, LifecycleExporter, NoopEmitter, TaskAttemptContext,
         TaskLifecycleEvent, TaskLifecycleKind, TraceContextCarrier, WorkerLifecycleEvent,
-        WorkerLifecycleKind, WorkerTelemetryContext, LIFECYCLE_CONTEXT_VERSION,
+        WorkerLifecycleKind, WorkerTelemetryContext, WorkflowLifecycleEvent, WorkflowLifecycleKind,
+        WorkflowOutcome, LIFECYCLE_CONTEXT_VERSION,
     };
     pub use crate::orchestrator::{
         InvocationControlBackend, OrchestratorBlocking, OrchestratorConcurrency, OrchestratorQuery,

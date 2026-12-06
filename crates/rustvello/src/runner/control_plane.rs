@@ -229,11 +229,15 @@ impl RunnerControlPlane {
             .await
     }
 
+    /// Recover stale invocations. A recovery that fails a workflow's root
+    /// ends that run, reported to `emitter`.
     pub(crate) async fn recover_stale_invocations(
         &self,
         runner_id: &RunnerId,
+        emitter: &Arc<dyn rustvello_core::observability::EventEmitter>,
     ) -> RustvelloResult<u32> {
         self.lifecycle()
+            .with_workflow_emitter(Arc::clone(emitter))
             .recover_stale_invocations(&self.config, &self.task_catalog, runner_id)
             .await
     }

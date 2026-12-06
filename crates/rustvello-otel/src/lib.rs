@@ -15,7 +15,8 @@ use opentelemetry_sdk::Resource;
 use rustvello_core::observability::{
     extract_w3c_trace_context, LifecycleEvent, LifecycleExporter, TaskAttemptContext,
     TaskLifecycleEvent, TaskLifecycleKind, WorkerLifecycleEvent, WorkerLifecycleKind,
-    WorkerTelemetryContext, LIFECYCLE_CONTEXT_VERSION,
+    WorkerTelemetryContext, WorkflowLifecycleEvent, WorkflowLifecycleKind, WorkflowOutcome,
+    LIFECYCLE_CONTEXT_VERSION,
 };
 
 pub const MAPPING_REVISION: &str = "rustvello-otel.v1";
@@ -124,6 +125,10 @@ pub struct OtlpLifecycleExporter {
     open_attempts: HashMap<AttemptKey, OpenAttempt>,
     closed_attempts: HashSet<AttemptKey>,
     closed_order: VecDeque<AttemptKey>,
+    /// Workflow events already mapped, so one run never reports the same
+    /// change twice from this exporter. Bounded like `closed_attempts`.
+    seen_workflows: HashSet<WorkflowKey>,
+    seen_workflow_order: VecDeque<WorkflowKey>,
     logger: SdkLogger,
     transport: transport::Transport,
     pending: transport::Pending,
@@ -132,6 +137,8 @@ pub struct OtlpLifecycleExporter {
 
 type WorkerKey = (String, String);
 type AttemptKey = (String, String, u32);
+/// App id, workflow id and the change (`started` or `finished`).
+type WorkflowKey = (String, String, &'static str);
 
 impl fmt::Debug for OtlpLifecycleExporter {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -159,6 +166,8 @@ impl OtlpLifecycleExporter {
             open_attempts: HashMap::new(),
             closed_attempts: HashSet::new(),
             closed_order: VecDeque::new(),
+            seen_workflows: HashSet::new(),
+            seen_workflow_order: VecDeque::new(),
             logger,
             closed: false,
         })
@@ -210,6 +219,19 @@ impl OtlpLifecycleExporter {
         }
     }
 
+    fn remember_workflow(&mut self, key: WorkflowKey) -> bool {
+        if !self.seen_workflows.insert(key.clone()) {
+            return false;
+        }
+        self.seen_workflow_order.push_back(key);
+        while self.seen_workflow_order.len() > self.config.max_open_attempts {
+            if let Some(key) = self.seen_workflow_order.pop_front() {
+                self.seen_workflows.remove(&key);
+            }
+        }
+        true
+    }
+
     fn abandon(&mut self, worker: Option<&WorkerKey>) -> usize {
         let keys: Vec<_> = self
             .open_attempts
@@ -242,6 +264,25 @@ impl OtlpLifecycleExporter {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn process_workflow(&mut self, event: &WorkflowLifecycleEvent) -> Result<(), String> {
+        let (name, change) = workflow_event_name(&event.kind)?;
+        let record = emit_workflow_event(&self.logger, event, name)?;
+        self.pipeline(&event.worker)?;
+        let key = (
+            event.worker.app_id.to_string(),
+            event.workflow.workflow_id.to_string(),
+            change,
+        );
+        if !self.remember_workflow(key) {
+            self.transport
+                .accounting
+                .update(|stats| stats.duplicate_events += 1);
+            return Err("duplicate workflow lifecycle event".to_owned());
+        }
+        self.log(&worker_key(&event.worker), record);
         Ok(())
     }
 
@@ -360,6 +401,7 @@ impl LifecycleExporter for OtlpLifecycleExporter {
             let result = match event {
                 LifecycleEvent::Worker(event) => self.process_worker(event),
                 LifecycleEvent::Task(event) => self.process_task(event),
+                LifecycleEvent::Workflow(event) => self.process_workflow(event),
                 _ => Err("unsupported native lifecycle event".to_owned()),
             };
             if let Err(error) = result {
@@ -387,6 +429,8 @@ impl LifecycleExporter for OtlpLifecycleExporter {
         self.workers.clear();
         self.closed_attempts.clear();
         self.closed_order.clear();
+        self.seen_workflows.clear();
+        self.seen_workflow_order.clear();
         if abandoned > 0 {
             Err(format!(
                 "shutdown discarded {abandoned} incomplete attempts"
@@ -535,6 +579,74 @@ fn emit_worker_log(
         ),
         (Key::new("rustvello.event"), AnyValue::from(name)),
     ]);
+    Ok(record)
+}
+
+/// OTLP `eventName` of the workflow run started event.
+pub const WORKFLOW_STARTED_EVENT: &str = "rustvello.workflow.started";
+/// OTLP `eventName` of the workflow run finished event.
+pub const WORKFLOW_FINISHED_EVENT: &str = "rustvello.workflow.finished";
+
+fn workflow_event_name(
+    kind: &WorkflowLifecycleKind,
+) -> Result<(&'static str, &'static str), String> {
+    match kind {
+        WorkflowLifecycleKind::Started => Ok((WORKFLOW_STARTED_EVENT, "started")),
+        WorkflowLifecycleKind::Finished { .. } => Ok((WORKFLOW_FINISHED_EVENT, "finished")),
+        _ => Err("unsupported workflow lifecycle event".to_owned()),
+    }
+}
+
+/// A workflow event: an OTLP log record with an `eventName`, never a task log
+/// (it has no `rustvello.event` attribute and no task or attempt identity).
+fn emit_workflow_event(
+    logger: &SdkLogger,
+    event: &WorkflowLifecycleEvent,
+    name: &'static str,
+) -> Result<SdkLogRecord, String> {
+    validate_worker(&event.worker)?;
+    let mut attributes = vec![
+        (
+            Key::new("telemetry.mapping.revision"),
+            AnyValue::from(MAPPING_REVISION),
+        ),
+        (
+            Key::new("rustvello.workflow.type"),
+            event.workflow.workflow_type.to_string().into(),
+        ),
+        (
+            Key::new("rustvello.workflow.id"),
+            event.workflow.workflow_id.to_string().into(),
+        ),
+    ];
+    if let Some(parent) = &event.workflow.parent_id {
+        attributes.push((
+            Key::new("rustvello.workflow.parent.id"),
+            parent.to_string().into(),
+        ));
+    }
+    let severity = match &event.kind {
+        WorkflowLifecycleKind::Finished { outcome } => {
+            attributes.push((
+                Key::new("rustvello.workflow.outcome"),
+                outcome.as_str().into(),
+            ));
+            match outcome {
+                WorkflowOutcome::Failed => Severity::Error,
+                WorkflowOutcome::Cancelled => Severity::Warn,
+                _ => Severity::Info,
+            }
+        }
+        _ => Severity::Info,
+    };
+    let mut record = logger.create_log_record();
+    record.set_event_name(name);
+    record.set_body(name.into());
+    record.set_timestamp(system_time(event.event_time)?);
+    record.set_observed_timestamp(SystemTime::now());
+    record.set_severity_number(severity);
+    record.set_severity_text(severity.name());
+    record.add_attributes(attributes);
     Ok(record)
 }
 

@@ -33,7 +33,10 @@ impl PersistentTokioRunner {
         worker_ctx: &RunnerContext,
     ) -> RustvelloResult<()> {
         let deps = ExecutionDeps {
-            lifecycle: self.control_plane.lifecycle(),
+            lifecycle: self
+                .control_plane
+                .lifecycle()
+                .with_workflow_emitter(Arc::clone(&self.emitter)),
             state_backend: Arc::clone(&self.control_plane.state_backend),
             emitter: Arc::clone(&self.emitter),
             middlewares: self.middlewares.clone(),
@@ -55,7 +58,7 @@ impl PersistentTokioRunner {
 
     pub(super) async fn recover_stale_invocations(&self) -> RustvelloResult<u32> {
         self.control_plane
-            .recover_stale_invocations(&self.runner_id)
+            .recover_stale_invocations(&self.runner_id, &self.emitter)
             .await
     }
 

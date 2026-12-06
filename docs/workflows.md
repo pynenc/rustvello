@@ -173,3 +173,8 @@ dies between a member's final status and the callback submission, the
 maintenance sweep that runs with recovery (every
 `recovery_check_interval_seconds`) submits the callback once; a process kill
 test covers each of those boundaries (`make test-fault`).
+
+**Telemetry.** With OpenTelemetry export on, each workflow run (the root task
+and everything it submits) sends two events, `rustvello.workflow.started` and
+`rustvello.workflow.finished` with the outcome, so an alert can watch the run
+and not each task. See [workflow run events](monitoring/index.md#opentelemetry-export).

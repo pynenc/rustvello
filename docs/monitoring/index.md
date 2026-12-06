@@ -48,7 +48,8 @@ timeline windows and expose JSON/trace endpoints for script or agent debugging.
 
 ::::{grid-item-card} OpenTelemetry
 Attach `rustvello-otel` to export correlated task-attempt spans, lifecycle logs,
-worker resources, and low-cardinality completion metrics over OTLP/HTTP-Protobuf.
+workflow run events, worker resources, and low-cardinality completion metrics over
+OTLP/HTTP-Protobuf.
 ::::
 
 ::::{grid-item-card} Multi-App Support
@@ -278,14 +279,55 @@ runner lifecycle. Python applications can pass `otlp_endpoint` and
 
 ```toml
 [dependencies]
-rustvello = "0.8"
-rustvello-otel = "0.8"
-rustvello-monitoring = "0.8"
+rustvello = "0.13"
+rustvello-otel = "0.13"
+rustvello-monitoring = "0.13"
 ```
 
 The exporter maps retries as sibling execution spans under the persisted W3C parent,
 logs survive unsampled or incomplete spans, and completion metrics exclude invocation,
 attempt, trace, span, and workflow IDs.
+
+### Workflow run events
+
+A workflow run is far fewer things than its tasks, and it is what people alert
+on. Rustvello therefore sends two OpenTelemetry events (OTLP log records with an
+`eventName`) for each run, beside the task logs:
+
+| `eventName`                   | When                                                            | Attributes                                                                         |
+| ----------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `rustvello.workflow.started`  | The workflow's root task starts its first attempt.              | `rustvello.workflow.type`, `rustvello.workflow.id`                                 |
+| `rustvello.workflow.finished` | The root invocation reaches `Success`, `Failed` or `Cancelled`. | the same two, and `rustvello.workflow.outcome`: `succeeded`, `failed`, `cancelled` |
+
+- `rustvello.workflow.type` is the workflow's root task (for example
+  `rust::shop.checkout`); `rustvello.workflow.id` is the root invocation id.
+  A sub-workflow (a workflow task submitted inside another workflow) adds
+  `rustvello.workflow.parent.id`. Both events also carry
+  `telemetry.mapping.revision`. The finish has severity `ERROR` for `failed`,
+  `WARN` for `cancelled` and `INFO` for `succeeded`.
+- The events are not task logs: they have no `rustvello.event`, task or
+  attempt attribute and no trace identity. The task logs `task.started`,
+  `task.succeeded`, `task.failed` and the others are unchanged and still carry
+  the workflow attributes of their task.
+- **Once per run.** A retry or a recovered attempt of the root (attempt 1 or
+  later) is the same run and sends no second start. The finish is sent by the
+  one status write that succeeds: the status machine allows one final status
+  per invocation, so a late attempt, a repeated cancel or a recovery pass gets
+  its write refused and sends nothing (a cancel of a finished run reports
+  `AlreadyFinal`). A run cancelled before it ever ran has a finish and no start.
+  The exporter also drops a repeat of the same app, workflow id and change
+  (counted in `duplicate_events`).
+- A task inside a workflow sends no workflow event. A run refused by
+  concurrency control (`ConcurrencyControlledFinal`) never started and sends
+  none. Delivery is best effort like all telemetry: a process that dies between
+  the status write and the event loses that event.
+- They work through the same path for Rust and Python applications: the Python
+  `App(otlp_endpoint=...)` sends them with no code change. A cancel is reported
+  by the process that cancelled (its `rustvello.worker.*` resource attributes).
+- Custom sinks: `EventEmitter::on_workflow_lifecycle` receives a
+  `WorkflowLifecycleEvent`; return `true` from `wants_workflow_events` so
+  Rustvello reads the workflow of a finished invocation for you (it reads
+  nothing when no sink asks).
 
 ---
 

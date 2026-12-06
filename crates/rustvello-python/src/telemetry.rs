@@ -5,7 +5,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::PyResult;
 use rustvello_core::observability::{
     AsyncExportConfig, AsyncExportStats, BoundedAsyncEmitter, EventEmitter, TaskLifecycleEvent,
-    WorkerLifecycleEvent,
+    WorkerLifecycleEvent, WorkflowLifecycleEvent,
 };
 use rustvello_otel::{
     OtlpExportAccounting, OtlpLifecycleConfig, OtlpLifecycleExporter, SignalExportStats,
@@ -24,6 +24,14 @@ impl EventEmitter for TelemetryEmitter {
 
     fn on_task_lifecycle(&self, event: &TaskLifecycleEvent) {
         self.queue.on_task_lifecycle(event);
+    }
+
+    fn on_workflow_lifecycle(&self, event: &WorkflowLifecycleEvent) {
+        self.queue.on_workflow_lifecycle(event);
+    }
+
+    fn wants_workflow_events(&self) -> bool {
+        self.queue.wants_workflow_events()
     }
 }
 
