@@ -128,8 +128,10 @@ killed. The same data is available as JSON and through
 - **Queues and priorities**, and idempotency keys for repeated submissions.
 - **Normal and `async` functions**, in Python and in Rust.
 - **Workflows when you need them**: groups, chains and chords that hold no
-  worker while they wait ([guide](docs/workflows.md)). A retried workflow runs
-  its body again from the start.
+  worker while they wait ([guide](docs/workflows.md)).
+- **Saved steps in a workflow**: after a retry or a dead worker the body runs
+  again from the start, and a finished step returns its saved result instead of
+  running again ([guide](docs/workflows.md#saved-steps)).
 - **Large arguments and results**, up to 1 GiB by default, stored once in the
   same database ([guide](docs/payloads.md)).
 
