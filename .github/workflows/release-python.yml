@@ -322,11 +322,19 @@ jobs:
           # Cargo.toml, not the check-version output: a manual run adds -dev.
           VERSION=$(grep '^version = ' Cargo.toml | head -1 | cut -d '"' -f 2)
           TAG="v${VERSION}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$DRAFT" = false ]; then
             echo "$TAG already has a release."
             exit 0
           fi
           python3 scripts/changelog_section.py "$VERSION" > release-notes.md
+          # The release drafter may have left a draft with this name: publish
+          # it with the real text, or the version gets no tag (0.15.0).
+          if [ "$DRAFT" = true ]; then
+            gh release edit "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+              --notes-file release-notes.md --draft=false --latest
+            exit 0
+          fi
           gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
             --notes-file release-notes.md --latest
           echo "### 🏷️ Release $TAG" >> "$GITHUB_STEP_SUMMARY"
