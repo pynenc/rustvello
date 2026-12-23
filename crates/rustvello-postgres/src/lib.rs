@@ -14,6 +14,7 @@ pub mod orchestrator;
 pub mod payload_store;
 mod publication;
 pub mod state_backend;
+mod submission;
 pub mod trigger;
 
 pub mod prelude {

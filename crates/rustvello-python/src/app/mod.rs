@@ -323,6 +323,44 @@ impl PyRustvello {
         Ok(PyInvocationId { inner: inv_id })
     }
 
+    /// Submit one task many times, in order; see `RustvelloApp::submit_many`.
+    #[pyo3(signature = (language, module, name, kwargs_list, traceparent=None, tracestate=None))]
+    #[allow(clippy::too_many_arguments)] // Flat parameters, as in `submit_task`.
+    fn submit_many(
+        &self,
+        py: Python<'_>,
+        language: &str,
+        module: &str,
+        name: &str,
+        kwargs_list: Vec<BTreeMap<String, String>>,
+        traceparent: Option<String>,
+        tracestate: Option<String>,
+    ) -> PyResult<Vec<PyInvocationId>> {
+        let task_id = parse_task_id(language, module, name)?;
+        let args = kwargs_list
+            .into_iter()
+            .map(SerializedArguments::from_inline)
+            .collect();
+        let app = Arc::clone(&self.inner);
+        let ids = py.detach(|| {
+            shared_runtime()?
+                .block_on(async {
+                    let app = app.lock().await;
+                    app.submit_many_with_trace_context(
+                        &task_id,
+                        args,
+                        trace_carrier(traceparent, tracestate),
+                    )
+                    .await
+                })
+                .map_err(to_py_err)
+        })?;
+        Ok(ids
+            .into_iter()
+            .map(|inner| PyInvocationId { inner })
+            .collect())
+    }
+
     /// Mark one invocation as waiting for another invocation.
     fn set_waiting_for(
         &self,

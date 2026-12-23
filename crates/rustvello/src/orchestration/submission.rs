@@ -1,9 +1,12 @@
-use rustvello_core::context::{get_or_create_runner_context, with_invocation_context};
+use rustvello_core::context::{
+    get_or_create_runner_context, with_invocation_context, RunnerContext,
+};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::observability::{
     capture_w3c_trace_context, is_valid_w3c_trace_context, TaskAttemptContext, TaskLifecycleEvent,
     TraceContextCarrier, WorkerTelemetryContext,
 };
+use rustvello_core::publication::{PublicationRoute, SubmissionPublication, MAX_SUBMIT_BLOCK};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::AppConfig;
@@ -16,6 +19,12 @@ use rustvello_proto::status::{
 use crate::task_catalog::TaskCatalog;
 
 use super::Orchestrator;
+
+/// What one submission writes, and who submits it.
+struct PreparedSubmission {
+    records: SubmissionPublication,
+    caller: RunnerContext,
+}
 
 impl Orchestrator {
     pub(crate) async fn submit_with_registration_control(
@@ -120,6 +129,132 @@ impl Orchestrator {
         if requested_id.is_some() {
             self.require_crash_consistent_publication()?;
         }
+        let submission = self
+            .prepare_submission(
+                app_config,
+                task_catalog,
+                call,
+                explicit_trace_context,
+                requested_id,
+            )
+            .await?;
+        let invocation_id = submission.records.invocation.invocation_id.clone();
+        let created = if let Some(publication) = publication {
+            publication.submit(submission.records.clone()).await?
+        } else {
+            self.write_submission(&submission).await?;
+            true
+        };
+        if created {
+            self.report_submitted(app_config, submission);
+        }
+        Ok(invocation_id)
+    }
+
+    /// Submit many calls, in order. Each block of up to
+    /// [`MAX_SUBMIT_BLOCK`] calls is one transaction where the backend
+    /// supports it; other backends submit one call after another.
+    pub(crate) async fn submit_many(
+        &self,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        calls: Vec<CallDTO>,
+        explicit_trace_context: Option<TraceContextCarrier>,
+    ) -> RustvelloResult<Vec<InvocationId>> {
+        let total = calls.len();
+        let mut submitted = Vec::with_capacity(total);
+        let mut calls = calls.into_iter().peekable();
+        while calls.peek().is_some() {
+            let block: Vec<CallDTO> = calls.by_ref().take(MAX_SUBMIT_BLOCK).collect();
+            let ids = self
+                .submit_block(
+                    app_config,
+                    task_catalog,
+                    block,
+                    explicit_trace_context.as_ref(),
+                )
+                .await
+                .map_err(|(saved, error)| {
+                    match submitted.len() + saved {
+                        // Nothing was saved: the plain error says it all.
+                        0 => error,
+                        saved => RustvelloError::PartialSubmission {
+                            submitted: saved,
+                            total,
+                            source: Box::new(error),
+                        },
+                    }
+                })?;
+            submitted.extend(ids);
+        }
+        Ok(submitted)
+    }
+
+    /// One block; an error carries how many of its calls were saved.
+    async fn submit_block(
+        &self,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        calls: Vec<CallDTO>,
+        trace_context: Option<&TraceContextCarrier>,
+    ) -> Result<Vec<InvocationId>, (usize, RustvelloError)> {
+        let publication = self
+            .publication()
+            .map_err(|error| (0, error))?
+            .filter(|publication| publication.submits_blocks_atomically());
+        let Some(publication) = publication else {
+            let mut ids = Vec::with_capacity(calls.len());
+            for call in calls {
+                let id = self
+                    .submit_with_trace_context(
+                        app_config,
+                        task_catalog,
+                        call,
+                        trace_context.cloned(),
+                    )
+                    .await
+                    .map_err(|error| (ids.len(), error))?;
+                ids.push(id);
+            }
+            return Ok(ids);
+        };
+        let mut submissions = Vec::with_capacity(calls.len());
+        for call in calls {
+            submissions.push(
+                self.prepare_submission(
+                    app_config,
+                    task_catalog,
+                    call,
+                    trace_context.cloned(),
+                    None,
+                )
+                .await
+                .map_err(|error| (0, error))?,
+            );
+        }
+        publication
+            .submit_block(submissions.iter().map(|s| s.records.clone()).collect())
+            .await
+            .map_err(|error| (0, error))?;
+        Ok(submissions
+            .into_iter()
+            .map(|submission| {
+                let id = submission.records.invocation.invocation_id.clone();
+                self.report_submitted(app_config, submission);
+                id
+            })
+            .collect())
+    }
+
+    /// Everything one submission writes, resolved from the caller's context.
+    async fn prepare_submission(
+        &self,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        call: CallDTO,
+        explicit_trace_context: Option<TraceContextCarrier>,
+        requested_id: Option<InvocationId>,
+    ) -> RustvelloResult<PreparedSubmission> {
         let task =
             task_catalog
                 .get(&call.task_id)
@@ -137,103 +272,102 @@ impl Orchestrator {
             .await?;
         let (parent_id, workflow) =
             Self::resolve_workflow(&invocation_id, &call.task_id, task_config.is_workflow_task);
-        let trace_context = Self::resolve_trace_context(explicit_trace_context)?;
         let invocation = Self::invocation_dto(
-            invocation_id.clone(),
+            invocation_id,
             call.task_id.clone(),
             call.call_id.clone(),
             parent_id,
-            workflow.clone(),
+            workflow,
         )
-        .with_trace_context(trace_context.clone());
-
+        .with_trace_context(Self::resolve_trace_context(explicit_trace_context)?);
         let mut caller = get_or_create_runner_context();
         if caller.app_id.as_ref() != app_config.app_id {
-            caller = rustvello_core::context::RunnerContext::external();
+            caller = RunnerContext::external();
             caller.app_id = app_config.app_id.clone().into();
         }
-        let created = if let Some(publication) = publication {
-            let created = publication
-                .submit(rustvello_core::publication::SubmissionPublication {
-                    invocation: invocation.clone(),
-                    call: call.clone(),
-                    runner_id: caller.runner_id.clone(),
-                    runner_context: Some(StoredRunnerContext::from_runtime(&caller)),
-                    workflow_root: task_config.is_workflow_task,
-                    cc_arguments: None,
-                    route: rustvello_core::publication::PublicationRoute {
-                        queue: task_config.queue.clone(),
-                        priority: task_config.priority,
-                    },
-                })
-                .await?;
-            created
-        } else {
-            self.backends
-                .invocation_control
-                .register_invocation_with_id(&invocation_id, &call, Some(&caller.runner_id))
-                .await?;
-
-            self.backends
-                .state_backend
-                .upsert_invocation(&invocation, &call)
-                .await?;
-            if task_config.is_workflow_task {
-                if let Some(workflow) = workflow.as_ref() {
-                    self.backends
-                        .state_backend
-                        .store_workflow_run(workflow)
-                        .await?;
-                }
-            }
-
-            self.ensure_runner_context_stored(&caller).await?;
-            let runner_id = caller.runner_id.clone();
-            self.backends
-                .state_backend
-                .add_history(
-                    &InvocationHistory::new(
-                        invocation_id.clone(),
-                        InvocationStatusRecord::new(
-                            InvocationStatus::Registered,
-                            Some(runner_id.clone()),
-                        ),
-                        None,
-                    )
-                    .with_runner(runner_id),
-                )
-                .await?;
-
-            self.backends
-                .broker
-                .route_invocation_with_options(
-                    &invocation_id,
-                    Some(&call.task_id),
-                    &task_config.queue,
-                    task_config.priority,
-                )
-                .await?;
-
-            true
+        let records = SubmissionPublication {
+            invocation,
+            call,
+            runner_id: caller.runner_id.clone(),
+            runner_context: Some(StoredRunnerContext::from_runtime(&caller)),
+            workflow_root: task_config.is_workflow_task,
+            cc_arguments: None,
+            route: PublicationRoute {
+                queue: task_config.queue,
+                priority: task_config.priority,
+            },
         };
-        if !created {
-            return Ok(invocation_id);
-        }
+        Ok(PreparedSubmission { records, caller })
+    }
 
-        let telemetry_context = TaskAttemptContext::new(
-            app_config.app_id.clone(),
-            call.task_id,
-            invocation_id.clone(),
-            0,
-            task_config.queue,
-            invocation.parent_invocation_id,
-            invocation.workflow,
-            WorkerTelemetryContext::from(&caller),
-            trace_context,
-        );
+    /// The same records on a backend without atomic publication: ordered writes,
+    /// the queue last.
+    async fn write_submission(&self, prepared: &PreparedSubmission) -> RustvelloResult<()> {
+        let SubmissionPublication {
+            invocation,
+            call,
+            runner_id,
+            workflow_root,
+            route,
+            ..
+        } = &prepared.records;
+        let invocation_id = &invocation.invocation_id;
+        self.backends
+            .invocation_control
+            .register_invocation_with_id(invocation_id, call, Some(runner_id))
+            .await?;
+        self.backends
+            .state_backend
+            .upsert_invocation(invocation, call)
+            .await?;
+        if let (true, Some(workflow)) = (*workflow_root, invocation.workflow.as_ref()) {
+            self.backends
+                .state_backend
+                .store_workflow_run(workflow)
+                .await?;
+        }
+        self.ensure_runner_context_stored(&prepared.caller).await?;
+        self.backends
+            .state_backend
+            .add_history(
+                &InvocationHistory::new(
+                    invocation_id.clone(),
+                    InvocationStatusRecord::new(
+                        InvocationStatus::Registered,
+                        Some(runner_id.clone()),
+                    ),
+                    None,
+                )
+                .with_runner(runner_id.clone()),
+            )
+            .await?;
+        self.backends
+            .broker
+            .route_invocation_with_options(
+                invocation_id,
+                Some(&call.task_id),
+                &route.queue,
+                route.priority,
+            )
+            .await
+    }
+
+    fn report_submitted(&self, app_config: &AppConfig, prepared: PreparedSubmission) {
+        let SubmissionPublication {
+            invocation, route, ..
+        } = prepared.records;
         self.event_emitter
-            .on_task_lifecycle(&TaskLifecycleEvent::submitted(telemetry_context));
-        Ok(invocation_id)
+            .on_task_lifecycle(&TaskLifecycleEvent::submitted(TaskAttemptContext::new(
+                app_config.app_id.clone(),
+                invocation.task_id,
+                invocation.invocation_id,
+                0,
+                route.queue,
+                invocation.parent_invocation_id,
+                invocation.workflow,
+                WorkerTelemetryContext::from(&prepared.caller),
+                invocation.trace_context,
+            )));
     }
 
     fn resolve_trace_context(

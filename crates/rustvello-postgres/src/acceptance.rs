@@ -61,6 +61,12 @@ fn route() -> PublicationRoute {
 fn runner() -> RunnerId {
     RunnerId::from_string("owner-a")
 }
+/// Three submissions derived from one ID, for the block tests.
+fn block(id: &InvocationId) -> Vec<SubmissionPublication> {
+    (0..3)
+        .map(|n| submission(&InvocationId::from_string(format!("{id}-{n}"))))
+        .collect()
+}
 fn submission(id: &InvocationId) -> SubmissionPublication {
     let task = TaskId::new("network", "workflow");
     let call = CallDTO::new(task.clone(), SerializedArguments::default());
@@ -382,6 +388,174 @@ async fn leases_competing_recovery_completion_fencing_and_identity() {
     assert_eq!(f.status().await, Status::Success);
 }
 
+async fn limited(app: &str, max_queue_rows: u32) -> Fixture {
+    let policy = PostgresOptions {
+        max_queue_rows,
+        ..options()
+    };
+    Fixture {
+        db: connect(&dsn(), app, policy).await,
+        app: app.into(),
+        id: InvocationId::new(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "isolated network gate"]
+async fn a_full_queue_refuses_new_submits_but_never_accepted_work() {
+    let f = limited(&format!("full_{}", RunnerId::new()), 2).await;
+    let submit = || async {
+        f.publication()
+            .submit(submission(&InvocationId::new()))
+            .await
+    };
+    f.publication().submit(submission(&f.id)).await.unwrap();
+    f.change(PublicationChange::Status(Status::Pending)).await;
+    f.change(PublicationChange::Status(Status::Running)).await;
+    submit().await.unwrap();
+    submit().await.unwrap();
+    // Refused as a whole, and nothing of it is written.
+    assert!(submit().await.unwrap_err().to_string().contains("capacity"));
+    assert_eq!(f.count("invocations").await, 3);
+    // An identical replay is not a new submit.
+    assert!(!f.publication().submit(submission(&f.id)).await.unwrap());
+    // The running task's retry goes above the limit.
+    f.change(PublicationChange::Retry(route())).await;
+    assert_eq!(f.count("broker_queue").await, 3);
+    // Room made by another process counts at once: no refusal on an old count.
+    let other = limited(&f.app, 2).await;
+    other.broker().purge(None).await.unwrap();
+    submit().await.unwrap();
+    // A block is refused as a whole.
+    assert!(f.publication().submit_block(block(&f.id)).await.is_err());
+    assert_eq!(f.count("broker_queue").await, 1);
+}
+
+#[tokio::test]
+#[ignore = "isolated network gate"]
+async fn a_block_keeps_order_replays_and_is_all_or_nothing() {
+    let f = Fixture::new().await;
+    let p = f.publication();
+    let items = block(&f.id);
+    // One item exists already: the block adds the other two.
+    assert!(p.submit(items[1].clone()).await.unwrap());
+    assert_eq!(
+        p.submit_block(items.clone()).await.unwrap(),
+        vec![true, false, true]
+    );
+    assert_eq!(p.submit_block(items.clone()).await.unwrap(), vec![false; 3]);
+    let mut served = Vec::new();
+    while let Some(id) = f
+        .broker()
+        .retrieve_invocation_from_queue("critical", None)
+        .await
+        .unwrap()
+    {
+        served.push(id);
+    }
+    let id = |n: usize| items[n].invocation.invocation_id.clone();
+    assert_eq!(served, vec![id(1), id(0), id(2)]);
+
+    // One changed item refuses the new ones beside it.
+    let mut changed = items[0].clone();
+    changed.route.priority = 1.0;
+    let fresh = submission(&InvocationId::new());
+    assert!(p.submit_block(vec![fresh.clone(), changed]).await.is_err());
+    assert!(p
+        .submit_block(vec![fresh.clone(), fresh.clone()])
+        .await
+        .is_err());
+    assert_eq!(f.count("invocations").await, 3);
+    assert_eq!(f.count("submission_publications").await, 3);
+    assert_eq!(
+        p.submit_block(Vec::new()).await.unwrap(),
+        Vec::<bool>::new()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated network gate"]
+async fn concurrent_submits_of_one_id_create_it_once() {
+    let f = Fixture::new().await;
+    // Overlapping blocks in opposite orders must not deadlock.
+    let calls: Vec<_> = (0..8)
+        .map(|n| {
+            let p = f.publication();
+            let mut items = block(&f.id);
+            if n % 2 == 1 {
+                items.reverse();
+            }
+            tokio::spawn(async move { p.submit_block(items).await.unwrap() })
+        })
+        .collect();
+    let mut created = 0;
+    for call in calls {
+        created += call.await.unwrap().into_iter().filter(|new| *new).count();
+    }
+    assert_eq!(created, 3);
+    assert_eq!(f.count("broker_queue").await, 3);
+}
+
+#[tokio::test]
+#[ignore = "isolated network gate"]
+async fn a_cancelled_submit_never_leaves_its_transaction_in_the_pool() {
+    let f = Fixture::new().await;
+    for step in 0..30 {
+        let p = f.publication();
+        let _ = tokio::time::timeout(
+            Duration::from_micros(150 * step),
+            p.submit_block(vec![submission(&InvocationId::new())]),
+        )
+        .await;
+        for _ in 0..4 {
+            // now() is the start of the transaction: equal twice only inside one.
+            let conn = f.db.conn().await.unwrap();
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let row = conn.query_one("SELECT now()", &[]).await.unwrap();
+                seen.push(row.get::<_, chrono::DateTime<chrono::Utc>>(0));
+            }
+            let open = seen[0] == seen[1];
+            assert!(!open, "a pooled connection is still inside a transaction");
+        }
+    }
+    let saved = f.count("invocations").await;
+    assert_eq!(f.count("broker_queue").await, saved);
+    assert_eq!(f.count("submission_publications").await, saved);
+}
+
+#[tokio::test]
+#[ignore = "isolated network gate"]
+async fn two_apps_on_one_pool_keep_their_own_tables() {
+    if std::env::var("RUSTVELLO_POSTGRES_TLS_HOSTNAME").is_ok() {
+        return; // a caller's pool brings its own TLS setup
+    }
+    let manager = deadpool_postgres::Manager::new(dsn().parse().unwrap(), tokio_postgres::NoTls);
+    let pool = deadpool_postgres::Pool::builder(manager)
+        .max_size(1)
+        .build()
+        .unwrap();
+    let mut apps = Vec::new();
+    for name in ["a", "b"] {
+        let app = format!("{name}_{}", RunnerId::new());
+        let db = Database::from_pool(pool.clone(), &app).await.unwrap();
+        apps.push(Fixture {
+            db: Arc::new(db),
+            app,
+            id: InvocationId::new(),
+        });
+    }
+    // The same prepared statements, on the same connection, in turns.
+    for turn in 1..4 {
+        for f in &apps {
+            let new = submission(&InvocationId::new());
+            assert!(f.publication().submit(new).await.unwrap());
+            assert_eq!(f.count("invocations").await, turn);
+            assert_eq!(f.count("broker_queue").await, turn);
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "isolated network gate"]
 async fn checkout_query_and_authentication_bounds() {
@@ -528,6 +702,9 @@ fn publication_child() {
             "submit" => {
                 f.publication().submit(submission(&f.id)).await.unwrap();
             }
+            "block" => {
+                f.publication().submit_block(block(&f.id)).await.unwrap();
+            }
             "delivery" => {
                 f.broker()
                     .retrieve_invocation_from_queue("critical", None)
@@ -581,6 +758,19 @@ async fn process_kills_at_every_publication_boundary() {
     for (role, stages) in [
         (
             "submit",
+            vec![
+                "before_begin",
+                "control",
+                "call",
+                "workflow",
+                "history",
+                "queue",
+                "before_commit",
+                "after_commit",
+            ],
+        ),
+        (
+            "block",
             vec![
                 "before_begin",
                 "control",
@@ -665,7 +855,7 @@ async fn process_kills_at_every_publication_boundary() {
                 if role == "running" {
                     f.change(PublicationChange::Status(Status::Pending)).await;
                 }
-            } else if role != "submit" {
+            } else if !matches!(role, "submit" | "block") {
                 f.seed_running().await;
             }
             if matches!(role, "success" | "failure") {
@@ -687,6 +877,7 @@ async fn process_kills_at_every_publication_boundary() {
             let marker = temp.path().join("barrier");
             let operation = match role {
                 "success" | "failure" => "complete",
+                "block" => "submit",
                 "pending" => "status.PENDING",
                 "running" => "status.RUNNING",
                 _ => role,
@@ -730,6 +921,16 @@ async fn process_kills_at_every_publication_boundary() {
                         !committed
                     );
                     assert_eq!(f.count("broker_queue").await, 1);
+                }
+                "block" => {
+                    for table in ["invocations", "history", "workflow_runs", "broker_queue"] {
+                        assert_eq!(f.count(table).await, 3 * i64::from(committed), "{table}");
+                    }
+                    assert_eq!(
+                        f.publication().submit_block(block(&f.id)).await.unwrap(),
+                        vec![!committed; 3]
+                    );
+                    assert_eq!(f.count("broker_queue").await, 3);
                 }
                 "success" | "failure" => {
                     assert_eq!(

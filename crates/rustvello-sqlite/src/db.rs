@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 
@@ -52,6 +52,28 @@ fn effective_path(base: impl AsRef<Path>, app_id: &str) -> PathBuf {
         .unwrap_or_default();
     let parent = base.parent().unwrap_or_else(|| Path::new(""));
     parent.join(format!("{stem}_{app_id}{ext}"))
+}
+
+/// Switch the file to WAL. Two processes that open the same new file switch it
+/// at the same time; SQLite then reports "locked" to one of them at once,
+/// without waiting for `busy_timeout`, so the wait is here.
+fn enter_wal(conn: &Connection, busy_timeout: Duration) -> RustvelloResult<()> {
+    let deadline = Instant::now() + busy_timeout;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => {
+                return result.map_err(|e| {
+                    RustvelloError::state_backend(format!("PRAGMA journal_mode failed: {e}"))
+                })
+            }
+        }
+    }
 }
 
 impl Database {
@@ -153,10 +175,7 @@ impl Database {
 
         // These are connection-local and must precede every schema/data write.
         conn.busy_timeout(options.busy_timeout).map_err(sql_err)?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| {
-                RustvelloError::state_backend(format!("PRAGMA journal_mode failed: {}", e))
-            })?;
+        enter_wal(&conn, options.busy_timeout)?;
         conn.pragma_update(
             None,
             "synchronous",

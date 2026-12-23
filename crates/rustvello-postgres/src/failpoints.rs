@@ -5,6 +5,15 @@ pub const fn enabled() -> bool {
     cfg!(feature = "fault-injection")
 }
 
+/// Whether the process stops at `name`: a block of statements is then cut there.
+pub(crate) fn armed(name: &str) -> bool {
+    enabled()
+        && std::env::var("RUSTVELLO_POSTGRES_FAILPOINT")
+            .ok()
+            .as_deref()
+            == Some(name)
+}
+
 pub(crate) async fn boundary(name: &str, invocation: &str) -> RustvelloResult<()> {
     #[cfg(feature = "fault-injection")]
     if std::env::var("RUSTVELLO_POSTGRES_FAILPOINT")

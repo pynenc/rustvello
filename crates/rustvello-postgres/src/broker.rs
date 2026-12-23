@@ -41,7 +41,8 @@ impl Broker for PostgresBroker {
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
         let task_id = task_id.map(ToString::to_string);
-        crate::publication::publish(
+        crate::publication::publish_routed(
+            &self.db,
             &tx,
             invocation_id.as_str(),
             task_id.as_deref(),
@@ -49,7 +50,6 @@ impl Broker for PostgresBroker {
                 queue: queue_name.into(),
                 priority,
             },
-            self.db.options.max_queue_rows,
         )
         .await?;
         tx.commit().await?;
@@ -74,7 +74,8 @@ impl Broker for PostgresBroker {
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
         let task_id = task_id.map(ToString::to_string);
-        crate::publication::publish(
+        crate::publication::publish_routed(
+            &self.db,
             &tx,
             invocation_id.as_str(),
             task_id.as_deref(),
@@ -82,7 +83,6 @@ impl Broker for PostgresBroker {
                 queue: queue_name.into(),
                 priority,
             },
-            self.db.options.max_queue_rows,
         )
         .await?;
         crate::publication::delay_delivery(&tx, invocation_id.as_str(), delay).await?;

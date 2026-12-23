@@ -299,6 +299,11 @@ app.purge()  # drop queued work, control records and state
 app.get_task("myproject.tasks.add")
 app.current_invocation()  # inside a task: id, task key, retries, arguments
 app.wait_results([add(1, 2), add(3, 4)], timeout=30)  # [3, 7]
+
+# Many tasks at once: much faster than a loop on SQLite and PostgreSQL.
+app.wait_results(
+    add.submit_many([{"x": 1, "y": 2}, {"x": 3, "y": 4}]), timeout=30
+)  # [3, 7]
 server = app.start_monitor(host="0.0.0.0", port=8000)  # dashboard; server.stop()
 ```
 

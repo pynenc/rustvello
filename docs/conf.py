@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import datetime
+import tomllib
+from pathlib import Path
 from typing import Any
 
 # -- Project information -----------------------------------------------------
 project = "rustvello"
 author = "Luis Diaz"
-version = "0.8.0"
+# The workspace version, so the docs always announce the release they describe.
+_cargo = Path(__file__).resolve().parent.parent / "Cargo.toml"
+version = tomllib.loads(_cargo.read_text())["workspace"]["package"]["version"]
 release = version
 current_year = datetime.datetime.now(datetime.timezone.utc).year
 copyright = f"{current_year}, {author}"
@@ -38,7 +42,7 @@ intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "pynenc": ("https://docs.pynenc.org/en/stable", None),
     "pynenc-redis": ("https://pynenc-redis.readthedocs.io/en/stable/", None),
-    "pynenc-mongodb": ("https://pynenc-mongodb.readthedocs.io/en/stable/", None),
+    "pynenc-mongo": ("https://pynenc-mongo.readthedocs.io/en/stable/", None),
     "pynenc-rabbitmq": ("https://pynenc-rabbitmq.readthedocs.io/en/stable/", None),
 }
 

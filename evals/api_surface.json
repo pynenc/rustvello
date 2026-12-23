@@ -38,6 +38,7 @@
     "TaskHandle": [
       "is_workflow_task",
       "submit",
+      "submit_many",
       "submit_with_id",
       "submit_with_key"
     ],
@@ -239,5 +240,5 @@
       "skip_if_running"
     ]
   },
-  "version": "0.13.0"
+  "version": "0.14.0"
 }

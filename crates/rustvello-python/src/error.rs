@@ -244,6 +244,21 @@ fn to_py_err_impl(py: Python<'_>, e: CoreError) -> PyErr {
             }
         }
 
+        // ── Submission ──────────────────────────────────────────
+        CoreError::PartialSubmission {
+            submitted,
+            total,
+            source,
+        } => {
+            let err = RustvelloError::new_err(format!(
+                "{submitted} of {total} tasks were submitted, in order, before this error: {source}"
+            ));
+            let _ = err.value(py).setattr("submitted", submitted);
+            let _ = err.value(py).setattr("total", total);
+            err.set_cause(py, Some(to_py_err(*source)));
+            err
+        }
+
         // ── Config ──────────────────────────────────────────────
         CoreError::Configuration { message } => ConfigurationError::new_err(message),
 
