@@ -394,6 +394,26 @@ pub trait StateBackendQuery: Send + Sync {
         key: &str,
     ) -> RustvelloResult<Option<Payload>>;
 
+    /// [`Self::set_workflow_data`], only while the workflow's `guard` key still
+    /// holds the given value. Returns whether it was written.
+    ///
+    /// The default reads, then writes: a change of the guard in between goes
+    /// unseen. Backends that can do both in one transaction override it.
+    async fn set_workflow_data_if(
+        &self,
+        workflow_id: &InvocationId,
+        guard: (&str, &Payload),
+        key: &str,
+        value: &Payload,
+    ) -> RustvelloResult<bool> {
+        let held = self.get_workflow_data(workflow_id, guard.0).await?;
+        if held.as_ref() != Some(guard.1) {
+            return Ok(false);
+        }
+        self.set_workflow_data(workflow_id, key, value).await?;
+        Ok(true)
+    }
+
     // --- App info storage ---
 
     /// Store application info as opaque JSON.

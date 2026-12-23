@@ -97,6 +97,22 @@ pub async fn test_stored_payload_references_round_trip(sb: &dyn StateBackend) {
     let data = stored_ref("data");
     sb.set_workflow_data(id, "rows", &data).await.unwrap();
     assert_eq!(sb.get_workflow_data(id, "rows").await.unwrap(), Some(data));
+    // A guarded write needs the guard's current value, and leaves no trace without it.
+    let (old, new) = (Payload::inline("attempt 1"), Payload::inline("attempt 2"));
+    let value = Payload::inline("result");
+    let guarded = |guard, value| sb.set_workflow_data_if(id, ("guard", guard), "guarded", value);
+    assert!(
+        !guarded(&old, &value).await.unwrap(),
+        "the guard is not set"
+    );
+    sb.set_workflow_data(id, "guard", &old).await.unwrap();
+    assert!(guarded(&old, &value).await.unwrap());
+    sb.set_workflow_data(id, "guard", &new).await.unwrap();
+    assert!(!guarded(&old, &new).await.unwrap(), "the guard changed");
+    assert_eq!(
+        sb.get_workflow_data(id, "guarded").await.unwrap(),
+        Some(value)
+    );
 }
 
 /// Get result returns None when not stored.

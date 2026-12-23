@@ -232,6 +232,7 @@ mod tests {
 
     fn invocation_context() -> InvocationContext {
         InvocationContext {
+            steps: Default::default(),
             invocation_id: InvocationId::new(),
             task_id: TaskId::new("executor", "bounded_blocking"),
             workflow: None,

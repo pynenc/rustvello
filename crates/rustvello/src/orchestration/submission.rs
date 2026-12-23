@@ -8,6 +8,8 @@ use rustvello_core::observability::{
 };
 use rustvello_core::publication::{PublicationRoute, SubmissionPublication, MAX_SUBMIT_BLOCK};
 use rustvello_core::state_backend::StoredRunnerContext;
+use rustvello_core::steps::StepSlot;
+use rustvello_core::workflow::WorkflowRoot;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
@@ -125,10 +127,71 @@ impl Orchestrator {
         explicit_trace_context: Option<TraceContextCarrier>,
         requested_id: Option<InvocationId>,
     ) -> RustvelloResult<InvocationId> {
-        let publication = self.publication()?;
         if requested_id.is_some() {
             self.require_crash_consistent_publication()?;
         }
+        self.submit_one(
+            app_config,
+            task_catalog,
+            call,
+            explicit_trace_context,
+            requested_id,
+        )
+        .await
+    }
+
+    /// Submit `call` as the workflow step `slot`. The child's id is saved with
+    /// the step before the child is submitted, so every attempt submits the
+    /// same child: a repeated submission finds it instead of creating another.
+    pub(crate) async fn submit_step(
+        &self,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        root: &WorkflowRoot,
+        slot: StepSlot,
+        call: CallDTO,
+        explicit_trace_context: Option<TraceContextCarrier>,
+    ) -> RustvelloResult<InvocationId> {
+        if !task_catalog.contains(&call.task_id) {
+            return Err(RustvelloError::TaskNotRegistered {
+                task_id: call.task_id,
+            });
+        }
+        let trace_context = Self::resolve_trace_context(explicit_trace_context)?;
+        let child = root.begin_child(slot, &call, trace_context).await?;
+        // Without atomic publication a repeated submission would write the
+        // child's records again, so look for it first.
+        if child.saved && self.publication()?.is_none() {
+            match self
+                .backends
+                .state_backend
+                .get_invocation(&child.invocation_id)
+                .await
+            {
+                Ok(_) => return Ok(child.invocation_id),
+                Err(RustvelloError::InvocationNotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.submit_one(
+            app_config,
+            task_catalog,
+            call,
+            Some(child.trace_context),
+            Some(child.invocation_id),
+        )
+        .await
+    }
+
+    async fn submit_one(
+        &self,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        call: CallDTO,
+        explicit_trace_context: Option<TraceContextCarrier>,
+        requested_id: Option<InvocationId>,
+    ) -> RustvelloResult<InvocationId> {
+        let publication = self.publication()?;
         let submission = self
             .prepare_submission(
                 app_config,

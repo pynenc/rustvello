@@ -421,6 +421,7 @@ mod tests {
             tracestate: None,
         };
         let parent = InvocationContext {
+            steps: Default::default(),
             invocation_id: InvocationId::new(),
             task_id: TaskId::new("test", "parent"),
             workflow: None,
@@ -469,6 +470,7 @@ mod tests {
             tracestate: Some("example=child".to_string()),
         };
         let parent = InvocationContext {
+            steps: Default::default(),
             invocation_id: InvocationId::new(),
             task_id: TaskId::new("test", "parent"),
             workflow: None,

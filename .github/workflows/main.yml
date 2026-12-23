@@ -219,6 +219,13 @@ jobs:
           "$RUNNER_TEMP/readme/bin/pip" install --no-index --find-links dist rustvello
           "$RUNNER_TEMP/readme/bin/python" scripts/readme_examples.py run --language python
 
+      # The README tells people to download and run it: a worker is killed with
+      # SIGKILL and every task must still give its result.
+      - name: Crash demo against the built wheel
+        run: |
+          "$RUNNER_TEMP/readme/bin/python" docs/_static/examples/crash_demo.py | tee "$RUNNER_TEMP/crash_demo.log"
+          test "$(grep -c '^result: ' "$RUNNER_TEMP/crash_demo.log")" -eq 4
+
       - name: Run the Rust examples against the crate
         run: python scripts/readme_examples.py run --language rust
 

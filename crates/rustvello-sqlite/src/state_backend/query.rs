@@ -268,6 +268,34 @@ impl StateBackendQuery for SqliteStateBackend {
         .await
     }
 
+    async fn set_workflow_data_if(
+        &self,
+        workflow_id: &InvocationId,
+        guard: (&str, &Payload),
+        key: &str,
+        value: &Payload,
+    ) -> RustvelloResult<bool> {
+        let db = Arc::clone(&self.db);
+        let workflow_id = workflow_id.clone();
+        let (guard_key, guard_value) = (guard.0.to_owned(), guard.1.encode_text());
+        let key = key.to_owned();
+        let value = value.encode_text();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            // One statement is one transaction.
+            let written = conn
+                .execute(
+                    "INSERT OR REPLACE INTO workflow_data (workflow_id, data_key, data_value)
+                     SELECT ?1, ?4, ?5 FROM workflow_data
+                     WHERE workflow_id = ?1 AND data_key = ?2 AND data_value = ?3",
+                    rusqlite::params![workflow_id.as_str(), guard_key, guard_value, key, value],
+                )
+                .map_err(sql_err)?;
+            Ok(written == 1)
+        })
+        .await
+    }
+
     async fn set_workflow_data(
         &self,
         workflow_id: &InvocationId,

@@ -100,8 +100,11 @@ Also:
 
 - **Keep effects late and few.** Compute first, then perform the effect as the
   last step, so a failure before it needs no cleanup.
-- **Key child effects by the parent.** When a workflow is retried, its body
-  runs again and submits new child invocations. Pass a key derived from the
+- **In a workflow, use [saved steps](workflows.md#saved-steps).** A finished step
+  does not run again, `submit_step` finds the child it submitted before, and
+  `current_step().key` is a ready idempotency key.
+- **Otherwise, key child effects by the parent.** When a task is retried, its
+  body runs again and submits new child invocations. Pass a key derived from the
   parent's invocation id (for example `f"{invocation_id}:charge"`) to each child
   and use it for the child's effect, so the new child's effect is a no-op.
   Re-submitting the child itself with `submit_with_key` from the retry does not
@@ -180,12 +183,12 @@ idempotent effects.
 The table summarizes what each system documents. Quotes are from the linked
 official pages (checked 2026-09-25).
 
-| System    | Unit that may run twice                                                                                           | What it deduplicates for you                                                                           | What you must do                                    |
-| --------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------- |
-| Rustvello | The whole task body (crash, stall, retry, abandoned sync body).                                                   | Final status/result per invocation; submissions with an explicit id or key; trigger firings.           | Make each effect idempotent with the invocation id. |
-| Celery    | With the default early ack, a task that started "is never executed again"; with `acks_late`, the whole task body. | Nothing by default; the result backend stores the last state.                                          | Idempotent tasks when `acks_late` is on.            |
-| Temporal  | An Activity.                                                                                                      | Completed Activity results are recorded in the Workflow history; the Workflow replays them.            | Idempotent Activities; deterministic Workflow code. |
-| Restate   | A `ctx.run` step whose result was not yet recorded.                                                               | Recorded step results are replayed instead of re-executed; ingress idempotency keys deduplicate calls. | Idempotent actions inside `ctx.run`.                |
+| System    | Unit that may run twice                                                                                           | What it deduplicates for you                                                                                       | What you must do                                                    |
+| --------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| Rustvello | The whole task body (crash, stall, retry, abandoned sync body); in a workflow, a step not saved yet.              | Final status/result per invocation; saved workflow steps; submissions with an explicit id or key; trigger firings. | Make each effect idempotent with the invocation id or the step key. |
+| Celery    | With the default early ack, a task that started "is never executed again"; with `acks_late`, the whole task body. | Nothing by default; the result backend stores the last state.                                                      | Idempotent tasks when `acks_late` is on.                            |
+| Temporal  | An Activity.                                                                                                      | Completed Activity results are recorded in the Workflow history; the Workflow replays them.                        | Idempotent Activities; deterministic Workflow code.                 |
+| Restate   | A `ctx.run` step whose result was not yet recorded.                                                               | Recorded step results are replayed instead of re-executed; ingress idempotency keys deduplicate calls.             | Idempotent actions inside `ctx.run`.                                |
 
 **Celery.** By default "the default behavior is to acknowledge the message in
 advance, just before it's executed, so that a task invocation that already
@@ -214,9 +217,10 @@ Workflow code "must be deterministic to support replay"; external calls belong
 in Activities
 ([Workflow definition](https://docs.temporal.io/workflow-definition#deterministic-constraints)).
 A Rustvello task corresponds to an Activity: same contract, same advice. A
-Rustvello workflow re-runs its body on retry and relies on child invocations
-and deterministic helpers rather than a replayed event history; long-lived
-durable waits (timers, signals) are not part of Rustvello today.
+Rustvello workflow re-runs its body on retry; [saved steps](workflows.md#saved-steps)
+return their stored result, matched by order and name rather than through an
+event history. Long-lived durable waits (timers, signals) are not part of
+Rustvello today.
 
 **Restate.** `ctx.run` wraps a non-deterministic operation and Restate
 "store[s] its result in the execution log"; on replay the SDK "checks the

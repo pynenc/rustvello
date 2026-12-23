@@ -29,6 +29,8 @@ on:
       - "crates/rustvello/tests/durable_retry_kill.rs"
       - "crates/rustvello/tests/idempotency_kill.rs"
       - "crates/rustvello/tests/retry_carry_kill.rs"
+      - "crates/rustvello/tests/step_kill.rs"
+      - "crates/rustvello/tests/saved_steps.rs"
       - "crates/rustvello/src/runner/executor_common.rs"
       - "docs/guarantees.md"
       - "Cargo.lock"

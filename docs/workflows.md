@@ -59,6 +59,97 @@ workflow bodies (`#[rustvello::workflow] async fn`, see
 [Async tasks](async_tasks.md)) and for embedded async runtimes that establish an
 invocation context. Synchronous workflow functions use the blocking methods.
 
+## Saved steps
+
+A **step** is a named piece of a workflow. Its result is saved when it
+finishes. If the workflow is retried, or its worker dies and another one takes
+over, the body runs again from the top, and finished steps return their saved
+result instead of running.
+
+````{tab} Python
+```python
+from rustvello import App, current_step, workflow_root
+
+app = App(backend="sqlite", db_path="./tasks.db")
+
+
+def charge_card(order_id: str, amount: int) -> str:
+    return bank.charge(order_id, amount, idempotency_key=current_step().key)
+
+
+@app.task
+def ship_order(order_id: str) -> str: ...
+
+
+@app.workflow(max_retries=3)
+def place_order(order_id: str, amount: int) -> str:
+    root = workflow_root()
+    payment = root.step("charge", charge_card, order_id, amount)
+    parcel = root.submit_step("ship", ship_order, order_id)  # a child task
+    return f"{payment}:{parcel.result(timeout=60)}"
+```
+````
+
+````{tab} Rust
+```rust
+#[rustvello::workflow(max_retries = 3)]
+async fn place_order(order_id: String, amount: u64) -> RustvelloResult<String> {
+    let root = WorkflowRoot::current()?;
+    let payment: String = root
+        .step_async("charge", |step| charge_card(&order_id, amount, step.key()))
+        .await?;
+    // `APP` is your own handle to the app, as for any child task.
+    let app = APP.get().expect("app initialised");
+    let params = ShipOrderParams { order_id: order_id.clone() };
+    // A child task.
+    let parcel = app.submit_step(&root, "ship", &ShipOrderTask::new(), params).await?;
+    Ok(format!("{payment}:{}", parcel.wait(Duration::from_millis(50)).await?))
+}
+```
+````
+
+|                            | Python                                 | Rust                                          |
+| -------------------------- | -------------------------------------- | --------------------------------------------- |
+| Function, normal workflow  | `root.step(name, fn, *args, **kwargs)` | `root.step(name, \|step\| ...)`               |
+| Function, `async` workflow | `await root.step_async(name, fn, ...)` | `root.step_async(name, \|step\| ...).await`   |
+| Child task                 | `root.submit_step(name, task, ...)`    | `app.submit_step(&root, name, &task, params)` |
+
+What to know:
+
+- **A step can still run twice.** If the worker dies after the step's effect and
+  before its save, the step runs again. No system can avoid that. The step's
+  key (`current_step().key`, or `step.key()` in Rust) is the same every time, so
+  pass it to the outside system as its idempotency key.
+- **Steps are matched by order and name.** If the code changed and asks for
+  another step than the saved one, the workflow fails with
+  `WorkflowStepMismatch` and is not retried. You can add steps after the ones
+  running workflows have already saved.
+- **Arguments are checked too.** Python compares the arguments given to `step`.
+  Rust cannot see inside a closure: use
+  `step_with_input("charge", &(order_id, amount), |step| ...)` for the same
+  check. Child tasks are always checked.
+- **A failed step is not saved.** Its error reaches the body. Calling the step
+  again, in the same attempt or in a retry, runs it again with the same key.
+  "The same step" means the same name and arguments. Rust knows the arguments
+  only with `step_with_input`: use it, or a name per item, for steps in a loop
+  that catches errors, so that two items never share a key.
+- **Put a fallback inside the step.** A body that catches the error and calls a
+  step with another name can stop matching its saved steps later.
+- **Steps can run at the same time** (`asyncio.gather`, `tokio::join!`). Create
+  them in the same order every time.
+- **No steps inside steps.** A step function cannot call `step`, `submit_step`,
+  `uuid`, `random` or `utc_now`: they would be skipped once the step is saved.
+- **Results** use the task serializer (JSON), and large ones go to the
+  [payload store](payloads.md). In Python a result comes back as JSON gives it, on
+  the first run too: a tuple is a list.
+- A child task has its own retries and timeout. A step function has none.
+- An old attempt that is still running, for example a timed-out function in its
+  thread, cannot save steps once the next attempt has started.
+
+SQLite and PostgreSQL guarantee this with a process-kill test at every
+boundary. Redis and MongoDB are best effort; see the
+[guarantee matrix](guarantees.md).
+
 ## Python
 
 Standalone Python has the same model. `@app.workflow` registers a workflow
@@ -161,9 +252,9 @@ app.chain(first).then(&double_id).then(&send_receipt_id).submit().await?;
 ```
 
 **When to use which.** Use a join when the callback only needs the results:
-fan-out then sum, a pipeline of steps. Use a workflow body when the code
-decides what to submit next from intermediate results, or needs the
-deterministic `WorkflowRoot` values.
+fan-out then sum, a pipeline of tasks. Use a workflow body when the code
+decides what to submit next from intermediate results, or needs
+[saved steps](#saved-steps) or deterministic `WorkflowRoot` values.
 
 **Durability.** The join keeps the set of finished members, so a repeated
 report changes nothing, and the callback's invocation id is derived from the

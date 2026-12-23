@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use crate::context::get_invocation_context;
 use crate::error::{RustvelloError, RustvelloResult};
 use crate::state_backend::StateBackend;
+use crate::steps::{require_outside_step, StepCounter};
 use rustvello_proto::identifiers::InvocationId;
+use rustvello_proto::invocation::TraceContextCarrier;
 
 /// Root-scoped deterministic operations for an explicit workflow invocation.
 ///
@@ -20,6 +22,10 @@ use rustvello_proto::identifiers::InvocationId;
 /// cannot construct this root handle.
 pub struct WorkflowRoot {
     executor: DeterministicExecutor,
+    /// Shared with every other root handle of this attempt.
+    pub(crate) steps: StepCounter,
+    /// Identifies this attempt among those of the workflow.
+    pub(crate) trace_context: TraceContextCarrier,
 }
 
 impl WorkflowRoot {
@@ -46,44 +52,64 @@ impl WorkflowRoot {
         Ok(Self {
             executor: DeterministicExecutor::new(workflow.workflow_id, state_backend)
                 .with_payloads(payloads),
+            steps: ctx.steps,
+            trace_context: ctx.trace_context,
         })
+    }
+
+    pub(crate) fn workflow_id(&self) -> &InvocationId {
+        &self.executor.workflow_id
+    }
+
+    pub(crate) fn state_backend(&self) -> &dyn StateBackend {
+        self.executor.state_backend.as_ref()
+    }
+
+    pub(crate) fn payloads(&self) -> Option<&crate::payload::PayloadManager> {
+        self.executor.payloads.as_deref()
     }
 
     /// Generate the next deterministic random value in `[0, 1)`.
     pub fn random(&mut self) -> RustvelloResult<f64> {
+        require_outside_step()?;
         let handle = current_runtime_handle()?;
         handle.block_on(self.executor.random())
     }
 
     /// Return the next deterministic UTC timestamp.
     pub fn utc_now(&mut self) -> RustvelloResult<DateTime<Utc>> {
+        require_outside_step()?;
         let handle = current_runtime_handle()?;
         handle.block_on(self.executor.utc_now())
     }
 
     /// Return the next deterministic UUID string.
     pub fn uuid(&mut self) -> RustvelloResult<String> {
+        require_outside_step()?;
         let handle = current_runtime_handle()?;
         handle.block_on(self.executor.uuid())
     }
 
     /// Async variant of [`WorkflowRoot::random`] for embedded runtimes.
     pub async fn random_async(&mut self) -> RustvelloResult<f64> {
+        require_outside_step()?;
         self.executor.random().await
     }
 
     /// Async variant of [`WorkflowRoot::utc_now`] for embedded runtimes.
     pub async fn utc_now_async(&mut self) -> RustvelloResult<DateTime<Utc>> {
+        require_outside_step()?;
         self.executor.utc_now().await
     }
 
     /// Async variant of [`WorkflowRoot::uuid`] for embedded runtimes.
     pub async fn uuid_async(&mut self) -> RustvelloResult<String> {
+        require_outside_step()?;
         self.executor.uuid().await
     }
 }
 
-fn current_runtime_handle() -> RustvelloResult<tokio::runtime::Handle> {
+pub(crate) fn current_runtime_handle() -> RustvelloResult<tokio::runtime::Handle> {
     tokio::runtime::Handle::try_current().map_err(|error| RustvelloError::Internal {
         message: format!("workflow operation requires a Tokio runtime: {error}"),
     })

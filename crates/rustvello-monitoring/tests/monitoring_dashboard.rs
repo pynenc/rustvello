@@ -1042,6 +1042,7 @@ async fn test_timeline_renders_complete_invocation_history() {
     .await;
 
     let python_invocation_context = InvocationContext {
+        steps: Default::default(),
         invocation_id: python_invocation_id.clone(),
         task_id: python_task_id.clone(),
         workflow: None,

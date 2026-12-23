@@ -34,6 +34,9 @@ create_exception!(rustvello, InvocationError, RustvelloError);
 create_exception!(rustvello, InvocationNotFoundError, InvocationError);
 create_exception!(rustvello, InvocationCancelledError, InvocationError);
 
+// Workflow. The name is also the error type that is never retried.
+create_exception!(rustvello, WorkflowStepMismatch, RustvelloError);
+
 // Status hierarchy (under Invocation)
 create_exception!(rustvello, InvocationStatusError, InvocationError);
 create_exception!(rustvello, StatusTransitionError, InvocationStatusError);
@@ -259,6 +262,20 @@ fn to_py_err_impl(py: Python<'_>, e: CoreError) -> PyErr {
             err
         }
 
+        // ── Workflow ────────────────────────────────────────────
+        CoreError::WorkflowStepMismatch {
+            position,
+            ref saved,
+            ref asked,
+            ..
+        } => {
+            let err = WorkflowStepMismatch::new_err(e.to_string());
+            let _ = err.value(py).setattr("position", position);
+            let _ = err.value(py).setattr("saved", saved);
+            let _ = err.value(py).setattr("asked", asked);
+            err
+        }
+
         // ── Config ──────────────────────────────────────────────
         CoreError::Configuration { message } => ConfigurationError::new_err(message),
 
@@ -316,6 +333,12 @@ pub fn register_exceptions(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<
     m.add(
         "InvocationCancelledError",
         py.get_type::<InvocationCancelledError>(),
+    )?;
+
+    // Workflow
+    m.add(
+        "WorkflowStepMismatch",
+        py.get_type::<WorkflowStepMismatch>(),
     )?;
 
     // Status

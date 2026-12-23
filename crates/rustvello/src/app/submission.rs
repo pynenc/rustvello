@@ -1,7 +1,9 @@
 use rustvello_core::call::{params_to_serialized_arguments, Call};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::invocation::{Invocation, InvocationHandle, SyncInvocation};
+use rustvello_core::steps::StepSlot;
 use rustvello_core::task::{ForeignTask, Task};
+use rustvello_core::workflow::WorkflowRoot;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::invocation::TraceContextCarrier;
@@ -275,6 +277,64 @@ impl RustvelloApp {
             self.orchestrator.state_backend(),
             std::sync::Arc::clone(self.payloads()),
         ))
+    }
+
+    /// Submit a child task as the saved step `name` of the running workflow.
+    ///
+    /// When the workflow body runs again, the same step returns the child
+    /// submitted before instead of a new one. The step takes its place when
+    /// this is called, not when it is first polled, like
+    /// [`WorkflowRoot::step_async`].
+    pub fn submit_step<'a, T: Task>(
+        &'a self,
+        root: &'a WorkflowRoot,
+        name: &str,
+        task: &T,
+        params: T::Params,
+    ) -> impl std::future::Future<Output = RustvelloResult<InvocationHandle<T::Result>>> + use<'a, T>
+    {
+        let slot = root.step_slot(name, None);
+        let call = Call::new(task, params).to_dto();
+        async move {
+            let call = call?;
+            let id = self
+                .submit_step_with_trace_context(
+                    root,
+                    slot?,
+                    &call.task_id,
+                    call.serialized_arguments,
+                    None,
+                )
+                .await?;
+            Ok(InvocationHandle::new(
+                id,
+                self.orchestrator.invocation_control(),
+                self.orchestrator.state_backend(),
+                std::sync::Arc::clone(self.payloads()),
+            ))
+        }
+    }
+
+    /// Untyped [`Self::submit_step`] for language bindings; `slot` comes from
+    /// [`WorkflowRoot::step_slot`].
+    pub async fn submit_step_with_trace_context(
+        &self,
+        root: &WorkflowRoot,
+        slot: StepSlot,
+        task_id: &TaskId,
+        args: SerializedArguments,
+        trace_context: Option<TraceContextCarrier>,
+    ) -> RustvelloResult<InvocationId> {
+        self.orchestrator
+            .submit_step(
+                &self.config,
+                &self.task_catalog,
+                root,
+                slot,
+                CallDTO::new(task_id.clone(), args),
+                trace_context,
+            )
+            .await
     }
 
     /// Submit a typed task at most once per idempotency `key`.

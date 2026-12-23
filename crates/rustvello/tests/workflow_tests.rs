@@ -206,6 +206,7 @@ fn workflow_context(
     is_workflow_defining: bool,
 ) -> InvocationContext {
     InvocationContext {
+        steps: Default::default(),
         invocation_id,
         task_id: TaskId::new("tests", "workflow"),
         workflow: Some(WorkflowIdentity::root(
@@ -361,6 +362,7 @@ async fn workflow_root_rejects_ordinary_task() {
     let sb: Arc<dyn StateBackend> = Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
     let inv_id = InvocationId::new();
     let ctx = InvocationContext {
+        steps: Default::default(),
         invocation_id: inv_id.clone(),
         task_id: TaskId::new("tests", "ordinary"),
         workflow: None,

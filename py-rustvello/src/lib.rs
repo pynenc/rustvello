@@ -40,7 +40,7 @@ use rustvello_python::trigger::PyMemTriggerStore;
 use rustvello_python::utils::{
     clear_current_invocation_context, get_current_task_key, set_current_invocation_context,
 };
-use rustvello_python::workflow::PyWorkflowRoot;
+use rustvello_python::workflow::{PyStepRun, PyStepSlot, PyWorkflowRoot};
 
 #[pymodule]
 fn rustvello(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
@@ -123,6 +123,8 @@ fn rustvello(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
 
     // Workflow
     m.add_class::<PyWorkflowRoot>()?;
+    m.add_class::<PyStepSlot>()?;
+    m.add_class::<PyStepRun>()?;
     m.add_class::<PyMonitorServer>()?;
     m.add_function(wrap_pyfunction!(start_monitor, m)?)?;
     m.add_function(wrap_pyfunction!(backend_health, m)?)?;

@@ -19,6 +19,7 @@ use crate::identifiers::PyInvocationId;
 use crate::runtime::shared_runtime;
 use crate::status::PyInvocationStatus;
 use crate::utils::parse_task_id;
+use crate::workflow::{PyStepSlot, PyWorkflowRoot};
 
 /// The main Rustvello application exposed to Python.
 ///
@@ -321,6 +322,42 @@ impl PyRustvello {
         })?;
 
         Ok(PyInvocationId { inner: inv_id })
+    }
+
+    /// Submit a child task as a saved step; see `RustvelloApp::submit_step`.
+    #[pyo3(signature = (root, slot, language, module, name, kwargs, traceparent=None, tracestate=None))]
+    #[allow(clippy::too_many_arguments)] // Flat parameters, as in `submit_task`.
+    fn submit_step(
+        &self,
+        py: Python<'_>,
+        root: &PyWorkflowRoot,
+        slot: &mut PyStepSlot,
+        language: &str,
+        module: &str,
+        name: &str,
+        kwargs: BTreeMap<String, String>,
+        traceparent: Option<String>,
+        tracestate: Option<String>,
+    ) -> PyResult<PyInvocationId> {
+        let task_id = parse_task_id(language, module, name)?;
+        let slot = slot.take()?;
+        let app = Arc::clone(&self.inner);
+        let inner = py.detach(|| {
+            shared_runtime()?
+                .block_on(async {
+                    let app = app.lock().await;
+                    app.submit_step_with_trace_context(
+                        &root.inner,
+                        slot,
+                        &task_id,
+                        SerializedArguments::from_inline(kwargs),
+                        trace_carrier(traceparent, tracestate),
+                    )
+                    .await
+                })
+                .map_err(to_py_err)
+        })?;
+        Ok(PyInvocationId { inner })
     }
 
     /// Submit one task many times, in order; see `RustvelloApp::submit_many`.

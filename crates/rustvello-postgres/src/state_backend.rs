@@ -785,6 +785,38 @@ impl StateBackendQuery for PostgresStateBackend {
         Ok(())
     }
 
+    async fn set_workflow_data_if(
+        &self,
+        workflow_id: &InvocationId,
+        guard: (&str, &Payload),
+        key: &str,
+        value: &Payload,
+    ) -> RustvelloResult<bool> {
+        let client = self.db.conn().await?;
+        // One statement, one round trip. `FOR UPDATE` waits for a transaction
+        // that is changing the guard and then compares its new value.
+        let written = client
+            .execute(
+                "WITH guard AS (
+                     SELECT 1 FROM workflow_data
+                     WHERE workflow_id = $1 AND data_key = $2 AND data_value = $3 FOR UPDATE
+                 )
+                 INSERT INTO workflow_data (workflow_id, data_key, data_value)
+                 SELECT $1, $4, $5 FROM guard
+                 ON CONFLICT (workflow_id, data_key) DO UPDATE SET data_value = EXCLUDED.data_value",
+                &[
+                    &workflow_id.as_str(),
+                    &guard.0,
+                    &guard.1.encode_text(),
+                    &key,
+                    &value.encode_text(),
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(written == 1)
+    }
+
     async fn get_workflow_data(
         &self,
         workflow_id: &InvocationId,

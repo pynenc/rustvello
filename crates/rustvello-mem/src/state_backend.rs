@@ -511,6 +511,24 @@ impl StateBackendQuery for MemStateBackend {
         Ok(())
     }
 
+    async fn set_workflow_data_if(
+        &self,
+        workflow_id: &InvocationId,
+        guard: (&str, &Payload),
+        key: &str,
+        value: &Payload,
+    ) -> RustvelloResult<bool> {
+        let mut state = self.state.lock().await;
+        let Some(data) = state.workflow_data.get_mut(workflow_id.as_str()) else {
+            return Ok(false);
+        };
+        if data.get(guard.0) != Some(guard.1) {
+            return Ok(false);
+        }
+        data.insert(key.to_string(), value.clone());
+        Ok(true)
+    }
+
     async fn get_workflow_data(
         &self,
         workflow_id: &InvocationId,
