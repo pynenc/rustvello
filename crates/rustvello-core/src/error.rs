@@ -209,6 +209,11 @@ pub enum RustvelloError {
     )]
     WorkflowAttemptReplaced { workflow_id: InvocationId },
 
+    /// The workflow waits and this attempt ends here. Not a failure: return it
+    /// with `?`. The runner suspends the workflow whatever the body returns.
+    #[error("the workflow is suspended by {waiting:?}; this attempt ends here")]
+    WorkflowSuspended { waiting: String },
+
     // --- Internal (no pynenc equivalent — for Rust-only bugs) ---
     /// Generic internal error
     #[error("internal error: {message}")]

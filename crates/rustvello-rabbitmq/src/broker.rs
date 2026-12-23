@@ -431,6 +431,10 @@ impl Broker for RabbitMqBroker {
         "RabbitMQ"
     }
 
+    fn rounds_delays_up(&self) -> bool {
+        true
+    }
+
     async fn route_invocation_with_options(
         &self,
         invocation_id: &InvocationId,
