@@ -61,6 +61,38 @@ apps from the navigation bar without restarting.
 
 ---
 
+### Waiting Workflows
+
+A workflow that sleeps or waits for a signal holds no worker. Its stored status
+is `Retry`, but it uses up no retry. The invocation page and the workflow page
+say next to the status what it waits for:
+
+- `Sleeping until 2026-01-15 14:00:00 UTC ("trial period"), since 2026-01-01 14:00:00 UTC`
+- `Waiting for signal "approval", since 2026-01-01 14:00:00 UTC`
+
+When the time is over but no worker has taken the workflow yet, they say
+`Sleep "trial period" ended at ...; waiting for a worker`.
+
+In the history, an entry made by a wait reads `Waiting`. If the workflow was also
+really retried, past waits read `Retry` like the retries, because the stored
+history does not tell them apart. The invocation lists show the stored status.
+
+The JSON of an invocation (`/invocations/{id}/api`) and its investigation report
+have a `waiting` object, which is `null` when the workflow does not wait:
+
+```json
+{
+  "kind": "signal",
+  "name": "approval",
+  "until": null,
+  "since": "2026-01-01T14:00:00+00:00"
+}
+```
+
+`kind` is `sleep` or `signal`. `until` is the end of the sleep or the deadline of
+the signal. The dashboard cannot send signals; use
+[`rustvello signal`](../cli/index.md) or your application.
+
 ### Timeline Controls
 
 The invocation timeline supports bounded time ranges, task filters, workflow type
@@ -241,7 +273,7 @@ lists the routes:
 | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | `/api/runners`                                                 | Active runners: class, language, executor, host, pid, heartbeat age                      |
 | `/api/invocations?status=Failed&task_id=...&limit=50&offset=0` | Invocations by status (newest first) with task id, timestamps and the investigation link |
-| `/invocations/{id}/investigation`                              | One invocation: status, stored error, history, runners, workflow                         |
+| `/invocations/{id}/investigation`                              | One invocation: status, what it waits for, stored error, history, runners, workflow      |
 | `/api/queues`                                                  | Queued invocations per declared queue                                                    |
 | `/api/config`                                                  | Effective `AppConfig`, backend implementations, registered tasks, `retention`            |
 | `/api/health`                                                  | The health report above                                                                  |
@@ -279,9 +311,9 @@ runner lifecycle. Python applications can pass `otlp_endpoint` and
 
 ```toml
 [dependencies]
-rustvello = "0.15"
-rustvello-otel = "0.15"
-rustvello-monitoring = "0.15"
+rustvello = "0.16"
+rustvello-otel = "0.16"
+rustvello-monitoring = "0.16"
 ```
 
 The exporter maps retries as sibling execution spans under the persisted W3C parent,

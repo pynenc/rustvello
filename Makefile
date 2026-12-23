@@ -53,13 +53,14 @@ test-rust: ## Run Rust tests
 	@cargo test --workspace --exclude py-rustvello
 
 .PHONY: test-fault
-test-fault: ## Run the fault-injection suites (SQLite process kills at every publication, trigger, join, delayed-retry, retry-carry and saved-step boundary, a worker killed after its side effects, in-process trigger faults)
+test-fault: ## Run the fault-injection suites (SQLite process kills at every publication, trigger, join, delayed-retry, retry-carry, saved-step, sleep and signal boundary, a worker killed after its side effects, in-process trigger faults)
 	@echo "🚀 Testing Rust: SQLite process kills, trigger outbox faults and durable retries"
 	@cargo test -p rustvello --features sqlite-fault-injection \
 		--test publication_crash_acceptance --test trigger_crash_acceptance \
 		--test stale_owner_concurrency --test trigger_fallback_faults \
 		--test durable_retry_kill --test idempotency_kill --test retry_carry_kill --test join_kill \
-		--test step_kill --test saved_steps -- --test-threads=1
+		--test step_kill --test wait_kill --test saved_steps --test waits \
+		-- --test-threads=1
 	@echo "🚀 Testing Rust: SQLite backend with failpoints compiled in"
 	@cargo test -p rustvello-sqlite --features fault-injection -- --test-threads=1
 
@@ -68,9 +69,10 @@ test-fault-postgres: ## Run the PostgreSQL suites and process kills (needs RUSTV
 	@test -n "$$RUSTVELLO_POSTGRES_DSN" || { echo "set RUSTVELLO_POSTGRES_DSN to an isolated PostgreSQL database"; exit 1; }
 	@echo "🚀 Testing Rust: PostgreSQL compliance, network gates and publication process kills"
 	@cargo test -p rustvello-postgres --features fault-injection -- --include-ignored --test-threads=1
-	@echo "🚀 Testing Rust: PostgreSQL trigger, delayed-retry and saved-step process kills"
+	@echo "🚀 Testing Rust: PostgreSQL trigger, delayed-retry, saved-step, sleep and signal process kills"
 	@cargo test -p rustvello --features sqlite,postgres-fault-injection \
 		--test trigger_crash_acceptance --test durable_retry_kill --test step_kill \
+		--test wait_kill \
 		-- --include-ignored --test-threads=1 postgres_
 
 .PHONY: test
@@ -99,7 +101,7 @@ bench-up: ## Start the benchmark's Redis, RabbitMQ and PostgreSQL containers (be
 	@docker compose -f benchmarks/docker-compose.yml up -d --wait
 
 .PHONY: bench
-bench: develop ## Run the Rustvello vs Celery benchmark; BENCH_ARGS="--systems rustvello-sqlite celery-redis" narrows it
+bench: develop ## Run the benchmark against Celery and DBOS; BENCH_ARGS="--systems rustvello-sqlite celery-redis" narrows it
 	@uv run --no-sync --with-requirements benchmarks/requirements.txt python benchmarks/run.py $(BENCH_ARGS)
 
 .PHONY: bench-down

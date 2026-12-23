@@ -59,6 +59,7 @@ async fn capabilities(State(state): State<AppState>) -> AppResult<impl IntoRespo
             "invocation": "/invocations/{invocation_id}/investigation",
             "invocation_record": "/invocations/{invocation_id}/api",
             "invocation_history": "/invocations/{invocation_id}/history",
+            "waiting": "`invocation` and `invocation_record` have a `waiting` object while a workflow sleeps or waits for a signal, else null: kind (sleep or signal), name, until (RFC3339 or null), since; its status is Retry",
             "cli": "rustvello investigate <invocation-id> --app-id <app-id> --db-path <sqlite-db> --format json",
         },
         "lists": {

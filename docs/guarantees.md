@@ -10,15 +10,15 @@ release gate (`make test-fault`, `make test-fault-postgres` and the backend
 suites in `release-gate.yml`), which also runs on pull requests that touch
 a backend, so a failing one blocks the release.
 
-| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Saved steps | Largest payload |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| sqlite | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
-| postgres | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
-| redis | best effort | best effort | best effort | guaranteed | best effort | best effort | best effort | 1 GiB |
-| mongodb | not supported | best effort | best effort | guaranteed | best effort | best effort | best effort | 1 GiB |
-| mongodb3 | not supported | best effort | best effort | guaranteed | best effort | best effort | best effort | 1 GiB |
-| rabbitmq | not supported | n/a | n/a | guaranteed | best effort | best effort | n/a | n/a |
-| memory | not supported | guaranteed | n/a | guaranteed | not supported | best effort | best effort | 1 GiB |
+| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Saved steps | Sleeps and signals | Largest payload |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sqlite | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
+| postgres | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
+| redis | best effort | best effort | best effort | guaranteed | best effort | best effort | best effort | best effort | 1 GiB |
+| mongodb | not supported | best effort | best effort | guaranteed | best effort | best effort | best effort | best effort | 1 GiB |
+| mongodb3 | not supported | best effort | best effort | guaranteed | best effort | best effort | best effort | best effort | 1 GiB |
+| rabbitmq | not supported | n/a | n/a | guaranteed | best effort | best effort | n/a | best effort | n/a |
+| memory | not supported | guaranteed | n/a | guaranteed | not supported | best effort | best effort | best effort | 1 GiB |
 
 *Mixed backends* (for example a RabbitMQ broker with another control
 backend) never qualify for atomic publication: every port must share one
@@ -30,6 +30,10 @@ otherwise the broker; see
 *Saved steps*: a workflow step that was saved never runs again. A step
 killed after its effect and before its save does, on every backend; see
 [Saved steps](workflows.md#saved-steps).
+
+*Sleeps and signals*: a workflow that sleeps or waits is not lost, its sleep
+never ends early, and a signal is kept and counts once; see
+[Sleeps and signals](workflows.md#sleep-without-a-worker).
 
 *Largest payload* is the default `max_payload_size` (`PayloadConfig`): a
 larger value is refused before anything is written. Every backend keeps
@@ -59,6 +63,8 @@ raised; see [Large arguments and results](payloads.md).
 - **saved steps**: guaranteed. written in one statement, only while the attempt is the current one; kill-tested at every boundary.
   - `crates/rustvello/tests/step_kill.rs::sqlite_saved_steps_survive_kill_at_every_boundary`
   - `crates/rustvello/tests/saved_steps.rs::sqlite_replaced_attempt_cannot_save`
+- **sleeps and signals**: guaranteed. a wait commits its status and its wake-up in one transaction, a signal its value and the wake-up; kill-tested at every boundary.
+  - `crates/rustvello/tests/wait_kill.rs::sqlite_waits_survive_kill_at_every_boundary`
 
 ## postgres
 
@@ -79,6 +85,8 @@ raised; see [Large arguments and results](payloads.md).
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability`
 - **saved steps**: guaranteed. written in one statement, only while the attempt is the current one; kill-tested at every boundary.
   - `crates/rustvello/tests/step_kill.rs::postgres_saved_steps_survive_kill_at_every_boundary`
+- **sleeps and signals**: guaranteed. a wait commits its status and its wake-up in one transaction, a signal its value and the wake-up; kill-tested at every boundary.
+  - `crates/rustvello/tests/wait_kill.rs::postgres_waits_survive_kill_at_every_boundary`
 
 ## redis
 
@@ -98,6 +106,7 @@ raised; see [Large arguments and results](payloads.md).
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority`
 - **saved steps**: best effort. the check that the attempt is still the current one and the save are two operations; no kill test yet.
   - `crates/rustvello-test-suite/src/state_backend.rs::test_stored_payload_references_round_trip`
+- **sleeps and signals**: best effort. the wait or signal is written first and the state is read again after it, in place of one transaction; no kill test yet.
 
 ## mongodb
 
@@ -117,6 +126,7 @@ raised; see [Large arguments and results](payloads.md).
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority`
 - **saved steps**: best effort. the check that the attempt is still the current one and the save are two operations; no kill test yet.
   - `crates/rustvello-test-suite/src/state_backend.rs::test_stored_payload_references_round_trip`
+- **sleeps and signals**: best effort. the wait or signal is written first and the state is read again after it, in place of one transaction; no kill test yet.
 
 ## mongodb3
 
@@ -136,6 +146,7 @@ raised; see [Large arguments and results](payloads.md).
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority`
 - **saved steps**: best effort. the check that the attempt is still the current one and the save are two operations; no kill test yet.
   - `crates/rustvello-test-suite/src/state_backend.rs::test_stored_payload_references_round_trip`
+- **sleeps and signals**: best effort. the wait or signal is written first and the state is read again after it, in place of one transaction; no kill test yet.
 
 ## rabbitmq
 
@@ -154,6 +165,7 @@ raised; see [Large arguments and results](payloads.md).
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_purge_removes_delayed`
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority`
 - **saved steps**: n/a. broker only; steps are kept by the state backend.
+- **sleeps and signals**: best effort. uses the wait queues of delayed retry; a wait longer than 8 days is delivered in several hops.
 
 ## memory
 
@@ -170,3 +182,5 @@ raised; see [Large arguments and results](payloads.md).
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability`
 - **saved steps**: best effort. process-local: steps survive a retry, not a process exit.
   - `crates/rustvello/tests/saved_steps.rs::a_saved_step_is_not_run_again`
+- **sleeps and signals**: best effort. process-local: a wait survives a runner restart in the same process, not a process exit.
+  - `crates/rustvello/tests/waits.rs::a_signal_before_the_wait_is_kept`

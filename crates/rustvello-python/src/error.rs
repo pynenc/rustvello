@@ -36,6 +36,14 @@ create_exception!(rustvello, InvocationCancelledError, InvocationError);
 
 // Workflow. The name is also the error type that is never retried.
 create_exception!(rustvello, WorkflowStepMismatch, RustvelloError);
+// Not an `Exception`: `except Exception` in a workflow body must not catch it.
+create_exception!(
+    rustvello,
+    WorkflowSuspended,
+    pyo3::exceptions::PyBaseException,
+    "Leaves the workflow body while it sleeps or waits for a signal. Do not catch it: \
+     the body runs again from the top when the wait is over."
+);
 
 // Status hierarchy (under Invocation)
 create_exception!(rustvello, InvocationStatusError, InvocationError);
@@ -275,6 +283,11 @@ fn to_py_err_impl(py: Python<'_>, e: CoreError) -> PyErr {
             let _ = err.value(py).setattr("asked", asked);
             err
         }
+        CoreError::WorkflowSuspended { ref waiting } => {
+            let err = WorkflowSuspended::new_err(e.to_string());
+            let _ = err.value(py).setattr("waiting", waiting);
+            err
+        }
 
         // ── Config ──────────────────────────────────────────────
         CoreError::Configuration { message } => ConfigurationError::new_err(message),
@@ -340,6 +353,7 @@ pub fn register_exceptions(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<
         "WorkflowStepMismatch",
         py.get_type::<WorkflowStepMismatch>(),
     )?;
+    m.add("WorkflowSuspended", py.get_type::<WorkflowSuspended>())?;
 
     // Status
     m.add(
@@ -573,6 +587,19 @@ mod tests {
             });
             assert!(err.is_instance_of::<InternalError>(py));
             assert!(err.is_instance_of::<RustvelloError>(py));
+        });
+    }
+
+    #[test]
+    fn suspended_is_not_an_exception_and_converts_both_ways() {
+        Python::attach(|py| {
+            let err = to_py_err(CoreError::WorkflowSuspended {
+                waiting: "trial".into(),
+            });
+            assert!(err.is_instance_of::<WorkflowSuspended>(py));
+            assert!(!err.is_instance_of::<pyo3::exceptions::PyException>(py));
+            let back = crate::utils::task_error_from_py(py, &err);
+            assert!(matches!(back, CoreError::WorkflowSuspended { waiting } if waiting == "trial"));
         });
     }
 

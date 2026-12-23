@@ -15,6 +15,7 @@ use crate::state::AppState;
 use crate::util::escape::xml_escape;
 use crate::util::status_colors;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
+use crate::util::waiting::{load_waiting, waiting_text};
 use crate::view::PaginationView;
 
 const MAX_COMPARISON_RUNS: usize = 10;
@@ -82,6 +83,9 @@ struct WorkflowDetailTemplate {
 struct WorkflowRunRow {
     workflow_id: String,
     short_id: String,
+    status: String,
+    status_class: String,
+    waiting: Option<String>,
     member_count: usize,
     worker_count: usize,
     duration_ms: i64,
@@ -460,16 +464,20 @@ async fn collect_workflow_runs(
             .get_history(&inv_id)
             .await
             .unwrap_or_default();
-        let completed_at = root_history
+        let latest = root_history
             .iter()
-            .max_by_key(|entry| entry.status_record.timestamp)
-            .map_or(root.updated_at, |entry| {
-                if entry.status_record.status.is_terminal() {
-                    entry.status_record.timestamp
-                } else {
-                    chrono::Utc::now()
-                }
-            });
+            .max_by_key(|entry| entry.status_record.timestamp);
+        let status = latest.map_or(root.status, |entry| entry.status_record.status);
+        let waiting = load_waiting(app, &inv_id, status)
+            .await
+            .map(|waiting| waiting_text(&waiting, chrono::Utc::now()));
+        let completed_at = latest.map_or(root.updated_at, |entry| {
+            if entry.status_record.status.is_terminal() {
+                entry.status_record.timestamp
+            } else {
+                chrono::Utc::now()
+            }
+        });
         let duration_ms = (completed_at - created_at).num_milliseconds().max(0);
         let full_id = inv_id.to_string();
         let short = crate::util::formatting::truncate_id(&full_id);
@@ -480,6 +488,9 @@ async fn collect_workflow_runs(
             WorkflowRunRow {
                 workflow_id: full_id,
                 short_id: short,
+                status: format!("{status:?}"),
+                status_class: status_colors::badge_class(&status).to_owned(),
+                waiting,
                 member_count: member_count.max(1),
                 worker_count: 0,
                 duration_ms,

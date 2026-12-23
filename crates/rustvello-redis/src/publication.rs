@@ -439,6 +439,11 @@ impl RuntimePublication for RedisPublication {
                 // parked right after the status commits.
                 PublicationChange::Park(_) => InvocationStatus::ConcurrencyControlled,
                 PublicationChange::Reroute(_) => InvocationStatus::Rerouted,
+                PublicationChange::Suspend(_) => {
+                    return Err(configuration(
+                        "Redis cannot suspend a workflow in one transaction",
+                    ))
+                }
             };
             if matches!(
                 change,

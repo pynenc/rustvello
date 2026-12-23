@@ -75,11 +75,14 @@ pub struct BackendGuarantees {
     /// A finished workflow step is not run again after a crash, and an
     /// attempt that was replaced cannot save one.
     pub saved_steps: Guarantee,
+    /// A sleeping or waiting workflow and the signals sent to it survive a
+    /// crash; a sleep ends once and a signal counts once.
+    pub sleeps_and_signals: Guarantee,
 }
 
 impl BackendGuarantees {
     /// The properties in matrix column order.
-    pub fn properties(&self) -> [(&'static str, &Guarantee); 7] {
+    pub fn properties(&self) -> [(&'static str, &Guarantee); 8] {
         [
             ("atomic_publication", &self.atomic_publication),
             ("trigger_atomicity", &self.trigger_atomicity),
@@ -88,6 +91,7 @@ impl BackendGuarantees {
             ("durability", &self.durability),
             ("delayed_retry", &self.delayed_retry),
             ("saved_steps", &self.saved_steps),
+            ("sleeps_and_signals", &self.sleeps_and_signals),
         ]
     }
 }
@@ -114,6 +118,9 @@ const UNGUARDED_STEPS_NOTE: &str =
 const STEP_SUITE: &[&str] = &[
     "crates/rustvello-test-suite/src/state_backend.rs::test_stored_payload_references_round_trip",
 ];
+const UNGUARDED_WAITS_NOTE: &str =
+    "the wait or signal is written first and the state is read again after it, in place of one transaction; no kill test yet";
+const WAIT_SUITE: &[&str] = &["crates/rustvello/tests/waits.rs::a_signal_before_the_wait_is_kept"];
 const MONGO_DELAYED_RETRY_NOTE: &str =
     "queue document with a not-before time on the routing worker's clock; clock skew between \
      workers shifts the delivery time; no kill test yet";
@@ -172,6 +179,11 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 &["crates/rustvello/tests/step_kill.rs::sqlite_saved_steps_survive_kill_at_every_boundary",
                   "crates/rustvello/tests/saved_steps.rs::sqlite_replaced_attempt_cannot_save"],
             ),
+            sleeps_and_signals: g(
+                Guaranteed,
+                "a wait commits its status and its wake-up in one transaction, a signal its value and the wake-up; kill-tested at every boundary",
+                &["crates/rustvello/tests/wait_kill.rs::sqlite_waits_survive_kill_at_every_boundary"],
+            ),
         },
         BackendGuarantees {
             backend: "postgres",
@@ -212,6 +224,11 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 "written in one statement, only while the attempt is the current one; kill-tested at every boundary",
                 &["crates/rustvello/tests/step_kill.rs::postgres_saved_steps_survive_kill_at_every_boundary"],
             ),
+            sleeps_and_signals: g(
+                Guaranteed,
+                "a wait commits its status and its wake-up in one transaction, a signal its value and the wake-up; kill-tested at every boundary",
+                &["crates/rustvello/tests/wait_kill.rs::postgres_waits_survive_kill_at_every_boundary"],
+            ),
         },
         BackendGuarantees {
             backend: "redis",
@@ -234,6 +251,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 DELAYED_DELIVERY_SUITE,
             ),
             saved_steps: g(BestEffort, UNGUARDED_STEPS_NOTE, STEP_SUITE),
+            sleeps_and_signals: g(BestEffort, UNGUARDED_WAITS_NOTE, &[]),
         },
         BackendGuarantees {
             backend: "mongodb",
@@ -248,6 +266,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             durability: g(BestEffort, "depends on the write concern", &[]),
             delayed_retry: g(BestEffort, MONGO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_SUITE),
             saved_steps: g(BestEffort, UNGUARDED_STEPS_NOTE, STEP_SUITE),
+            sleeps_and_signals: g(BestEffort, UNGUARDED_WAITS_NOTE, &[]),
         },
         BackendGuarantees {
             backend: "mongodb3",
@@ -262,6 +281,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             durability: g(BestEffort, "depends on the write concern", &[]),
             delayed_retry: g(BestEffort, MONGO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_SUITE),
             saved_steps: g(BestEffort, UNGUARDED_STEPS_NOTE, STEP_SUITE),
+            sleeps_and_signals: g(BestEffort, UNGUARDED_WAITS_NOTE, &[]),
         },
         BackendGuarantees {
             backend: "rabbitmq",
@@ -280,6 +300,11 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 DELAYED_DELIVERY_SUITE,
             ),
             saved_steps: g(NotApplicable, "broker only; steps are kept by the state backend", &[]),
+            sleeps_and_signals: g(
+                BestEffort,
+                "uses the wait queues of delayed retry; a wait longer than 8 days is delivered in several hops",
+                &[],
+            ),
         },
         BackendGuarantees {
             backend: "memory",
@@ -304,6 +329,11 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 BestEffort,
                 "process-local: steps survive a retry, not a process exit",
                 &["crates/rustvello/tests/saved_steps.rs::a_saved_step_is_not_run_again"],
+            ),
+            sleeps_and_signals: g(
+                BestEffort,
+                "process-local: a wait survives a runner restart in the same process, not a process exit",
+                WAIT_SUITE,
             ),
         },
     ]
@@ -333,8 +363,8 @@ pub fn render_markdown() -> String {
          suites in `release-gate.yml`), which also runs on pull requests that touch\n\
          a backend, so a failing one blocks the release.\n\n",
     );
-    out.push_str("| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Saved steps | Largest payload |\n");
-    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    out.push_str("| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Saved steps | Sleeps and signals | Largest payload |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for row in &matrix {
         out.push_str(&format!("| {} ", row.backend));
         for (_, guarantee) in row.properties() {
@@ -361,6 +391,11 @@ pub fn render_markdown() -> String {
         "\n*Saved steps*: a workflow step that was saved never runs again. A step\n\
          killed after its effect and before its save does, on every backend; see\n\
          [Saved steps](workflows.md#saved-steps).\n",
+    );
+    out.push_str(
+        "\n*Sleeps and signals*: a workflow that sleeps or waits is not lost, its sleep\n\
+         never ends early, and a signal is kept and counts once; see\n\
+         [Sleeps and signals](workflows.md#sleep-without-a-worker).\n",
     );
     out.push_str(
         "\n*Largest payload* is the default `max_payload_size` (`PayloadConfig`): a\n\

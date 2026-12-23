@@ -18,6 +18,8 @@ use crate::orchestrator::SqliteOrchestrator;
 use crate::publication::SqlitePublication;
 use crate::state_backend::SqliteStateBackend;
 
+mod suspension;
+
 fn submission() -> SubmissionPublication {
     let call = CallDTO::new(
         TaskId::new("publication", "work"),

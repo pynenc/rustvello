@@ -138,7 +138,8 @@ What to know:
 - **Steps can run at the same time** (`asyncio.gather`, `tokio::join!`). Create
   them in the same order every time.
 - **No steps inside steps.** A step function cannot call `step`, `submit_step`,
-  `uuid`, `random` or `utc_now`: they would be skipped once the step is saved.
+  `uuid`, `random`, `utc_now`, a sleep or a wait: they would be skipped once the
+  step is saved.
 - **Results** use the task serializer (JSON), and large ones go to the
   [payload store](payloads.md). In Python a result comes back as JSON gives it, on
   the first run too: a tuple is a list.
@@ -149,6 +150,133 @@ What to know:
 SQLite and PostgreSQL guarantee this with a process-kill test at every
 boundary. Redis and MongoDB are best effort; see the
 [guarantee matrix](guarantees.md).
+
+## Sleep without a worker
+
+A workflow can sleep for minutes or months. It holds no worker while it sleeps,
+and the sleep survives restarts and crashes.
+
+````{tab} Python
+```python
+from datetime import timedelta
+
+
+@app.workflow
+def trial(user_id: str) -> None:
+    root = workflow_root()
+    root.step("welcome", send_welcome, user_id)
+    root.sleep("trial period", timedelta(days=14))
+    root.step("reminder", send_reminder, user_id)
+```
+````
+
+````{tab} Rust
+```rust
+#[rustvello::workflow]
+async fn trial(user_id: String) -> RustvelloResult<()> {
+    let root = WorkflowRoot::current()?;
+    root.step_async("welcome", |_| send_welcome(&user_id)).await?;
+    root.sleep_async("trial period", Duration::from_secs(14 * 86_400)).await?;
+    root.step_async("reminder", |_| send_reminder(&user_id)).await
+}
+```
+````
+
+`sleep_until` takes a time instead of a duration. In Python, an `async def`
+workflow uses `await root.sleep_async(...)` and `sleep_until_async`.
+
+How it works: the workflow leaves its body at the sleep, and its worker takes other
+work. When the time has come, the body runs again from the top: finished steps
+return their saved results, the sleep returns at once, and the workflow goes on.
+
+- **The code above a sleep runs again**, so put effects in steps.
+- **Let the interruption pass.** The body is left with an exception,
+  `WorkflowSuspended`. In Python `except Exception` does not catch it; do not
+  use a bare `except:` or `except BaseException` around a sleep. `finally` and
+  `with` blocks run each time. In Rust pass the error on with `?`. If a body
+  hides it and returns a value, the value is dropped and the workflow waits.
+- **The first call fixes the end.** Another duration in a later version of the
+  code does not move a sleep that has started.
+- **It never ends early.** It ends late when all workers are busy or stopped, or when
+  the task's concurrency limit is full: a workflow that wakes up waits for its
+  place and is never skipped.
+- **It uses up no retry**, and `timeout` counts only the time in the body, from the
+  start at each attempt.
+- **One wait at a time.** A sleep cannot run beside other steps (`asyncio.gather`,
+  `tokio::join!`) or inside one.
+- **Status.** The stored status is `RETRY`. The [dashboard](monitoring/index.md) and
+  `rustvello status` show "Sleeping until ...". `cancel` works as usual.
+- For a short pause of a second or less, a normal `time.sleep` costs less.
+
+## Wait for a signal
+
+A signal is a named message to one workflow: an approval, a payment, an answer.
+The workflow waits for it without a worker, and any process with the same backend
+can send it.
+
+````{tab} Python
+```python
+from rustvello import SignalTimeout
+
+
+@app.workflow
+def expense(report_id: str) -> str:
+    root = workflow_root()
+    root.step("ask", send_approval_request, report_id, root.uuid())
+    try:
+        answer = root.wait_signal("approval", timeout=timedelta(days=7))
+    except SignalTimeout:
+        return "expired"
+    return "paid" if answer["ok"] else "refused"
+
+
+workflow = expense("r-1")
+
+# Anywhere else, for example in a web handler that knows the workflow's id:
+app.send_signal(workflow.id, "approval", {"ok": True})
+```
+````
+
+````{tab} Rust
+```rust
+#[rustvello::workflow]
+async fn expense(report_id: String) -> RustvelloResult<String> {
+    let root = WorkflowRoot::current()?;
+    let week = Duration::from_secs(7 * 86_400);
+    let ok: Option<bool> = root.wait_signal_async("approval", Some(week)).await?;
+    Ok(match ok {
+        Some(true) => "paid",
+        Some(false) => "refused",
+        None => "expired", // no signal in time
+    }
+    .into())
+}
+
+// Anywhere else:
+app.send_signal(&workflow_id, "approval", &true).await?;
+```
+````
+
+From a shell: `rustvello signal <id> approval '{"ok": true}' --db-path tasks.db`
+([CLI](cli/index.md)).
+
+- **A signal sent before the wait is kept.** The wait then returns at once.
+- **One name, one signal.** Sending it again changes nothing, so a sender that is not
+  sure can always repeat. `send_signal` returns `False` (`AlreadySent` in Rust)
+  when the name was used before or the workflow has ended. To receive several,
+  give each its own name: `item-1`, `item-2`.
+- **The timeout counts from the first call**, and its result is saved: a signal that
+  arrives later does not change it. Without a timeout, the wait has no end.
+- All the points about [sleeps](#sleep-without-a-worker) apply to a wait too.
+
+SQLite and PostgreSQL store a wait, or a signal, and the wake-up in one
+transaction, and a test kills the processes at every boundary. The other backends
+are best effort; see the [guarantee matrix](guarantees.md).
+
+**When you upgrade to 0.16**, start the first workflow that sleeps or waits after the
+last old worker is gone. An old worker leaves a sleeping workflow alone, but if it
+picks one up when it wakes, it fails it, like any task whose code it does not have.
+The same is true when you go back to an old release.
 
 ## Python
 
@@ -179,6 +307,17 @@ ID of the running invocation.
 Workflows need a runner (`app.run()` or `python -m rustvello.worker`). With
 `dev_mode_force_sync=True` the body runs inline without an invocation context,
 so `workflow_root()` raises `RustvelloError` ("workflow context is unavailable").
+The same happens in the worker processes of `app.run(num_processes=...)`: for
+workflows that use `workflow_root()`, start several workers instead.
+
+[Pydantic AI agents](pydantic_ai.md) can run in a workflow with every model request
+and tool call saved as a step.
+
+```{toctree}
+:hidden:
+
+pydantic_ai
+```
 
 Pynenc integration translates Pynenc's explicit workflow marker at the adapter
 boundary. Rustvello does not reintroduce implicit roots or a Python
@@ -254,7 +393,7 @@ app.chain(first).then(&double_id).then(&send_receipt_id).submit().await?;
 **When to use which.** Use a join when the callback only needs the results:
 fan-out then sum, a pipeline of tasks. Use a workflow body when the code
 decides what to submit next from intermediate results, or needs
-[saved steps](#saved-steps) or deterministic `WorkflowRoot` values.
+[saved steps](#saved-steps), sleeps, signals or deterministic `WorkflowRoot` values.
 
 **Durability.** The join keeps the set of finished members, so a repeated
 report changes nothing, and the callback's invocation id is derived from the

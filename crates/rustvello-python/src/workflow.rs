@@ -1,8 +1,12 @@
 //! PyO3 wrappers for explicit workflow-root operations.
 
-use pyo3::exceptions::PyRuntimeError;
+use std::time::Duration;
+
+use chrono::DateTime;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
+use rustvello_core::error::RustvelloError;
 use rustvello_core::steps::{PendingStep, StepSlot, StepStart};
 use rustvello_core::workflow::WorkflowRoot;
 
@@ -18,7 +22,7 @@ pub struct PyWorkflowRoot {
     pub(crate) inner: WorkflowRoot,
 }
 
-/// The place of one step in its workflow (`WorkflowRoot.step_slot`).
+/// The place of one step in its workflow (`WorkflowRoot.step_slot`, `wait_slot`).
 #[pyclass(name = "WorkflowStepSlot")]
 pub struct PyStepSlot {
     inner: Option<StepSlot>,
@@ -116,6 +120,59 @@ impl PyWorkflowRoot {
             crate::runtime::shared_runtime()?
                 .block_on(self.inner.save_step(step, result))
                 .map_err(to_py_err)
+        })
+    }
+
+    /// Take a place in the workflow for a sleep or a wait for a signal.
+    fn wait_slot(&self, name: &str) -> PyResult<PyStepSlot> {
+        let slot = self.inner.wait_slot(name).map_err(to_py_err)?;
+        Ok(PyStepSlot { inner: Some(slot) })
+    }
+
+    /// Whether the sleep is over. `False`: the workflow is suspended and the
+    /// caller must leave the body.
+    fn begin_sleep(
+        &self,
+        py: Python<'_>,
+        slot: &mut PyStepSlot,
+        until_epoch_ms: i64,
+    ) -> PyResult<bool> {
+        let until = DateTime::from_timestamp_millis(until_epoch_ms)
+            .ok_or_else(|| PyValueError::new_err("the end of the sleep is out of range"))?;
+        let slot = slot.take()?;
+        py.detach(|| {
+            let slept =
+                crate::runtime::shared_runtime()?.block_on(self.inner.begin_sleep(slot, until));
+            match slept {
+                Ok(()) => Ok(true),
+                Err(RustvelloError::WorkflowSuspended { .. }) => Ok(false),
+                Err(error) => Err(to_py_err(error)),
+            }
+        })
+    }
+
+    /// Whether the wait is over, and the signal's value as JSON (`None` after
+    /// the timeout). `False`: as in `begin_sleep`.
+    #[pyo3(signature = (slot, timeout_seconds=None))]
+    fn begin_signal(
+        &self,
+        py: Python<'_>,
+        slot: &mut PyStepSlot,
+        timeout_seconds: Option<f64>,
+    ) -> PyResult<(bool, Option<String>)> {
+        let timeout = timeout_seconds
+            .map(Duration::try_from_secs_f64)
+            .transpose()
+            .map_err(|error| PyValueError::new_err(format!("timeout: {error}")))?;
+        let slot = slot.take()?;
+        py.detach(|| {
+            let received =
+                crate::runtime::shared_runtime()?.block_on(self.inner.begin_signal(slot, timeout));
+            match received {
+                Ok(value) => Ok((true, value)),
+                Err(RustvelloError::WorkflowSuspended { .. }) => Ok((false, None)),
+                Err(error) => Err(to_py_err(error)),
+            }
         })
     }
 

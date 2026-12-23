@@ -1,9 +1,10 @@
 # When to use Rustvello
 
 Rustvello is a **task runtime**: you submit function calls, workers run them,
-and a database records their status and results. It is not a durable workflow
-engine in the Temporal or Restate sense. This page is meant to help you decide
-quickly, including when to pick something else.
+and a database records their status and results. Its workflows save their steps,
+sleep and wait for signals, but it is not a full workflow engine like Temporal
+or Restate. This page is meant to help you decide quickly, including when to pick
+something else.
 
 ## Use Rustvello when
 
@@ -20,6 +21,10 @@ quickly, including when to pick something else.
   deadlines, cancellation, named queues with priorities, cron and event
   triggers, concurrency limits per task, argument or key
   ([Retries, timeouts and cancellation](retries-timeouts-cancellation.md)).
+- **You have a few long processes among your tasks**: a trial that ends in 14
+  days, an order that waits for an approval, an AI agent whose finished model
+  calls must not be paid twice. [Workflows](workflows.md) do this in the same
+  database, without a worker while they wait.
 - **You want to inspect what happened.** A built-in dashboard, a JSON
   investigation API (`/api/capabilities`) and a CLI answer "who registered
   this, which worker ran it, why did it retry" from the same backend.
@@ -30,16 +35,16 @@ quickly, including when to pick something else.
 
 ## Use something else when
 
-| You need                                                                                         | Consider                                         | Why                                                                                                                                                                                        |
-| ------------------------------------------------------------------------------------------------ | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Workflows that sleep for days, or wait for signals or human approval                             | Temporal, Restate                                | Rustvello has no durable timers or external signals. Finished [steps](workflows.md#saved-steps) are not run again after a crash or a retry.                                                |
-| Safe upgrades of in-flight workflow code (versioning)                                            | Temporal                                         | Rustvello refuses a workflow whose steps no longer match the saved ones, but cannot run old and new code side by side.                                                                     |
-| Exactly-once side effects                                                                        | Nobody offers this for external effects          | Every system here, Rustvello included, is at-least-once for code that touches the outside world. Use idempotency keys ([Idempotency](idempotency.md)).                                     |
-| A large, mature ecosystem: Django integration, Flower, many brokers, years of production reports | Celery                                           | Rustvello is young (0.x). Its PostgreSQL and SQLite backends are kill-tested; there is no public record of large production deployments yet.                                               |
-| Full durability on Redis, MongoDB or RabbitMQ                                                    | Rustvello on SQLite/PostgreSQL, or Celery        | On those backends Rustvello's publication, recovery and delayed retries are best effort or unsupported ([guarantee matrix](guarantees.md)).                                                |
-| Very high throughput with proven numbers at scale                                                | Measure first                                    | The [benchmark](benchmarks.md) runs at modest scale on one machine. It does not establish behaviour at thousands of tasks per second.                                                      |
-| Languages other than Python and Rust                                                             | Temporal (many SDKs), a broker with many clients | Rustvello runs Python and Rust tasks only.                                                                                                                                                 |
-| Sub-millisecond dispatch latency                                                                 | An in-process queue or a message broker          | Idle workers poll the database every `idle_sleep_ms` (at most 100 ms on SQLite and PostgreSQL; the Python worker defaults to 50 ms), which adds up to that much latency on an idle system. |
+| You need                                                                                         | Consider                                         | Why                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Very large numbers of long workflows, replay tools, or a hosted service                          | Temporal, Restate                                | Rustvello [saves steps](workflows.md#saved-steps), [sleeps and waits for signals](workflows.md#sleep-without-a-worker) without a worker, in your own database. It has no event history to replay and debug, no queries to a running workflow, and no hosted service. |
+| Safe upgrades of in-flight workflow code (versioning)                                            | Temporal                                         | Rustvello refuses a workflow whose steps no longer match the saved ones, but cannot run old and new code side by side.                                                                                                                                               |
+| Exactly-once side effects                                                                        | Nobody offers this for external effects          | Every system here, Rustvello included, is at-least-once for code that touches the outside world. Use idempotency keys ([Idempotency](idempotency.md)).                                                                                                               |
+| A large, mature ecosystem: Django integration, Flower, many brokers, years of production reports | Celery                                           | Rustvello is young (0.x). Its PostgreSQL and SQLite backends are kill-tested; there is no public record of large production deployments yet.                                                                                                                         |
+| Full durability on Redis, MongoDB or RabbitMQ                                                    | Rustvello on SQLite/PostgreSQL, or Celery        | On those backends Rustvello's publication, recovery and delayed retries are best effort or unsupported ([guarantee matrix](guarantees.md)).                                                                                                                          |
+| Very high throughput with proven numbers at scale                                                | Measure first                                    | The [benchmark](benchmarks.md) runs at modest scale on one machine. It does not establish behaviour at thousands of tasks per second.                                                                                                                                |
+| Languages other than Python and Rust                                                             | Temporal (many SDKs), a broker with many clients | Rustvello runs Python and Rust tasks only.                                                                                                                                                                                                                           |
+| Sub-millisecond dispatch latency                                                                 | An in-process queue or a message broker          | Idle workers poll the database every `idle_sleep_ms` (at most 100 ms on SQLite and PostgreSQL; the Python worker defaults to 50 ms), which adds up to that much latency on an idle system.                                                                           |
 
 ## Deciding between SQLite and PostgreSQL
 

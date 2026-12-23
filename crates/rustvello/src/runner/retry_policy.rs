@@ -21,6 +21,9 @@ pub(crate) const RETRY_REQUESTED: &str = "Retry";
 /// exception's name.
 const STEP_MISMATCH: &str = "WorkflowStepMismatch";
 
+/// Python's exception for a signal that did not arrive in time.
+const SIGNAL_TIMEOUT: &str = "SignalTimeout";
+
 /// A retry the runner will schedule.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlannedRetry {
@@ -139,8 +142,8 @@ pub(crate) fn decide(
 
     let (error, error_types) = task_error(err);
     let budget = config.max_retries;
-    // The saved steps do not change between attempts, so neither would this.
-    let retry = error.error_type != STEP_MISMATCH
+    // Saved steps and timeouts do not change between attempts, so neither would these.
+    let retry = ![STEP_MISMATCH, SIGNAL_TIMEOUT].contains(&error.error_type.as_str())
         && retry_count < budget
         && (!timed_out || config.retry_on_timeout)
         && matches_retry_for(&config.retry_for_errors, &error.error_type, error_types);

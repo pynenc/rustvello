@@ -1,6 +1,11 @@
-# Brokers and databases for the Rustvello vs Celery benchmark (benchmarks/README.md).
+# Brokers and databases of the benchmark (benchmarks/README.md).
 # Unique project, container names and host ports so it does not collide with
 # other local stacks. Credentials are throwaway values for a loopback-only stack.
+#
+# Health checks run inside the container and count as its CPU time, and
+# RabbitMQ's check starts a whole Erlang process. So they run only until the
+# container is healthy (`start_interval`, Docker Engine 25 or later) and then
+# once an hour, never during a measurement.
 name: rvbench
 
 services:
@@ -22,8 +27,9 @@ services:
       - "127.0.0.1:${RVBENCH_REDIS_PORT:-56379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 2s
-      retries: 30
+      start_period: 120s
+      start_interval: 1s
+      interval: 1h
 
   rabbitmq:
     image: rabbitmq:3.13.7-alpine
@@ -31,9 +37,10 @@ services:
     ports:
       - "127.0.0.1:${RVBENCH_AMQP_PORT:-55673}:5672"
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 3s
-      retries: 40
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      start_period: 120s
+      start_interval: 3s
+      interval: 1h
 
   postgres:
     image: postgres:16
@@ -46,6 +53,9 @@ services:
     ports:
       - "127.0.0.1:${RVBENCH_POSTGRES_PORT:-55433}:5432"
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "bench"]
-      interval: 2s
-      retries: 30
+      # Over TCP: during its first start the image runs a temporary server that
+      # listens on the Unix socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bench"]
+      start_period: 120s
+      start_interval: 1s
+      interval: 1h

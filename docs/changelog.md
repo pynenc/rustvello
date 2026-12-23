@@ -4,6 +4,45 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.16.0 - 2026-12-23
+
+Workflows that sleep and wait for signals, and durable Pydantic AI agents. No
+migration, no change to stored data. Upgrade in any order, and start the first
+workflow that sleeps or waits after the last older worker is gone: an older worker
+that picks one up fails it.
+
+### Changes
+
+- **[Sleep without a worker](workflows.md#sleep-without-a-worker).** `root.sleep(name,
+duration)` and `root.sleep_until(name, time)`, with `_async` variants, in Python
+  and Rust. The workflow leaves its worker, survives restarts, wakes up on time and
+  uses up no retry.
+- **[Signals](workflows.md#wait-for-a-signal).** A workflow waits for a named message
+  with `root.wait_signal(name, timeout=...)`, also without a worker. Any process sends
+  it with `app.send_signal(workflow, name, value)`, or `rustvello signal` from a shell. A
+  signal sent before the wait is kept; of several with one name, the first counts.
+- **[Pydantic AI agents](pydantic_ai.md).** `rustvello[pydantic-ai]`: each model
+  request and tool call is a saved step, so a crash does not repeat, or pay for, the
+  finished ones. A tool can wait for a person's approval with a signal.
+- The dashboard, the investigation API and `rustvello status` show what a workflow
+  sleeps or waits for, and until when. Its stored status is `RETRY`.
+- New OpenTelemetry event `task.suspended`. The [guarantee matrix](guarantees.md) has a
+  column for sleeps and signals: guaranteed on SQLite and PostgreSQL, with a process
+  kill at every boundary.
+- The [benchmark](benchmarks.md) can now measure DBOS too, and runs with one command.
+  The published numbers are still those of 0.7.0.
+- Rust API: `StepCounter`, `PublicationChange`, `RuntimePublication` and `Broker` have
+  additions for waits, and `BackendGuarantees` has a new field, `sleeps_and_signals`;
+  code that matches or builds them must handle it.
+
+### Fixes
+
+- MongoDB and memory backends: a worker that picked up an old queue entry of a task
+  that was already running could free that task's place in its concurrency limit, so
+  one task too many could run.
+- `max_retries` is now counted from the stored retry counter, not from the status
+  history, so waits never use up a retry.
+
 ## 0.15.0 - 2026-12-23
 
 Saved steps for workflows. No migration, no change to stored data. Upgrade in

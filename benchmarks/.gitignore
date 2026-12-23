@@ -1,0 +1,3 @@
+# Working files of a run (removed when it ends) and the linter's cache.
+.work/
+.ruff_cache/

@@ -18,6 +18,7 @@ mod retention;
 mod retrieval;
 mod routing;
 mod submission;
+mod suspension;
 mod triggers;
 pub(crate) mod workflow_events;
 

@@ -141,3 +141,228 @@ fn cli_cancel_queued_invocation_then_reports_already_final() {
         .code(3)
         .stdout(predicate::str::contains("CANCELLED"));
 }
+
+/// A database with one queued workflow of the app `cli`, and its id.
+fn workflow_database(dir: &tempfile::TempDir) -> (String, String) {
+    let db_path = dir.path().join("cli.db").to_str().unwrap().to_owned();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let invocation_id = runtime.block_on(async {
+        use rustvello::prelude::*;
+
+        let mut app = Rustvello::builder()
+            .app_id("cli")
+            .sqlite(&db_path, "cli")
+            .build()
+            .await
+            .unwrap();
+        let task = TaskId::new("cli", "order");
+        let mut config = TaskConfig::default();
+        config.is_workflow_task = true;
+        app.register_task(
+            task.clone(),
+            config,
+            std::sync::Arc::new(|_| Ok("null".to_owned())),
+        )
+        .unwrap();
+        app.submit(&task, SerializedArguments::new()).await.unwrap()
+    });
+    (db_path, invocation_id.to_string())
+}
+
+/// Store what the runtime stores when attempt 0 of the workflow ends in a wait.
+fn suspend(db_path: &str, invocation_id: &str, waiting: &serde_json::Value) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        use rustvello::prelude::*;
+
+        let app = Rustvello::builder()
+            .app_id("cli")
+            .sqlite(db_path, "cli")
+            .build()
+            .await
+            .unwrap();
+        let id = InvocationId::from_string(invocation_id);
+        let state = app.state_backend();
+        rustvello_core::execution::begin_execution(
+            state.as_ref(),
+            &id,
+            0,
+            &TraceContextCarrier::default(),
+        )
+        .await
+        .unwrap();
+        state
+            .set_workflow_data(
+                &id,
+                rustvello_core::suspension::WAITING_KEY,
+                &Payload::Inline(waiting.to_string()),
+            )
+            .await
+            .unwrap();
+        let runner = RunnerId::from_string("worker-1");
+        for status in [
+            InvocationStatus::Pending,
+            InvocationStatus::Running,
+            InvocationStatus::Retry,
+        ] {
+            app.orchestrator()
+                .set_invocation_status(&id, status, Some(&runner))
+                .await
+                .unwrap();
+        }
+    });
+}
+
+fn on_app(command: &str, invocation_id: &str, db_path: &str) -> Command {
+    let mut cli = cli();
+    cli.args([
+        command,
+        invocation_id,
+        "--app-id",
+        "cli",
+        "--db-path",
+        db_path,
+    ]);
+    cli
+}
+
+#[test]
+fn cli_shows_what_a_workflow_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db_path, id) = workflow_database(&dir);
+
+    on_app("status", &id, &db_path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Waiting:").not());
+
+    suspend(
+        &db_path,
+        &id,
+        &serde_json::json!({
+            "kind": "signal",
+            "name": "approval",
+            "until": null,
+            "since": "2026-01-01T10:00:00Z",
+            "attempt": 0,
+        }),
+    );
+    let line = "Waiting:    for signal \"approval\", since 2026-01-01 10:00:00 UTC";
+    on_app("status", &id, &db_path)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Status:     RETRY"))
+        .stdout(predicate::str::contains(line));
+    on_app("investigate", &id, &db_path)
+        .args(["--format", "text"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(line));
+
+    let output = on_app("investigate", &id, &db_path).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+    assert_eq!(
+        report["waiting"],
+        serde_json::json!({
+            "kind": "signal",
+            "name": "approval",
+            "until": null,
+            "since": "2026-01-01T10:00:00+00:00",
+        })
+    );
+}
+
+#[test]
+fn cli_status_says_until_when_a_workflow_sleeps() {
+    for (until, line) in [
+        (
+            "2100-01-01T14:00:00Z",
+            "Waiting:    sleeping until 2100-01-01 14:00:00 UTC (\"trial period\"), since 2026-01-01 10:00:00 UTC",
+        ),
+        (
+            "2026-01-01T14:00:00Z",
+            "Waiting:    for a worker; sleep \"trial period\" ended at 2026-01-01 14:00:00 UTC",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, id) = workflow_database(&dir);
+        suspend(
+            &db_path,
+            &id,
+            &serde_json::json!({
+                "kind": "sleep",
+                "name": "trial period",
+                "until": until,
+                "since": "2026-01-01T10:00:00Z",
+                "attempt": 0,
+            }),
+        );
+        on_app("status", &id, &db_path)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(line));
+    }
+}
+
+#[test]
+fn cli_signal_is_stored_once_and_refused_after_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db_path, id) = workflow_database(&dir);
+
+    on_app("signal", &id, &db_path)
+        .args(["approval", r#"{"ok": true}"#])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Signal \"approval\" stored for workflow {id}"
+        )));
+    on_app("signal", &id, &db_path)
+        .arg("approval")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Signal \"approval\" was already sent to workflow {id}; the first one counts"
+        )));
+
+    on_app("cancel", &id, &db_path).assert().success();
+    on_app("signal", &id, &db_path)
+        .args(["payment", "-5"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Workflow {id} has ended; signal \"payment\" was not stored"
+        )));
+}
+
+#[test]
+fn cli_signal_refuses_bad_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db_path, id) = workflow_database(&dir);
+
+    on_app("signal", &id, &db_path)
+        .args(["approval", "yes"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "The signal value is not valid JSON",
+        ))
+        .stderr(predicate::str::contains("Nothing was sent"));
+    // The refused signal did not take the name.
+    on_app("signal", &id, &db_path)
+        .args(["approval", r#""yes""#])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("stored for workflow"));
+}
+
+#[test]
+fn cli_signal_unknown_workflow_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db_path, _) = workflow_database(&dir);
+    on_app("signal", "550e8400-e29b-41d4-a716-446655440000", &db_path)
+        .arg("approval")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("Error:"));
+}

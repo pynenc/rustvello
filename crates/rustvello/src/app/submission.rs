@@ -2,6 +2,7 @@ use rustvello_core::call::{params_to_serialized_arguments, Call};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::invocation::{Invocation, InvocationHandle, SyncInvocation};
 use rustvello_core::steps::StepSlot;
+use rustvello_core::suspension::SignalOutcome;
 use rustvello_core::task::{ForeignTask, Task};
 use rustvello_core::workflow::WorkflowRoot;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
@@ -172,6 +173,35 @@ impl RustvelloApp {
         let runner_id = rustvello_core::context::get_or_create_runner_context().runner_id;
         self.orchestrator
             .cancel_invocation(invocation_id, &runner_id)
+            .await
+    }
+
+    /// Send the signal `name` to a workflow, which receives it with
+    /// [`WorkflowRoot::wait_signal`]. Any process with the same backend can
+    /// send. A signal sent before the wait is kept; of several with one name,
+    /// the first counts.
+    pub async fn send_signal<T: serde::Serialize + ?Sized>(
+        &self,
+        workflow_id: &InvocationId,
+        name: &str,
+        value: &T,
+    ) -> RustvelloResult<SignalOutcome> {
+        let value =
+            serde_json::to_string(value).map_err(|error| RustvelloError::Serialization {
+                message: format!("signal {name:?}: {error}"),
+            })?;
+        self.send_signal_json(workflow_id, name, value).await
+    }
+
+    /// Untyped [`Self::send_signal`]; `value` is JSON.
+    pub async fn send_signal_json(
+        &self,
+        workflow_id: &InvocationId,
+        name: &str,
+        value: String,
+    ) -> RustvelloResult<SignalOutcome> {
+        self.orchestrator
+            .send_signal(workflow_id, name, value)
             .await
     }
 

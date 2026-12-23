@@ -35,10 +35,10 @@ Rules for agents:
 - [Large arguments and results](https://rustvello.readthedocs.io/en/latest/payloads.html): what stays inline, compression, chunks, cleanup, the size limit and how to set it
 - [Monitoring](https://rustvello.readthedocs.io/en/latest/monitoring/index.html): dashboard (embedded assets, read-only mode, `python -m rustvello.monitor`), `/health`, JSON API, logging
 - [Monitoring investigation API](https://rustvello.readthedocs.io/en/latest/contributing/agent-monitoring.html): `/api/capabilities`, investigation, timeline and list endpoints, the `rustvello investigate` CLI
-- [CLI](https://rustvello.readthedocs.io/en/latest/cli/index.html): `run`, `status`, `cancel`, `list`, `purge` (plus `investigate`, see the investigation API); Python `rustvello.worker`, `rustvello.doctor`, `rustvello.monitor`
+- [CLI](https://rustvello.readthedocs.io/en/latest/cli/index.html): `run`, `status`, `cancel`, `signal`, `list`, `purge` (plus `investigate`, see the investigation API); Python `rustvello.worker`, `rustvello.doctor`, `rustvello.monitor`
 - [Architecture](https://rustvello.readthedocs.io/en/latest/architecture.html): ports, backends, invocation state machine
 - [Migrating from Celery](https://rustvello.readthedocs.io/en/latest/migrating-from-celery.html): one row per Celery feature (equivalent, not needed, or not supported) and a runnable before/after example
-- [Benchmark against Celery](https://rustvello.readthedocs.io/en/latest/benchmarks.html): method, results and limits
+- [Benchmark against Celery and DBOS](https://rustvello.readthedocs.io/en/latest/benchmarks.html): method, results and limits
 - [FAQ](https://rustvello.readthedocs.io/en/latest/faq.html)
 
 ## Optional

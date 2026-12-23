@@ -4,9 +4,10 @@ Worker processes import this module:
 
 * Rustvello: ``python -m rustvello.worker bench_tasks:app --workers 4``
 * Celery:    ``celery -A bench_tasks worker --concurrency 4 --pool prefork``
+* DBOS:      ``python dbos_worker.py`` (calls :func:`serve_dbos`)
 
-Both sides get the same durability: every accepted task and every result is
-written to storage that fsyncs (see README.md, "Equal durability").
+All get the same durability: every accepted task and every result is written to
+storage that fsyncs (see README.md, "What is compared").
 """
 
 from __future__ import annotations
@@ -86,6 +87,42 @@ elif SYSTEM.startswith("celery"):
     )
     stamp = app.task(_stamp, name="bench_tasks.stamp")
     slow = app.task(_slow, name="bench_tasks.slow")
+
+elif SYSTEM == "dbos-postgres":
+    import threading
+
+    from dbos import DBOS
+
+    DBOS_APP = "rvbench-worker"
+    DBOS_QUEUE = "bench"
+
+    # A queued DBOS workflow without steps is the closest match to a task: its
+    # input and its result are saved, and its body runs again after a crash. A step
+    # inside it would cost DBOS one more database write per task.
+    stamp = DBOS.workflow(name="stamp")(_stamp)
+    slow = DBOS.workflow(name="slow")(_slow)
+
+    def serve_dbos() -> None:
+        """The worker service of DBOS's own example (docs.dbos.dev/python/examples/queue-worker)."""
+        slots = int(os.environ["BENCH_DBOS_SLOTS"])
+        DBOS(
+            config={
+                "name": DBOS_APP,
+                "application_version": "1",
+                # Fixed on purpose: without DBOS Conductor, a killed worker's workflows
+                # are recovered by the next process that starts with the same id.
+                "executor_id": "bench-1",
+                "system_database_url": os.environ["BENCH_DBOS_URL"],
+                "log_level": "WARNING",
+            }
+        )
+        DBOS.launch()
+        DBOS.register_queue(
+            DBOS_QUEUE,
+            worker_concurrency=slots or None,  # 0: no limit, the default of DBOS
+            polling_interval_sec=int(os.environ["BENCH_DBOS_POLL_MS"]) / 1000,
+        )
+        threading.Event().wait()
 
 else:
     raise ValueError(f"unknown system {SYSTEM}")

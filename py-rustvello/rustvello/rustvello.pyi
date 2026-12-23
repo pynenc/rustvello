@@ -200,6 +200,13 @@ class WorkflowRoot:
     def step_slot(self, name: str, input: str | None = None) -> WorkflowStepSlot: ...
     def begin_step(self, slot: WorkflowStepSlot) -> WorkflowStepRun: ...
     def save_step(self, step: WorkflowStepRun, result: str) -> None: ...
+    def wait_slot(self, name: str) -> WorkflowStepSlot: ...
+    def begin_sleep(self, slot: WorkflowStepSlot, until_epoch_ms: int) -> bool:
+        """Whether the sleep is over; ``False`` when the workflow is suspended."""
+
+    def begin_signal(self, slot: WorkflowStepSlot, timeout_seconds: float | None = None) -> tuple[bool, str | None]:
+        """Whether the wait is over, and the value as JSON (``None`` after the timeout)."""
+
     def __repr__(self) -> str: ...
 
 class AppConfig:
@@ -379,6 +386,7 @@ class Rustvello:
     ) -> str | None: ...
     def get_status(self, invocation_id: InvocationId) -> InvocationStatus: ...
     def cancel(self, invocation_id: InvocationId) -> bool: ...
+    def send_signal(self, workflow_id: InvocationId, name: str, value_json: str) -> bool: ...
     def get_result(self, invocation_id: InvocationId) -> str | None: ...
     def set_dev_mode_force_sync(self, enabled: bool) -> None: ...
     def create_join(
@@ -2141,6 +2149,15 @@ class WorkflowStepMismatch(RustvelloError):
     position: int
     saved: str
     asked: str
+
+class WorkflowSuspended(BaseException):
+    """Leaves the workflow body while it sleeps or waits for a signal.
+
+    Do not catch it: the body runs again from the top when the wait is over.
+    ``except Exception`` does not catch it; ``finally`` blocks run.
+    """
+
+    waiting: str
 
 class InvocationNotFoundError(InvocationError):
     invocation_id: str

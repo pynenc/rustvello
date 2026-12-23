@@ -53,15 +53,27 @@ application namespace; it is not an import path.
 rustvello status <INVOCATION_ID> [OPTIONS]
 ```
 
-| Option                 | Description          |
-| ---------------------- | -------------------- |
-| `-d, --db-path <PATH>` | SQLite database path |
+| Option                 | Description                                 |
+| ---------------------- | ------------------------------------------- |
+| `-a, --app-id <ID>`    | Application namespace (default `rustvello`) |
+| `-d, --db-path <PATH>` | SQLite database path                        |
 
 **Example:**
 
 ```bash
 rustvello status 550e8400-e29b-41d4-a716-446655440000 --db-path ./tasks.db
 ```
+
+A workflow that sleeps or waits for a signal has the status `RETRY` and a line
+that says what it waits for:
+
+```text
+Status:     RETRY
+Waiting:    for signal "approval", since 2026-01-01 14:00:00 UTC
+```
+
+`rustvello investigate` shows the same line with `--format text`, and a `waiting`
+object in its JSON.
 
 This command inspects a persisted invocation. Rustvello intentionally keeps
 state-machine rendering in {doc}`../architecture` rather than adding Pynenc's
@@ -85,6 +97,36 @@ to `CANCELLED`. A running attempt is abandoned by its worker within
 `cancellation_check_interval_seconds`. An invocation that already finished is
 left unchanged and the command exits with code `3`. See
 {doc}`../retries-timeouts-cancellation`.
+
+---
+
+### `signal` — Send a Signal to a Workflow
+
+```bash
+rustvello signal <INVOCATION_ID> <NAME> [JSON] --db-path <PATH> [OPTIONS]
+```
+
+| Option                 | Description                                 |
+| ---------------------- | ------------------------------------------- |
+| `-a, --app-id <ID>`    | Application namespace (default `rustvello`) |
+| `-d, --db-path <PATH>` | SQLite database path                        |
+
+The workflow receives the JSON value (default `null`) from `wait_signal`. A signal
+sent before the workflow waits for it is kept.
+
+```bash
+rustvello signal 550e8400-e29b-41d4-a716-446655440000 approval '{"by": "ana"}' \
+    --app-id my-app --db-path ./tasks.db
+```
+
+The command prints one of:
+
+- `Signal "approval" stored for workflow <ID>`
+- `Signal "approval" was already sent to workflow <ID>; the first one counts`
+- `Workflow <ID> has ended; signal "approval" was not stored`
+
+All three exit with code `0`. An error, such as invalid JSON or an unknown
+workflow, exits with code `1`.
 
 ---
 

@@ -190,7 +190,7 @@ def test_misuse_is_explained_before_anything_runs(app: App) -> None:
             root.submit_step("a", later)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="JSON serializable"):
             root.step("a", print, object())
-        with pytest.raises(RustvelloError, match="step name"):
+        with pytest.raises(RustvelloError, match="signal name"):
             root.step("", dict)
         return [root.step("a", lambda: current_step().key)]
 

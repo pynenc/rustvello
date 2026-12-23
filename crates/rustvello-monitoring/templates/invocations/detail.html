@@ -90,6 +90,9 @@ Rustvello Monitor{% endblock %} {% block content %}
                           {% if is_workflow_defining %}
                           <span class="badge bg-info text-dark ms-1">Workflow root</span>
                           {% endif %}
+                          {% if let Some(w) = waiting %}
+                          <div class="small mt-1">{{ w }}</div>
+                          {% endif %}
                         </td>
                       </tr>
                       <tr>

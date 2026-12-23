@@ -200,7 +200,7 @@ pub enum RustvelloError {
 
     /// Steps and deterministic values are not available inside a step: they
     /// would be skipped once the step is saved.
-    #[error("workflow steps, random(), utc_now() and uuid() cannot be used inside step {step:?}")]
+    #[error("workflow steps, sleeps, signals, random(), utc_now() and uuid() cannot be used inside step {step:?}")]
     WorkflowStepNested { step: String },
 
     /// A newer attempt of the workflow is running, so this one cannot save.

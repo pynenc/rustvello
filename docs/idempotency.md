@@ -102,7 +102,9 @@ Also:
   last step, so a failure before it needs no cleanup.
 - **In a workflow, use [saved steps](workflows.md#saved-steps).** A finished step
   does not run again, `submit_step` finds the child it submitted before, and
-  `current_step().key` is a ready idempotency key.
+  `current_step().key` is a ready idempotency key. A workflow that
+  [sleeps or waits for a signal](workflows.md#sleep-without-a-worker) runs its body
+  again after each wait, so there every effect belongs in a step.
 - **Otherwise, key child effects by the parent.** When a task is retried, its
   body runs again and submits new child invocations. Pass a key derived from the
   parent's invocation id (for example `f"{invocation_id}:charge"`) to each child
@@ -219,8 +221,8 @@ in Activities
 A Rustvello task corresponds to an Activity: same contract, same advice. A
 Rustvello workflow re-runs its body on retry; [saved steps](workflows.md#saved-steps)
 return their stored result, matched by order and name rather than through an
-event history. Long-lived durable waits (timers, signals) are not part of
-Rustvello today.
+event history. [Sleeps and signals](workflows.md#sleep-without-a-worker) work the
+same way: the body is left and runs again when the wait is over.
 
 **Restate.** `ctx.run` wraps a non-deterministic operation and Restate
 "store[s] its result in the execution log"; on replay the SDK "checks the
@@ -232,7 +234,8 @@ executing that action"
 will retry it". Our reading, not a Restate statement: an action whose result
 was not recorded yet (a crash right after the effect) is executed again, so the
 action itself should still be idempotent. Restate's journal gives step-level
-resumption inside a handler; Rustvello gives it at child-task granularity.
+resumption inside a handler; Rustvello gives it to the
+[saved steps](workflows.md#saved-steps) of a workflow.
 
 ## See also
 

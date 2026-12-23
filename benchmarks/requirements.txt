@@ -1,6 +1,8 @@
-# Pinned client libraries for the Celery side of the benchmark. Rustvello comes
-# from this checkout (`make develop`), so both sides are measured at known versions.
+# Pinned client libraries of the systems Rustvello is compared with, and psutil.
+# Rustvello itself is not listed: run_all.py installs it from PyPI at the version
+# given on the command line, `make bench` uses this checkout.
 celery==5.6.3
+dbos==3.9.0
 kombu==5.6.2
 redis==8.1.0
 SQLAlchemy==2.1.1

@@ -566,14 +566,25 @@ impl WorkflowRoot {
         current_runtime_handle()?.block_on(self.begin_sleep(slot, until))
     }
 
-    /// Async variant of [`Self::sleep`].
-    pub async fn sleep_async(&self, name: &str, duration: Duration) -> RustvelloResult<()> {
-        self.sleep_until_async(name, after(duration)?).await
+    /// Async variant of [`Self::sleep`]. Like [`Self::step_async`], it takes
+    /// its place when it is called.
+    pub fn sleep_async<'a>(
+        &'a self,
+        name: &str,
+        duration: Duration,
+    ) -> impl Future<Output = RustvelloResult<()>> + use<'a> {
+        let slot = self.wait_slot(name);
+        async move { self.begin_sleep(slot?, after(duration)?).await }
     }
 
     /// Async variant of [`Self::sleep_until`].
-    pub async fn sleep_until_async(&self, name: &str, until: DateTime<Utc>) -> RustvelloResult<()> {
-        self.begin_sleep(self.wait_slot(name)?, until).await
+    pub fn sleep_until_async<'a>(
+        &'a self,
+        name: &str,
+        until: DateTime<Utc>,
+    ) -> impl Future<Output = RustvelloResult<()>> + use<'a> {
+        let slot = self.wait_slot(name);
+        async move { self.begin_sleep(slot?, until).await }
     }
 
     /// Wait for the signal `name` without a worker, and return its value; `None`
@@ -590,12 +601,13 @@ impl WorkflowRoot {
     }
 
     /// Async variant of [`Self::wait_signal`].
-    pub async fn wait_signal_async<T: DeserializeOwned>(
-        &self,
+    pub fn wait_signal_async<'a, T: DeserializeOwned>(
+        &'a self,
         name: &str,
         timeout: Option<Duration>,
-    ) -> RustvelloResult<Option<T>> {
-        signal_value(self.begin_signal(self.wait_slot(name)?, timeout).await?)
+    ) -> impl Future<Output = RustvelloResult<Option<T>>> + use<'a, T> {
+        let slot = self.wait_slot(name);
+        async move { signal_value(self.begin_signal(slot?, timeout).await?) }
     }
 
     /// The sleep of `slot` ([`Self::wait_slot`]): `Ok` when it is over.

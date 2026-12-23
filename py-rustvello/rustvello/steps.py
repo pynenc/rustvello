@@ -1,4 +1,4 @@
-"""Workflow root handle: deterministic values and saved steps."""
+"""Workflow root handle: deterministic values, saved steps, sleeps and signals."""
 
 from __future__ import annotations
 
@@ -8,14 +8,17 @@ import inspect
 import json
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from rustvello.app import ForeignTaskHandle, Invocation, TaskHandle, _current_trace_carrier
-from rustvello.rustvello import RustvelloError, WorkflowStepRun, WorkflowStepSlot
+from rustvello.rustvello import RustvelloError, WorkflowStepRun, WorkflowStepSlot, WorkflowSuspended
 from rustvello.rustvello import WorkflowRoot as _NativeRoot
 from rustvello.rustvello import workflow_root as _native_root
 
-__all__ = ["CurrentStep", "WorkflowRoot", "current_step", "workflow_root"]
+__all__ = ["CurrentStep", "SignalTimeout", "WorkflowRoot", "current_step", "workflow_root"]
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -25,6 +28,10 @@ class CurrentStep:
     name: str
     key: str
     """The same text on every attempt: the idempotency key for the step's outside effect."""
+
+
+class SignalTimeout(TimeoutError):
+    """No signal arrived within the ``timeout`` of ``wait_signal``."""
 
 
 _CURRENT_STEP: contextvars.ContextVar[CurrentStep | None] = contextvars.ContextVar("rustvello_step", default=None)
@@ -47,7 +54,7 @@ def workflow_root() -> WorkflowRoot:
 
 
 class WorkflowRoot:
-    """Deterministic values and saved steps of the running workflow (see :func:`workflow_root`)."""
+    """Deterministic values, saved steps and waits of the running workflow (see :func:`workflow_root`)."""
 
     def __init__(self, native: _NativeRoot) -> None:
         self._native = native
@@ -139,6 +146,81 @@ class WorkflowRoot:
         )
         return Invocation(task._app, invocation_id)
 
+    def sleep(self, name: str, duration: float | timedelta) -> None:
+        """Sleep for ``duration`` (seconds or a ``timedelta``) without using a worker.
+
+        The workflow leaves the body here with ``WorkflowSuspended`` and runs it
+        again from the top when the time has come; this call then returns at
+        once. So code above the sleep runs again: put effects in steps. Do not
+        catch ``WorkflowSuspended`` (``except Exception`` does not);
+        ``finally`` blocks run each time.
+
+        The first call fixes the end: another duration later does not move it.
+        It never ends early, uses up no retry and does not count for the
+        workflow's ``timeout``. It cannot run beside other steps
+        (``asyncio.gather``) or inside one.
+        """
+        self.sleep_until(name, _from_now(name, duration))
+
+    def sleep_until(self, name: str, when: datetime) -> None:
+        """:meth:`sleep` until ``when``, a ``datetime`` with a timezone."""
+        until = _epoch_ms(name, when)
+        self._sleep(name, self._wait_slot(name), until)
+
+    def sleep_async(self, name: str, duration: float | timedelta) -> Coroutine[Any, Any, None]:
+        """:meth:`sleep` for ``async def`` workflows; await it on its own."""
+        return self.sleep_until_async(name, _from_now(name, duration))
+
+    def sleep_until_async(self, name: str, when: datetime) -> Coroutine[Any, Any, None]:
+        """:meth:`sleep_until` for ``async def`` workflows; await it on its own."""
+        until = _epoch_ms(name, when)
+        slot = self._wait_slot(name)
+
+        async def run_sleep() -> None:
+            self._sleep(name, slot, until)
+
+        return run_sleep()
+
+    def wait_signal(self, name: str, timeout: float | timedelta | None = None) -> Any:
+        """Wait for the signal ``name`` without using a worker, and return its value.
+
+        Send it with ``app.send_signal(workflow, name, value)`` from any process;
+        one sent before this call is kept. The value comes back as JSON gives
+        it. The body is left and run again as in :meth:`sleep`.
+
+        Raises ``SignalTimeout`` when ``timeout`` (seconds or a ``timedelta``,
+        counted from the first call) passed first. That is saved: a signal that
+        arrives later does not change it.
+        """
+        seconds = _timeout_seconds(name, timeout)
+        return self._receive(name, self._wait_slot(name), seconds)
+
+    def wait_signal_async(self, name: str, timeout: float | timedelta | None = None) -> Coroutine[Any, Any, Any]:
+        """:meth:`wait_signal` for ``async def`` workflows; await it on its own."""
+        seconds = _timeout_seconds(name, timeout)
+        slot = self._wait_slot(name)
+
+        async def run_wait() -> Any:
+            return self._receive(name, slot, seconds)
+
+        return run_wait()
+
+    def _wait_slot(self, name: str) -> WorkflowStepSlot:
+        self._require_outside_step()
+        return self._native.wait_slot(name)
+
+    def _sleep(self, name: str, slot: WorkflowStepSlot, until: int) -> None:
+        if not self._native.begin_sleep(slot, until):
+            raise _suspended(name)
+
+    def _receive(self, name: str, slot: WorkflowStepSlot, timeout: float | None) -> Any:
+        over, value = self._native.begin_signal(slot, timeout)
+        if not over:
+            raise _suspended(name)
+        if value is None:
+            raise SignalTimeout(f"signal {name!r} did not arrive in time")
+        return json.loads(value)
+
     def _prepare(
         self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> WorkflowStepSlot:
@@ -163,11 +245,45 @@ class WorkflowRoot:
         step = _CURRENT_STEP.get()
         if step is not None:
             raise RustvelloError(
-                f"workflow steps, random(), utc_now() and uuid() cannot be used inside step {step.name!r}"
+                "workflow steps, sleeps, signals, random(), utc_now() and uuid() "
+                f"cannot be used inside step {step.name!r}"
             )
 
     def __repr__(self) -> str:
         return "WorkflowRoot(...)"
+
+
+def _suspended(name: str) -> WorkflowSuspended:
+    error = WorkflowSuspended(f"the workflow is suspended by {name!r}; this attempt ends here")
+    error.waiting = name
+    return error
+
+
+def _length(name: str, duration: float | timedelta) -> timedelta:
+    try:
+        length = duration if isinstance(duration, timedelta) else timedelta(seconds=duration)
+        datetime.now(UTC) + length  # fails when the end has no date
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f"{name!r} cannot wait for {duration!r}: {error}") from error
+    return length
+
+
+# A negative time is over, not an error: when the body runs again after a wait,
+# a duration computed as `deadline - now` is negative.
+
+
+def _from_now(name: str, duration: float | timedelta) -> datetime:
+    return datetime.now(UTC) + _length(name, duration)
+
+
+def _timeout_seconds(name: str, timeout: float | timedelta | None) -> float | None:
+    return None if timeout is None else max(_length(name, timeout).total_seconds(), 0.0)
+
+
+def _epoch_ms(name: str, when: datetime) -> int:
+    if when.utcoffset() is None:
+        raise ValueError(f"sleep {name!r}: {when!r} has no timezone; give one, for example datetime.now(UTC) + ...")
+    return -((_EPOCH - when) // timedelta(milliseconds=1))  # rounded up: never early
 
 
 @contextmanager

@@ -275,6 +275,10 @@ pub enum TaskLifecycleKind {
     RetryScheduled {
         next_attempt: u32,
     },
+    /// The attempt of a workflow ended to wait for a sleep or a signal.
+    Suspended {
+        duration: Duration,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +321,10 @@ impl TaskLifecycleEvent {
                 duration,
             },
         )
+    }
+
+    pub fn suspended(context: TaskAttemptContext, duration: Duration) -> Self {
+        Self::new(context, TaskLifecycleKind::Suspended { duration })
     }
 
     pub fn retry_scheduled(context: TaskAttemptContext, next_attempt: u32) -> Self {
