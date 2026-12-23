@@ -162,6 +162,52 @@ async fn concurrent(case: String) -> RustvelloResult<(String, String, String)> {
     Ok((slow, quick, last))
 }
 
+#[rustvello::workflow(max_retries = 1)]
+async fn failures_beside_others(case: String) -> RustvelloResult<String> {
+    let root = WorkflowRoot::current()?;
+    let charge = |customer: u32, works: bool| {
+        let case = case.clone();
+        root.step_with_input_async("charge", &customer, move |step| {
+            effect(&case, format!("{customer} {}", step.key()));
+            async move {
+                if works {
+                    Ok(customer)
+                } else {
+                    fail("timed out")
+                }
+            }
+        })
+    };
+    let first = attempt() == 0;
+    // Both take their place before either runs; the first fails.
+    let (one, two) = tokio::join!(charge(1, false), charge(2, true));
+    if first {
+        assert!(one.is_err() && two.is_ok());
+        charge(3, true).await?;
+        charge(1, true).await?;
+        return fail("after the steps");
+    }
+    Ok(format!("{} {}", one?, two?))
+}
+
+/// A failed step called again after others keeps its key, and no other step
+/// gets it: the outside system may already have seen it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_step_never_lends_its_key() {
+    let app = memory_app("steps-lend").await;
+    let case = unique("lend");
+    let params = FailuresBesideOthersParams { case: case.clone() };
+    let handle = app
+        .submit_call(&FailuresBesideOthersTask::new(), params)
+        .await
+        .unwrap();
+    let id = handle.invocation_id().clone();
+    assert_eq!(run(app, &id).await.unwrap(), "\"1 2\"");
+    let expected = [(1, 1), (2, 2), (3, 3), (1, 1)]
+        .map(|(customer, place)| format!("{customer} {id}:step:{place}"));
+    assert_eq!(effects(&case), expected);
+}
+
 /// Places follow the order of the calls, not the order of the polls.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_steps_take_places_in_call_order() {

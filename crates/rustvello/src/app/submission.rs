@@ -293,7 +293,7 @@ impl RustvelloApp {
         params: T::Params,
     ) -> impl std::future::Future<Output = RustvelloResult<InvocationHandle<T::Result>>> + use<'a, T>
     {
-        let slot = root.step_slot(name);
+        let slot = root.step_slot(name, None);
         let call = Call::new(task, params).to_dto();
         async move {
             let call = call?;

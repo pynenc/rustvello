@@ -8,16 +8,17 @@
 //!   called. The stored record at that position must carry the same name, kind
 //!   and input; otherwise the code changed and the step fails with
 //!   [`RustvelloError::WorkflowStepMismatch`].
-//! - **Failure.** A step that is not saved gives its position back, unless
-//!   another step was called meanwhile. A body that catches the error and calls
-//!   the step again gets the same position, and so the same key.
+//! - **Failure.** A step that is not saved frees its position for the same
+//!   step only: same name and same input. A body that catches the error and
+//!   calls the step again gets the same position, and so the same key; any
+//!   other step gets a new one, because a key that may have reached the
+//!   outside system must never be given to a different effect.
 //! - **Ownership.** Every attempt stores its own identity before the body runs
 //!   ([`crate::execution`]). A step is written only while that identity is
 //!   still the stored one, so an attempt that was replaced cannot save.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::InvocationId;
@@ -33,21 +34,46 @@ use crate::workflow::{current_runtime_handle, WorkflowRoot};
 /// Longest step name, in bytes.
 pub const MAX_STEP_NAME: usize = 200;
 
-/// How many steps one workflow attempt has asked for. Shared by every
+/// The positions one workflow attempt has given to its steps. Shared by every
 /// [`WorkflowRoot`] of the attempt, so a helper that resolves its own root
 /// continues the count instead of starting again.
 #[derive(Debug, Clone, Default)]
-pub struct StepCounter(Arc<AtomicU64>);
+pub struct StepCounter(Arc<Mutex<Places>>);
+
+#[derive(Debug, Default)]
+struct Places {
+    last: u64,
+    /// Places of steps that ended without being saved.
+    free: Vec<FreePlace>,
+}
+
+#[derive(Debug)]
+struct FreePlace {
+    position: u64,
+    name: Arc<str>,
+    input: Option<String>,
+}
 
 impl StepCounter {
-    fn next(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed) + 1
+    /// The place this same step had before, or the next new one.
+    fn take(&self, name: &str, input: Option<&str>) -> u64 {
+        let mut places = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = (0..places.free.len())
+            .filter(|&i| {
+                let place = &places.free[i];
+                &*place.name == name && place.input.as_deref() == input
+            })
+            .min_by_key(|&i| places.free[i].position);
+        if let Some(i) = before {
+            return places.free.swap_remove(i).position;
+        }
+        places.last += 1;
+        places.last
     }
 
-    fn give_back(&self, position: u64) {
-        let _ =
-            self.0
-                .compare_exchange(position, position - 1, Ordering::Relaxed, Ordering::Relaxed);
+    fn give_back(&self, place: FreePlace) {
+        let mut places = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        places.free.push(place);
     }
 }
 
@@ -88,10 +114,12 @@ pub(crate) fn require_outside_step() -> RustvelloResult<()> {
 }
 
 /// The place of one step in its workflow, taken when the step is called.
-/// Dropped before the step is saved, it is given back.
+/// Dropped before the step is saved, it is free for the same step again.
 #[derive(Debug)]
 pub struct StepSlot {
     name: Arc<str>,
+    /// SHA-256 of the input, when the caller gave one.
+    input: Option<String>,
     position: u64,
     counter: StepCounter,
     saved: bool,
@@ -100,7 +128,11 @@ pub struct StepSlot {
 impl Drop for StepSlot {
     fn drop(&mut self) {
         if !self.saved {
-            self.counter.give_back(self.position);
+            self.counter.give_back(FreePlace {
+                position: self.position,
+                name: Arc::clone(&self.name),
+                input: self.input.take(),
+            });
         }
     }
 }
@@ -117,7 +149,7 @@ pub enum StepStart {
     /// Finished before; its result as JSON.
     Saved(String),
     /// Not saved: run it, then give the result to [`WorkflowRoot::save_step`].
-    Run(PendingStep),
+    Run(Box<PendingStep>),
 }
 
 /// A step that is running.
@@ -251,7 +283,9 @@ impl WorkflowRoot {
     /// ```
     ///
     /// An error is returned as it is and not saved: the next attempt runs the
-    /// step again.
+    /// step again. A step of the same name called after that error counts as
+    /// the same step and gets the same key, so give each effect of a loop its
+    /// own name, or its input with [`Self::step_with_input`].
     pub fn step<T, F>(&self, name: &str, run: F) -> RustvelloResult<T>
     where
         T: Serialize + DeserializeOwned,
@@ -277,15 +311,15 @@ impl WorkflowRoot {
         T: Serialize + DeserializeOwned,
         F: FnOnce(CurrentStep) -> RustvelloResult<T>,
     {
-        let slot = self.step_slot(name)?;
+        let slot = self.step_slot(name, input.as_deref())?;
         let handle = current_runtime_handle()?;
-        match handle.block_on(self.begin_step(slot, input.as_deref()))? {
+        match handle.block_on(self.begin_step(slot))? {
             StepStart::Saved(result) => serde_json::from_str(&result).map_err(serialization),
             StepStart::Run(step) => {
                 let current = step.current.clone();
                 let value = CURRENT_STEP.sync_scope(current.clone(), || run(current))?;
                 let result = serde_json::to_string(&value).map_err(serialization)?;
-                handle.block_on(self.save_step(step, &result))?;
+                handle.block_on(self.save_step(*step, &result))?;
                 Ok(value)
             }
         }
@@ -304,7 +338,7 @@ impl WorkflowRoot {
         F: FnOnce(CurrentStep) -> Fut,
         Fut: Future<Output = RustvelloResult<T>>,
     {
-        self.step_future(self.step_slot(name), Ok(None), run)
+        self.step_future(self.step_slot(name, None), run)
     }
 
     /// Async variant of [`Self::step_with_input`].
@@ -320,16 +354,15 @@ impl WorkflowRoot {
         F: FnOnce(CurrentStep) -> Fut,
         Fut: Future<Output = RustvelloResult<T>>,
     {
-        let input = serde_json::to_string(input)
-            .map(Some)
-            .map_err(serialization);
-        self.step_future(self.step_slot(name), input, run)
+        let slot = serde_json::to_string(input)
+            .map_err(serialization)
+            .and_then(|input| self.step_slot(name, Some(&input)));
+        self.step_future(slot, run)
     }
 
     async fn step_future<T, F, Fut>(
         &self,
         slot: RustvelloResult<StepSlot>,
-        input: RustvelloResult<Option<String>>,
         run: F,
     ) -> RustvelloResult<T>
     where
@@ -337,8 +370,7 @@ impl WorkflowRoot {
         F: FnOnce(CurrentStep) -> Fut,
         Fut: Future<Output = RustvelloResult<T>>,
     {
-        let (slot, input) = (slot?, input?);
-        match self.begin_step(slot, input.as_deref()).await? {
+        match self.begin_step(slot?).await? {
             StepStart::Saved(result) => serde_json::from_str(&result).map_err(serialization),
             StepStart::Run(step) => {
                 let current = step.current.clone();
@@ -346,17 +378,19 @@ impl WorkflowRoot {
                     .scope(current.clone(), async move { run(current).await })
                     .await?;
                 let result = serde_json::to_string(&value).map_err(serialization)?;
-                self.save_step(step, &result).await?;
+                self.save_step(*step, &result).await?;
                 Ok(value)
             }
         }
     }
 
-    /// Take the next place in the workflow for a step called `name`.
+    /// Take the next place in the workflow for a step called `name`, or the
+    /// place this step had when it failed. `input` tells calls with the same
+    /// name apart and is compared with the saved step's, when both have one.
     ///
     /// This and the methods below are the pieces of [`Self::step`], for
     /// language bindings and for the app's `submit_step`.
-    pub fn step_slot(&self, name: &str) -> RustvelloResult<StepSlot> {
+    pub fn step_slot(&self, name: &str, input: Option<&str>) -> RustvelloResult<StepSlot> {
         require_outside_step()?;
         if name.is_empty() || name.len() > MAX_STEP_NAME || name.chars().any(char::is_control) {
             return Err(RustvelloError::Configuration {
@@ -365,25 +399,22 @@ impl WorkflowRoot {
                 ),
             });
         }
+        let input = input.map(hash);
         Ok(StepSlot {
             name: Arc::from(name),
-            position: self.steps.next(),
+            position: self.steps.take(name, input.as_deref()),
+            input,
             counter: self.steps.clone(),
             saved: false,
         })
     }
 
-    /// Look the step up. `input` is compared with the saved step's, when both
-    /// have one.
-    pub async fn begin_step(
-        &self,
-        mut slot: StepSlot,
-        input: Option<&str>,
-    ) -> RustvelloResult<StepStart> {
+    /// Look the step up.
+    pub async fn begin_step(&self, mut slot: StepSlot) -> RustvelloResult<StepStart> {
         let header = StepHeader {
             name: slot.name.to_string(),
             kind: StepKind::Function,
-            input: input.map(hash),
+            input: slot.input.clone(),
             invocation_id: None,
             trace_context: None,
         };
@@ -400,12 +431,12 @@ impl WorkflowRoot {
             name: Arc::clone(&slot.name),
             key: format!("{}:step:{}", self.workflow_id(), slot.position),
         };
-        Ok(StepStart::Run(PendingStep {
+        Ok(StepStart::Run(Box::new(PendingStep {
             slot,
             header,
             attempt,
             current,
-        }))
+        })))
     }
 
     /// Save the result (JSON) of a step this attempt ran.

@@ -89,6 +89,33 @@ def test_failed_step_called_again_keeps_its_key(app: App) -> None:
     assert calls == [f"{invocation.id}:step:1"] * 3
 
 
+def test_failed_step_does_not_lend_its_key(app: App) -> None:
+    calls: list[tuple[int, str]] = []
+
+    def charge(customer: int) -> int:
+        calls.append((customer, current_step().key))
+        if customer == 1 and len(calls) == 1:
+            raise TimeoutError("the charge may have gone through")
+        return customer
+
+    @app.workflow(max_retries=1)
+    def charge_all() -> list[int]:
+        root = workflow_root()
+        charged = []
+        for customer in (1, 2):
+            try:
+                charged.append(root.step("charge", charge, customer))
+            except TimeoutError:
+                pass
+        fail_first()
+        return charged
+
+    invocation = charge_all()
+    assert run(app, invocation) == [1, 2]
+    first, second = f"{invocation.id}:step:1", f"{invocation.id}:step:2"
+    assert calls == [(1, first), (2, second), (1, first)]
+
+
 @pytest.mark.parametrize("change", ["name", "arguments"])
 def test_changed_step_fails_without_a_retry(app: App, change: str) -> None:
     bodies: list[int] = []

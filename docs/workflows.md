@@ -129,9 +129,12 @@ What to know:
   `step_with_input("charge", &(order_id, amount), |step| ...)` for the same
   check. Child tasks are always checked.
 - **A failed step is not saved.** Its error reaches the body. Calling the step
-  again, in the same attempt or in a retry, runs it again with the same key. Put
-  a fallback inside the step: a body that catches the error and calls a step
-  with another name can stop matching its saved steps later.
+  again, in the same attempt or in a retry, runs it again with the same key.
+  "The same step" means the same name and arguments. Rust knows the arguments
+  only with `step_with_input`: use it, or a name per item, for steps in a loop
+  that catches errors, so that two items never share a key.
+- **Put a fallback inside the step.** A body that catches the error and calls a
+  step with another name can stop matching its saved steps later.
 - **Steps can run at the same time** (`asyncio.gather`, `tokio::join!`). Create
   them in the same order every time.
 - **No steps inside steps.** A step function cannot call `step`, `submit_step`,

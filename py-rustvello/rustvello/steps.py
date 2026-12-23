@@ -83,8 +83,8 @@ class WorkflowRoot:
         """
         if inspect.iscoroutinefunction(fn):
             raise TypeError(f"step {name!r} got an async function: use `await root.step_async(...)`")
-        slot, arguments = self._prepare(name, fn, args, kwargs)
-        run = self._native.begin_step(slot, arguments)
+        slot = self._prepare(name, fn, args, kwargs)
+        run = self._native.begin_step(slot)
         if run.saved is not None:
             return json.loads(run.saved)
         with _running(name, run):
@@ -98,10 +98,10 @@ class WorkflowRoot:
         The step takes its place when this is called, so ``asyncio.gather`` may
         run several steps at once as long as they are created in the same order.
         """
-        slot, arguments = self._prepare(name, fn, args, kwargs)
+        slot = self._prepare(name, fn, args, kwargs)
 
         async def run_step() -> Any:
-            run = self._native.begin_step(slot, arguments)
+            run = self._native.begin_step(slot)
             if run.saved is not None:
                 return json.loads(run.saved)
             with _running(name, run):
@@ -141,7 +141,7 @@ class WorkflowRoot:
 
     def _prepare(
         self, name: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[WorkflowStepSlot, str]:
+    ) -> WorkflowStepSlot:
         if isinstance(fn, (TaskHandle, ForeignTaskHandle)):
             raise TypeError(f"step {name!r} got a task: use `root.submit_step(...)`")
         self._require_outside_step()
@@ -156,7 +156,7 @@ class WorkflowRoot:
                 f"step {name!r}: its arguments are saved with it and must be JSON serializable ({error}); "
                 "pass other objects through a closure or functools.partial"
             ) from error
-        return self._native.step_slot(name), arguments
+        return self._native.step_slot(name, arguments)
 
     @staticmethod
     def _require_outside_step() -> None:

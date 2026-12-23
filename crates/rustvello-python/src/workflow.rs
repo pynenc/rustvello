@@ -76,23 +76,20 @@ impl PyWorkflowRoot {
             .map_err(to_py_err)
     }
 
-    /// Take the next place in the workflow for a step called `name`.
-    fn step_slot(&self, name: &str) -> PyResult<PyStepSlot> {
-        let slot = self.inner.step_slot(name).map_err(to_py_err)?;
+    /// Take a place in the workflow for a step called `name`; `input` tells
+    /// calls with the same name apart and is compared with the saved step's.
+    #[pyo3(signature = (name, input=None))]
+    fn step_slot(&self, name: &str, input: Option<&str>) -> PyResult<PyStepSlot> {
+        let slot = self.inner.step_slot(name, input).map_err(to_py_err)?;
         Ok(PyStepSlot { inner: Some(slot) })
     }
 
-    /// Look a step up; `input` is compared with the saved step's.
-    fn begin_step(
-        &self,
-        py: Python<'_>,
-        slot: &mut PyStepSlot,
-        input: &str,
-    ) -> PyResult<PyStepRun> {
+    /// Look a step up.
+    fn begin_step(&self, py: Python<'_>, slot: &mut PyStepSlot) -> PyResult<PyStepRun> {
         let slot = slot.take()?;
         let start = py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(self.inner.begin_step(slot, Some(input)))
+                .block_on(self.inner.begin_step(slot))
                 .map_err(to_py_err)
         })?;
         Ok(match start {
@@ -104,7 +101,7 @@ impl PyWorkflowRoot {
             StepStart::Run(step) => PyStepRun {
                 saved: None,
                 key: Some(step.current().key()),
-                pending: Some(step),
+                pending: Some(*step),
             },
         })
     }
