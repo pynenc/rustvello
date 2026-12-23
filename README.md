@@ -1,19 +1,20 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/pynenc/rustvello/main/docs/_static/logo.png" alt="Rustvello" width="300">
+  <img src="https://raw.githubusercontent.com/pynenc/rustvello/main/docs/_static/logo.png" alt="Rustvello" width="220">
 </p>
 <h1 align="center">Rustvello</h1>
 <p align="center">
-    <em>A distributed task orchestration engine built in Rust, with Python bindings</em>
+    <strong>Background tasks for Python and Rust that survive a crash, and workflows when you need them.</strong><br>
+    Start with one SQLite file, grow to PostgreSQL.
 </p>
 <p align="center">
     <a href="https://github.com/pynenc/rustvello/actions/workflows/main.yml">
         <img src="https://img.shields.io/github/actions/workflow/status/pynenc/rustvello/main.yml?branch=main" alt="CI">
     </a>
-    <a href="https://crates.io/crates/rustvello">
-        <img src="https://img.shields.io/crates/v/rustvello.svg" alt="crates.io">
-    </a>
     <a href="https://pypi.org/project/rustvello/">
         <img src="https://img.shields.io/pypi/v/rustvello.svg?color=%2334D058" alt="PyPI">
+    </a>
+    <a href="https://crates.io/crates/rustvello">
+        <img src="https://img.shields.io/crates/v/rustvello.svg" alt="crates.io">
     </a>
     <a href="https://rustvello.readthedocs.io">
         <img src="https://img.shields.io/readthedocs/rustvello" alt="docs">
@@ -23,111 +24,126 @@
     </a>
 </p>
 
----
-
-**Documentation**: <a href="https://rustvello.readthedocs.io" target="_blank">https://rustvello.readthedocs.io</a>
-
-**Source Code**: <a href="https://github.com/pynenc/rustvello" target="_blank">https://github.com/pynenc/rustvello</a>
-
----
-
-Rustvello is a distributed task orchestration engine — broker, orchestrator, state backend, trigger system, payload store, and runner — implemented in Rust for performance and safety. It works standalone from both Rust and Python (via PyO3 bindings), and also integrates with [pynenc](https://github.com/pynenc/pynenc) as an optional high-performance backend plugin.
-
-Deciding whether it fits? Read [When to use Rustvello](docs/when-to-use.md),
-[Idempotency and the at-least-once contract](docs/idempotency.md),
-[Migrating from Celery](docs/migrating-from-celery.md) and the
-[benchmark against Celery](docs/benchmarks.md) (reproducible, with its limits).
-
-## Repository Structure
-
-This is a **multi-crate Rust workspace** with Python bindings:
-
-| Crate                                                  | Description                                                                                                                 |
-| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| [`rustvello-proto`](crates/rustvello-proto/)           | Data transfer objects and wire types (identifiers, status FSM, config, trigger types)                                       |
-| [`rustvello-core`](crates/rustvello-core/)             | Core ports (`Broker`, `InvocationControlBackend`, `StateBackend`, `TriggerStore`, `PayloadStore`) + business logic managers |
-| [`rustvello-mem`](crates/rustvello-mem/)               | In-memory backend implementations (development and testing)                                                                 |
-| [`rustvello-sqlite`](crates/rustvello-sqlite/)         | SQLite-backed backend implementations (single-node production)                                                              |
-| [`rustvello-redis`](crates/rustvello-redis/)           | Redis backend implementations                                                                                               |
-| [`rustvello-postgres`](crates/rustvello-postgres/)     | PostgreSQL backend implementations                                                                                          |
-| [`rustvello-mongo`](crates/rustvello-mongo/)           | MongoDB backend implementations (driver v3)                                                                                 |
-| [`rustvello-mongo3`](crates/rustvello-mongo3/)         | MongoDB backend implementations (driver v2 — legacy)                                                                        |
-| [`rustvello-rabbitmq`](crates/rustvello-rabbitmq/)     | RabbitMQ broker implementation                                                                                              |
-| [`rustvello-otel`](crates/rustvello-otel/)             | Bounded OTLP lifecycle exporter                                                                                             |
-| [`rustvello-macros`](crates/rustvello-macros/)         | `#[rustvello::task]` proc-macro with 8 configuration attributes                                                             |
-| [`rustvello`](crates/rustvello/)                       | Main library — app builder, task runner, trigger builder, auto-discovery                                                    |
-| [`rustvello-cli`](crates/rustvello-cli/)               | CLI tool for running workers, inspecting status, and purging data                                                           |
-| [`rustvello-monitoring`](crates/rustvello-monitoring/) | Web-based monitoring dashboard (Axum + Askama + HTMX)                                                                       |
-| [`rustvello-test-suite`](crates/rustvello-test-suite/) | Shared backend compliance tests via macro-generated test suites                                                             |
-| [`rustvello-python`](crates/rustvello-python/)         | PyO3 bindings exposing Rust types to Python                                                                                 |
-| [`py-rustvello`](py-rustvello/)                        | Python package (cdylib + PyO3 bindings) providing the `rustvello` module                                                    |
-
-For the full architecture, see [ARCHITECTURE.md](ARCHITECTURE.md).
-
-## Key Features
-
-- **Typed Task System**: proc-macro `#[rustvello::task]` generates serializable params, deterministic call IDs, and compile-time auto-discovery via `inventory`
-- **Async Tasks**: `async fn` (Rust) and `async def` (Python) task bodies awaited natively on the worker's runtime or event loop, with the same retries, results and context propagation as synchronous tasks
-- **Idempotency Keys**: at-least-once execution with a stable invocation id per retry and recovery; `submit_with_key` / `submit_call_with_key` turn repeated submissions of one key into one invocation on SQLite and PostgreSQL
-- **Retries, Timeouts and Cancellation**: exponential backoff with jitter stored as delayed deliveries on every built-in backend, `raise Retry(delay=..., carry=...)` from a task body, per-attempt deadlines that raise `TaskTimeoutError` inside the body before the attempt is abandoned or killed, `max_recoveries` per task, and cooperative cancellation of queued or running invocations
-- **Invocation State Machine**: 14-state FSM with guarded transitions, ownership tracking, and automatic recovery
-- **Declared Guarantees**: a per-backend guarantee matrix (atomic publication, exactly-once trigger firings, stale-owner recovery, ordering, durability, delayed retries) served at `/api/capabilities`, with every guaranteed cell backed by process-kill tests that gate releases
-- **Pluggable Backends**: Swap between in-memory, SQLite, Redis, PostgreSQL, MongoDB, and RabbitMQ backends via feature flags
-- **Concurrency Control**: Four levels (Unlimited, Task, Argument, None) enforced at both registration and execution time; a run over the limit is skipped or waits (`on_concurrency_limit`) and is woken by the run that frees the place; triggers can skip a firing while the task still runs (`skip_if_running`)
-- **Queues and Priorities**: Named logical queues, configurable runner selection, and finite float priorities with FIFO ties
-- **Trigger System**: Event-driven and cron-scheduled task execution with durable event/run evidence in memory and SQLite
-- **Large Arguments and Results**: values of 64 KiB or more are compressed (zstd, Zstandard), named by their SHA-256 digest, stored once in 1 MiB chunks in the backend's own database and cleaned up when no invocation holds them; up to 1 GiB by default (`max_payload_size`). See [Large arguments and results](docs/payloads.md)
-- **Workflow System**: Explicit `#[rustvello::workflow]` roots, child identity propagation, and root-scoped deterministic replay; native `group`, `chord` and `chain` joins stored in the backend, with no worker slot held while waiting
-- **Recovery & Heartbeat**: Automatic detection and re-routing of stale invocations from crashed runners
-- **Monitoring Dashboard**: Browser-based UI for invocations, runners, workflows, trigger evidence, and timelines (Axum + Askama + HTMX)
-- **Cross-Language Support**: Closed `TaskLanguage`, canonical `language::module.name` task IDs, typed foreign tasks, and physical language queues
-- **Builder Pattern**: Fluent configuration with env var overrides (`RUSTVELLO__*`), TOML file support, and `.memory()`/`.sqlite()` presets
-- **Python Bindings**: Full PyO3 bridge for standalone Python usage and optional pynenc integration
-- **Retention**: finished invocations are purged after 7 days by default (`auto_final_invocation_purge_hours`; `0` keeps them), shown by the health report
-- **CLI Tool**: Run workers, inspect invocations, and purge data from the command line
-- **Shared Test Suite**: Macro-generated backend compliance tests ensuring all implementations satisfy the same contracts
-
-## Installation
-
-### Rust
-
-```bash
-cargo add rustvello
-```
-
-Feature flags:
-
-- `mem` (default) — in-memory backends
-- `sqlite` — SQLite backends
-- `redis` — Redis backends
-- `mongodb` — MongoDB backends
-- `mongodb3` — MongoDB backends (legacy driver v2)
-- `rabbitmq` — RabbitMQ backends
-- `postgres` — PostgreSQL backends
-- `full` — all backends
-
-```toml
-[dependencies]
-rustvello = { version = "0.10", features = ["sqlite"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-```
-
-### Python
-
 ```bash
 pip install rustvello
 ```
 
-### CLI
+<!-- readme-example: docs/_static/examples/quickstart.py -->
 
-```bash
-cargo install rustvello-cli
+```python
+"""A first task with Rustvello."""
+
+from rustvello import App
+
+app = App(backend="sqlite", db_path="./tasks.db")
+
+
+@app.task(max_retries=3)
+def ship_order(order_id: str) -> str:
+    """Run in a worker, up to four times if it fails."""
+    return f"{order_id} shipped"
+
+
+if __name__ == "__main__":
+    app.run(block=False)  # a worker in this process, enough for a first try
+    print(ship_order("order-1").result(timeout=30))
+    app.stop()
 ```
 
-## Quick Start (Rust)
+Save it as `shop.py` and run `python shop.py`: it prints `order-1 shipped`. The
+queue, the state of every task and the results are in one SQLite file, so there
+is no broker to install.
 
-Tasks are submitted by producers and executed by workers that share a backend.
-This example runs both in one process on a local SQLite file:
+In production the worker is its own process. Start as many as you need:
+
+```bash
+python -m rustvello.worker shop:app
+```
+
+[Documentation](https://rustvello.readthedocs.io) ·
+[When to use Rustvello, and when not](docs/when-to-use.md) ·
+[Migrating from Celery](docs/migrating-from-celery.md)
+
+## Kill a worker and see
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/pynenc/rustvello/main/docs/_static/img/crash-demo.gif" alt="Terminal: worker-1 is killed with kill -9 while it runs order-3 and order-4; worker-2 starts, runs both again and all four results arrive" width="800">
+</p>
+
+`kill -9` stops the first worker in the middle of two orders. The second worker
+notices, runs those two again, and all four results arrive. Try it:
+
+```bash
+curl -O https://raw.githubusercontent.com/pynenc/rustvello/main/docs/_static/examples/crash_demo.py
+python crash_demo.py
+```
+
+The demo treats a worker as dead after 3 silent seconds. The default is 5
+minutes; set it with
+[`RUSTVELLO__RUNNER_DEAD_AFTER_SECONDS`](docs/configuration/index.md).
+
+## What is guaranteed
+
+On **SQLite** (one machine) and **PostgreSQL** (many machines), tests kill the
+process at each step of submitting, retrying and finishing a task. A release
+does not ship unless they pass. They check that:
+
+- an accepted task is not lost;
+- a task has one final result, even if a stalled worker comes back later;
+- a retry that waits for its delay survives a crash, and so does a trigger that
+  is firing.
+
+**A task can run more than once.** A worker may die after it charged a card and
+before it saved the result, and then the whole task runs again. The invocation
+id stays the same, so you can use it as an idempotency key:
+[how to make side effects safe](docs/idempotency.md).
+
+Redis, MongoDB and RabbitMQ work too, with weaker promises. The
+[guarantee matrix](docs/guarantees.md) lists each backend, and the test behind
+each guarantee.
+
+## See what happened
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/pynenc/rustvello/main/docs/_static/img/dashboard-timeline.png" alt="Rustvello dashboard: a timeline with one lane per worker, two striped bars where a worker was killed, and other workers carrying on" width="900">
+</p>
+
+```bash
+python -m rustvello.monitor shop:app --read-only
+```
+
+The dashboard comes with the package. This timeline shows three workers; the
+striped bars are the two tasks that were running when the first worker was
+killed. The same data is available as JSON and through
+[OpenTelemetry](docs/monitoring/index.md).
+
+## What you get
+
+- **Retries, timeouts and cancellation**, with backoff and jitter
+  ([guide](docs/retries-timeouts-cancellation.md)).
+- **Schedules and triggers**: cron, events, or the result of another task. No
+  separate scheduler process.
+- **Concurrency limits** per task, per argument or per key, such as one call at
+  a time for each customer.
+- **Queues and priorities**, and idempotency keys for repeated submissions.
+- **Normal and `async` functions**, in Python and in Rust.
+- **Workflows when you need them**: groups, chains and chords that hold no
+  worker while they wait ([guide](docs/workflows.md)). A retried workflow runs
+  its body again from the start.
+- **Large arguments and results**, up to 1 GiB by default, stored once in the
+  same database ([guide](docs/payloads.md)).
+
+For tests, `App(dev_mode_force_sync=True)` runs tasks inline, without a worker.
+
+## Rust
+
+The same engine, with typed tasks. It needs Rust 1.99 or later; with an older
+version, `cargo add` picks an old release of Rustvello.
+
+```bash
+cargo add rustvello --features sqlite
+cargo add tokio --features macros,rt-multi-thread
+```
 
 <!-- readme-example: crates/rustvello/examples/readme_quickstart.rs -->
 
@@ -189,65 +205,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`call()` returns at once; `wait()`/`wait_timeout()` poll until a worker finishes
-the invocation. `result()` only reads a finished invocation and errors while it
-is still pending. For local tries without a worker, `.dev_mode(true)` on the
-builder makes `call()` run the task inline.
+Python and Rust workers can share one queue and call each other's tasks. Other
+features: `postgres`, `redis`, `mongodb`, `rabbitmq`, or `full` for all of them.
+`cargo install rustvello-cli` adds a command line tool to inspect a SQLite
+database.
 
-## Quick Start (Python)
+## How it is built
 
-<!-- readme-example: py-rustvello/examples/quickstart.py -->
+A Rust workspace: one crate per backend, the engine, the dashboard and the
+Python bindings. [ARCHITECTURE.md](ARCHITECTURE.md) maps the crates and the
+rules between them.
 
-```python
-from rustvello import App, workflow_root
-
-app = App(backend="sqlite", db_path="./tasks.db")
-
-
-@app.task(max_retries=2)
-def add(x: int, y: int) -> int:
-    return x + y
-
-
-@app.workflow
-def process_order(order_id: str) -> dict[str, str]:
-    root = workflow_root()  # deterministic helpers, recorded for replay
-    return {"order_id": order_id, "run_id": root.uuid()}
-
-
-if __name__ == "__main__":
-    # A worker executes what you submit. In production it is its own process:
-    #   python -m rustvello.worker my_module:app
-    # Here it runs in a background thread of this script.
-    app.run(block=False)
-    try:
-        print(add(1, 2).result(timeout=30))  # 3
-        print(process_order("order-1").result(timeout=30))
-    finally:
-        app.stop()
-```
-
-`result(timeout=...)` blocks until a worker finishes the task and raises
-`TimeoutError` if none does, so something must run `app.run()` or
-`python -m rustvello.worker`. For tests and local tries, run tasks inline instead:
-
-<!-- readme-example: py-rustvello/examples/quickstart_dev_mode.py -->
-
-```python
-from rustvello import App
-
-# Tasks run inline in the caller: no worker needed. Handy for tests and
-# local tries; RUSTVELLO__DEV_MODE_FORCE_SYNC=true does the same without code.
-app = App(dev_mode_force_sync=True)
-
-
-@app.task
-def add(x: int, y: int) -> int:
-    return x + y
-
-
-print(add(1, 2).result())  # 3
-```
+[Pynenc](https://github.com/pynenc/pynenc) users can run on Rustvello's backends
+through [`pynenc-rustvello`](https://github.com/pynenc/pynenc_rustvello).
 
 ## Using Rustvello from an agent
 
@@ -258,28 +228,9 @@ invocation, with examples that CI runs against the built wheel.
 [`llms.txt`](llms.txt) indexes the documentation, and [`evals/`](evals/README.md)
 measures how well models install, use and recommend Rustvello.
 
-## Pynenc Integration
-
-Rustvello also serves as an optional high-performance backend for [pynenc](https://github.com/pynenc/pynenc).
-Install the plugin with `pip install pynenc-rustvello` to use Rust-powered backends inside pynenc apps:
-
-```python
-from pynenc import Pynenc
-
-app = Pynenc()
-
-
-@app.task
-def add(x: int, y: int) -> int:
-    return x + y
-
-
-result = add(1, 2).result  # 3
-```
-
 ## Development
 
-Prerequisites: Rust 1.85+, Python 3.12+, [uv](https://docs.astral.sh/uv/), [maturin](https://www.maturin.rs/)
+Prerequisites: Rust 1.99+, Python 3.12+, [uv](https://docs.astral.sh/uv/), [maturin](https://www.maturin.rs/)
 
 ```bash
 # Install dependencies and pre-commit hooks
