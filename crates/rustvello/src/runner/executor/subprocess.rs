@@ -395,6 +395,7 @@ mod tests {
 
     fn invocation(num_retries: u32) -> InvocationContext {
         InvocationContext {
+            steps: Default::default(),
             invocation_id: InvocationId::new(),
             task_id: TaskId::for_language(TaskLanguage::Python, "mod", "echo"),
             workflow: None,

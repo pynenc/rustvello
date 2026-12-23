@@ -53,12 +53,13 @@ test-rust: ## Run Rust tests
 	@cargo test --workspace --exclude py-rustvello
 
 .PHONY: test-fault
-test-fault: ## Run the fault-injection suites (SQLite process kills at every publication, trigger, join, delayed-retry and retry-carry boundary, a worker killed after its side effects, in-process trigger faults)
+test-fault: ## Run the fault-injection suites (SQLite process kills at every publication, trigger, join, delayed-retry, retry-carry and saved-step boundary, a worker killed after its side effects, in-process trigger faults)
 	@echo "🚀 Testing Rust: SQLite process kills, trigger outbox faults and durable retries"
 	@cargo test -p rustvello --features sqlite-fault-injection \
 		--test publication_crash_acceptance --test trigger_crash_acceptance \
 		--test stale_owner_concurrency --test trigger_fallback_faults \
-		--test durable_retry_kill --test idempotency_kill --test retry_carry_kill --test join_kill -- --test-threads=1
+		--test durable_retry_kill --test idempotency_kill --test retry_carry_kill --test join_kill \
+		--test step_kill --test saved_steps -- --test-threads=1
 	@echo "🚀 Testing Rust: SQLite backend with failpoints compiled in"
 	@cargo test -p rustvello-sqlite --features fault-injection -- --test-threads=1
 
@@ -67,9 +68,9 @@ test-fault-postgres: ## Run the PostgreSQL suites and process kills (needs RUSTV
 	@test -n "$$RUSTVELLO_POSTGRES_DSN" || { echo "set RUSTVELLO_POSTGRES_DSN to an isolated PostgreSQL database"; exit 1; }
 	@echo "🚀 Testing Rust: PostgreSQL compliance, network gates and publication process kills"
 	@cargo test -p rustvello-postgres --features fault-injection -- --include-ignored --test-threads=1
-	@echo "🚀 Testing Rust: PostgreSQL trigger and delayed-retry process kills"
+	@echo "🚀 Testing Rust: PostgreSQL trigger, delayed-retry and saved-step process kills"
 	@cargo test -p rustvello --features sqlite,postgres-fault-injection \
-		--test trigger_crash_acceptance --test durable_retry_kill \
+		--test trigger_crash_acceptance --test durable_retry_kill --test step_kill \
 		-- --include-ignored --test-threads=1 postgres_
 
 .PHONY: test

@@ -1,7 +1,9 @@
 //! PyO3 wrappers for explicit workflow-root operations.
 
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
+use rustvello_core::steps::{PendingStep, StepSlot, StepStart};
 use rustvello_core::workflow::WorkflowRoot;
 
 use crate::error::to_py_err;
@@ -13,7 +15,41 @@ use crate::error::to_py_err;
 /// construct this handle.
 #[pyclass(name = "WorkflowRoot")]
 pub struct PyWorkflowRoot {
-    inner: WorkflowRoot,
+    pub(crate) inner: WorkflowRoot,
+}
+
+/// The place of one step in its workflow (`WorkflowRoot.step_slot`).
+#[pyclass(name = "WorkflowStepSlot")]
+pub struct PyStepSlot {
+    inner: Option<StepSlot>,
+}
+
+impl PyStepSlot {
+    pub(crate) fn take(&mut self) -> PyResult<StepSlot> {
+        self.inner
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("this step slot was already used"))
+    }
+}
+
+/// One step that was looked up: finished before, or to be run now.
+#[pyclass(name = "WorkflowStepRun")]
+pub struct PyStepRun {
+    /// The saved result as JSON, or `None` when the step has to run.
+    #[pyo3(get)]
+    saved: Option<String>,
+    /// The step's idempotency key; `None` when it was saved.
+    #[pyo3(get)]
+    key: Option<String>,
+    pending: Option<PendingStep>,
+}
+
+#[pymethods]
+impl PyStepRun {
+    /// Give the step's place back after its function failed.
+    fn abandon(&mut self) {
+        self.pending = None;
+    }
 }
 
 #[pymethods]
@@ -38,6 +74,52 @@ impl PyWorkflowRoot {
         crate::runtime::shared_runtime()?
             .block_on(self.inner.uuid_async())
             .map_err(to_py_err)
+    }
+
+    /// Take the next place in the workflow for a step called `name`.
+    fn step_slot(&self, name: &str) -> PyResult<PyStepSlot> {
+        let slot = self.inner.step_slot(name).map_err(to_py_err)?;
+        Ok(PyStepSlot { inner: Some(slot) })
+    }
+
+    /// Look a step up; `input` is compared with the saved step's.
+    fn begin_step(
+        &self,
+        py: Python<'_>,
+        slot: &mut PyStepSlot,
+        input: &str,
+    ) -> PyResult<PyStepRun> {
+        let slot = slot.take()?;
+        let start = py.detach(|| {
+            crate::runtime::shared_runtime()?
+                .block_on(self.inner.begin_step(slot, Some(input)))
+                .map_err(to_py_err)
+        })?;
+        Ok(match start {
+            StepStart::Saved(result) => PyStepRun {
+                saved: Some(result),
+                key: None,
+                pending: None,
+            },
+            StepStart::Run(step) => PyStepRun {
+                saved: None,
+                key: Some(step.current().key()),
+                pending: Some(step),
+            },
+        })
+    }
+
+    /// Save the result (JSON) of a step this attempt ran.
+    fn save_step(&self, py: Python<'_>, step: &mut PyStepRun, result: &str) -> PyResult<()> {
+        let step = step
+            .pending
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("this step is not running"))?;
+        py.detach(|| {
+            crate::runtime::shared_runtime()?
+                .block_on(self.inner.save_step(step, result))
+                .map_err(to_py_err)
+        })
     }
 
     fn __repr__(&self) -> &'static str {

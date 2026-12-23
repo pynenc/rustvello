@@ -57,7 +57,7 @@ from rustvello.rustvello import (
     TaskConfig,
     TaskId,
     TaskTimeoutError,
-    WorkflowRoot,
+    WorkflowStepMismatch,
     compute_args_id,
     get_current_invocation_id,
     get_current_num_retries,
@@ -68,7 +68,6 @@ from rustvello.rustvello import (
     init_logging,
     status_from_serde,
     status_to_serde,
-    workflow_root,
 )
 
 __version__: str = get_version()
@@ -83,6 +82,7 @@ from rustvello.app import (
 )
 from rustvello.canvas import JOIN_ERROR_KEY, Group, JoinHandle, is_member_error
 from rustvello.retry import Retry
+from rustvello.steps import CurrentStep, WorkflowRoot, current_step, workflow_root
 
 # A value is larger than ``max_payload_size``; raised before anything is written.
 PayloadTooLarge = PayloadTooLargeError
@@ -115,7 +115,10 @@ __all__ = [
     "TaskConfig",
     "TaskId",
     "TaskTimeoutError",
+    "CurrentStep",
     "WorkflowRoot",
+    "WorkflowStepMismatch",
+    "current_step",
     "get_version",
     "init_logging",
     # Utility functions

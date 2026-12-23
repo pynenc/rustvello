@@ -279,9 +279,9 @@ runner lifecycle. Python applications can pass `otlp_endpoint` and
 
 ```toml
 [dependencies]
-rustvello = "0.14"
-rustvello-otel = "0.14"
-rustvello-monitoring = "0.14"
+rustvello = "0.15"
+rustvello-otel = "0.15"
+rustvello-monitoring = "0.15"
 ```
 
 The exporter maps retries as sibling execution spans under the persisted W3C parent,

@@ -4,6 +4,33 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.15.0 - 2026-12-23
+
+Saved steps for workflows. No migration, no change to stored data. Upgrade in
+any order; a workflow that uses steps needs 0.15.0 on every worker that can run
+it.
+
+### Changes
+
+- **[Saved steps](workflows.md#saved-steps).** Python: `root.step(name, fn, ...)`,
+  `root.step_async`, `root.submit_step(name, task, ...)` and
+  `current_step().key`. Rust: `WorkflowRoot::step`, `step_with_input`, their
+  `_async` variants and `RustvelloApp::submit_step`. A finished step is not run
+  again when its workflow is retried or its worker dies. A workflow whose code
+  no longer matches its saved steps fails with `WorkflowStepMismatch`, without a
+  retry.
+- The [guarantee matrix](guarantees.md) has a column for saved steps: guaranteed
+  on SQLite and PostgreSQL, with a process kill at every boundary; best effort on
+  Redis and MongoDB.
+- Rust API: `InvocationContext` has a new public field, `steps`; code that builds
+  one adds `steps: Default::default()`. `BackendGuarantees` has a new field,
+  `saved_steps`, and `properties()` returns seven entries. Additive:
+  `StateBackend::set_workflow_data_if`, with a default that a backend should
+  override when it can check and write in one transaction, and three error variants.
+- Python: `rustvello.WorkflowRoot` is now a Python class around the compiled one.
+  Get it from `workflow_root()`, as before.
+- Docs: the install commands name the current version.
+
 ## 0.14.0 - 2026-12-23
 
 Faster submits on PostgreSQL, and a bulk submit. No migration, no change to

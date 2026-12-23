@@ -17,6 +17,10 @@ use rustvello_proto::config::TaskConfig;
 /// Error type recorded for an attempt that ended with a `Retry` request.
 pub(crate) const RETRY_REQUESTED: &str = "Retry";
 
+/// Error type of [`RustvelloError::WorkflowStepMismatch`], also as the Python
+/// exception's name.
+const STEP_MISMATCH: &str = "WorkflowStepMismatch";
+
 /// A retry the runner will schedule.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlannedRetry {
@@ -69,6 +73,14 @@ fn task_error(err: &RustvelloError) -> (TaskError, &[String]) {
                 traceback: traceback.clone(),
             },
             error_types.as_slice(),
+        ),
+        RustvelloError::WorkflowStepMismatch { .. } => (
+            TaskError {
+                error_type: STEP_MISMATCH.to_owned(),
+                message: err.to_string(),
+                traceback: None,
+            },
+            &[],
         ),
         _ => (
             TaskError {
@@ -127,7 +139,9 @@ pub(crate) fn decide(
 
     let (error, error_types) = task_error(err);
     let budget = config.max_retries;
-    let retry = retry_count < budget
+    // The saved steps do not change between attempts, so neither would this.
+    let retry = error.error_type != STEP_MISMATCH
+        && retry_count < budget
         && (!timed_out || config.retry_on_timeout)
         && matches_retry_for(&config.retry_for_errors, &error.error_type, error_types);
     RetryDecision {

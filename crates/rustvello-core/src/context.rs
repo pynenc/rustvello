@@ -76,6 +76,9 @@ pub struct InvocationContext {
     pub num_retries: u32,
     /// Persisted execution span identity inherited by child submissions.
     pub trace_context: TraceContextCarrier,
+    /// Counts the saved steps this attempt asked for. Every copy of the
+    /// context shares it; a new attempt starts from `Default`.
+    pub steps: crate::steps::StepCounter,
 }
 
 impl InvocationContext {
@@ -627,6 +630,7 @@ mod tests {
         let inv_id = InvocationId::from_string("inv-1");
         let task_id = TaskId::new("mod", "my_task");
         InvocationContext {
+            steps: Default::default(),
             invocation_id: inv_id.clone(),
             task_id: task_id.clone(),
             workflow: Some(WorkflowIdentity::root(inv_id, task_id)),
@@ -682,6 +686,7 @@ mod tests {
     async fn nested_invocation_scopes() {
         let outer = sample_invocation_ctx();
         let inner = InvocationContext {
+            steps: Default::default(),
             invocation_id: InvocationId::from_string("inv-inner"),
             task_id: TaskId::new("mod", "inner_task"),
             workflow: outer.workflow.clone(),

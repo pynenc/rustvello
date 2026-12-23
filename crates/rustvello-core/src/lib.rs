@@ -35,6 +35,7 @@ pub mod reconnectable;
 pub mod runner;
 pub mod serializer;
 pub mod state_backend;
+pub mod steps;
 pub mod task;
 pub mod trigger;
 pub mod workflow;
@@ -64,6 +65,7 @@ pub mod prelude {
     pub use crate::runner::Runner;
     pub use crate::serializer::{SerdeSerializer, Serializer};
     pub use crate::state_backend::{StateBackend, StateBackendJoin};
+    pub use crate::steps::CurrentStep;
     pub use crate::task::{
         block_on_task_future, CrossLanguageSafe, DynTask, ForeignTask, ForeignTaskProxy, Task,
         TaskDefinition, TaskFuture, TaskModule, TaskRegistry,

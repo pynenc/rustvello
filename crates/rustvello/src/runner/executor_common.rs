@@ -212,6 +212,7 @@ async fn execute_invocation_scoped(
         )
         .await?;
     let inv_ctx = InvocationContext {
+        steps: Default::default(),
         invocation_id: invocation_id.clone(),
         task_id: inv_dto.task_id.clone(),
         workflow: inv_dto.workflow.clone(),

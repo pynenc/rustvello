@@ -1360,6 +1360,7 @@ async fn workflow_child_inherits_parent_workflow() {
     // Simulate executing inside the parent task's context
     // (this is what the runner does when it processes the parent)
     let parent_ctx = InvocationContext {
+        steps: Default::default(),
         invocation_id: parent_inv_id.clone(),
         task_id: Task::task_id(&OrderWorkflowTask::new()).clone(),
         workflow: Some(parent_wf.clone()),
@@ -1425,6 +1426,7 @@ async fn workflow_chain_shares_identity() {
 
     // Level 1: child of root
     let ctx0 = InvocationContext {
+        steps: Default::default(),
         invocation_id: inv0.clone(),
         task_id: Task::task_id(&OrderWorkflowTask::new()).clone(),
         workflow: Some(wf0.clone()),
@@ -1452,6 +1454,7 @@ async fn workflow_chain_shares_identity() {
 
     // Level 2: grandchild
     let ctx1 = InvocationContext {
+        steps: Default::default(),
         invocation_id: inv1.clone(),
         task_id: Task::task_id(&AddTask::new()).clone(),
         workflow: Some(wf1.clone()),
@@ -1523,6 +1526,7 @@ async fn explicit_child_workflow_creates_sub_workflow() {
 
     // Simulate parent context
     let parent_ctx = InvocationContext {
+        steps: Default::default(),
         invocation_id: parent_inv_id.clone(),
         task_id: Task::task_id(&OrderWorkflowTask::new()).clone(),
         workflow: Some(parent_wf.clone()),

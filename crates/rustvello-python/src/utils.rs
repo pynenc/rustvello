@@ -66,6 +66,7 @@ pub fn set_current_invocation_context(
 ) -> PyResult<()> {
     let task_id = parse_task_id(language, task_module, task_name)?;
     set_thread_invocation_context(InvocationContext {
+        steps: Default::default(),
         invocation_id: parse_invocation_id(invocation_id)?,
         task_id,
         workflow: None,

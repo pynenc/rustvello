@@ -185,6 +185,30 @@ pub enum RustvelloError {
         workflow_id: InvocationId,
     },
 
+    /// The workflow asks for a step other than the one an earlier attempt saved
+    /// at the same place. The code changed under a running workflow; retrying
+    /// cannot help, so the workflow fails.
+    #[error(
+        "step {position} of workflow {workflow_id} does not match: saved {saved}, now asked for {asked}"
+    )]
+    WorkflowStepMismatch {
+        workflow_id: InvocationId,
+        position: u64,
+        saved: String,
+        asked: String,
+    },
+
+    /// Steps and deterministic values are not available inside a step: they
+    /// would be skipped once the step is saved.
+    #[error("workflow steps, random(), utc_now() and uuid() cannot be used inside step {step:?}")]
+    WorkflowStepNested { step: String },
+
+    /// A newer attempt of the workflow is running, so this one cannot save.
+    #[error(
+        "a newer attempt of workflow {workflow_id} is running; this one can no longer save steps"
+    )]
+    WorkflowAttemptReplaced { workflow_id: InvocationId },
+
     // --- Internal (no pynenc equivalent — for Rust-only bugs) ---
     /// Generic internal error
     #[error("internal error: {message}")]

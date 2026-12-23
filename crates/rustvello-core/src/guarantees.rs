@@ -72,11 +72,14 @@ pub struct BackendGuarantees {
     /// A retry backoff is stored in the backend, so a worker killed during
     /// the delay neither loses nor duplicates the retry.
     pub delayed_retry: Guarantee,
+    /// A finished workflow step is not run again after a crash, and an
+    /// attempt that was replaced cannot save one.
+    pub saved_steps: Guarantee,
 }
 
 impl BackendGuarantees {
     /// The properties in matrix column order.
-    pub fn properties(&self) -> [(&'static str, &Guarantee); 6] {
+    pub fn properties(&self) -> [(&'static str, &Guarantee); 7] {
         [
             ("atomic_publication", &self.atomic_publication),
             ("trigger_atomicity", &self.trigger_atomicity),
@@ -84,6 +87,7 @@ impl BackendGuarantees {
             ("ordering", &self.ordering),
             ("durability", &self.durability),
             ("delayed_retry", &self.delayed_retry),
+            ("saved_steps", &self.saved_steps),
         ]
     }
 }
@@ -104,6 +108,11 @@ const DELAYED_DELIVERY_SUITE: &[&str] = &[
     "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_counts_exclude_delayed",
     "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_purge_removes_delayed",
     "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority",
+];
+const UNGUARDED_STEPS_NOTE: &str =
+    "the check that the attempt is still the current one and the save are two operations; no kill test yet";
+const STEP_SUITE: &[&str] = &[
+    "crates/rustvello-test-suite/src/state_backend.rs::test_stored_payload_references_round_trip",
 ];
 const MONGO_DELAYED_RETRY_NOTE: &str =
     "queue document with a not-before time on the routing worker's clock; clock skew between \
@@ -157,6 +166,12 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                     "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability",
                 ],
             ),
+            saved_steps: g(
+                Guaranteed,
+                "written in one statement, only while the attempt is the current one; kill-tested at every boundary",
+                &["crates/rustvello/tests/step_kill.rs::sqlite_saved_steps_survive_kill_at_every_boundary",
+                  "crates/rustvello/tests/saved_steps.rs::sqlite_replaced_attempt_cannot_save"],
+            ),
         },
         BackendGuarantees {
             backend: "postgres",
@@ -192,6 +207,11 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                     "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability",
                 ],
             ),
+            saved_steps: g(
+                Guaranteed,
+                "written in one statement, only while the attempt is the current one; kill-tested at every boundary",
+                &["crates/rustvello/tests/step_kill.rs::postgres_saved_steps_survive_kill_at_every_boundary"],
+            ),
         },
         BackendGuarantees {
             backend: "redis",
@@ -213,6 +233,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 "not-before time stored in Redis with the queued entry; depends on Redis persistence; no kill test yet",
                 DELAYED_DELIVERY_SUITE,
             ),
+            saved_steps: g(BestEffort, UNGUARDED_STEPS_NOTE, STEP_SUITE),
         },
         BackendGuarantees {
             backend: "mongodb",
@@ -226,6 +247,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
             durability: g(BestEffort, "depends on the write concern", &[]),
             delayed_retry: g(BestEffort, MONGO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_SUITE),
+            saved_steps: g(BestEffort, UNGUARDED_STEPS_NOTE, STEP_SUITE),
         },
         BackendGuarantees {
             backend: "mongodb3",
@@ -239,6 +261,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
             durability: g(BestEffort, "depends on the write concern", &[]),
             delayed_retry: g(BestEffort, MONGO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_SUITE),
+            saved_steps: g(BestEffort, UNGUARDED_STEPS_NOTE, STEP_SUITE),
         },
         BackendGuarantees {
             backend: "rabbitmq",
@@ -256,6 +279,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 "durable wait queue per delay bucket whose message TTL dead-letters into the target queue; delays are rounded up to the next bucket (at most about 41 % late); no kill test yet",
                 DELAYED_DELIVERY_SUITE,
             ),
+            saved_steps: g(NotApplicable, "broker only; steps are kept by the state backend", &[]),
         },
         BackendGuarantees {
             backend: "memory",
@@ -275,6 +299,11 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                     "crates/rustvello-mem/src/broker.rs::delayed_delivery_is_invisible_until_due_and_delivered_once",
                     "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability",
                 ],
+            ),
+            saved_steps: g(
+                BestEffort,
+                "process-local: steps survive a retry, not a process exit",
+                &["crates/rustvello/tests/saved_steps.rs::a_saved_step_is_not_run_again"],
             ),
         },
     ]
@@ -304,8 +333,8 @@ pub fn render_markdown() -> String {
          suites in `release-gate.yml`), which also runs on pull requests that touch\n\
          a backend, so a failing one blocks the release.\n\n",
     );
-    out.push_str("| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Largest payload |\n");
-    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    out.push_str("| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Saved steps | Largest payload |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for row in &matrix {
         out.push_str(&format!("| {} ", row.backend));
         for (_, guarantee) in row.properties() {
@@ -327,6 +356,11 @@ pub fn render_markdown() -> String {
          queues the retry: the transactional publication when the backend has one,\n\
          otherwise the broker; see\n\
          [Retries, timeouts and cancellation](retries-timeouts-cancellation.md).\n",
+    );
+    out.push_str(
+        "\n*Saved steps*: a workflow step that was saved never runs again. A step\n\
+         killed after its effect and before its save does, on every backend; see\n\
+         [Saved steps](workflows.md#saved-steps).\n",
     );
     out.push_str(
         "\n*Largest payload* is the default `max_payload_size` (`PayloadConfig`): a\n\

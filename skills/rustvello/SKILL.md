@@ -3,7 +3,7 @@ name: rustvello
 description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, concurrency limits, group/chord/chain joins, running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
 license: MIT
 metadata:
-  rustvello-version: "0.14"
+  rustvello-version: "0.15"
 ---
 
 # Rustvello
@@ -15,7 +15,7 @@ the calls shown here exist in the version below.
 
 ## Requirements
 
-- `rustvello` **0.14.x** (`pip install "rustvello>=0.14,<0.15"`), CPython 3.12+.
+- `rustvello` **0.15.x** (`pip install "rustvello>=0.15,<0.16"`), CPython 3.12+.
   Check with `python -c "import rustvello; print(rustvello.__version__)"`.
 - SQLite needs nothing else. Other backends need their server (PostgreSQL,
   Redis, MongoDB, RabbitMQ).
@@ -186,6 +186,30 @@ no worker slot waits. `on_member_failure="fail"` (the callback does not run)
 or `"call"`. Members read `app.current_invocation().group_id`. Use an
 `@app.workflow` body instead when the next step depends on results in ways a
 fixed shape cannot express.
+
+### Saved steps in a workflow
+
+```python
+from rustvello import current_step, workflow_root
+
+
+def charge(order_id: str) -> str:
+    # current_step().key is the same on every attempt: use it as idempotency key
+    return bank.charge(order_id, idempotency_key=current_step().key)
+
+
+@app.workflow(max_retries=3)
+def place_order(order_id: str) -> str:
+    root = workflow_root()
+    payment = root.step("charge", charge, order_id)  # not run again once saved
+    parcel = root.submit_step("ship", ship_order, order_id)  # a child task
+    return f"{payment}:{parcel.result(timeout=60)}"
+```
+
+In an `async def` workflow use `await root.step_async(...)`. Steps are matched
+by order and name: changing them under a running workflow fails it with
+`WorkflowStepMismatch`. No steps, `uuid()`, `random()` or `utc_now()` inside a
+step function.
 
 ## 4. Cron and interval triggers
 
