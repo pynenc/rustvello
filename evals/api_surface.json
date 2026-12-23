@@ -54,6 +54,7 @@
     "AppConfig",
     "ConcurrencyControlType",
     "CurrentInvocation",
+    "CurrentStep",
     "ForeignTaskHandle",
     "Group",
     "Invocation",
@@ -112,10 +113,12 @@
     "TaskLanguage",
     "TaskTimeoutError",
     "WorkflowRoot",
+    "WorkflowStepMismatch",
     "app",
     "backends",
     "canvas",
     "compute_args_id",
+    "current_step",
     "get_current_invocation_id",
     "get_current_num_retries",
     "get_current_task_key",
@@ -128,6 +131,7 @@
     "rustvello",
     "status_from_serde",
     "status_to_serde",
+    "steps",
     "workflow_root"
   ],
   "signatures": {
@@ -240,5 +244,5 @@
       "skip_if_running"
     ]
   },
-  "version": "0.14.0"
+  "version": "0.15.0"
 }

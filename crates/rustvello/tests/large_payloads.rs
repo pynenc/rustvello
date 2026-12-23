@@ -400,12 +400,18 @@ mod kill {
     async fn kill_during_large_submits_leaves_no_partial_value() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("kill.db");
-        for (round, delay_ms) in [(1u64, 300u64), (2, 900), (3, 1700)] {
-            let started = dir.path().join(format!("started-{round}"));
+        // The last round is timed from its first finished submit, so there is
+        // always a call to check, however slow the machine is.
+        for (round, delay_ms, from) in [
+            (1u64, 300u64, "started"),
+            (2, 900, "started"),
+            (3, 1700, "submitted"),
+        ] {
+            let reached = dir.path().join(format!("{from}-{round}"));
             let mut child = spawn_submitter(dir.path(), round);
             let begin = Instant::now();
-            while !started.exists() {
-                assert!(begin.elapsed() < DEADLINE, "submitter never started");
+            while !reached.exists() {
+                assert!(begin.elapsed() < DEADLINE, "submitter never {from}");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -492,6 +498,9 @@ mod kill {
                 .submit(&task_id(), super::rows_args(&rows))
                 .await
                 .unwrap();
+            if i == 0 {
+                std::fs::write(dir.join(format!("submitted-{round}")), b"").unwrap();
+            }
         }
     }
 }
