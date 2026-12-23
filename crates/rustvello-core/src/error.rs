@@ -154,6 +154,16 @@ pub enum RustvelloError {
         limit: u64,
     },
 
+    // --- Submission errors ---
+    /// A bulk submit failed after some of its tasks were saved: the first
+    /// `submitted` ones, in the order given. Submit only the others again.
+    #[error("{submitted} of {total} tasks were submitted, in order, before this error: {source}")]
+    PartialSubmission {
+        submitted: usize,
+        total: usize,
+        source: Box<RustvelloError>,
+    },
+
     // --- Config errors ---
     /// Configuration error
     #[error("configuration error: {message}")]

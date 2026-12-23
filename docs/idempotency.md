@@ -117,6 +117,18 @@ Also:
   (`workflow_root().uuid()`, `random()`, `utc_now()`) so that a re-run derives
   the same values ([Workflows](workflows.md)).
 
+## Submitting many tasks at once
+
+`task.submit_many([{...}, {...}])` (Rust: `app.submit_many`,
+`app.submit_many_calls`) submits one invocation per item, in order. SQLite and
+PostgreSQL save each block of up to 500 tasks in one transaction, so a list of
+500 or fewer is submitted as a whole or not at all, also when the process is
+killed. In a longer list a failure can leave the earlier blocks submitted: the
+error says how many (`error.submitted` in Python,
+`RustvelloError::PartialSubmission` in Rust), and those are the first ones of
+the list. Submit only the others again. Bulk submits take no idempotency key.
+Other backends submit one task after another and report a failure the same way.
+
 ## Deduplicating submissions: idempotency keys
 
 Retrying a _submission_ is a separate problem: an HTTP handler that times out

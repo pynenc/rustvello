@@ -1,12 +1,18 @@
 //! PostgreSQL database wrapper with connection pooling and schema initialization.
 
 use crate::bounded::Client;
-use deadpool_postgres::Pool;
+use deadpool_postgres::{Hook, HookError, Pool};
 #[cfg(feature = "tls")]
 use std::fmt;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError,
+    },
+    time::Duration,
+};
 use tokio::time::{timeout_at, Instant};
-use tokio_postgres::NoTls;
+use tokio_postgres::{error::SqlState, NoTls};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 
@@ -27,6 +33,10 @@ pub struct PostgresOptions {
     pub max_pool_size: usize,
     pub operation_timeout_ms: u64,
     pub delivery_lease_ms: u64,
+    /// New submissions are refused when this many entries are queued. The limit
+    /// is approximate: each process counts the queue at most once a second, so
+    /// it can be passed by what other submitters add in that time. Work already
+    /// accepted (retries, recoveries, woken runs) is never refused.
     pub max_queue_rows: u32,
     pub max_payload_bytes: u32,
 }
@@ -208,6 +218,109 @@ pub struct Database {
     app_id: String,
     pub(crate) options: PostgresOptions,
     pub(crate) domain: rustvello_core::publication::PublicationDomain,
+    pub(crate) admission: Admission,
+    /// Session options to repeat at every checkout: set for a caller's pool,
+    /// which several apps may share. Our own pools set them once per connection.
+    checkout_settings: Option<SessionSettings>,
+}
+
+/// How often a process counts the queue to enforce `max_queue_rows`.
+const ADMISSION_REFRESH: Duration = Duration::from_secs(1);
+
+/// The queue depth as this process knows it: the last count plus what this
+/// process added since. No shared lock and no shared row.
+#[derive(Default)]
+pub(crate) struct Admission {
+    known: Mutex<Option<(Instant, i64)>>,
+}
+
+impl Admission {
+    /// Whether adding `new` entries needs a fresh count first: the last one is
+    /// old, or it says the queue is full (it may have drained since).
+    pub(crate) fn must_count(&self, new: usize, max: u32) -> bool {
+        match *self.known.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some((at, depth)) => {
+                at.elapsed() >= ADMISSION_REFRESH || depth + new as i64 > i64::from(max)
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn counted(&self, depth: i64) {
+        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), depth));
+    }
+
+    pub(crate) fn added(&self, new: usize) {
+        if let Some((_, depth)) = self
+            .known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            *depth += new as i64;
+        }
+    }
+}
+
+/// Session options of every connection, with the app's schema first in line.
+pub(crate) struct SessionSettings {
+    base: String,
+    /// PostgreSQL 11 has no `plan_cache_mode` and plans every time anyway.
+    without_plan_mode: AtomicBool,
+}
+
+impl SessionSettings {
+    /// Statements stay prepared, but their plans must follow the tables: a queue
+    /// goes from empty to 50,000 rows before PostgreSQL analyzes it again.
+    const PLAN_MODE: &'static str = "; SET plan_cache_mode=force_custom_plan";
+
+    fn new(app_id: &str, options: &PostgresOptions) -> Self {
+        // Double-quote escaping prevents SQL injection in identifiers.
+        let schema = app_id.replace('"', "\"\"");
+        let timeout = options.operation_timeout_ms;
+        Self {
+            base: format!(
+                "SET synchronous_commit=on; SET statement_timeout={timeout}; SET lock_timeout={}; \
+                 SET idle_in_transaction_session_timeout={timeout}; SET search_path TO \"{schema}\"",
+                timeout / 2,
+            ),
+            without_plan_mode: AtomicBool::new(false),
+        }
+    }
+
+    /// One round trip; a second one the first time a server refuses the plan mode.
+    pub(crate) async fn apply(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> Result<(), tokio_postgres::Error> {
+        if !self.without_plan_mode.load(Ordering::Relaxed) {
+            let all = format!("{}{}", self.base, Self::PLAN_MODE);
+            match client.batch_execute(&all).await {
+                Err(e) if e.code() == Some(&SqlState::UNDEFINED_OBJECT) => {
+                    self.without_plan_mode.store(true, Ordering::Relaxed);
+                }
+                result => return result,
+            }
+        }
+        client.batch_execute(&self.base).await
+    }
+}
+
+/// A pool whose connections get the session options once, when they open.
+fn build_pool(
+    manager: deadpool_postgres::Manager,
+    app_id: &str,
+    options: &PostgresOptions,
+) -> RustvelloResult<Pool> {
+    let settings = Arc::new(SessionSettings::new(app_id, options));
+    Pool::builder(manager)
+        .max_size(options.max_pool_size)
+        .post_create(Hook::async_fn(move |client, _| {
+            let settings = Arc::clone(&settings);
+            Box::pin(async move { settings.apply(client).await.map_err(HookError::Backend) })
+        }))
+        .build()
+        .map_err(|e| RustvelloError::state_backend(format!("failed to create pool: {e}")))
 }
 
 impl Database {
@@ -265,12 +378,8 @@ impl Database {
         }
         pg_config.connect_timeout(Duration::from_millis(options.operation_timeout_ms));
         let mgr = deadpool_postgres::Manager::new(pg_config, NoTls);
-        let pool = Pool::builder(mgr)
-            .max_size(options.max_pool_size)
-            .build()
-            .map_err(|e| RustvelloError::state_backend(format!("failed to create pool: {e}")))?;
-
-        Self::initialize(pool, app_id, options).await
+        let pool = build_pool(mgr, app_id, &options)?;
+        Self::initialize(pool, app_id, options, None).await
     }
 
     /// Create a new database with TLS encryption from a connection string.
@@ -340,23 +449,27 @@ impl Database {
         let pg_tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls.client_config()?);
 
         let mgr = deadpool_postgres::Manager::new(pg_config, pg_tls);
-        let pool = Pool::builder(mgr)
-            .max_size(options.max_pool_size)
-            .build()
-            .map_err(|e| RustvelloError::state_backend(format!("failed to create pool: {e}")))?;
-
-        Self::initialize(pool, app_id, options).await
+        let pool = build_pool(mgr, app_id, &options)?;
+        Self::initialize(pool, app_id, options, None).await
     }
 
     /// Create a database from an existing deadpool pool.
+    ///
+    /// Several apps may share the pool, so the session options (the app's
+    /// `search_path` among them) are set again at every checkout: one more round
+    /// trip per operation than a pool made by [`connect()`](Self::connect).
     pub async fn from_pool(pool: Pool, app_id: &str) -> RustvelloResult<Self> {
-        Self::initialize(pool, app_id, PostgresOptions::default()).await
+        let options = PostgresOptions::default();
+        options.validate(app_id)?;
+        let settings = SessionSettings::new(app_id, &options);
+        Self::initialize(pool, app_id, options, Some(settings)).await
     }
 
     async fn initialize(
         pool: Pool,
         app_id: &str,
         options: PostgresOptions,
+        checkout_settings: Option<SessionSettings>,
     ) -> RustvelloResult<Self> {
         options.validate(app_id)?;
         let db = Self {
@@ -364,6 +477,8 @@ impl Database {
             app_id: app_id.to_string(),
             options,
             domain: Arc::from(rustvello_proto::identifiers::RunnerId::new().to_string()),
+            admission: Admission::default(),
+            checkout_settings,
         };
         db.initialize_schema().await?;
         Ok(db)
@@ -373,7 +488,7 @@ impl Database {
     ///
     /// Every connection has its `search_path` set to the app-specific
     /// schema so that all subsequent SQL operates in the correct namespace.
-    async fn raw_conn(&self) -> RustvelloResult<Client> {
+    pub(crate) async fn conn(&self) -> RustvelloResult<Client> {
         let deadline = Instant::now() + Duration::from_millis(self.options.operation_timeout_ms);
         let client = timeout_at(deadline, self.pool.get())
             .await
@@ -384,26 +499,15 @@ impl Database {
                 RustvelloError::state_backend("Postgres connection/authentication failed")
             })?;
         let client = Client::new(client, deadline);
-        client.batch_execute(&format!("SET synchronous_commit=on; SET statement_timeout={}; SET lock_timeout={}; SET idle_in_transaction_session_timeout={};",
-            self.options.operation_timeout_ms, self.options.operation_timeout_ms / 2, self.options.operation_timeout_ms)).await?;
-        Ok(client)
-    }
-
-    pub(crate) async fn conn(&self) -> RustvelloResult<Client> {
-        let client = self.raw_conn().await?;
-        // Double-quote escaping prevents SQL injection in identifiers.
-        let escaped = self.app_id.replace('"', "\"\"");
-        client
-            .execute(&format!("SET search_path TO \"{escaped}\""), &[])
-            .await
-            .map_err(pg_err)?;
+        if let Some(settings) = &self.checkout_settings {
+            client.apply(settings).await?;
+        }
         Ok(client)
     }
 
     async fn initialize_schema(&self) -> RustvelloResult<()> {
-        // Use a raw pool connection (without SET search_path) so we can
-        // bootstrap the schema itself.
-        let mut connection = self.raw_conn().await?;
+        // The schema may not exist yet: its name in search_path is then ignored.
+        let mut connection = self.conn().await?;
         let durable: String = connection.query_one("SHOW fsync", &[]).await?.get(0);
         if durable != "on" {
             return Err(configuration("Postgres runtime requires server fsync=on"));

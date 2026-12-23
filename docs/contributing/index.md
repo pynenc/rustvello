@@ -16,7 +16,7 @@ testing/index
 
 ## Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) (stable toolchain, 1.85+)
+- [Rust](https://www.rust-lang.org/tools/install) (stable toolchain, 1.99+)
 - [Python](https://www.python.org/downloads/) 3.12+
 - [uv](https://docs.astral.sh/uv/) (Python package manager)
 - [maturin](https://www.maturin.rs/) (for building Python bindings)

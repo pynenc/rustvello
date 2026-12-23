@@ -64,7 +64,7 @@ import sys
 import threading
 import time
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from enum import Enum
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -480,6 +480,29 @@ class TaskHandle:
         """Explicit keyword-only submission (alternative to calling the handle)."""
         serialized = {k: json.dumps(v) for k, v in kwargs.items()}
         return self._dispatch(serialized)
+
+    def submit_many(self, calls: Iterable[Mapping[str, Any]]) -> list[Invocation]:
+        """Submit the task once per item of ``calls`` (its keyword arguments), in order.
+
+        ``add.submit_many([{"x": 1, "y": 2}, {"x": 3, "y": 4}])``. Much faster than
+        a loop on SQLite and PostgreSQL, which save each block of up to 500 tasks
+        in one transaction: 500 tasks or fewer are all submitted or none. In a
+        longer list a failure can leave the earlier blocks submitted; the error
+        then says how many, so submit only the others again. Other backends
+        submit one task after another. Combine with
+        :meth:`App.wait_results` or :meth:`App.group`.
+        """
+        bound = [inspect.signature(self._func).bind(**kwargs) for kwargs in calls]
+        for arguments in bound:
+            arguments.apply_defaults()
+        serialized = [{k: json.dumps(v) for k, v in b.arguments.items()} for b in bound]
+        if self._app._dev_mode_force_sync:
+            return [self._dispatch(arguments) for arguments in serialized]
+        traceparent, tracestate = _current_trace_carrier()
+        ids = self._app._engine.submit_many(
+            self._language, self._module, self._name, serialized, traceparent, tracestate
+        )
+        return [Invocation(self._app, inv_id) for inv_id in ids]
 
     def submit_with_id(self, invocation_id: InvocationId, **kwargs: Any) -> Invocation:
         """Retry an ambiguous durable submission with the same ID and content.

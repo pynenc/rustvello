@@ -65,6 +65,39 @@ impl RustvelloApp {
             .await
     }
 
+    /// Submit one task many times: one invocation per item of `args`, in order.
+    ///
+    /// Much faster than a loop of [`submit`](Self::submit) on SQLite and
+    /// PostgreSQL, which save each block of up to 500 tasks in one transaction:
+    /// 500 tasks or fewer are all submitted or none. In a longer list a failure
+    /// can leave the earlier blocks submitted; the error is then
+    /// [`RustvelloError::PartialSubmission`] and says how many. Other backends
+    /// submit one task after another and report a failure the same way.
+    pub async fn submit_many(
+        &self,
+        task_id: &TaskId,
+        args: Vec<SerializedArguments>,
+    ) -> RustvelloResult<Vec<InvocationId>> {
+        self.submit_many_with_trace_context(task_id, args, None)
+            .await
+    }
+
+    /// [`submit_many`](Self::submit_many) with an explicit W3C carrier.
+    pub async fn submit_many_with_trace_context(
+        &self,
+        task_id: &TaskId,
+        args: Vec<SerializedArguments>,
+        trace_context: Option<TraceContextCarrier>,
+    ) -> RustvelloResult<Vec<InvocationId>> {
+        let calls = args
+            .into_iter()
+            .map(|args| CallDTO::new(task_id.clone(), args))
+            .collect();
+        self.orchestrator
+            .submit_many(&self.config, &self.task_catalog, calls, trace_context)
+            .await
+    }
+
     /// Submit a task with registration concurrency control.
     ///
     /// Checks for existing non-terminal invocations matching the given CC
@@ -190,6 +223,33 @@ impl RustvelloApp {
             self.orchestrator.state_backend(),
             std::sync::Arc::clone(self.payloads()),
         ))
+    }
+
+    /// Typed [`submit_many`](Self::submit_many): one handle per item, in order.
+    pub async fn submit_many_calls<T: Task>(
+        &self,
+        task: &T,
+        params: Vec<T::Params>,
+    ) -> RustvelloResult<Vec<InvocationHandle<T::Result>>> {
+        let calls = params
+            .into_iter()
+            .map(|params| Call::new(task, params).to_dto())
+            .collect::<RustvelloResult<Vec<_>>>()?;
+        let ids = self
+            .orchestrator
+            .submit_many(&self.config, &self.task_catalog, calls, None)
+            .await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                InvocationHandle::new(
+                    id,
+                    self.orchestrator.invocation_control(),
+                    self.orchestrator.state_backend(),
+                    std::sync::Arc::clone(self.payloads()),
+                )
+            })
+            .collect())
     }
 
     /// Typed, idempotent durable submission with an explicit original trace carrier.

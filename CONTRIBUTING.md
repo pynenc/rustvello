@@ -81,7 +81,7 @@ rustvello-proto → rustvello-core → rustvello-mem / rustvello-sqlite / ...
 
 ### Prerequisites
 
-- **Rust 1.85+** (`rustup` recommended)
+- **Rust 1.99+** (`rustup` recommended)
 - **Python 3.12+**
 - **[uv](https://docs.astral.sh/uv/)** — Python package manager
 - **[maturin](https://www.maturin.rs/)** — for building PyO3 wheels
@@ -132,7 +132,7 @@ make check && make test
 
 ### Rust
 
-- **MSRV**: 1.85, edition 2021
+- **MSRV**: 1.99, edition 2021
 - **Formatting**: `cargo fmt --all` — enforced by pre-commit
 - **Linting**: `cargo clippy --all-targets -- -D warnings` — no warnings allowed
 - **Unsafe code**: denied workspace-wide (`unsafe_code = "deny"` in workspace lints)

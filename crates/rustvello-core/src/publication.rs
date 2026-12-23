@@ -59,6 +59,9 @@ pub enum PublicationChange {
     Failure(TaskError),
 }
 
+/// Most submissions one [`RuntimePublication::submit_block`] receives.
+pub const MAX_SUBMIT_BLOCK: usize = 500;
+
 #[async_trait]
 pub trait RuntimePublication: Send + Sync {
     fn domain(&self) -> PublicationDomain;
@@ -102,6 +105,24 @@ pub trait RuntimePublication: Send + Sync {
     /// Commit the entire submission, or verify an identical existing submission.
     /// Returns false on a replay; never resets an existing invocation's state.
     async fn submit(&self, submission: SubmissionPublication) -> RustvelloResult<bool>;
+
+    /// Whether [`Self::submit_block`] commits all its submissions or none.
+    fn submits_blocks_atomically(&self) -> bool {
+        false
+    }
+
+    /// Submit up to [`MAX_SUBMIT_BLOCK`] different invocations; one answer
+    /// each, as in [`Self::submit`]. The default submits them one by one.
+    async fn submit_block(
+        &self,
+        submissions: Vec<SubmissionPublication>,
+    ) -> RustvelloResult<Vec<bool>> {
+        let mut created = Vec::with_capacity(submissions.len());
+        for submission in submissions {
+            created.push(self.submit(submission).await?);
+        }
+        Ok(created)
+    }
 
     /// Commit status, history, retry count, payload and queue effects together.
     /// A raced/non-stale recovery returns None without mutation.

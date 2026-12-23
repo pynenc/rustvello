@@ -4,6 +4,45 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.14.0 - 2026-12-23
+
+Faster submits on PostgreSQL, and a bulk submit. No migration, no change to
+stored data. Upgrade in any order.
+
+### What to know before upgrading
+
+- **PostgreSQL: `max_queue_rows` is now approximate.** Each process counts the
+  queue at most once a second and adds its own submits in between, instead of
+  locking one shared row and counting the table on every submit. The queue can
+  pass the limit by about what other submitters add in one second. A process
+  that submits one task at a time still stops exactly at the limit, and a process
+  counts again before it refuses, so an old count never refuses a task.
+- **PostgreSQL: a full queue refuses new submits only.** Retries, recoveries and
+  tasks woken after a concurrency limit are work already accepted: they are now
+  queued above the limit. Before, a full queue made them fail.
+
+### Changes
+
+- PostgreSQL: a submit waits for the server twice instead of 33 times. All its
+  statements travel in two groups inside one transaction, and statements stay
+  prepared on their connection, which also makes workers wait less. A test counts
+  the waits on the wire and fails if they grow.
+- PostgreSQL: session options are set once per connection. With
+  `Database::from_pool`, where several apps may share the pool, they are set at
+  every checkout.
+- New bulk submit ([Submitting many tasks at
+  once](idempotency.md#submitting-many-tasks-at-once)): `task.submit_many([...])` in
+  Python, `app.submit_many` and `app.submit_many_calls` in Rust. SQLite and
+  PostgreSQL save each block of up to 500 tasks in one transaction; other
+  backends submit one by one.
+- SQLite: processes that open the same new file at the same moment no longer fail
+  with `PRAGMA journal_mode failed: database is locked`.
+- Rust API (additive): `RustvelloError::PartialSubmission`;
+  `RuntimePublication::submit_block` and `submits_blocks_atomically`, both with
+  defaults.
+- Docs: the banner shows the current release, the minimum Rust version is
+  stated as 1.99, and the link to the Pynenc MongoDB package works.
+
 ## 0.13.0 - 2026-12-06
 
 Additive release: no breaking change, no migration, no change to stored data.

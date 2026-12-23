@@ -175,6 +175,101 @@ fn wake_task(
     Ok(woken)
 }
 
+/// Write one submission inside the caller's transaction; `false` is a replay.
+fn submit_in(tx: &Transaction<'_>, s: &SubmissionPublication) -> RustvelloResult<bool> {
+    validate_route(&s.route)?;
+    let inv = &s.invocation;
+    if inv.task_id != s.call.task_id || inv.call_id != s.call.call_id {
+        return Err(configuration("invocation and call identities differ"));
+    }
+    let identity = serde_json::to_string(&serde_json::json!({
+        "call": s.call, "parent": inv.parent_invocation_id, "workflow": inv.workflow,
+        "trace": inv.trace_context, "queue": s.route.queue, "priority": s.route.priority,
+        "workflow_root": s.workflow_root, "cc": s.cc_arguments,
+    }))
+    .map_err(|e| configuration(&e.to_string()))?;
+    let id = inv.invocation_id.as_str();
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT identity_json FROM submission_publications WHERE invocation_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if let Some(existing) = existing {
+        if existing.is_empty() {
+            return Err(configuration("submission ID was removed; use a fresh ID"));
+        }
+        if existing != identity {
+            return Err(configuration(
+                "submission ID already accepted with different content or lineage",
+            ));
+        }
+        return Ok(false);
+    }
+    let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM invocations WHERE invocation_id=?1 UNION ALL SELECT 1 FROM history WHERE invocation_id=?1 UNION ALL SELECT 1 FROM results WHERE invocation_id=?1 UNION ALL SELECT 1 FROM errors WHERE invocation_id=?1 UNION ALL SELECT 1 FROM workflow_data WHERE workflow_id=?1 UNION ALL SELECT 1 FROM workflow_runs WHERE workflow_id=?1)", [id], |r| r.get(0)).map_err(sql_err)?;
+    if occupied {
+        return Err(configuration(
+            "submission ID belongs to a legacy invocation; use a fresh ID",
+        ));
+    }
+    let now = Utc::now();
+    let timestamp = now.to_rfc3339();
+    let wf = inv.workflow.as_ref();
+    tx.execute("INSERT INTO invocations (invocation_id,task_id,call_id,status,created_at,updated_at,parent_invocation_id,workflow_id,workflow_type,workflow_depth,traceparent,tracestate) VALUES (?1,?2,?3,'REGISTERED',?4,?4,?5,?6,?7,?8,?9,?10)",
+        params![id, inv.task_id.to_string(), inv.call_id.to_string(), timestamp,
+            inv.parent_invocation_id.as_ref().map(InvocationId::as_str), wf.map(|w| w.workflow_id.as_str()), wf.map(|w| w.workflow_type.to_string()), wf.map(|w| w.depth), inv.trace_context.traceparent, inv.trace_context.tracestate]).map_err(sql_err)?;
+    tx.execute("INSERT INTO status_records (invocation_id,status,runner_id,timestamp) VALUES (?1,'REGISTERED',?2,?3)", params![id,s.runner_id.as_str(),timestamp]).map_err(sql_err)?;
+    boundary("submit.control", id)?;
+    tx.execute(
+        "UPDATE invocations SET workflow_parent_id=?1 WHERE invocation_id=?2",
+        params![
+            wf.and_then(|w| w.parent_id.as_ref())
+                .map(InvocationId::as_str),
+            id
+        ],
+    )
+    .map_err(sql_err)?;
+    let args = serde_json::to_string(&s.call.serialized_arguments.0)
+        .map_err(|e| configuration(&e.to_string()))?;
+    tx.execute("INSERT INTO calls (call_id,task_id,serialized_arguments) VALUES (?1,?2,?3) ON CONFLICT(call_id) DO NOTHING", params![s.call.call_id.to_string(),s.call.task_id.to_string(),args]).map_err(sql_err)?;
+    boundary("submit.call", id)?;
+    if s.workflow_root {
+        if let Some(w) = wf {
+            tx.execute("INSERT INTO workflow_runs (workflow_id,workflow_type,parent_workflow_id,depth) VALUES (?1,?2,?3,?4)", params![w.workflow_id.as_str(),w.workflow_type.to_string(),w.parent_id.as_ref().map(InvocationId::as_str),w.depth]).map_err(sql_err)?;
+        }
+    }
+    boundary("submit.workflow", id)?;
+    if let Some(c) = &s.runner_context {
+        tx.execute("INSERT OR IGNORE INTO runner_contexts (runner_id,runner_cls,runner_language,executor_kind,pid,hostname,thread_id,started_at,parent_runner_id,parent_runner_cls) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![c.runner_id,c.runner_cls,c.runner_language.to_string(),c.executor_kind.to_string(),c.pid,c.hostname,c.thread_id,c.started_at.to_rfc3339(),c.parent_runner_id,c.parent_runner_cls]).map_err(sql_err)?;
+    }
+    history(
+        tx,
+        id,
+        &InvocationStatusRecord {
+            status: InvocationStatus::Registered,
+            runner_id: Some(s.runner_id.clone()),
+            timestamp: now,
+        },
+        &s.runner_id,
+    )?;
+    boundary("submit.history", id)?;
+    if let Some(args) = &s.cc_arguments {
+        for (key, value) in args.cc_arg_pairs() {
+            tx.execute("INSERT INTO cc_arg_pairs (invocation_id,task_id,arg_key,arg_value) VALUES (?1,?2,?3,?4)", params![id,inv.task_id.to_string(),key,value]).map_err(sql_err)?;
+        }
+    }
+    publish(tx, id, &inv.task_id.to_string(), &s.route)?;
+    boundary("submit.queue", id)?;
+    tx.execute(
+        "INSERT INTO submission_publications (invocation_id,identity_json) VALUES (?1,?2)",
+        params![id, identity],
+    )
+    .map_err(sql_err)?;
+    Ok(true)
+}
+
 #[async_trait]
 impl RuntimePublication for SqlitePublication {
     fn domain(&self) -> PublicationDomain {
@@ -251,66 +346,40 @@ impl RuntimePublication for SqlitePublication {
     }
 
     async fn submit(&self, s: SubmissionPublication) -> RustvelloResult<bool> {
+        Ok(self.submit_block(vec![s]).await?[0])
+    }
+
+    fn submits_blocks_atomically(&self) -> bool {
+        true
+    }
+
+    async fn submit_block(
+        &self,
+        submissions: Vec<SubmissionPublication>,
+    ) -> RustvelloResult<Vec<bool>> {
         let db = Arc::clone(&self.db);
         blocking(move || {
-            validate_route(&s.route)?;
-            let inv = &s.invocation;
-            if inv.task_id != s.call.task_id || inv.call_id != s.call.call_id {
-                return Err(configuration("invocation and call identities differ"));
-            }
-            let identity = serde_json::to_string(&serde_json::json!({
-                "call": s.call, "parent": inv.parent_invocation_id, "workflow": inv.workflow,
-                "trace": inv.trace_context, "queue": s.route.queue, "priority": s.route.priority,
-                "workflow_root": s.workflow_root, "cc": s.cc_arguments,
-            })).map_err(|e| configuration(&e.to_string()))?;
-            let id = inv.invocation_id.as_str();
+            let Some(first) = submissions.first() else {
+                return Ok(Vec::new());
+            };
+            let id = first.invocation.invocation_id.as_str();
             boundary("submit.before_begin", id)?;
             let conn = db.conn.lock().map_err(lock_err)?;
-            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(sql_err)?;
-            let existing: Option<String> = tx.query_row("SELECT identity_json FROM submission_publications WHERE invocation_id=?1", [id], |r| r.get(0)).optional().map_err(sql_err)?;
-            if let Some(existing) = existing {
-                if existing.is_empty() { return Err(configuration("submission ID was removed; use a fresh ID")); }
-                if existing != identity { return Err(configuration("submission ID already accepted with different content or lineage")); }
-                return Ok(false);
+            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let created = submissions
+                .iter()
+                .map(|submission| submit_in(&tx, submission))
+                .collect::<RustvelloResult<Vec<_>>>()?;
+            if !created.contains(&true) {
+                return Ok(created);
             }
-            let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM invocations WHERE invocation_id=?1 UNION ALL SELECT 1 FROM history WHERE invocation_id=?1 UNION ALL SELECT 1 FROM results WHERE invocation_id=?1 UNION ALL SELECT 1 FROM errors WHERE invocation_id=?1 UNION ALL SELECT 1 FROM workflow_data WHERE workflow_id=?1 UNION ALL SELECT 1 FROM workflow_runs WHERE workflow_id=?1)", [id], |r| r.get(0)).map_err(sql_err)?;
-            if occupied { return Err(configuration("submission ID belongs to a legacy invocation; use a fresh ID")); }
-            let now = Utc::now();
-            let timestamp = now.to_rfc3339();
-            let wf = inv.workflow.as_ref();
-            tx.execute("INSERT INTO invocations (invocation_id,task_id,call_id,status,created_at,updated_at,parent_invocation_id,workflow_id,workflow_type,workflow_depth,traceparent,tracestate) VALUES (?1,?2,?3,'REGISTERED',?4,?4,?5,?6,?7,?8,?9,?10)",
-                params![id, inv.task_id.to_string(), inv.call_id.to_string(), timestamp,
-                    inv.parent_invocation_id.as_ref().map(InvocationId::as_str), wf.map(|w| w.workflow_id.as_str()), wf.map(|w| w.workflow_type.to_string()), wf.map(|w| w.depth), inv.trace_context.traceparent, inv.trace_context.tracestate]).map_err(sql_err)?;
-            tx.execute("INSERT INTO status_records (invocation_id,status,runner_id,timestamp) VALUES (?1,'REGISTERED',?2,?3)", params![id,s.runner_id.as_str(),timestamp]).map_err(sql_err)?;
-            boundary("submit.control", id)?;
-            tx.execute("UPDATE invocations SET workflow_parent_id=?1 WHERE invocation_id=?2", params![wf.and_then(|w| w.parent_id.as_ref()).map(InvocationId::as_str),id]).map_err(sql_err)?;
-            let args = serde_json::to_string(&s.call.serialized_arguments.0).map_err(|e| configuration(&e.to_string()))?;
-            tx.execute("INSERT INTO calls (call_id,task_id,serialized_arguments) VALUES (?1,?2,?3) ON CONFLICT(call_id) DO NOTHING", params![s.call.call_id.to_string(),s.call.task_id.to_string(),args]).map_err(sql_err)?;
-            boundary("submit.call", id)?;
-            if s.workflow_root {
-                if let Some(w) = wf {
-                    tx.execute("INSERT INTO workflow_runs (workflow_id,workflow_type,parent_workflow_id,depth) VALUES (?1,?2,?3,?4)", params![w.workflow_id.as_str(),w.workflow_type.to_string(),w.parent_id.as_ref().map(InvocationId::as_str),w.depth]).map_err(sql_err)?;
-                }
-            }
-            boundary("submit.workflow", id)?;
-            if let Some(c) = &s.runner_context {
-                tx.execute("INSERT OR IGNORE INTO runner_contexts (runner_id,runner_cls,runner_language,executor_kind,pid,hostname,thread_id,started_at,parent_runner_id,parent_runner_cls) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![c.runner_id,c.runner_cls,c.runner_language.to_string(),c.executor_kind.to_string(),c.pid,c.hostname,c.thread_id,c.started_at.to_rfc3339(),c.parent_runner_id,c.parent_runner_cls]).map_err(sql_err)?;
-            }
-            history(&tx, id, &InvocationStatusRecord { status: InvocationStatus::Registered, runner_id: Some(s.runner_id.clone()), timestamp: now }, &s.runner_id)?;
-            boundary("submit.history", id)?;
-            if let Some(args) = &s.cc_arguments {
-                for (key,value) in args.cc_arg_pairs() {
-                    tx.execute("INSERT INTO cc_arg_pairs (invocation_id,task_id,arg_key,arg_value) VALUES (?1,?2,?3,?4)", params![id,inv.task_id.to_string(),key,value]).map_err(sql_err)?;
-                }
-            }
-            publish(&tx, id, &inv.task_id.to_string(), &s.route)?;
-            boundary("submit.queue", id)?;
-            tx.execute("INSERT INTO submission_publications (invocation_id,identity_json) VALUES (?1,?2)", params![id,identity]).map_err(sql_err)?;
             boundary("submit.before_commit", id)?;
             tx.commit().map_err(sql_err)?;
             boundary("submit.after_commit", id)?;
-            Ok(true)
-        }).await
+            Ok(created)
+        })
+        .await
     }
 
     async fn change(

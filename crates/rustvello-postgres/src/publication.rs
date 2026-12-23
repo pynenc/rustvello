@@ -26,40 +26,69 @@ pub(crate) struct PostgresPublication {
     pub(crate) db: Arc<Database>,
 }
 
-fn invalid(message: &str) -> RustvelloError {
+pub(crate) fn invalid(message: &str) -> RustvelloError {
     RustvelloError::Configuration {
         message: message.into(),
     }
 }
 
+/// Queue work that was already accepted, replacing its earlier entry. Never
+/// refused by `max_queue_rows`: a full queue must not lose a retry or a recovery.
 pub(crate) async fn publish(
     tx: &Transaction<'_>,
     id: &str,
     task: Option<&str>,
     route: &PublicationRoute,
-    max_queue: u32,
 ) -> RustvelloResult<()> {
-    rustvello_core::broker::validate_routing(&route.queue, route.priority)?;
-    if route.queue.len() > 256 {
-        return Err(invalid("queue name exceeds 256 bytes"));
-    }
-    // Serializes admission counts, not execution. No external I/O under this lock.
-    tx.query_one("SELECT singleton FROM runtime_profile FOR UPDATE", &[])
-        .await?;
+    validate_route(route)?;
     tx.execute("DELETE FROM broker_queue WHERE invocation_id=$1", &[&id])
         .await?;
-    let count: i64 = tx
-        .query_one("SELECT COUNT(*) FROM broker_queue", &[])
-        .await?
-        .get(0);
-    if count >= i64::from(max_queue) {
-        return Err(invalid("Postgres queue admission capacity reached"));
-    }
     tx.execute(
         "INSERT INTO broker_queue (invocation_id,task_id,queue_name,priority) VALUES ($1,$2,$3,$4)",
         &[&id, &task, &route.queue, &route.priority],
     )
     .await?;
+    Ok(())
+}
+
+/// Queue an entry routed straight through the broker port.
+pub(crate) async fn publish_routed(
+    db: &Database,
+    tx: &Transaction<'_>,
+    id: &str,
+    task: Option<&str>,
+    route: &PublicationRoute,
+) -> RustvelloResult<()> {
+    // No status row fences this path: two routes of one ID leave one entry.
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':route:' || $1, 0))",
+        &[&id],
+    )
+    .await?;
+    let max = db.options.max_queue_rows;
+    if db.admission.must_count(1, max) {
+        let depth: i64 = tx
+            .query_one(QUEUE_DEPTH, &[&(i64::from(max) + 1)])
+            .await?
+            .get(0);
+        db.admission.counted(depth);
+        if depth >= i64::from(max) {
+            return Err(invalid(QUEUE_FULL));
+        }
+    }
+    publish(tx, id, task, route).await
+}
+
+pub(crate) const QUEUE_FULL: &str = "Postgres queue admission capacity reached";
+/// Counts no further than the limit needs.
+pub(crate) const QUEUE_DEPTH: &str =
+    "SELECT COUNT(*) FROM (SELECT 1 FROM broker_queue LIMIT $1) entries";
+
+pub(crate) fn validate_route(route: &PublicationRoute) -> RustvelloResult<()> {
+    rustvello_core::broker::validate_routing(&route.queue, route.priority)?;
+    if route.queue.len() > 256 {
+        return Err(invalid("queue name exceeds 256 bytes"));
+    }
     Ok(())
 }
 
@@ -151,7 +180,6 @@ async fn wake_task(
     tx: &Transaction<'_>,
     task: &str,
     runner: &RunnerId,
-    max_queue: u32,
 ) -> RustvelloResult<Vec<InvocationId>> {
     let mut woken = Vec::new();
     for key in parking::keys_of_task(tx, task).await? {
@@ -172,14 +200,7 @@ async fn wake_task(
                 queue: parked.queue.clone(),
                 priority: parked.priority,
             };
-            publish(
-                tx,
-                parked.invocation_id.as_str(),
-                Some(task),
-                &route,
-                max_queue,
-            )
-            .await?;
+            publish(tx, parked.invocation_id.as_str(), Some(task), &route).await?;
             woken.push(parked.invocation_id);
         }
     }
@@ -207,13 +228,7 @@ impl RuntimePublication for PostgresPublication {
     ) -> RustvelloResult<Vec<InvocationId>> {
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
-        let woken = wake_task(
-            &tx,
-            &task_id.to_string(),
-            runner_id,
-            self.db.options.max_queue_rows,
-        )
-        .await?;
+        let woken = wake_task(&tx, &task_id.to_string(), runner_id).await?;
         tx.commit().await?;
         Ok(woken)
     }
@@ -267,106 +282,18 @@ impl RuntimePublication for PostgresPublication {
     }
 
     async fn submit(&self, s: SubmissionPublication) -> RustvelloResult<bool> {
-        let inv = &s.invocation;
-        if inv.task_id != s.call.task_id || inv.call_id != s.call.call_id {
-            return Err(invalid("invocation and call identities differ"));
-        }
-        let identity = serde_json::to_string(&serde_json::json!({
-            "call": s.call, "parent": inv.parent_invocation_id, "workflow": inv.workflow,
-            "trace": inv.trace_context, "queue": s.route.queue, "priority": s.route.priority,
-            "workflow_root": s.workflow_root, "cc": s.cc_arguments,
-        }))
-        .map_err(|_| invalid("invalid submission"))?;
-        if identity.len() > self.db.options.max_payload_bytes as usize {
-            return Err(invalid("submission exceeds payload limit"));
-        }
-        let id = inv.invocation_id.as_str();
-        boundary("submit.before_begin", id).await?;
-        let mut client = self.db.conn().await?;
-        let tx = client.transaction().await?;
-        // A row cannot be locked before first insert. This also fences concurrent replay.
-        tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':submission:' || $1, 0))", &[&id]).await?;
-        if let Some(row) = tx
-            .query_opt(
-                "SELECT identity_json FROM submission_publications WHERE invocation_id=$1",
-                &[&id],
-            )
-            .await?
-        {
-            let existing: &str = row.get(0);
-            if existing.is_empty() {
-                return Err(invalid("submission ID was removed; use a fresh ID"));
-            }
-            if existing != identity {
-                return Err(invalid(
-                    "submission ID already accepted with different content or lineage",
-                ));
-            }
-            return Ok(false);
-        }
-        let occupied: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM invocations WHERE invocation_id=$1 UNION ALL SELECT 1 FROM history WHERE invocation_id=$1 UNION ALL SELECT 1 FROM results WHERE invocation_id=$1 UNION ALL SELECT 1 FROM errors WHERE invocation_id=$1 UNION ALL SELECT 1 FROM workflow_data WHERE workflow_id=$1 UNION ALL SELECT 1 FROM workflow_runs WHERE workflow_id=$1)", &[&id]).await?.get(0);
-        if occupied {
-            return Err(invalid(
-                "submission ID belongs to a legacy invocation; use a fresh ID",
-            ));
-        }
-        let timestamp = now(&tx).await?;
-        let wf = inv.workflow.as_ref();
-        tx.execute("INSERT INTO invocations (invocation_id,task_id,call_id,status,created_at,updated_at,parent_invocation_id,workflow_id,workflow_type,workflow_depth,traceparent,tracestate,workflow_parent_id) VALUES ($1,$2,$3,'REGISTERED',$4,$4,$5,$6,$7,$8,$9,$10,$11)",
-            &[&id,&inv.task_id.to_string(),&inv.call_id.to_string(),&timestamp,
-                &inv.parent_invocation_id.as_ref().map(InvocationId::as_str),&wf.map(|w| w.workflow_id.as_str()),&wf.map(|w| w.workflow_type.to_string()),&wf.map(|w| w.depth as i32),
-                &inv.trace_context.traceparent,&inv.trace_context.tracestate,&wf.and_then(|w| w.parent_id.as_ref()).map(InvocationId::as_str)]).await?;
-        tx.execute("INSERT INTO status_records (invocation_id,status,runner_id,timestamp) VALUES ($1,'REGISTERED',$2,$3)", &[&id,&s.runner_id.as_str(),&timestamp]).await?;
-        boundary("submit.control", id).await?;
-        let args = serde_json::to_string(&s.call.serialized_arguments.0)
-            .map_err(|_| invalid("invalid arguments"))?;
-        tx.execute("INSERT INTO calls (call_id,task_id,serialized_arguments) VALUES ($1,$2,$3) ON CONFLICT (call_id) DO NOTHING", &[&s.call.call_id.to_string(),&s.call.task_id.to_string(),&args]).await?;
-        boundary("submit.call", id).await?;
-        if s.workflow_root {
-            if let Some(w) = wf {
-                tx.execute("INSERT INTO workflow_runs (workflow_id,workflow_type,parent_workflow_id,depth) VALUES ($1,$2,$3,$4)", &[&w.workflow_id.as_str(),&w.workflow_type.to_string(),&w.parent_id.as_ref().map(InvocationId::as_str),&(w.depth as i32)]).await?;
-            }
-        }
-        boundary("submit.workflow", id).await?;
-        if let Some(c) = &s.runner_context {
-            tx.execute("INSERT INTO runner_contexts (runner_id,runner_cls,runner_language,executor_kind,pid,hostname,thread_id,started_at,parent_runner_id,parent_runner_cls) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (runner_id) DO NOTHING",
-                &[&c.runner_id,&c.runner_cls,&c.runner_language.to_string(),&c.executor_kind.to_string(),&(c.pid as i32),&c.hostname,&(c.thread_id as i64),&c.started_at,&c.parent_runner_id,&c.parent_runner_cls]).await?;
-        }
-        history(
-            &tx,
-            id,
-            &InvocationStatusRecord {
-                status: InvocationStatus::Registered,
-                runner_id: Some(s.runner_id.clone()),
-                timestamp,
-            },
-            &s.runner_id,
-        )
-        .await?;
-        boundary("submit.history", id).await?;
-        if let Some(args) = &s.cc_arguments {
-            for (key, value) in args.cc_arg_pairs() {
-                tx.execute("INSERT INTO cc_arg_pairs (invocation_id,task_id,arg_key,arg_value) VALUES ($1,$2,$3,$4)", &[&id,&inv.task_id.to_string(),&key,&value]).await?;
-            }
-        }
-        publish(
-            &tx,
-            id,
-            Some(&inv.task_id.to_string()),
-            &s.route,
-            self.db.options.max_queue_rows,
-        )
-        .await?;
-        boundary("submit.queue", id).await?;
-        tx.execute(
-            "INSERT INTO submission_publications (invocation_id,identity_json) VALUES ($1,$2)",
-            &[&id, &identity],
-        )
-        .await?;
-        boundary("submit.before_commit", id).await?;
-        tx.commit().await?;
-        boundary("submit.after_commit", id).await?;
-        Ok(true)
+        Ok(self.submit_block(vec![s]).await?[0])
+    }
+
+    fn submits_blocks_atomically(&self) -> bool {
+        true
+    }
+
+    async fn submit_block(
+        &self,
+        submissions: Vec<SubmissionPublication>,
+    ) -> RustvelloResult<Vec<bool>> {
+        crate::submission::submit_block(&self.db, &submissions).await
     }
 
     async fn change(
@@ -407,13 +334,7 @@ impl RuntimePublication for PostgresPublication {
             parking::park(&tx, parked).await?;
             boundary("park.parked", id.as_str()).await?;
             // A place freed between the refusal and this park wakes nobody else.
-            wake_task(
-                &tx,
-                &parked.task_id.to_string(),
-                runner,
-                self.db.options.max_queue_rows,
-            )
-            .await?;
+            wake_task(&tx, &parked.task_id.to_string(), runner).await?;
             boundary("park.before_commit", id.as_str()).await?;
             tx.commit().await?;
             boundary("park.after_commit", id.as_str()).await?;
@@ -526,14 +447,7 @@ impl RuntimePublication for PostgresPublication {
                 )
                 .await?
                 .get(0);
-            publish(
-                &tx,
-                id.as_str(),
-                Some(&task),
-                route,
-                self.db.options.max_queue_rows,
-            )
-            .await?;
+            publish(&tx, id.as_str(), Some(&task), route).await?;
             if let PublicationChange::DelayedRetry { delay, .. } = &change {
                 delay_delivery(&tx, id.as_str(), *delay).await?;
             }
@@ -578,7 +492,7 @@ impl RuntimePublication for PostgresPublication {
                 )
                 .await?
                 .get(0);
-            wake_task(&tx, &task, runner, self.db.options.max_queue_rows).await?;
+            wake_task(&tx, &task, runner).await?;
         }
         boundary(&format!("{operation}.before_commit"), id.as_str()).await?;
         tx.commit().await?;
