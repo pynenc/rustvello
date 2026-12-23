@@ -176,7 +176,8 @@ One run at a time per task, per set of arguments or per key, such as a customer.
 
 ::::{grid-item-card} Workflows when you need them
 Groups, chains and chords that hold no worker while they wait. A retried
-workflow runs its body again from the start.
+workflow runs its body again from the start, and its finished steps return their
+saved result instead of running again.
 
 {doc}`workflows`
 ::::
