@@ -4,6 +4,20 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.16.1 - 2026-12-24
+
+One fix, for Python tasks that move work to another thread. No migration.
+
+### Fixes
+
+- **The running invocation is known in the other threads of a task body**: in
+  `asyncio.to_thread`, and in the plain `def` tools of a
+  [Pydantic AI agent](pydantic_ai.md), which run in a thread. Before,
+  `app.current_invocation()` was `None` there, `workflow_root()` raised, and a child
+  task started there was saved without its parent and its workflow, with no warning.
+  See [the execution model](async_tasks.md#execution-model) for threads you start
+  yourself.
+
 ## 0.16.0 - 2026-12-23
 
 Workflows that sleep and wait for signals, and durable Pydantic AI agents. No

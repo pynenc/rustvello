@@ -69,6 +69,13 @@ def test_current_invocation_is_available_in_the_worker(pool_app) -> None:
     assert seen["pid"] != os.getpid()
 
 
+def test_current_invocation_is_available_in_a_thread_of_the_worker(pool_app) -> None:
+    invocation = pool_app.who_am_i_in_a_thread()
+    seen = invocation.result(timeout=60)
+    assert seen["invocation_id"] == str(invocation.id)
+    assert seen["pid"] != os.getpid()
+
+
 def test_crashed_worker_is_replaced(pool_app) -> None:
     with pytest.raises(RuntimeError) as excinfo:
         pool_app.crash_process().result(timeout=60)

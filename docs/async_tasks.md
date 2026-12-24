@@ -187,8 +187,12 @@ if __name__ == "__main__":
   `asyncio.gather` inside a body for concurrency within one invocation.
 - Tasks that a coroutine starts and leaves running when it returns are
   cancelled before the worker takes its next invocation, as `asyncio.run` does.
-  Work handed to `loop.run_in_executor` or `asyncio.to_thread` runs on another
-  thread, which does not carry the invocation context.
+- Work handed to `asyncio.to_thread` runs on another thread and still belongs to
+  the invocation: `app.current_invocation()`, `workflow_root()` and child tasks work
+  there as in the body. The same holds for any thread that gets a copy of the body's
+  context variables. `loop.run_in_executor` and `threading.Thread` do not copy them:
+  give them `contextvars.copy_context().run` and your function, also in a synchronous
+  task. A timeout is raised only in the body's own thread.
 - Inside an async body use `await invocation.result_async(...)`;
   `invocation.result(...)` blocks the loop while it polls.
 - In dev mode (`dev_mode_force_sync=True`) calling an async task runs the

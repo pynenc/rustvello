@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -120,6 +121,41 @@ def test_finished_work_is_not_repeated(app: App) -> None:
     assert responses[0].parts == first.parts, "nothing is lost in JSON"
     assert responses == [message for message in after if isinstance(message, ModelResponse)]
     assert {message.run_id for message in before + after} == {run_id}
+
+
+def test_blocking_tool_knows_its_workflow(app: App) -> None:
+    """Pydantic AI runs a ``def`` tool in another thread."""
+    seen: dict[str, str] = {}
+    call = ModelResponse(parts=[ToolCallPart("look", {}, tool_call_id="one")])
+    agent = durable(scripted(call, ModelResponse(parts=[TextPart("done")])))
+
+    @app.task
+    def child() -> int:
+        return 1
+
+    @agent.tool_plain
+    def look() -> str:
+        current = app.current_invocation()
+        assert current is not None
+        workflow_root()
+        seen["thread"] = threading.current_thread().name
+        seen["current"] = current.invocation_id
+        seen["child"] = str(child().id)
+        return "ok"
+
+    @app.workflow
+    async def ask() -> str:
+        seen["body"] = threading.current_thread().name
+        return (await agent.run("hello")).output
+
+    invocation = ask()
+    assert run(app, invocation) == "done"
+    assert seen["thread"] != seen["body"]
+    assert seen["current"] == str(invocation.id)
+    assert app._backend_objects is not None
+    record = json.loads(app._backend_objects["state_backend"].get_invocation(seen["child"]))
+    assert record["parent_invocation_id"] == str(invocation.id)
+    assert record["workflow"]["workflow_id"] == str(invocation.id)
 
 
 def test_blocking_workflow(app: App) -> None:

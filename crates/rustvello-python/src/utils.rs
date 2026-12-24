@@ -89,14 +89,13 @@ pub fn clear_current_invocation_context() {
     clear_thread_invocation_context();
 }
 
-/// Return the invocation ID from Rust's thread-local context if set.
+/// Return the ID of the invocation whose body is running, if any.
 ///
-/// The Rust executor calls ``set_thread_invocation_context`` in the
-/// ``spawn_blocking`` closure before invoking ``task.execute()``, so this
-/// function returns the correct invocation ID when called from a Python
-/// ``TaskFn`` callback running in that thread.
+/// Works in the body's thread, where the Rust executor sets the thread-local
+/// context, and in threads that got a copy of the body's context variables.
 #[pyfunction]
-pub fn get_current_invocation_id() -> Option<String> {
+pub fn get_current_invocation_id(py: Python<'_>) -> Option<String> {
+    let _running = crate::running::adopt(py);
     get_invocation_context().map(|ctx| ctx.invocation_id.to_string())
 }
 
@@ -171,7 +170,8 @@ pub fn on_attempt_abandoned(callback: Py<PyAny>) -> bool {
 /// Log formatters and monitoring hooks use this together with
 /// ``get_current_invocation_id`` without holding a reference to the task handle.
 #[pyfunction]
-pub fn get_current_task_key() -> Option<String> {
+pub fn get_current_task_key(py: Python<'_>) -> Option<String> {
+    let _running = crate::running::adopt(py);
     get_invocation_context().map(|ctx| format!("{}.{}", ctx.task_id.module(), ctx.task_id.name()))
 }
 
@@ -183,13 +183,15 @@ pub fn get_current_task_key() -> Option<String> {
 /// ``orchestrator.get_invocation_retries()`` when called from within a Rust
 /// ``spawn_blocking`` task to prevent nested ``block_on`` deadlocks.
 #[pyfunction]
-pub fn get_current_num_retries() -> Option<u32> {
+pub fn get_current_num_retries(py: Python<'_>) -> Option<u32> {
+    let _running = crate::running::adopt(py);
     get_invocation_context().map(|ctx| ctx.num_retries)
 }
 
 /// Return the persisted execution span carrier for the running task attempt.
 #[pyfunction]
-pub fn get_current_trace_context() -> Option<(Option<String>, Option<String>)> {
+pub fn get_current_trace_context(py: Python<'_>) -> Option<(Option<String>, Option<String>)> {
+    let _running = crate::running::adopt(py);
     get_invocation_context()
         .map(|ctx| (ctx.trace_context.traceparent, ctx.trace_context.tracestate))
 }
@@ -200,7 +202,8 @@ pub fn get_current_trace_context() -> Option<(Option<String>, Option<String>)> {
 /// an invocation context is set, or `None` otherwise.  The Python proxy uses
 /// this to construct a `WorkflowIdentity` without async backend calls.
 #[pyfunction]
-pub fn get_current_workflow_info() -> Option<(String, String, Option<String>)> {
+pub fn get_current_workflow_info(py: Python<'_>) -> Option<(String, String, Option<String>)> {
+    let _running = crate::running::adopt(py);
     get_invocation_context().and_then(|ctx| {
         ctx.workflow.map(|workflow| {
             (

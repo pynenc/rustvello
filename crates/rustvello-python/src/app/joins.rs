@@ -40,6 +40,7 @@ impl PyRustvello {
         steps: Vec<PyJoinStep>,
         on_member_failure: &str,
     ) -> PyResult<(String, PyInvocationId)> {
+        let _running = crate::running::adopt(py);
         let policy: JoinFailurePolicy = on_member_failure
             .parse()
             .map_err(pyo3::exceptions::PyValueError::new_err)?;

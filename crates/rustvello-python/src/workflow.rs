@@ -90,6 +90,7 @@ impl PyWorkflowRoot {
 
     /// Look a step up.
     fn begin_step(&self, py: Python<'_>, slot: &mut PyStepSlot) -> PyResult<PyStepRun> {
+        let _running = crate::running::adopt(py);
         let slot = slot.take()?;
         let start = py.detach(|| {
             crate::runtime::shared_runtime()?
@@ -112,6 +113,7 @@ impl PyWorkflowRoot {
 
     /// Save the result (JSON) of a step this attempt ran.
     fn save_step(&self, py: Python<'_>, step: &mut PyStepRun, result: &str) -> PyResult<()> {
+        let _running = crate::running::adopt(py);
         let step = step
             .pending
             .take()
@@ -137,6 +139,7 @@ impl PyWorkflowRoot {
         slot: &mut PyStepSlot,
         until_epoch_ms: i64,
     ) -> PyResult<bool> {
+        let _running = crate::running::adopt(py);
         let until = DateTime::from_timestamp_millis(until_epoch_ms)
             .ok_or_else(|| PyValueError::new_err("the end of the sleep is out of range"))?;
         let slot = slot.take()?;
@@ -160,6 +163,7 @@ impl PyWorkflowRoot {
         slot: &mut PyStepSlot,
         timeout_seconds: Option<f64>,
     ) -> PyResult<(bool, Option<String>)> {
+        let _running = crate::running::adopt(py);
         let timeout = timeout_seconds
             .map(Duration::try_from_secs_f64)
             .transpose()
@@ -183,7 +187,8 @@ impl PyWorkflowRoot {
 
 /// Resolve the current explicit workflow root.
 #[pyfunction]
-pub fn workflow_root() -> PyResult<PyWorkflowRoot> {
+pub fn workflow_root(py: Python<'_>) -> PyResult<PyWorkflowRoot> {
+    let _running = crate::running::adopt(py);
     WorkflowRoot::current()
         .map(|inner| PyWorkflowRoot { inner })
         .map_err(to_py_err)
@@ -197,7 +202,7 @@ mod tests {
     fn workflow_root_requires_running_context() {
         pyo3::Python::initialize();
         Python::attach(|py| {
-            let Err(err) = workflow_root() else {
+            let Err(err) = workflow_root(py) else {
                 panic!("workflow_root should fail outside an invocation context");
             };
             assert!(err.value(py).to_string().contains("workflow"));

@@ -157,6 +157,10 @@ jobs:
       - name: Run the Python tests
         run: make test-python-only
 
+      - name: An older worker on the same queue (Python 3.12 on Ubuntu only)
+        if: ${{ matrix.python-version == '3.12' && matrix.os == 'ubuntu-24.04' }}
+        run: make test-mixed-versions
+
       - name: Upload coverage reports to Codecov (Python 3.12 on Ubuntu only)
         uses: codecov/codecov-action@v7
         if: ${{ matrix.python-version == '3.12' && matrix.os == 'ubuntu-24.04' }}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import Token
 from typing import Any
 
 # ============================================================================
@@ -18,6 +19,9 @@ def on_attempt_timeout(callback: Callable[[], object]) -> bool:
 
 def call_task_body(func: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     """Call ``func(**kwargs)`` with the timeout delivery armed only while it runs."""
+
+def carry_running_invocation() -> Token[Any] | None:
+    """Put the running invocation in a context variable, for the body's other threads."""
 
 def task_body_armed() -> bool:
     """Whether a task body is running on this thread inside ``call_task_body``."""

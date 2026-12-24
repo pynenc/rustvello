@@ -1,5 +1,6 @@
 """Importable application for the process-pool tests (imported by the worker children too)."""
 
+import asyncio
 import os
 import time
 
@@ -45,6 +46,11 @@ def who_am_i(x: int) -> dict:
         "arguments": current.arguments,
         "pid": os.getpid(),
     }
+
+
+@app.task(queue="cpu")
+async def who_am_i_in_a_thread() -> dict:
+    return await asyncio.to_thread(who_am_i._func, 5)
 
 
 @app.task(queue="cpu")
