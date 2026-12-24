@@ -18,7 +18,7 @@ jobs:
     name: Read supported Python versions
     runs-on: ubuntu-latest
     outputs:
-      versions: ${{ steps.versions.outputs.versions }}
+      systems: ${{ steps.versions.outputs.systems }}
       matrix: ${{ steps.versions.outputs.matrix }}
     steps:
       - name: Check out the repository
@@ -29,23 +29,24 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Every supported Python on Ubuntu. macOS: the oldest and newest only on
-      # pull requests (macOS runners are scarce), every version on main.
-      - name: Read package metadata
+      # Every supported Python on Ubuntu. macOS runners are scarce: every version on
+      # main, the oldest and newest on pull requests, none when only text changed
+      # (scripts/ci_matrix.py). If the changed files cannot be read, macOS runs.
+      - name: Choose the systems and Python versions
         id: versions
         env:
-          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
         run: |
-          versions=$(python scripts/python_compatibility.py --format json)
-          echo "versions=$versions" >> "$GITHUB_OUTPUT"
-          python - "$versions" >> "$GITHUB_OUTPUT" <<'PY'
-          import json, os, sys
-          versions = json.loads(sys.argv[1])
-          macos = versions if os.environ["EVENT"] != "pull_request" else list(dict.fromkeys([versions[0], versions[-1]]))
-          cells = [{"os": "ubuntu-24.04", "python-version": v} for v in versions]
-          cells += [{"os": "macos-latest", "python-version": v} for v in macos]
-          print("matrix=" + json.dumps({"include": cells}))
-          PY
+          changed="$RUNNER_TEMP/changed.txt"
+          if [ -n "$PULL_REQUEST" ]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)' > "$changed.part" \
+              && mv "$changed.part" "$changed" || echo "::warning::could not list the changed files"
+            python scripts/ci_matrix.py --pull-request --changed "$changed" >> "$GITHUB_OUTPUT"
+          else
+            python scripts/ci_matrix.py >> "$GITHUB_OUTPUT"
+          fi
 
   quality:
     name: Code quality (lint, format, clippy)
@@ -89,9 +90,10 @@ jobs:
   rust-tests:
     name: Rust tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    needs: python-compatibility
     strategy:
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: ${{ fromJSON(needs.python-compatibility.outputs.systems) }}
       fail-fast: false
     steps:
       - name: Check out the repository

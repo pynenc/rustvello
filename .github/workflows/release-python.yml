@@ -6,6 +6,8 @@ on:
       - main
   pull_request:
     types: [opened, synchronize, reopened]
+    # Text needs no wheels. A release changes Cargo.toml, so it always runs.
+    paths-ignore: ["**/*.md", "docs/**"]
   workflow_dispatch:
     inputs:
       target:
