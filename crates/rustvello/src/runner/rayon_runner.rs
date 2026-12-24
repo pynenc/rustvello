@@ -17,7 +17,7 @@ use rustvello_core::runner::Runner;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::task::TaskRegistry;
 use rustvello_proto::config::AppConfig;
-use rustvello_proto::identifiers::{ExecutorKind, InvocationId, RunnerId, TaskLanguage};
+use rustvello_proto::identifiers::{ExecutorKind, RunnerId, TaskLanguage};
 
 use tracing::Instrument;
 
