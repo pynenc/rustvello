@@ -138,10 +138,15 @@ impl Orchestrator {
                 .is_none_or(|d| d != domain)
         {
             return Err(rustvello_core::error::RustvelloError::Configuration {
-                message: "atomic publication requires broker, control and state ports from one Database transaction domain; mixed backends are not qualified".into(),
+                message: "this backend needs its own queue: the queue, the status and the results change in one transaction, so they must be in the same database. Remove the separate broker. RabbitMQ works with the MongoDB and memory backends only".into(),
             });
         }
         Ok(Some(publication))
+    }
+
+    /// Fail when the backends cannot work together, before any task is accepted.
+    pub(crate) fn check_backends(&self) -> RustvelloResult<()> {
+        self.publication().map(|_| ())
     }
 
     /// Fail closed when a consumer requests the crash-consistent runtime API.
@@ -416,7 +421,7 @@ impl Orchestrator {
     ) -> RustvelloResult<InvocationStatusRecord> {
         let id = &candidate.invocation_id;
         let status = InvocationStatus::Pending;
-        if !candidate.not_started {
+        if !candidate.not_started && candidate.entry.is_none() {
             return self.set_invocation_status(id, status, runner_id).await;
         }
         let (task_id, arguments) = if self.backends.trigger_manager.is_some() {
@@ -426,13 +431,24 @@ impl Orchestrator {
         };
         let control = &self.backends.invocation_control;
         if let Some(publication) = self.publication()? {
-            if let Some(record) = publication.claim_not_started(id, runner_id).await? {
+            let claimed = match candidate.entry {
+                Some(entry) => publication.claim_delivered(id, runner_id, entry).await?,
+                None => publication.claim_not_started(id, runner_id).await?,
+            };
+            if let Some(record) = claimed {
                 self.report_published_status(id, runner_id, status, &task_id, arguments)
                     .await?;
                 return Ok(record);
             }
             // Not in one transaction: check, then write.
-            require_not_started(id, control.get_invocation_status(id).await?.status)?;
+            if candidate.not_started {
+                require_not_started(id, control.get_invocation_status(id).await?.status)?;
+            }
+            return self
+                .set_invocation_status_with_context(id, status, runner_id, &task_id, arguments)
+                .await;
+        }
+        if !candidate.not_started {
             return self
                 .set_invocation_status_with_context(id, status, runner_id, &task_id, arguments)
                 .await;

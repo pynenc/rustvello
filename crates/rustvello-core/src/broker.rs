@@ -31,6 +31,27 @@ pub fn validate_routing(queue_name: &str, priority: f64) -> RustvelloResult<()> 
     Ok(())
 }
 
+/// What a queue handed to a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Delivery {
+    pub invocation_id: InvocationId,
+    /// The queue entry it came from. Work queued again gets a new entry, so a
+    /// worker that is late with its claim can be told apart; see
+    /// [`RuntimePublication::claim_delivered`](crate::publication::RuntimePublication::claim_delivered).
+    /// `None` when the backend does not tell.
+    pub entry: Option<i64>,
+}
+
+impl Delivery {
+    pub fn new(invocation_id: InvocationId, entry: Option<i64>) -> Self {
+        Self {
+            invocation_id,
+            entry,
+        }
+    }
+}
+
 /// Message broker interface for routing invocations to runners.
 ///
 /// Mirrors pynenc's `BaseBroker`. The broker is a queue that accepts
@@ -114,6 +135,19 @@ pub trait Broker: Send + Sync {
         language: TaskLanguage,
         queue_name: &str,
     ) -> RustvelloResult<Option<InvocationId>>;
+
+    /// [`Self::retrieve_invocation_for_language_from_queue`], and which entry
+    /// was handed out.
+    async fn deliver_for_language_from_queue(
+        &self,
+        language: TaskLanguage,
+        queue_name: &str,
+    ) -> RustvelloResult<Option<Delivery>> {
+        let id = self
+            .retrieve_invocation_for_language_from_queue(language, queue_name)
+            .await?;
+        Ok(id.map(|id| Delivery::new(id, None)))
+    }
 
     /// Count invocations in the selected logical queues.
     async fn count_invocations_in_queues(

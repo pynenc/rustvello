@@ -12,7 +12,7 @@ build: Rustvello is installed from PyPI into a temporary environment, like a use
 would (``--rustvello-version``, default: the latest release).
 
 1. checks the machine (Docker, disk, memory) and refuses to start when it is busy;
-2. starts Redis, RabbitMQ and PostgreSQL (Compose project ``rvbench``);
+2. starts the services that the chosen systems need (Compose project ``rvbench``);
 3. measures every system ``--repetitions`` times, waiting for a quiet machine
    before each one;
 4. writes ``benchmarks/results/<stamp>-r<n>.json`` after each repetition and
@@ -50,9 +50,9 @@ HERE = harness.HERE
 PROJECT = "rvbench"
 PROJECT_LABEL = f"label=com.docker.compose.project={PROJECT}"
 COMPOSE = ["docker", "compose", "-p", PROJECT, "-f", str(HERE / "docker-compose.yml")]
-CONTAINERS = ["rvbench-redis", "rvbench-rabbitmq", "rvbench-postgres"]
 MARKER = "RVBENCH_RUN"  # in the environment of every process a run starts, so none is lost
 CELL_TIMEOUT_S = 45 * 60
+QUIET_WAIT_S = 4 * 3600  # how long one measurement waits for a quiet machine before it is skipped
 MIN_FREE_DISK_GB = 5
 MIN_FREE_MEMORY_GB = 3
 
@@ -60,6 +60,9 @@ MIN_FREE_MEMORY_GB = 3
 CELLS: list[tuple[str, list[str]]] = [
     ("rustvello-sqlite", ["--idle-sleep-ms", "50"]),
     ("rustvello-postgres", ["--idle-sleep-ms", "50"]),
+    ("rustvello-redis", ["--idle-sleep-ms", "50"]),
+    ("rustvello-mongo", ["--idle-sleep-ms", "50"]),
+    ("rustvello-rabbitmq", ["--idle-sleep-ms", "50"]),
     ("celery-redis", []),
     ("celery-rabbitmq", []),
     ("dbos-postgres", ["--dbos-poll-ms", "1000"]),
@@ -70,6 +73,10 @@ CELLS: list[tuple[str, list[str]]] = [
     ("dbos-postgres", ["--dbos-poll-ms", "5"]),
     ("dbos-postgres", ["--dbos-poll-ms", "1000", "--dbos-slots", "0"]),
 ]
+
+
+def cell_name(cell: tuple[str, list[str]]) -> str:
+    return " ".join([cell[0], *cell[1]])
 
 
 class Refused(Exception):
@@ -191,11 +198,17 @@ def storage_facts(work: Path) -> dict[str, Any]:
     }
 
 
-def start_containers() -> dict[str, str]:
-    subprocess.run([*COMPOSE, "up", "-d", "--wait", "--wait-timeout", "300"], check=True, timeout=1800)
-    for name in CONTAINERS:
+def needed_containers(cells: list[tuple[str, list[str]]]) -> list[str]:
+    """The services of these systems. PostgreSQL always: the disk of the containers is measured there."""
+    return sorted({"rvbench-postgres", *(name for system, _ in cells for name in harness.CONTAINERS[system])})
+
+
+def start_containers(names: list[str]) -> dict[str, str]:
+    services = [name.removeprefix("rvbench-") for name in names]
+    subprocess.run([*COMPOSE, "up", "-d", "--wait", "--wait-timeout", "300", *services], check=True, timeout=1800)
+    for name in names:
         harness.container_cpu_s(name)  # fails now rather than after the first system
-    return {name: docker("inspect", "--format", "{{.Config.Image}} {{.Image}}", name) for name in CONTAINERS}
+    return {name: docker("inspect", "--format", "{{.Config.Image}} {{.Image}}", name) for name in names}
 
 
 # --- cleanup ----------------------------------------------------------------------------
@@ -298,12 +311,13 @@ def measure(args: argparse.Namespace, work: Path, run_id: str, cells: list[tuple
     )
     say("versions: " + ", ".join(f"{name} {version}" for name, version in versions.items()))
     say("starting the containers")
-    images = start_containers()
+    containers = needed_containers(cells)
+    images = start_containers(containers)
     machine = {
         **bench_machine.machine(),
         "docker_engine": docker("version", "--format", "{{.Server.Version}}"),
         # A count, not names: other containers may be nobody's business.
-        "other_running_containers": len(docker("ps", "-q").split()) - len(CONTAINERS),
+        "other_running_containers": len(docker("ps", "-q").split()) - len(containers),
         **storage_facts(work),
     }
     # The interpreter that runs the systems, not the one that runs this script.
@@ -332,10 +346,10 @@ def measure(args: argparse.Namespace, work: Path, run_id: str, cells: list[tuple
         # Every second repetition runs backwards, so a slow drift of the machine does
         # not always hit the same systems.
         for number, (system, extra) in enumerate(cells if repetition % 2 else cells[::-1], start=1):
-            name = " ".join([system, *extra])
+            name = cell_name((system, extra))
             say(f"repetition {repetition}/{args.repetitions}, {number}/{len(cells)}: {name}")
             try:
-                before = wait_until_quiet(args, check_load=False, limit_s=300)
+                before = wait_until_quiet(args, check_load=False, limit_s=QUIET_WAIT_S)
                 started = time.monotonic()
                 result = run_cell(python, system, extra, settings, work, run_id)
                 result["before"] = before
@@ -374,6 +388,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--repetitions", type=int, default=5, help="times every system is measured (default 5)")
     parser.add_argument("--systems", nargs="+", choices=harness.SYSTEMS, default=harness.SYSTEMS)
+    parser.add_argument(
+        "--only", nargs="+", metavar="MEASUREMENT", help='only these, as --dry-run prints them ("celery-redis")'
+    )
     parser.add_argument("--python", default="3.12", help="Python version for every system (default 3.12)")
     parser.add_argument("--max-busy-percent", type=float, default=10.0, help="CPU use that counts as busy (default 10)")
     parser.add_argument("--allow-busy", action="store_true", help="warn instead of refusing when the machine is busy")
@@ -382,6 +399,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cleanup", action="store_true", help="remove what a crashed run left behind, then stop")
     harness.add_measurement_options(parser)
     args = parser.parse_args()
+    if unknown := set(args.only or []) - {cell_name(cell) for cell in CELLS}:
+        parser.error(f"--only: unknown measurement {sorted(unknown)}")
     if args.repetitions < 1:
         parser.error("--repetitions must be 1 or more")
     if args.smoke:
@@ -393,7 +412,7 @@ def main() -> int:
     args = parse_args()
     run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     work = harness.WORK / run_id
-    cells = [cell for cell in CELLS if cell[0] in args.systems]
+    cells = [cell for cell in CELLS if cell[0] in args.systems and (not args.only or cell_name(cell) in args.only)]
     try:
         check_tools()
         if args.cleanup:
@@ -403,7 +422,7 @@ def main() -> int:
                 f"Rustvello {args.rustvello_version} from PyPI, Python {args.python}, {args.repetitions} repetitions of:"
             )
             for system, extra in cells:
-                print("  " + " ".join([system, *extra]))
+                print("  " + cell_name((system, extra)))
             print(json.dumps(bench_machine.machine() | {"file_system": bench_machine.file_system(HERE)}, indent=2))
         check_space()
         check_docker_server()

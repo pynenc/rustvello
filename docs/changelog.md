@@ -4,6 +4,33 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.16.3 - 2026-12-24
+
+The rest of the retry fix of 0.16.2, and an early error for a RabbitMQ setup that cannot
+work. No migration; the fix holds once every worker runs this version.
+
+### Fixes
+
+- **A retry keeps its `retry_delay` on SQLite and PostgreSQL in every case.** 0.16.2 left
+  a rare gap that its notes did not mention: a worker that got a child from the queue and
+  was slow to start it could start the child's retry at once, if another worker ran the
+  child in between. A retry now only starts from its own queue entry. On Redis the gap is
+  smaller than before, but not closed.
+- **RabbitMQ next to SQLite, PostgreSQL or Redis fails when the app is created.** It never
+  worked: before, the first submit failed, with a message that was hard to understand.
+  RabbitMQ carries only the queue and works with MongoDB or memory.
+
+### Documentation
+
+- **The benchmark page has new numbers.** Rustvello 0.16.0 on SQLite, PostgreSQL, Redis,
+  MongoDB and RabbitMQ, next to Celery and DBOS, measured five times each on a quiet
+  Linux machine. See [Benchmark](benchmarks.md).
+- Limits of several runs at once: `running_concurrency` sets how many; the table said
+  "at most one".
+- Delayed retries on Redis, MongoDB and RabbitMQ are stored, not refused; and what
+  RabbitMQ and PostgreSQL are used for.
+- The online docs build without compiling Rust, and two broken links are repaired.
+
 ## 0.16.2 - 2026-12-24
 
 Two fixes for tasks and workflows that wait for a child with `.result()`, and the missing
@@ -19,6 +46,7 @@ error exports. No migration; the fixes hold once every worker runs this version.
   within moments. On Redis and MongoDB a small gap is left: the check and the claim are
   two steps, so a retry stored exactly between them can still start early. On RabbitMQ
   the child's first queue message cannot be removed and can still start the retry early.
+  SQLite and PostgreSQL have a rare gap too, fixed in 0.16.3.
 - **All errors can be imported from `rustvello`**, for example `InvocationNotFoundError`
   and `RustvelloError`. Most were only in `rustvello.rustvello`.
 

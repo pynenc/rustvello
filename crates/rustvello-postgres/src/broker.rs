@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use rustvello_core::broker::{validate_routing, Broker, DEFAULT_QUEUE};
+use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
 use rustvello_core::error::RustvelloResult;
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
@@ -159,6 +159,17 @@ impl Broker for PostgresBroker {
         language: TaskLanguage,
         queue_name: &str,
     ) -> RustvelloResult<Option<InvocationId>> {
+        let delivery = self
+            .deliver_for_language_from_queue(language, queue_name)
+            .await?;
+        Ok(delivery.map(|delivery| delivery.invocation_id))
+    }
+
+    async fn deliver_for_language_from_queue(
+        &self,
+        language: TaskLanguage,
+        queue_name: &str,
+    ) -> RustvelloResult<Option<Delivery>> {
         validate_routing(queue_name, 0.0)?;
         let client = self.db.conn().await?;
         let language = language.to_string();
@@ -171,16 +182,24 @@ impl Broker for PostgresBroker {
                      AND ((task_id IS NULL AND $2 = 'rust') OR task_id LIKE $3) \
                    ORDER BY priority DESC, id ASC LIMIT 1 \
                    FOR UPDATE SKIP LOCKED\
-                 ) RETURNING invocation_id",
+                 ) RETURNING invocation_id, id",
                 &[&queue_name, &language, &prefix, &(self.db.options.delivery_lease_ms as f64)],
             )
             .await
             .map_err(pg_err)?;
-        let id = row.map(|row| InvocationId::from_string(row.get::<_, String>(0)));
-        if let Some(id) = &id {
+        let delivery = row.map(|row| {
+            Delivery::new(
+                InvocationId::from_string(row.get::<_, String>(0)),
+                Some(row.get(1)),
+            )
+        });
+        if let Some(Delivery {
+            invocation_id: id, ..
+        }) = &delivery
+        {
             crate::failpoints::boundary("delivery.after_commit", id.as_str()).await?;
         }
-        Ok(id)
+        Ok(delivery)
     }
 
     async fn retrieve_invocation_for_language(

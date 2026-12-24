@@ -1,0 +1,130 @@
+{
+    "started": "2026-12-24T14:41:45+00:00",
+    "command": "benchmarks/run_all.py --rustvello-version 0.16.0 --repetitions 1 --only dbos-postgres --dbos-poll-ms 50",
+    "repetition": 1,
+    "settings": {
+        "rate": 20.0,
+        "latency_tasks": 200,
+        "burst_tasks": 300,
+        "recovery_trials": 3,
+        "recover_after": 5,
+        "poll_ms": 5.0
+    },
+    "machine": {
+        "platform": "Linux-6.18.65-x86_64-with-glibc2.36",
+        "kernel": "Linux 6.18.65",
+        "machine": "x86_64",
+        "cpu": "AMD Ryzen 7 5700G with Radeon Graphics",
+        "cpus": 16,
+        "physical_cores": 8,
+        "memory_gb": 66.7,
+        "python": "3.12.12",
+        "os": "Debian GNU/Linux 12 (bookworm)",
+        "cpu_governor": "powersave",
+        "load_average_at_start": [2.06, 3.89, 11.24],
+        "docker_engine": "29.9.3",
+        "other_running_containers": 4,
+        "sqlite_file_system": "ext4",
+        "sqlite_fsync_median_ms": 2.794,
+        "container_storage_driver": "overlay2",
+        "container_fsync_mean_ms": 2.891,
+        "load_average_at_end": [2.22, 3.63, 10.73]
+    },
+    "versions": {
+        "rustvello": "0.16.0",
+        "celery": "5.6.3",
+        "dbos": "3.9.0",
+        "kombu": "5.6.2",
+        "redis": "8.1.0",
+        "SQLAlchemy": "2.1.1",
+        "psycopg": "3.3.6",
+        "psutil": "7.2.2"
+    },
+    "images": {
+        "rvbench-postgres": "postgres:16 sha256:ed7ec702e8139f8857382358c4cdd18602c4f57bfc30e03d7f53ddc1ca3fe4e5"
+    },
+    "results": [
+        {
+            "system": "dbos-postgres (poll_ms=50, slots=4)",
+            "worker_ready_s": 2.52,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 50,
+                "end_to_end_ms": {
+                    "p50": 36.9,
+                    "p95": 66.8,
+                    "p99": 69.2,
+                    "max": 69.6,
+                    "mean": 40.3
+                },
+                "submit_to_executed_ms": {
+                    "p50": 33.2,
+                    "p95": 59.8,
+                    "p99": 62.6,
+                    "max": 65.6,
+                    "mean": 35.3
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 473.4,
+                "completed_per_s": 66.5,
+                "all_results_read_s": 4.53,
+                "worker_cpu_s": 0.73,
+                "client_cpu_s": 1.15,
+                "worker_peak_rss_mb": 75.5,
+                "worker_pss_mb": 63.3,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.52
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "61.78MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "enqueue_in_transaction (one transaction, one insert per task)",
+                "tasks": 300,
+                "submit_per_s": 1184.3,
+                "completed_per_s": 63.3,
+                "all_results_read_s": 4.75,
+                "worker_cpu_s": 0.69,
+                "client_cpu_s": 1.15,
+                "worker_peak_rss_mb": 75.6,
+                "worker_pss_mb": 63.4,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.53
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "69.87MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.41,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.21
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [3.17, 3.02, 3.0],
+                "median_s": 3.02,
+                "body_executions": [2, 2, 2]
+            },
+            "notes": {
+                "recovery": "The replacement worker starts with the same executor id, so DBOS recovers the workflow at startup. Without DBOS Conductor no other worker notices the death by itself."
+            },
+            "before": {
+                "cpu_busy_percent": 9.3,
+                "cpu_iowait_percent": 0.2,
+                "cpu_steal_percent": 0.0,
+                "load_average": [1.98, 3.84, 11.19],
+                "memory_available_gb": 53.5
+            },
+            "wall_s": 52
+        }
+    ],
+    "failures": []
+}

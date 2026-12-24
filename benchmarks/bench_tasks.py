@@ -54,6 +54,19 @@ if SYSTEM.startswith("rustvello"):
         )
     elif SYSTEM == "rustvello-postgres":
         app = App(app_id="bench", backend="postgres", postgres_url=os.environ["BENCH_POSTGRES_URL"], config=config)
+    elif SYSTEM == "rustvello-redis":
+        app = App(app_id="bench", backend="redis", redis_url=os.environ["BENCH_REDIS_URL"], config=config)
+    elif SYSTEM == "rustvello-mongo":
+        app = App(app_id="bench", backend="mongo", mongo_url=os.environ["BENCH_MONGO_URL"], config=config)
+    elif SYSTEM == "rustvello-rabbitmq":  # carries only the queue; the rest is in MongoDB
+        app = App(
+            app_id="bench",
+            backend="mongo",
+            mongo_url=os.environ["BENCH_MONGO_URL"],
+            broker="rabbitmq",
+            rabbitmq_url=os.environ["BENCH_AMQP_URL"],
+            config=config,
+        )
     else:
         raise ValueError(f"unknown system {SYSTEM}")
 

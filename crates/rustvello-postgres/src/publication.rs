@@ -9,7 +9,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rustvello_core::orchestrator::{require_not_started, MAX_WAKES_PER_KEY};
+use rustvello_core::orchestrator::{claim_refused, require_not_started, MAX_WAKES_PER_KEY};
 use rustvello_core::{
     error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult},
     execution::IDENTITY_KEY,
@@ -211,6 +211,38 @@ async fn wake_task(
     Ok(woken)
 }
 
+impl PostgresPublication {
+    /// Set `Pending` for a worker that got the invocation as queue entry
+    /// `entry`, or past its queue (`None`).
+    async fn claim(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: Option<i64>,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        boundary("status.PENDING.before_begin", id.as_str()).await?;
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        // Locks the row: nobody changes the status before the commit.
+        let old = current(&tx, id).await?;
+        match entry {
+            None => require_not_started(id, old.status)?,
+            Some(entry) if old.status == InvocationStatus::Retry => {
+                tx.query_opt("SELECT 1 FROM broker_queue WHERE id=$1", &[&entry])
+                    .await?
+                    .ok_or_else(|| claim_refused(id, old.status))?;
+            }
+            Some(_) => {}
+        }
+        let record = transition(&tx, id, runner, &old, InvocationStatus::Pending).await?;
+        boundary("status.PENDING.status_history", id.as_str()).await?;
+        boundary("status.PENDING.before_commit", id.as_str()).await?;
+        tx.commit().await?;
+        boundary("status.PENDING.after_commit", id.as_str()).await?;
+        Ok(record)
+    }
+}
+
 #[async_trait]
 impl RuntimePublication for PostgresPublication {
     fn domain(&self) -> PublicationDomain {
@@ -305,18 +337,16 @@ impl RuntimePublication for PostgresPublication {
         id: &InvocationId,
         runner: &RunnerId,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
-        boundary("status.PENDING.before_begin", id.as_str()).await?;
-        let mut client = self.db.conn().await?;
-        let tx = client.transaction().await?;
-        // Locks the row: nobody changes the status before the commit.
-        let old = current(&tx, id).await?;
-        require_not_started(id, old.status)?;
-        let record = transition(&tx, id, runner, &old, InvocationStatus::Pending).await?;
-        boundary("status.PENDING.status_history", id.as_str()).await?;
-        boundary("status.PENDING.before_commit", id.as_str()).await?;
-        tx.commit().await?;
-        boundary("status.PENDING.after_commit", id.as_str()).await?;
-        Ok(Some(record))
+        self.claim(id, runner, None).await.map(Some)
+    }
+
+    async fn claim_delivered(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: i64,
+    ) -> RustvelloResult<Option<InvocationStatusRecord>> {
+        self.claim(id, runner, Some(entry)).await.map(Some)
     }
 
     async fn begin_execution(

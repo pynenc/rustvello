@@ -250,12 +250,12 @@ def fetch(url: str) -> str: ...
 
 `ConcurrencyControlType` controls how concurrent invocations are managed:
 
-| Variant     | Behaviour                                           |
-| ----------- | --------------------------------------------------- |
-| `Unlimited` | All invocations run concurrently — no restrictions  |
-| `Task`      | At most one invocation of this task runs at a time  |
-| `Argument`  | At most one invocation per unique full argument set |
-| `None`      | No concurrent invocations allowed                   |
+| Variant     | Behaviour                                                                        |
+| ----------- | -------------------------------------------------------------------------------- |
+| `Unlimited` | All invocations run concurrently — no restrictions                               |
+| `Task`      | At most `running_concurrency` invocations (default 1) of this task run at a time |
+| `Argument`  | The same limit for each set of arguments, or of `key_arguments` if given         |
+| `None`      | No concurrent invocations allowed                                                |
 
 Registration and execution concurrency are independent contracts:
 

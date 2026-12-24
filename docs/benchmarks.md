@@ -2,7 +2,7 @@
 
 A small comparison of Rustvello with [Celery](https://docs.celeryq.dev) (a task
 queue) and [DBOS](https://docs.dbos.dev) (a durable workflow library on
-PostgreSQL), with **equal durability**: every accepted task and every result is
+PostgreSQL), with **the same disk safety**: every accepted task and every result is
 written to storage that fsyncs (forces the write to the disk) before it is
 acknowledged, and a task whose worker is killed runs again. It measures the
 overhead of each runtime on one machine at a modest scale. It does **not**
@@ -10,23 +10,29 @@ show how any of them behaves at production scale, on dedicated hardware,
 or with real task bodies.
 
 The harness, its pinned versions and its Docker Compose file are in
-[`benchmarks/`](../benchmarks/README.md). The raw result files of the runs below
+[`benchmarks/`](https://github.com/pynenc/rustvello/blob/main/benchmarks/README.md). The raw result files of the runs below
 are in `benchmarks/results/`.
-
-> **The numbers on this page are old.** They were measured with Rustvello 0.7.0 on a
-> busy laptop, before DBOS was added. [Setup](#setup) and [Method](#method) describe
-> the harness as it is now; [what was different](#results-for-rustvello-070) in the
-> 0.7.0 runs is listed above their tables.
 
 ## Setup
 
-| System               | Queue and results                                              | Durability settings                                                                                     |
-| -------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `rustvello-sqlite`   | one SQLite file on the host                                    | WAL, `synchronous=FULL`                                                                                 |
-| `rustvello-postgres` | PostgreSQL 16 (container)                                      | `fsync=on`, `synchronous_commit=on` (defaults)                                                          |
-| `celery-redis`       | Redis 7.4 (container), broker and results                      | AOF with `appendfsync always`; `task_acks_late`, `task_reject_on_worker_lost`, `visibility_timeout=5`   |
-| `celery-rabbitmq`    | RabbitMQ 3.13 (container) + PostgreSQL 16 results (SQLAlchemy) | durable queues, persistent messages, publisher confirms; `task_acks_late`, `task_reject_on_worker_lost` |
-| `dbos-postgres`      | PostgreSQL 16 (container)                                      | `fsync=on`, `synchronous_commit=on` (defaults); every enqueue, start and result is a committed row      |
+| System               | Queue and results                                                 | Durability settings                                                                                     |
+| -------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `rustvello-sqlite`   | one SQLite file on the host                                       | WAL, `synchronous=FULL`                                                                                 |
+| `rustvello-postgres` | PostgreSQL 16 (container)                                         | `fsync=on`, `synchronous_commit=on` (defaults)                                                          |
+| `rustvello-redis`    | Redis 7.4 (container)                                             | as `celery-redis`: AOF with `appendfsync always`                                                        |
+| `rustvello-mongo`    | MongoDB 8.0 (container)                                           | `w=1`, `journal=true`: a write is confirmed once it is in the journal on disk                           |
+| `rustvello-rabbitmq` | RabbitMQ 3.13 (container) for the queue, MongoDB 8.0 for the rest | durable queue, persistent messages, publisher confirms; MongoDB as above                                |
+| `celery-redis`       | Redis 7.4 (container), broker and results                         | AOF with `appendfsync always`; `task_acks_late`, `task_reject_on_worker_lost`, `visibility_timeout=5`   |
+| `celery-rabbitmq`    | RabbitMQ 3.13 (container) + PostgreSQL 16 results (SQLAlchemy)    | durable queues, persistent messages, publisher confirms; `task_acks_late`, `task_reject_on_worker_lost` |
+| `dbos-postgres`      | PostgreSQL 16 (container)                                         | `fsync=on`, `synchronous_commit=on` (defaults); every enqueue, start and result is a committed row      |
+
+**Not all promises are equal.** Every system here writes to disk before it confirms a
+task. But only Rustvello on SQLite and PostgreSQL changes queue, state and result in one
+transaction, with tests that kill the process at each step. On Redis, MongoDB and
+RabbitMQ most of Rustvello's promises are "best effort": see the
+[guarantee matrix](guarantees.md) before you compare or choose. RabbitMQ carries only
+the queue, and works with MongoDB (or memory) for the rest, not with SQLite, PostgreSQL
+or Redis.
 
 All systems use 4 worker slots and a trivial task that returns a timestamp:
 
@@ -73,7 +79,8 @@ Arguments and results are JSON, except for DBOS, which keeps its default format
   reported separately because the calls are not equal. Rustvello's `submit_many`
   (since 0.14.0) saves up to 500 tasks in one transaction; DBOS documents
   `enqueue_in_transaction`, one transaction with one insert per task; Celery's
-  `group` sends one message per task and can stop halfway.
+  `group` sends one message per task and can stop halfway. On Redis, MongoDB and
+  RabbitMQ, `submit_many` also sends one task after another.
 - **CPU**: CPU seconds of the client process, the worker process tree and the
   storage containers (cgroup counters) during the burst, and of the worker
   and storage during 10 idle seconds.
@@ -85,84 +92,102 @@ Arguments and results are JSON, except for DBOS, which keeps its default format
   result being available.
 
 The harness refuses to run on a busy machine and measures every system 5 times. Each
-figure is the median, with the range in parentheses. It records the CPU, kernel, load,
+figure below is the median. It records the CPU, kernel, load,
 package versions and the time of one fsync next to the results.
 
-## Results for Rustvello 0.7.0
+## Results
 
-**Machine**: Apple M3 Pro, 11 cores, 19 GB, macOS 26.6, Docker Desktop, Python
-3.12.10. The machine was **shared with other workloads**: its 1-minute load
-average was between 4.5 and 25 during the runs (recorded in each result file).
-Every figure below is the median of 3 runs, with the range in parentheses.
+**Rustvello 0.16.0, measured on 2026-12-24.** AMD Ryzen 7 5700G, 8 cores (16 threads),
+67 GB, Debian 12, Linux 6.18, Docker Engine 29.9, Python 3.12.12. Other programs used
+2 to 10% of the CPU before each measurement. One fsync takes about 2.8 ms, both for
+SQLite's file and in the containers. Of the 65 measurements, 5 were refused at first
+because the machine was busy, and were repeated the same day.
 
-**Different from the setup and method above**: Rustvello 0.7.0 was built from the
-repository; DBOS and bulk submits were not measured; tasks started on a fixed
-schedule of 20 per second, without the random pause; and the CPU of the storage
-containers includes Docker's health checks, which ran every 2 to 3 s and cost the
-most for RabbitMQ.
+The [full tables with the ranges](https://github.com/pynenc/rustvello/blob/main/benchmarks/results/20261224-summary.md)
+show how much the 5 runs differ. Most figures are close together; the widest are the
+submit rates of SQLite and of DBOS with its default, and Rustvello on RabbitMQ (54 to
+76 tasks/s).
 
-Before 0.7.0, `idle_sleep_ms` had no effect (idle workers always waited 100 ms). The
-numbers below were measured with the fix.
+Speed:
 
-| Metric                                  | rustvello-sqlite | rustvello-postgres | celery-redis        | celery-rabbitmq       |
-| --------------------------------------- | ---------------- | ------------------ | ------------------- | --------------------- |
-| End-to-end p50 (ms)                     | 38.9 (31.3-41.4) | 60 (57.6-62.4)     | 11.1 (10.2-11.6)    | 28.7 (27.6-31)        |
-| End-to-end p95 (ms)                     | 56.9 (55.7-57.2) | 84.4 (75.3-92.7)   | 24.8 (18-27.9)      | 41.3 (39.8-51.7)      |
-| End-to-end p99 (ms)                     | 60.2 (58.3-83.9) | 107.5 (82.1-108.9) | 35.1 (26.9-49.4)    | 58.2 (54.7-89)        |
-| Submit to executed p50 (ms)             | 36.6 (28.8-37.8) | 49.1 (46.3-50.5)   | 7.4 (6.6-8.1)       | 1.5 (1.4-1.6)         |
-| Burst throughput (tasks/s)              | 1269 (607-1380)  | 78.7 (66.1-80.9)   | 280 (201-316)       | 154 (146-187)         |
-| Burst CPU s (client + worker + storage) | 0.27 (0.25-0.38) | 4.23 (3.98-4.71)   | 0.61 (0.58-0.95)    | 8.81 (7.07-8.92)      |
-| Idle CPU s per 10 s (worker + storage)  | 0.15 (0.15-0.26) | 1.6 (1.53-1.86)    | 0.11 (0.07-0.12)    | 1.95 (1.78-2.31)      |
-| Worker peak RSS (MB)                    | 23.4 (23.3-32.6) | 21.5 (21.5-36)     | 143 (137-231)       | 323 (312-356)         |
-| Recovery after SIGKILL (s)              | 7.15 (3.12-7.16) | 7.24 (3.2-7.31)    | 102.6 (102.4-102.8) | 2.85 (2.75-3.22)      |
-| Task body runs per recovered task       | 2                | 2                  | 2                   | 2                     |
-| Services to operate                     | none             | PostgreSQL         | Redis               | RabbitMQ + PostgreSQL |
+| System                          | One task, p50 (ms) | p95 (ms) | p99 (ms) | Burst (tasks/s) | Bulk submit (tasks/s) |
+| ------------------------------- | ------------------ | -------- | -------- | --------------- | --------------------- |
+| Rustvello, SQLite               | 34.6               | 55.4     | 60.3     | 51              | 8,520                 |
+| Rustvello, PostgreSQL           | 29.8               | 51.9     | 56.8     | 294             | 9,373                 |
+| Rustvello, Redis                | 32.3               | 59.2     | 66.1     | 47              | 148                   |
+| Rustvello, MongoDB              | 32.5               | 56.7     | 62.2     | 90              | 92                    |
+| Rustvello, RabbitMQ + MongoDB   | 32.9               | 57.8     | 63.6     | 75              | 77                    |
+| Celery, Redis                   | 11.8               | 13.1     | 18.2     | 87              | 173                   |
+| Celery, RabbitMQ + PostgreSQL   | 16.9               | 18.7     | 21.0     | 265             | 257                   |
+| DBOS, default (polls every 1 s) | 543                | 995      | 1,036    | 3.9             | 509                   |
+| DBOS, polls every 50 ms         | 40.0               | 65.2     | 69.2     | 67              | 1,305                 |
 
-Rustvello with `idle_sleep_ms=5` (the default above is the Python worker's
-50 ms):
+"Bulk submit" is how fast the tasks are saved, not how fast they run. p50, p95 and p99
+are end-to-end times: 50, 95 and 99% of the tasks were at least this fast.
 
-| Metric                                 | rustvello-sqlite, 5 ms | rustvello-postgres, 5 ms |
-| -------------------------------------- | ---------------------- | ------------------------ |
-| End-to-end p50 / p95 / p99 (ms)        | 7.6 / 15.1 / 29.4      | 40.4 / 73.2 / 95.1       |
-| Submit to executed p50 (ms)            | 5.2                    | 29.5                     |
-| Burst throughput (tasks/s)             | 1207 (1156-1400)       | 74.6 (65.4-90.4)         |
-| Idle CPU s per 10 s (worker + storage) | 1.4 (0.78-1.63)        | 3.88 (3.81-4.26)         |
+Cost and recovery:
 
-## Reading the 0.7.0 results
+| System                          | CPU for the burst (s) | Idle CPU per 10 s (s) | Worker memory (MB) | Recovery after a kill (s) | Services to operate   |
+| ------------------------------- | --------------------- | --------------------- | ------------------ | ------------------------- | --------------------- |
+| Rustvello, SQLite               | 1.16                  | 0.25                  | 33                 | 7.5                       | none                  |
+| Rustvello, PostgreSQL           | 1.94                  | 0.62                  | 31                 | 7.5                       | PostgreSQL            |
+| Rustvello, Redis                | 1.79                  | 1.88                  | 34                 | 7.8                       | Redis                 |
+| Rustvello, MongoDB              | 2.93                  | 0.91                  | 38                 | 7.5                       | MongoDB               |
+| Rustvello, RabbitMQ + MongoDB   | 3.53                  | 0.85                  | 46                 | 7.5                       | RabbitMQ + MongoDB    |
+| Celery, Redis                   | 1.41                  | 0.07                  | 135                | 103                       | Redis                 |
+| Celery, RabbitMQ + PostgreSQL   | 5.60                  | 0.08                  | 208                | 3.4                       | RabbitMQ + PostgreSQL |
+| DBOS, default (polls every 1 s) | 27.6                  | 0.23                  | 63                 | 4.7                       | PostgreSQL            |
+| DBOS, polls every 50 ms         | 2.30                  | 0.54                  | 63                 | 3.0                       | PostgreSQL            |
 
-- **Dispatch latency.** Celery pushes work to idle workers (Redis `BRPOP`,
-  RabbitMQ consumers); Rustvello workers poll the database. With the default
-  poll interval, Rustvello's end-to-end latency is several times Celery on Redis.
-  A 5 ms poll brings SQLite below Celery on Redis in this setup, at the cost of
-  idle CPU (about 14% of one core for 4 idle SQLite worker slots).
-- **Throughput.** SQLite has the highest burst rate here, but see the fsync
-  caveat below: on macOS, SQLite's commits are much cheaper than a full flush to
-  the drive. Rustvello on PostgreSQL has the lowest throughput of the four in
-  this setup, and costs more CPU per task than Celery on Redis (but less than
-  Celery on RabbitMQ with PostgreSQL results).
-- **Memory.** A Rustvello worker process with 4 threads used about 20-35 MB;
-  Celery's prefork worker (a parent and 4 children) used about 135-360 MB.
-- **Recovery** follows each system's detection mechanism, not its speed:
-  RabbitMQ re-queues as soon as the consumer's connection drops; Rustvello
-  waits until the dead worker's last heartbeat is 5 s old (3-7 s after the kill,
-  depending on when that heartbeat was sent); kombu's Redis transport restores
-  unacknowledged messages when a worker starts (only those already older than the
-  visibility timeout) and otherwise on every tenth 10-second check, so about
-  100 s even with a 5 s timeout. With the default settings, Rustvello waits
-  300 s and Celery on Redis one hour.
-- **At-least-once** is the common contract: every system ran the killed task's
-  body twice. See [Idempotency](idempotency.md).
+Memory counts shared memory once. The DBOS recovery is a restart of the same worker, not
+the discovery of a dead one (see [Setup](#setup)).
+
+Other settings:
+
+| System                                  | One task, p50 (ms) | p95 (ms) | Burst (tasks/s) | Idle CPU per 10 s (s) |
+| --------------------------------------- | ------------------ | -------- | --------------- | --------------------- |
+| Rustvello, SQLite, polls every 5 ms     | 24.4               | 34.3     | 48              | 1.37                  |
+| Rustvello, PostgreSQL, polls every 5 ms | 19.1               | 19.6     | 292             | 3.40                  |
+| DBOS, polls every 5 ms                  | 16.3               | 22.8     | 272             | 2.44                  |
+| DBOS, polls every 1 s, no slot limit    | 539                | 1,001    | 262             | 0.14                  |
+
+## Reading the results
+
+- **One task at a time: Celery is faster.** It pushes work to idle workers; Rustvello
+  and DBOS poll. Celery answers in 12 to 17 ms, and Rustvello with its default
+  poll of 50 ms in 30 to 35 ms. Polling every 5 ms brings Rustvello on PostgreSQL to 19 ms, for about
+  five times the idle CPU.
+- **Many tasks at once: it depends on the storage.** Rustvello on PostgreSQL (294 tasks/s)
+  and Celery on RabbitMQ (265) are close. Rustvello on SQLite runs about 50 per second:
+  SQLite has one writer at a time and waits for the disk at every commit. On Redis,
+  Rustvello is slower than Celery on the same Redis (47 against 87).
+- **DBOS needs a setting for this kind of work.** Its default of one poll per second,
+  with 4 slots, limits it to about 4 tasks per second. With a 5 ms poll or without the
+  slot limit it reaches 262 to 272.
+- **Bulk submit** is where Rustvello on SQLite and PostgreSQL gains most: over 6 times
+  the rate of DBOS and more than 30 times that of Celery. On Redis, MongoDB and RabbitMQ
+  it gains little or nothing.
+- **Idle CPU.** Celery uses the least. Rustvello on Redis uses the most: about 19% of one
+  core while it has nothing to do.
+- **Memory.** A Rustvello worker with 4 threads uses 31 to 46 MB, DBOS 63 MB, Celery's
+  parent and 4 children 135 to 208 MB.
+- **Recovery** follows each system's way to detect a dead worker, not its speed. RabbitMQ
+  gives a Celery task back as soon as the connection drops. Rustvello waits until the last
+  heartbeat is 5 s old. Celery on Redis restores tasks when a worker starts (only those
+  already older than the visibility timeout) and otherwise on every tenth 10-second
+  check, so about 100 s even with a 5 s timeout. With default settings Rustvello waits
+  5 minutes and Celery on Redis one hour.
+- **At-least-once** is the common contract: every system ran the killed task's body
+  twice. See [Idempotency](idempotency.md).
 
 ## Caveats
 
 - One machine; client, workers and storage compete for CPU. Compare systems within
   this page, not with numbers from other hardware, and rerun on your own before
   deciding.
-- fsync is not equal. In the 0.7.0 runs SQLite ran on the macOS host, where `fsync()`
-  does not force the drive cache (`F_FULLFSYNC`) unless `PRAGMA fullfsync` is set; the
-  containers wrote through Docker Desktop's Linux VM and its virtual disk. On a
-  Linux host with local disks all systems fsync to the device, and SQLite's
-  advantage is expected to shrink.
+- The disk decides much of the burst rate: a drive with a faster fsync changes the
+  numbers and can change the order. On macOS SQLite's commits do not reach the drive in
+  the same way, so results from a Mac favour SQLite.
 - Trivial tasks measure overhead only. With tasks that take tens of milliseconds
   or more, the differences in dispatch overhead matter less.
 - A few runs of 200 + 300 tasks and 3 kills per system are enough to see differences
@@ -182,5 +207,5 @@ uv run --script benchmarks/run_all.py
 This installs the latest Rustvello from PyPI (`--rustvello-version 0.16.0` picks
 another one), starts the containers, measures everything, writes the results and these
 tables to `benchmarks/results/`, and removes what it started. It takes about 2 hours.
-[`benchmarks/README.md`](../benchmarks/README.md) explains the options and how each
+[`benchmarks/README.md`](https://github.com/pynenc/rustvello/blob/main/benchmarks/README.md) explains the options and how each
 system is set up.

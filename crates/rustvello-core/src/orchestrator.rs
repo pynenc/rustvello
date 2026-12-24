@@ -97,12 +97,17 @@ pub fn require_not_started(
     ) {
         return Ok(());
     }
-    Err(RustvelloError::InvalidStatusTransition {
+    Err(claim_refused(invocation_id, status))
+}
+
+/// The error for a worker that lost the race for an invocation.
+pub fn claim_refused(invocation_id: &InvocationId, status: InvocationStatus) -> RustvelloError {
+    RustvelloError::InvalidStatusTransition {
         invocation_id: invocation_id.clone(),
         from_status: status,
         to_status: InvocationStatus::Pending,
         allowed_statuses: status.valid_transitions().to_vec(),
-    })
+    }
 }
 
 /// Invocation lifecycle and status management.
