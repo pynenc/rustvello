@@ -4,6 +4,12 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+### Documentation
+
+- **The benchmark page has new numbers.** Rustvello 0.16.0 on SQLite, PostgreSQL, Redis,
+  MongoDB and RabbitMQ, next to Celery and DBOS, measured five times each on a quiet
+  Linux machine. See [Benchmark](benchmarks.md).
+
 ## 0.16.2 - 2026-12-24
 
 Two fixes for tasks and workflows that wait for a child with `.result()`, and the missing

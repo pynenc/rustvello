@@ -187,6 +187,9 @@ second repetition measures the systems in reverse order.
 | -------------------- | ------------------------------------- | ------------------------------------------------------------- |
 | `rustvello-sqlite`   | none (a file)                         | `python -m rustvello.worker bench_tasks:app --workers 4`      |
 | `rustvello-postgres` | PostgreSQL                            | same                                                          |
+| `rustvello-redis`    | Redis with AOF `appendfsync always`   | same                                                          |
+| `rustvello-mongo`    | MongoDB                               | same                                                          |
+| `rustvello-rabbitmq` | RabbitMQ, plus MongoDB for the rest   | same                                                          |
 | `celery-redis`       | Redis with AOF `appendfsync always`   | `celery -A bench_tasks worker --concurrency 4 --pool prefork` |
 | `celery-rabbitmq`    | RabbitMQ, plus PostgreSQL for results | same                                                          |
 | `dbos-postgres`      | PostgreSQL                            | a script that calls `DBOS.launch()`: `python dbos_worker.py`  |
