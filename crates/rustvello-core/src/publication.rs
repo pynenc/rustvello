@@ -137,6 +137,18 @@ pub trait RuntimePublication: Send + Sync {
         })
     }
 
+    /// [`OrchestratorStatus::claim_not_started`](crate::orchestrator::OrchestratorStatus::claim_not_started)
+    /// with the effects of [`PublicationChange::Status`], in one transaction.
+    /// `None`: not supported, and nothing was done.
+    async fn claim_not_started(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<Option<InvocationStatusRecord>> {
+        let _ = (invocation_id, runner_id);
+        Ok(None)
+    }
+
     async fn begin_execution(
         &self,
         invocation_id: &InvocationId,

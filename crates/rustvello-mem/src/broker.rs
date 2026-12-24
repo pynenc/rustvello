@@ -226,6 +226,12 @@ impl Broker for MemBroker {
         self.count_invocations_in_queues(&[], task_id).await
     }
 
+    async fn forget_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
+        let mut queue = self.queue.lock().await;
+        queue.retain(|item| item.invocation_id != *invocation_id);
+        Ok(())
+    }
+
     async fn purge(&self, task_id: Option<&TaskId>) -> RustvelloResult<()> {
         let mut queue = self.queue.lock().await;
         match task_id {

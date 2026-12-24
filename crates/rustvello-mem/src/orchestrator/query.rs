@@ -162,7 +162,7 @@ impl OrchestratorQuery for MemOrchestrator {
 
     async fn get_blocking_invocations(&self, max_num: usize) -> RustvelloResult<Vec<InvocationId>> {
         let state = self.state.lock().await;
-        // Find invocations that have waiters, are in an available-for-run status,
+        // Find invocations that have waiters, are not started yet,
         // and are NOT themselves waiting on another invocation (circular dep filter).
         let mut result = Vec::new();
         for (waited_on, waiter_ids) in &state.waiters {
@@ -174,7 +174,10 @@ impl OrchestratorQuery for MemOrchestrator {
                 continue;
             }
             if let Some(record) = state.status_records.get(waited_on) {
-                if record.status.is_available_for_run() {
+                if matches!(
+                    record.status,
+                    InvocationStatus::Registered | InvocationStatus::Rerouted
+                ) {
                     result.push(InvocationId::from_string(Arc::clone(waited_on)));
                     if result.len() >= max_num {
                         break;

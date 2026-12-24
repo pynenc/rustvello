@@ -2071,3 +2071,93 @@ async fn rejected_completion_after_a_reroute_releases_the_slot() {
         "the taken-over attempt released its concurrency slot"
     );
 }
+
+/// A runner with one queued child that always fails and is retried after a
+/// minute, and a parent that can wait for it.
+async fn runner_with_failing_child() -> (
+    PersistentTokioRunner,
+    Arc<dyn InvocationControlBackend>,
+    InvocationId,
+    InvocationId,
+) {
+    let broker: Arc<dyn Broker> = Arc::new(rustvello_mem::broker::MemBroker::new());
+    let orchestrator: Arc<dyn InvocationControlBackend> =
+        Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new());
+    let state_backend: Arc<dyn StateBackend> =
+        Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
+    let task_id = TaskId::new("test", "failing");
+    let mut config = TaskConfig::default();
+    config.max_retries = 3;
+    config.retry_delay_ms = 60_000;
+    let mut registry = TaskRegistry::new();
+    registry
+        .register(TaskDefinition::new(
+            task_id.clone(),
+            config,
+            Arc::new(|_args: String| Err(RustvelloError::runner_err("no answer".to_string()))),
+        ))
+        .unwrap();
+    let runner = PersistentTokioRunner::new(
+        "test-app".to_string(),
+        AppConfig::default(),
+        Arc::clone(&broker),
+        Arc::clone(&orchestrator),
+        Arc::clone(&state_backend),
+        Arc::new(registry),
+        None,
+    );
+    let call = CallDTO::new(task_id.clone(), SerializedArguments::new());
+    let parent = orchestrator.register_invocation(&call).await.unwrap();
+    let child = orchestrator.register_invocation(&call).await.unwrap();
+    let invocation = InvocationDTO::new(child.clone(), task_id.clone(), call.call_id.clone());
+    state_backend
+        .upsert_invocation(&invocation, &call)
+        .await
+        .unwrap();
+    broker
+        .route_invocation_for_task(&child, &task_id)
+        .await
+        .unwrap();
+    (runner, orchestrator, parent, child)
+}
+
+/// A child that a worker took past its queue leaves its queue entry behind. That
+/// entry must not start the retry before its delay is over.
+#[tokio::test]
+async fn test_left_behind_queue_entry_does_not_start_the_retry() {
+    let (runner, orchestrator, parent, child) = runner_with_failing_child().await;
+    orchestrator.set_waiting_for(&parent, &child).await.unwrap();
+
+    assert!(runner.run_one().await.unwrap());
+    let status = orchestrator.get_invocation_status(&child).await.unwrap();
+    assert_eq!(status.status, InvocationStatus::Retry);
+
+    assert!(!runner.run_one().await.unwrap(), "the retry is not due yet");
+    let status = orchestrator.get_invocation_status(&child).await.unwrap();
+    assert_eq!(status.status, InvocationStatus::Retry);
+}
+
+/// A worker that got the child from the queue, but takes it only after another
+/// worker has run it, must not start the retry either.
+#[tokio::test]
+async fn test_late_claim_does_not_start_the_retry() {
+    let (runner, orchestrator, parent, child) = runner_with_failing_child().await;
+    let late = runner.control_plane.claim_next().await.unwrap().unwrap();
+    assert_eq!(late.invocation_id, child);
+    assert!(!late.skips_queue);
+
+    orchestrator.set_waiting_for(&parent, &child).await.unwrap();
+    assert!(runner.run_one().await.unwrap());
+
+    let refused = runner
+        .control_plane
+        .lifecycle()
+        .take(&late, &RunnerId::new())
+        .await;
+    assert!(
+        matches!(refused, Err(RustvelloError::InvalidStatusTransition { .. })),
+        "{refused:?}"
+    );
+    let status = orchestrator.get_invocation_status(&child).await.unwrap();
+    assert_eq!(status.status, InvocationStatus::Retry);
+}

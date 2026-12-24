@@ -2,33 +2,34 @@ use std::sync::Arc;
 
 use rustvello_core::context::RunnerContext;
 use rustvello_core::error::RustvelloResult;
-use rustvello_proto::identifiers::{InvocationId, RunnerId};
+use rustvello_proto::identifiers::RunnerId;
 use tracing::Instrument;
 
 use super::PersistentTokioRunner;
+use crate::orchestration::Candidate;
 use crate::runner::executor_common::{execute_invocation_common, ExecutionDeps};
 
 impl PersistentTokioRunner {
     /// Execute a single invocation using the given worker's identity.
     pub(super) async fn execute_invocation(
         &self,
-        invocation_id: &InvocationId,
+        candidate: &Candidate,
         worker_runner_id: &RunnerId,
         worker_ctx: &RunnerContext,
     ) -> RustvelloResult<()> {
         let inv_span = tracing::info_span!(
             "invocation",
-            invocation_id = %invocation_id,
+            invocation_id = %candidate.invocation_id,
             task_id = tracing::field::Empty,
         );
-        self.execute_invocation_inner(invocation_id, worker_runner_id, worker_ctx)
+        self.execute_invocation_inner(candidate, worker_runner_id, worker_ctx)
             .instrument(inv_span)
             .await
     }
 
     async fn execute_invocation_inner(
         &self,
-        invocation_id: &InvocationId,
+        candidate: &Candidate,
         worker_runner_id: &RunnerId,
         worker_ctx: &RunnerContext,
     ) -> RustvelloResult<()> {
@@ -47,7 +48,7 @@ impl PersistentTokioRunner {
 
         execute_invocation_common(
             &deps,
-            invocation_id,
+            candidate,
             worker_runner_id,
             "Worker",
             worker_ctx,

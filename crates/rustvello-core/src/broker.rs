@@ -203,6 +203,18 @@ pub trait Broker: Send + Sync {
     /// Count queued invocations, optionally filtered by task.
     async fn count_invocations(&self, task_id: Option<&TaskId>) -> RustvelloResult<usize>;
 
+    /// Drop the queue entries of an invocation that a worker took without them,
+    /// because somebody waits for it. An entry left behind would start a later
+    /// retry of it before the retry's delay is over.
+    ///
+    /// Only called when the backends do not publish in one transaction; those
+    /// that do replace the entry with the retry's own. The default does nothing,
+    /// for brokers that cannot remove a single entry.
+    async fn forget_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
+        let _ = invocation_id;
+        Ok(())
+    }
+
     /// Remove all queued invocations.
     async fn purge(&self, task_id: Option<&TaskId>) -> RustvelloResult<()>;
 }

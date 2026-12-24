@@ -190,7 +190,7 @@ impl OrchestratorQuery for RedisOrchestrator {
             if let Ok(record) = self.get_invocation_status(&inv_id).await {
                 if matches!(
                     record.status,
-                    InvocationStatus::Registered | InvocationStatus::Pending
+                    InvocationStatus::Registered | InvocationStatus::Rerouted
                 ) {
                     result.push(inv_id);
                 }

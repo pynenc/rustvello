@@ -9,7 +9,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rustvello_core::orchestrator::MAX_WAKES_PER_KEY;
+use rustvello_core::orchestrator::{require_not_started, MAX_WAKES_PER_KEY};
 use rustvello_core::{
     error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult},
     execution::IDENTITY_KEY,
@@ -298,6 +298,25 @@ impl RuntimePublication for PostgresPublication {
         tx.commit().await?;
         boundary("signal.after_commit", id).await?;
         Ok(SignalOutcome::Accepted)
+    }
+
+    async fn claim_not_started(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+    ) -> RustvelloResult<Option<InvocationStatusRecord>> {
+        boundary("status.PENDING.before_begin", id.as_str()).await?;
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        // Locks the row: nobody changes the status before the commit.
+        let old = current(&tx, id).await?;
+        require_not_started(id, old.status)?;
+        let record = transition(&tx, id, runner, &old, InvocationStatus::Pending).await?;
+        boundary("status.PENDING.status_history", id.as_str()).await?;
+        boundary("status.PENDING.before_commit", id.as_str()).await?;
+        tx.commit().await?;
+        boundary("status.PENDING.after_commit", id.as_str()).await?;
+        Ok(Some(record))
     }
 
     async fn begin_execution(

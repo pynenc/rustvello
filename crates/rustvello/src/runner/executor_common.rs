@@ -26,7 +26,7 @@ use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::InvocationStatus;
 
 use crate::orchestration::workflow_events::is_workflow_root;
-use crate::orchestration::Orchestrator as InvocationOrchestrator;
+use crate::orchestration::{Candidate, Orchestrator as InvocationOrchestrator};
 use crate::runner::attempt::{supervise, AttemptLimits, Interruption};
 use crate::runner::executor::TaskExecutor;
 use crate::runner::retry_policy;
@@ -66,7 +66,7 @@ pub(crate) struct ExecutionDeps {
 /// invocation lifecycle around it.
 pub(crate) async fn execute_invocation_common(
     deps: &ExecutionDeps,
-    invocation_id: &InvocationId,
+    candidate: &Candidate,
     worker_runner_id: &RunnerId,
     runner_label: &str,
     worker_ctx: &RunnerContext,
@@ -79,7 +79,7 @@ pub(crate) async fn execute_invocation_common(
             worker_ctx.clone(),
             execute_invocation_scoped(
                 deps,
-                invocation_id,
+                candidate,
                 worker_runner_id,
                 runner_label,
                 worker_ctx,
@@ -91,18 +91,15 @@ pub(crate) async fn execute_invocation_common(
 
 async fn execute_invocation_scoped(
     deps: &ExecutionDeps,
-    invocation_id: &InvocationId,
+    candidate: &Candidate,
     worker_runner_id: &RunnerId,
     runner_label: &str,
     worker_ctx: &RunnerContext,
     executor: &dyn TaskExecutor,
 ) -> RustvelloResult<()> {
     // --- 1. Claim ownership ---
-    match deps
-        .lifecycle
-        .set_invocation_status(invocation_id, InvocationStatus::Pending, worker_runner_id)
-        .await
-    {
+    let invocation_id = &candidate.invocation_id;
+    match deps.lifecycle.take(candidate, worker_runner_id).await {
         Ok(_) => {}
         Err(RustvelloError::InvalidStatusTransition {
             from_status,

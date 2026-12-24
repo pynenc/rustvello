@@ -8,7 +8,7 @@ use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
 
-use crate::error::RustvelloResult;
+use crate::error::{RustvelloError, RustvelloResult};
 
 /// A recorded execution of the atomic global service by a specific runner.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +85,26 @@ impl<
 // OrchestratorStatus — registration, status transitions, retries, cleanup
 // ===========================================================================
 
+/// Fail unless `status` is one that no worker has taken yet; the check of
+/// [`OrchestratorStatus::claim_not_started`].
+pub fn require_not_started(
+    invocation_id: &InvocationId,
+    status: InvocationStatus,
+) -> RustvelloResult<()> {
+    if matches!(
+        status,
+        InvocationStatus::Registered | InvocationStatus::Rerouted
+    ) {
+        return Ok(());
+    }
+    Err(RustvelloError::InvalidStatusTransition {
+        invocation_id: invocation_id.clone(),
+        from_status: status,
+        to_status: InvocationStatus::Pending,
+        allowed_statuses: status.valid_transitions().to_vec(),
+    })
+}
+
 /// Invocation lifecycle and status management.
 ///
 /// Handles registration, status transitions, retry tracking, and cleanup
@@ -156,6 +176,24 @@ pub trait OrchestratorStatus: Send + Sync {
         status: InvocationStatus,
         runner_id: Option<&RunnerId>,
     ) -> RustvelloResult<InvocationStatusRecord>;
+
+    /// Take an invocation that somebody waits for past its queue: set `Pending`,
+    /// but only if no worker has started it. Otherwise the error is
+    /// `InvalidStatusTransition`; in particular a retry, whose delay is known
+    /// only to its queue entry, is never taken this way.
+    ///
+    /// Backends that can should check and write in one step. The default checks
+    /// first, so a retry stored between the two could still start early.
+    async fn claim_not_started(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        let status = self.get_invocation_status(invocation_id).await?.status;
+        require_not_started(invocation_id, status)?;
+        self.set_invocation_status(invocation_id, InvocationStatus::Pending, Some(runner_id))
+            .await
+    }
 
     // --- Introspection ---
 
@@ -530,8 +568,9 @@ pub trait OrchestratorQuery: OrchestratorStatus {
 
     /// Get invocations that are blocking other invocations but are not blocked themselves.
     ///
-    /// Returns up to `max_num` invocations that have waiters but are themselves
-    /// in an available-for-run status.
+    /// Returns up to `max_num` invocations that have waiters and are not started
+    /// yet (`Registered` or `Rerouted`). One in `Retry` is not among them: its
+    /// delay is known only to the queue, which delivers it when it is due.
     /// Mirrors pynenc's `BaseBlockingControl.get_blocking_invocations`.
     async fn get_blocking_invocations(&self, max_num: usize) -> RustvelloResult<Vec<InvocationId>>;
 

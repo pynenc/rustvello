@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::orchestrator::OrchestratorStatus;
+use rustvello_core::orchestrator::{require_not_started, OrchestratorStatus};
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
@@ -27,6 +27,79 @@ const CONTROL_RECORDS: &[(&str, &str)] = &[
     ("invocations", "invocation_id"),
     ("auto_purge_schedule", "invocation_id"),
 ];
+
+impl PostgresOrchestrator {
+    /// The checked status change; `not_started` as in `claim_not_started`.
+    async fn change_status(
+        &self,
+        invocation_id: &InvocationId,
+        status: InvocationStatus,
+        runner_id: Option<&RunnerId>,
+        not_started: bool,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        use rustvello_proto::status::status_record_transition;
+
+        let mut client = self.db.conn().await?;
+
+        // Use a transaction to atomically check-and-set status.
+        let tx = client.transaction().await.map_err(pg_err)?;
+
+        let row = tx
+            .query_opt(
+                "SELECT status, runner_id, timestamp FROM status_records WHERE invocation_id = $1 FOR UPDATE",
+                &[&invocation_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?
+            .ok_or_else(|| RustvelloError::InvocationNotFound { invocation_id: invocation_id.clone() })?;
+
+        let current_status_str: String = row.get(0);
+        let current_runner_id_str: Option<String> = row.get(1);
+        let current_ts: chrono::DateTime<Utc> = row.get(2);
+        let current_status = parse_status(&current_status_str)?;
+        if not_started {
+            require_not_started(invocation_id, current_status)?;
+        }
+        let current_record = InvocationStatusRecord {
+            status: current_status,
+            runner_id: current_runner_id_str.map(RunnerId::from_string),
+            timestamp: current_ts,
+        };
+
+        let new_record = status_record_transition(Some(&current_record), status, runner_id)
+            .map_err(|e| {
+                rustvello_core::error::status_machine_error_to_rustvello(
+                    e,
+                    invocation_id,
+                    current_status,
+                )
+            })?;
+
+        let status_str = status.to_string();
+        let runner_id_str = new_record
+            .runner_id
+            .as_ref()
+            .map(|r| r.as_str().to_string());
+
+        tx.execute(
+            "UPDATE status_records SET status = $1, runner_id = $2, timestamp = $3 WHERE invocation_id = $4",
+            &[&status_str, &runner_id_str as &(dyn tokio_postgres::types::ToSql + Sync), &new_record.timestamp, &invocation_id.as_str()],
+        )
+        .await
+        .map_err(pg_err)?;
+
+        tx.execute(
+            "UPDATE invocations SET status = $1, updated_at = $2 WHERE invocation_id = $3",
+            &[&status_str, &new_record.timestamp, &invocation_id.as_str()],
+        )
+        .await
+        .map_err(pg_err)?;
+
+        tx.commit().await.map_err(pg_err)?;
+
+        Ok(new_record)
+    }
+}
 
 #[async_trait]
 impl OrchestratorStatus for PostgresOrchestrator {
@@ -120,64 +193,22 @@ impl OrchestratorStatus for PostgresOrchestrator {
         status: InvocationStatus,
         runner_id: Option<&RunnerId>,
     ) -> RustvelloResult<InvocationStatusRecord> {
-        use rustvello_proto::status::status_record_transition;
-
-        let mut client = self.db.conn().await?;
-
-        // Use a transaction to atomically check-and-set status.
-        let tx = client.transaction().await.map_err(pg_err)?;
-
-        let row = tx
-            .query_opt(
-                "SELECT status, runner_id, timestamp FROM status_records WHERE invocation_id = $1 FOR UPDATE",
-                &[&invocation_id.as_str()],
-            )
+        self.change_status(invocation_id, status, runner_id, false)
             .await
-            .map_err(pg_err)?
-            .ok_or_else(|| RustvelloError::InvocationNotFound { invocation_id: invocation_id.clone() })?;
+    }
 
-        let current_status_str: String = row.get(0);
-        let current_runner_id_str: Option<String> = row.get(1);
-        let current_ts: chrono::DateTime<Utc> = row.get(2);
-        let current_status = parse_status(&current_status_str)?;
-        let current_record = InvocationStatusRecord {
-            status: current_status,
-            runner_id: current_runner_id_str.map(RunnerId::from_string),
-            timestamp: current_ts,
-        };
-
-        let new_record = status_record_transition(Some(&current_record), status, runner_id)
-            .map_err(|e| {
-                rustvello_core::error::status_machine_error_to_rustvello(
-                    e,
-                    invocation_id,
-                    current_status,
-                )
-            })?;
-
-        let status_str = status.to_string();
-        let runner_id_str = new_record
-            .runner_id
-            .as_ref()
-            .map(|r| r.as_str().to_string());
-
-        tx.execute(
-            "UPDATE status_records SET status = $1, runner_id = $2, timestamp = $3 WHERE invocation_id = $4",
-            &[&status_str, &runner_id_str as &(dyn tokio_postgres::types::ToSql + Sync), &new_record.timestamp, &invocation_id.as_str()],
+    async fn claim_not_started(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        self.change_status(
+            invocation_id,
+            InvocationStatus::Pending,
+            Some(runner_id),
+            true,
         )
         .await
-        .map_err(pg_err)?;
-
-        tx.execute(
-            "UPDATE invocations SET status = $1, updated_at = $2 WHERE invocation_id = $3",
-            &[&status_str, &new_record.timestamp, &invocation_id.as_str()],
-        )
-        .await
-        .map_err(pg_err)?;
-
-        tx.commit().await.map_err(pg_err)?;
-
-        Ok(new_record)
     }
 
     async fn register_invocation_with_id(

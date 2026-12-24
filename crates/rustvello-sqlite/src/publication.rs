@@ -7,7 +7,7 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension, Transaction};
 use rustvello_core::error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult};
 use rustvello_core::execution::IDENTITY_KEY;
-use rustvello_core::orchestrator::MAX_WAKES_PER_KEY;
+use rustvello_core::orchestrator::{require_not_started, MAX_WAKES_PER_KEY};
 use rustvello_core::publication::{
     PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
     SubmissionPublication, SuspendPublication,
@@ -376,6 +376,32 @@ impl RuntimePublication for SqlitePublication {
             tx.commit().map_err(sql_err)?;
             point("after_commit")?;
             Ok(SignalOutcome::Accepted)
+        })
+        .await
+    }
+
+    async fn claim_not_started(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+    ) -> RustvelloResult<Option<InvocationStatusRecord>> {
+        let db = Arc::clone(&self.db);
+        let id = id.clone();
+        let runner = runner.clone();
+        blocking(move || {
+            let point = |stage: &str| boundary(&format!("status.PENDING.{stage}"), id.as_str());
+            point("before_begin")?;
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let old = current(&tx, &id)?;
+            require_not_started(&id, old.status)?;
+            let record = transition(&tx, &id, &runner, &old, InvocationStatus::Pending)?;
+            point("status_history")?;
+            point("before_commit")?;
+            tx.commit().map_err(sql_err)?;
+            point("after_commit")?;
+            Ok(Some(record))
         })
         .await
     }

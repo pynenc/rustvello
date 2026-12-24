@@ -230,6 +230,15 @@ impl Broker for Mongo3Broker {
     }
 
     /// Removes due and delayed entries alike.
+    async fn forget_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
+        let db = self.pool.db().await?;
+        db.collection::<Document>(COLLECTION)
+            .delete_many(doc! { "invocation_id": invocation_id.to_string() }, None)
+            .await
+            .map_err(mongo_err)?;
+        Ok(())
+    }
+
     async fn purge(&self, task_id: Option<&TaskId>) -> RustvelloResult<()> {
         let filter = task_id.map_or_else(Document::new, |task_id| {
             doc! { "task_id": task_id.to_string() }

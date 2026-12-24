@@ -183,7 +183,7 @@ impl OrchestratorQuery for PostgresOrchestrator {
             .query(
                 "SELECT DISTINCT w.waited_on_id FROM waiting_for w
                  JOIN status_records sr ON w.waited_on_id = sr.invocation_id
-                 WHERE sr.status IN ('REGISTERED', 'PENDING', 'RUNNING')
+                 WHERE sr.status IN ('REGISTERED', 'REROUTED')
                    AND NOT EXISTS (
                        SELECT 1 FROM waiting_for w2
                        WHERE w2.waiter_id = w.waited_on_id

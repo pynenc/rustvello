@@ -35,6 +35,28 @@ pub async fn test_fifo_ordering(broker: &dyn Broker) {
     assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
 }
 
+/// All entries of a forgotten invocation go, also a delayed one, and no other.
+///
+/// Not part of the suite macros: a broker may keep the default, which does
+/// nothing.
+pub async fn test_forget_invocation(broker: &dyn Broker) {
+    let task = test_task_id("forgotten");
+    let forgotten = InvocationId::new();
+    let kept = InvocationId::new();
+    let delay = std::time::Duration::from_millis(300);
+    for id in [&forgotten, &kept] {
+        broker.route_invocation_for_task(id, &task).await.unwrap();
+    }
+    broker
+        .route_invocation_after(&forgotten, Some(&task), "default", 0.0, delay)
+        .await
+        .unwrap();
+    broker.forget_invocation(&forgotten).await.unwrap();
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), Some(kept));
+    tokio::time::sleep(delay * 2).await;
+    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+}
+
 /// Logical queues are isolated and priorities apply only within one queue.
 pub async fn test_named_queues_and_priorities(broker: &dyn Broker) {
     let task = test_task_id("priority_task");

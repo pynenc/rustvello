@@ -189,7 +189,10 @@ impl OrchestratorQuery for MongoOrchestrator {
             }
             let inv_id = InvocationId::from_string(id);
             if let Ok(record) = self.get_invocation_status(&inv_id).await {
-                if record.status.is_available_for_run() {
+                if matches!(
+                    record.status,
+                    InvocationStatus::Registered | InvocationStatus::Rerouted
+                ) {
                     result.push(inv_id);
                     if result.len() >= max_num {
                         break;

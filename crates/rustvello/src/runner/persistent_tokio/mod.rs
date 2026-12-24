@@ -402,8 +402,8 @@ impl Runner for PersistentTokioRunner {
             ));
         let result = async {
             match self.control_plane.claim_next().await? {
-                Some(inv_id) => {
-                    self.execute_invocation(&inv_id, &worker_runner_id, &worker_ctx)
+                Some(candidate) => {
+                    self.execute_invocation(&candidate, &worker_runner_id, &worker_ctx)
                         .await?;
                     Ok(true)
                 }
