@@ -415,7 +415,7 @@ class BackgroundModel(FunctionModel):
     """A provider that is asked again later until its job is done."""
 
     def continuation_delay(self, response: ModelResponse) -> float | None:
-        return 0.05
+        return 0.5  # a delay that is over before the workflow gets to it does not give the worker back
 
 
 def test_polling_a_background_job_holds_no_worker(app: App) -> None:
