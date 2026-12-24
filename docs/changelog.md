@@ -4,6 +4,10 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+- The wheel for Intel Macs is optional: every release tries to build it, and no longer
+  waits for it. When it is missing, `pip` compiles Rustvello on those machines, which
+  needs Rust.
+
 ## 0.16.2 - 2026-12-24
 
 Two fixes for tasks and workflows that wait for a child with `.result()`, and the missing

@@ -43,6 +43,7 @@ jobs:
       version: ${{ steps.compute-version.outputs.version }}
       tag: ${{ steps.check-version.outputs.tag }}
       wheels: ${{ steps.wheels.outputs.wheels }}
+      optional_wheels: ${{ steps.wheels.outputs.optional_wheels }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -90,6 +91,7 @@ jobs:
       pull-requests: read
     outputs:
       wheels: ${{ steps.wheels.outputs.wheels }}
+      optional_wheels: ${{ steps.wheels.outputs.optional_wheels }}
       version: ${{ steps.set-version.outputs.version }}
       pep440_version: ${{ steps.set-version.outputs.pep440_version }}
     steps:
@@ -204,7 +206,7 @@ jobs:
       matrix:
         # scripts/ci_wheels.py: every platform on main, no macOS on pull requests.
         include: ${{ fromJSON(needs.check-version.outputs.wheels || needs.pr-version.outputs.wheels) }}
-    steps:
+    steps: &wheel-steps
       - name: Check out the repository
         uses: actions/checkout@v7
 
@@ -254,8 +256,27 @@ jobs:
       - name: Upload wheel
         uses: actions/upload-artifact@v7
         with:
-          name: wheel-${{ matrix.os }}-${{ matrix.target }}
+          # Not `wheel-…` for an optional one: the release publishes `wheel-*`.
+          name: ${{ github.job == 'build-optional-wheels' && 'optional-wheel' || 'wheel' }}-${{ matrix.os }}-${{ matrix.target }}
           path: dist/*.whl
+
+  # ── Optional wheels (Intel Macs) ──
+  # Nothing waits for this job: it often gets no macOS machine, and that held up
+  # 0.16.2. Run it again (`gh run rerun <run> --job <job>`) to add the wheel later.
+  build-optional-wheels:
+    name: Build optional wheels (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    needs: [check-version, pr-version]
+    if: >-
+      always() &&
+      (needs.check-version.result == 'success' || needs.pr-version.result == 'success') &&
+      (needs.check-version.outputs.optional_wheels || needs.pr-version.outputs.optional_wheels) != '[]'
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check-version.outputs.optional_wheels || needs.pr-version.outputs.optional_wheels) }}
+    steps: *wheel-steps
 
   # ── Publish to PyPI (main push with version bump, or manual) ──
   publish-to-pypi:
@@ -326,6 +347,47 @@ jobs:
         run: |
           echo "### 📦 Published to PyPI" >> "$GITHUB_STEP_SUMMARY"
           echo "Version: \`${{ needs.check-version.outputs.version }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Adds the optional wheels to a version that is already on PyPI.
+  publish-optional-wheels:
+    name: Add the optional wheels to PyPI
+    needs: [publish-to-pypi, build-optional-wheels]
+    if: >-
+      always() &&
+      needs.publish-to-pypi.result == 'success' &&
+      needs.build-optional-wheels.result == 'success'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      # A failed optional build also counts as a success here (continue-on-error),
+      # and then there is no artifact.
+      - name: Look for optional wheels
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          found=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.name | startswith("optional-wheel-"))] | length')
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+          [ "$found" -gt 0 ] || echo "::notice::no optional wheel was built; pip builds from source there"
+
+      - name: Download the optional wheels
+        if: steps.look.outputs.found != '0'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: optional-wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to PyPI
+        if: steps.look.outputs.found != '0'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+          verbose: true
 
   # ── Tag and GitHub release (after the files are on PyPI) ──
   # The tag `v<version>` points at the published commit and the release text is

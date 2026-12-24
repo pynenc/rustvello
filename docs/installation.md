@@ -134,7 +134,9 @@ pip install rustvello
 
 ### Building from source
 
-If pre-built wheels are unavailable for your platform:
+If pre-built wheels are unavailable for your platform (a release may come without
+the one for Intel Macs), `pip install rustvello` compiles it, which needs
+[Rust](https://rustup.rs). From a checkout:
 
 ```bash
 # Install maturin
