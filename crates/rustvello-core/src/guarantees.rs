@@ -8,6 +8,13 @@
 
 use serde::Serialize;
 
+/// Profile of MongoDB on a replica set, where it has transactions.
+pub const MONGODB: &str = "mongodb";
+
+/// Profile of a standalone MongoDB server, which has no transactions. Its row
+/// joins the matrix together with the detection of the server's mode.
+pub const MONGODB_STANDALONE: &str = "mongodb-standalone";
+
 /// How strongly a backend provides one property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -254,7 +261,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             sleeps_and_signals: g(BestEffort, UNGUARDED_WAITS_NOTE, &[]),
         },
         BackendGuarantees {
-            backend: "mongodb",
+            backend: MONGODB,
             atomic_publication: g(
                 NotSupported,
                 "no co-located transaction; publication uses the ordered fallback path",

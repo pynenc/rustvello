@@ -122,7 +122,21 @@ pub trait OrchestratorStatus: Send + Sync {
         None
     }
 
+    /// Rate limits outside the claim ([`crate::rate`]). `None`: the backend has
+    /// none, and a runner refuses to start with a task that has a rate limit.
+    ///
+    /// The runner also refuses when the backend has a publication that does
+    /// not [limit rates](crate::publication::RuntimePublication::limits_rates).
+    fn rate_limits(&self) -> Option<std::sync::Arc<dyn crate::rate::RateLimitStore>> {
+        None
+    }
+
     /// Backend profile in the guarantee matrix ([`crate::guarantees`]).
+    ///
+    /// A backend whose promises depend on the server names the row of the mode it
+    /// found when it connected, and keeps it for the life of the process: MongoDB is
+    /// [`MONGODB`](crate::guarantees::MONGODB) on a replica set and
+    /// [`MONGODB_STANDALONE`](crate::guarantees::MONGODB_STANDALONE) otherwise.
     fn guarantee_profile(&self) -> Option<&'static str> {
         None
     }
@@ -319,6 +333,10 @@ impl ParkedInvocation {
     }
 }
 
+/// How long a place may be held by a run that is not `Pending` or `Running` before
+/// [`OrchestratorConcurrency::release_stale_places`] may take it back.
+pub const PLACE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Concurrency control operations.
 ///
 /// Manages the concurrency index that tracks which invocations are currently
@@ -384,6 +402,36 @@ pub trait OrchestratorConcurrency: Send + Sync {
         } else {
             Ok(false)
         }
+    }
+
+    /// Give back places lost in a crash, at most `limit`, and return the tasks they
+    /// belong to, each once; the caller then wakes parked runs of those tasks. Part
+    /// of every maintenance pass.
+    ///
+    /// Only for backends that give a place back in a step of its own, after the end
+    /// of the attempt is saved. The default finds nothing: where both are one
+    /// transaction, no place gets lost.
+    ///
+    /// A place is stale when it was taken or confirmed `held_for` or longer ago, on
+    /// the database's clock, and its run then has a final status, is `Retry` or
+    /// `ConcurrencyControlled`, or does not exist. The others keep theirs: a run
+    /// that is `Registered` or `Rerouted` still has its queue entry and uses its
+    /// place when it is delivered, and one in the line of a rate limit
+    /// ([`crate::rate`]) keeps it in any status.
+    ///
+    /// Read the time first, then the status, then remove the place only if it was
+    /// not confirmed since (compare its time or a counter). A worker so slow that
+    /// [`PLACE_GRACE`] passes between taking the place and `Pending` must confirm
+    /// it after `Pending`, with [`Self::try_acquire_concurrency_slot`], which also
+    /// renews a place the run has; if that is refused, the run goes back to its
+    /// queue. So the limit holds also then.
+    async fn release_stale_places(
+        &self,
+        held_for: std::time::Duration,
+        limit: usize,
+    ) -> RustvelloResult<Vec<TaskId>> {
+        let _ = (held_for, limit);
+        Ok(Vec::new())
     }
 
     /// Park a refused run until a place of its key frees up.
@@ -486,6 +534,9 @@ where
 // OrchestratorBlocking — waiting and release for blocking invocations
 // ===========================================================================
 
+/// Most runs one [`OrchestratorBlocking::set_waiting_for_many`] statement records.
+pub const MAX_WAITING_BLOCK: usize = 500;
+
 /// Blocking control operations.
 ///
 /// Manages the waiting graph: which invocations are waiting on other
@@ -498,6 +549,33 @@ pub trait OrchestratorBlocking: Send + Sync {
         waiter: &InvocationId,
         waited_on: &InvocationId,
     ) -> RustvelloResult<()>;
+
+    /// Record that `waiter` waits for every one of `waited_on`, with one statement
+    /// per [`MAX_WAITING_BLOCK`] of them. Pairs already recorded stay; the order and
+    /// repeats do not matter; an empty slice does nothing.
+    ///
+    /// Not atomic as a whole: the records only give the runs priority.
+    async fn set_waiting_for_many(
+        &self,
+        waiter: &InvocationId,
+        waited_on: &[InvocationId],
+    ) -> RustvelloResult<()> {
+        for id in waited_on {
+            self.set_waiting_for(waiter, id).await?;
+        }
+        Ok(())
+    }
+
+    /// Remove everything `waiter` waits for, in one statement. Idempotent. Called
+    /// once when an attempt that waited has ended, and when such an attempt is
+    /// recovered from a dead worker.
+    ///
+    /// The default does nothing: the records then stay until the runs waited for
+    /// end, which only gives those runs priority.
+    async fn clear_waiting(&self, waiter: &InvocationId) -> RustvelloResult<()> {
+        let _ = waiter;
+        Ok(())
+    }
 
     /// Get invocations that are waiting on the given invocation.
     async fn get_waiters(&self, waited_on: &InvocationId) -> RustvelloResult<Vec<InvocationId>>;
@@ -578,6 +656,39 @@ pub trait OrchestratorQuery: OrchestratorStatus {
     /// delay is known only to the queue, which delivers it when it is due.
     /// Mirrors pynenc's `BaseBlockingControl.get_blocking_invocations`.
     async fn get_blocking_invocations(&self, max_num: usize) -> RustvelloResult<Vec<InvocationId>>;
+
+    /// Runs that somebody waits for and that a worker could take: `Registered`,
+    /// `Rerouted` or `Retry`, and not waiting for another run themselves. At most
+    /// `limit`, in one statement.
+    ///
+    /// The order is fixed (by id), so that a larger `limit` returns the same runs
+    /// and more. The caller checks language, queue and due time: it passes them to
+    /// [`Broker::deliver_waited`](crate::broker::Broker::deliver_waited), or takes
+    /// by id only those that are not in `Retry`. A run in the line of a rate limit
+    /// ([`crate::rate`]) is left out: it comes from its queue when it is called.
+    ///
+    /// The default is [`Self::get_blocking_invocations`], without those in `Retry`.
+    async fn get_waited_for(&self, limit: usize) -> RustvelloResult<Vec<InvocationId>> {
+        self.get_blocking_invocations(limit).await
+    }
+
+    /// The status of each of `invocation_ids`, in any order; unknown ones are
+    /// left out. A waiting body calls this at every poll, so backends answer with
+    /// one statement per 500 ids; the default reads one after the other.
+    async fn get_invocation_statuses(
+        &self,
+        invocation_ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, InvocationStatus)>> {
+        let mut statuses = Vec::with_capacity(invocation_ids.len());
+        for id in invocation_ids {
+            match self.get_invocation_status(id).await {
+                Ok(record) => statuses.push((id.clone(), record.status)),
+                Err(RustvelloError::InvocationNotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(statuses)
+    }
 
     /// Find existing invocations for a task, filtered by concurrency-control
     /// key arguments and statuses.

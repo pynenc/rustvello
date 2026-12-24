@@ -10,6 +10,10 @@ use crate::error::RustvelloResult;
 
 pub const DEFAULT_QUEUE: &str = "default";
 
+/// Most ids one [`Broker::deliver_waited`] call gets. A caller with more asks
+/// again with the next ones.
+pub const MAX_WAITED_IDS: usize = 500;
+
 /// Validate backend-independent queue and priority values.
 pub fn validate_routing(queue_name: &str, priority: f64) -> RustvelloResult<()> {
     if queue_name.is_empty()
@@ -147,6 +151,34 @@ pub trait Broker: Send + Sync {
             .retrieve_invocation_for_language_from_queue(language, queue_name)
             .await?;
         Ok(id.map(|id| Delivery::new(id, None)))
+    }
+
+    /// Whether [`Self::deliver_waited`] works. When `false` (a broker that cannot
+    /// pick one entry), a run somebody waits for is taken by its id past the
+    /// queue, and only while no worker has started it.
+    fn delivers_waited(&self) -> bool {
+        false
+    }
+
+    /// Deliver one of the runs `ids`, because somebody waits for them: the first
+    /// entry by priority, then age, that is due, belongs to one of `queues`, and
+    /// is work for `language`. The queues are equal here, whatever their order.
+    ///
+    /// Exactly [`Self::deliver_for_language_from_queue`] in all else: one atomic
+    /// step, the same lease or removal, and the entry in the answer where the
+    /// backend tells. An entry that is delayed, leased to another worker, or in
+    /// the line of a rate limit ([`crate::rate`]) is not due. `None` when nothing
+    /// fits; other entries are never touched. The cost depends on the number of
+    /// `ids`, not on the length of the queues; callers pass at most
+    /// [`MAX_WAITED_IDS`].
+    async fn deliver_waited(
+        &self,
+        ids: &[InvocationId],
+        language: TaskLanguage,
+        queues: &[String],
+    ) -> RustvelloResult<Option<Delivery>> {
+        let _ = (ids, language, queues);
+        Ok(None)
     }
 
     /// Count invocations in the selected logical queues.

@@ -411,6 +411,55 @@ impl WorkflowLifecycleEvent {
     }
 }
 
+/// Counter of starts delayed by a rate limit, one per run that joined a line.
+///
+/// OpenTelemetry has no agreed name for this. The only attribute is
+/// `rustvello.task.id`: the key would make one series per customer.
+pub const RATE_LIMIT_DELAYED_METRIC: &str = "rustvello.rate_limit.delayed_starts";
+
+/// Histogram, in seconds, of the time runs stood in the line of a rate limit.
+/// Same attribute as [`RATE_LIMIT_DELAYED_METRIC`].
+pub const RATE_LIMIT_WAIT_METRIC: &str = "rustvello.rate_limit.wait.duration";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RateLimitKind {
+    /// A worker's claim was refused, or a submitted run has others before it.
+    /// Emitted once per run and line, not again when a called run is refused.
+    Delayed,
+    /// A run that stood in the line started after `waited`.
+    Started { waited: Duration },
+}
+
+/// A rate limit ([`crate::rate`]) held a run back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitEvent {
+    pub worker: WorkerTelemetryContext,
+    pub task_id: TaskId,
+    pub kind: RateLimitKind,
+    pub event_time: DateTime<Utc>,
+}
+
+impl RateLimitEvent {
+    pub fn delayed(worker: WorkerTelemetryContext, task_id: TaskId) -> Self {
+        Self {
+            worker,
+            task_id,
+            kind: RateLimitKind::Delayed,
+            event_time: Utc::now(),
+        }
+    }
+
+    pub fn started(worker: WorkerTelemetryContext, task_id: TaskId, waited: Duration) -> Self {
+        Self {
+            worker,
+            task_id,
+            kind: RateLimitKind::Started { waited },
+            event_time: Utc::now(),
+        }
+    }
+}
+
 /// Receives Rustvello lifecycle events.
 ///
 /// Implementations called on task paths must do bounded, non-blocking work and
@@ -439,6 +488,9 @@ pub trait EventEmitter: Send + Sync {
     fn on_cc_slot_acquired(&self, _task_id: &TaskId) {}
 
     fn on_cc_slot_released(&self, _task_id: &TaskId) {}
+
+    /// A rate limit delayed a run, or a delayed run started.
+    fn on_rate_limit(&self, _event: &RateLimitEvent) {}
 }
 
 pub struct NoopEmitter;
@@ -529,6 +581,12 @@ impl EventEmitter for CompositeEmitter {
             sink.on_cc_slot_released(task_id)
         });
     }
+
+    fn on_rate_limit(&self, event: &RateLimitEvent) {
+        self.for_level(EventLevel::QueueConcurrency, |sink| {
+            sink.on_rate_limit(event)
+        });
+    }
 }
 
 /// Owned event passed from task paths to asynchronous exporters.
@@ -538,6 +596,7 @@ pub enum LifecycleEvent {
     Worker(WorkerLifecycleEvent),
     Task(Box<TaskLifecycleEvent>),
     Workflow(Box<WorkflowLifecycleEvent>),
+    RateLimit(Box<RateLimitEvent>),
 }
 
 /// Transport-neutral batch exporter for native lifecycle events.
@@ -836,6 +895,10 @@ impl EventEmitter for BoundedAsyncEmitter {
 
     fn on_workflow_lifecycle(&self, event: &WorkflowLifecycleEvent) {
         self.enqueue(LifecycleEvent::Workflow(Box::new(event.clone())));
+    }
+
+    fn on_rate_limit(&self, event: &RateLimitEvent) {
+        self.enqueue(LifecycleEvent::RateLimit(Box::new(event.clone())));
     }
 
     fn wants_workflow_events(&self) -> bool {
@@ -1193,6 +1256,32 @@ mod tests {
         assert_eq!(task_workers.load(Ordering::Relaxed), 1);
         assert_eq!(health_tasks.load(Ordering::Relaxed), 0);
         assert_eq!(task_tasks.load(Ordering::Relaxed), 1);
+    }
+
+    struct RateSink(Arc<Mutex<Vec<RateLimitKind>>>);
+
+    impl EventEmitter for RateSink {
+        fn on_rate_limit(&self, event: &RateLimitEvent) {
+            self.0.lock().unwrap().push(event.kind);
+        }
+    }
+
+    #[test]
+    fn rate_limit_events_follow_the_queue_level() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hidden = Arc::new(Mutex::new(Vec::new()));
+        let mut composite = CompositeEmitter::new();
+        composite.add_sink(EventLevel::QueueConcurrency, RateSink(Arc::clone(&seen)));
+        composite.add_sink(EventLevel::TaskLifecycle, RateSink(Arc::clone(&hidden)));
+        let task = TaskId::new("orders", "charge");
+        let waited = Duration::from_secs(6);
+        composite.on_rate_limit(&RateLimitEvent::delayed(worker(), task.clone()));
+        composite.on_rate_limit(&RateLimitEvent::started(worker(), task, waited));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [RateLimitKind::Delayed, RateLimitKind::Started { waited }]
+        );
+        assert!(hidden.lock().unwrap().is_empty());
     }
 
     struct WorkflowSink(Arc<AtomicU32>);

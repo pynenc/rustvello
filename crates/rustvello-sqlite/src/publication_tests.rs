@@ -41,6 +41,7 @@ fn submission() -> SubmissionPublication {
         runner_context: None,
         workflow_root: true,
         cc_arguments: None,
+        rate: None,
         route: PublicationRoute {
             queue: "critical".into(),
             priority: 8.0,

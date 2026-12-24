@@ -355,6 +355,7 @@ impl Orchestrator {
             runner_context: Some(StoredRunnerContext::from_runtime(&caller)),
             workflow_root: task_config.is_workflow_task,
             cc_arguments: None,
+            rate: None,
             route: PublicationRoute {
                 queue: task_config.queue,
                 priority: task_config.priority,

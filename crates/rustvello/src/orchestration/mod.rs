@@ -552,6 +552,7 @@ impl Orchestrator {
                             .as_ref()
                             .is_some_and(|w| w.workflow_id == invocation.invocation_id),
                         cc_arguments: None,
+                        rate: None,
                         route: PublicationRoute {
                             queue: queue.clone(),
                             priority: *priority,

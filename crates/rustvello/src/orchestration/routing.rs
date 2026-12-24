@@ -192,6 +192,7 @@ impl Orchestrator {
                     runner_context: None,
                     workflow_root: false,
                     cc_arguments: if index_cc { cc_args.cloned() } else { None },
+                    rate: None,
                     route: rustvello_core::publication::PublicationRoute {
                         queue: queue_name.into(),
                         priority,

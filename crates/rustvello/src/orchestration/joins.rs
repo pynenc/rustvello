@@ -361,6 +361,7 @@ impl Orchestrator {
                         runner_context: Some(StoredRunnerContext::from_runtime(&caller)),
                         workflow_root: step.workflow_root,
                         cc_arguments: None,
+                        rate: None,
                         route: PublicationRoute {
                             queue: step.queue.clone(),
                             priority: step.priority,

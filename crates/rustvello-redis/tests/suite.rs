@@ -383,6 +383,7 @@ async fn crash_consistent_publication_and_delivery_lease() {
         runner_context: Some(StoredRunnerContext::current("submitter", "test")),
         workflow_root: false,
         cc_arguments: None,
+        rate: None,
         route: PublicationRoute {
             queue: "default".into(),
             priority: 0.0,
@@ -479,6 +480,7 @@ async fn crash_consistent_publication_and_delivery_lease() {
             runner_context: None,
             workflow_root: false,
             cc_arguments: None,
+            rate: None,
             route: PublicationRoute {
                 queue: "default".into(),
                 priority: 0.0,
@@ -819,6 +821,7 @@ async fn publication_delayed_retry_commits_status_counter_and_delayed_entry() {
             runner_context: None,
             workflow_root: false,
             cc_arguments: None,
+            rate: None,
             route: PublicationRoute {
                 queue: "default".into(),
                 priority: 0.0,

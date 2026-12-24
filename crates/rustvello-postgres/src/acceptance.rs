@@ -91,6 +91,7 @@ fn submission(id: &InvocationId) -> SubmissionPublication {
         runner_context: None,
         workflow_root: true,
         cc_arguments: None,
+        rate: None,
         route: route(),
     }
 }
