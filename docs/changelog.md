@@ -6,8 +6,8 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## 0.16.2 - 2026-12-24
 
-Two fixes for tasks and workflows that wait for a child with `.result()`. No migration;
-the fixes hold once every worker runs this version.
+Two fixes for tasks and workflows that wait for a child with `.result()`, and the missing
+error exports. No migration; the fixes hold once every worker runs this version.
 
 ### Fixes
 
@@ -16,11 +16,15 @@ the fixes hold once every worker runs this version.
   over, kept a CPU busy and did not start other queued tasks until it ended.
 - **A child's `retry_delay` is kept while its parent waits.** Another worker could start
   the retry at once, so a child that calls a service that is down used up its retries
-  within moments. On SQLite, PostgreSQL and the memory backend this cannot happen any
-  more. On Redis and MongoDB the check and the claim are two steps, so a retry that is
-  stored exactly between them can still start early.
+  within moments. On Redis and MongoDB a small gap is left: the check and the claim are
+  two steps, so a retry stored exactly between them can still start early. On RabbitMQ
+  the child's first queue message cannot be removed and can still start the retry early.
+- **All errors can be imported from `rustvello`**, for example `InvocationNotFoundError`
+  and `RustvelloError`. Most were only in `rustvello.rustvello`.
 
-Both affect every backend but not `app.wait_results()`, which never had the problem.
+The first two affect every backend but not `app.wait_results()`, which never had the
+problem. MongoDB gets one more index, on the queue's `invocation_id`; it is created at
+the first connection.
 
 ## 0.16.1 - 2026-12-24
 

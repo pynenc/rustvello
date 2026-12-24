@@ -4,6 +4,7 @@
 //! the 500-line limit.
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::orchestrator::require_not_started;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::InvocationHistory;
@@ -58,6 +59,7 @@ impl Orchestrator {
                     .try_transition_to_pending(inv_id, runner_id, true, &mut result)
                     .await?
                 {
+                    self.forget_queue_entry(inv_id).await;
                     continue;
                 }
             }
@@ -110,7 +112,9 @@ impl Orchestrator {
                 continue;
             }
 
-            self.try_transition_to_pending(&inv_id, runner_id, false, &mut result)
+            // An entry seen before the first start may not start a retry.
+            let not_started = require_not_started(&inv_id, status_rec.status).is_ok();
+            self.try_transition_to_pending(&inv_id, runner_id, not_started, &mut result)
                 .await?;
         }
 
@@ -169,11 +173,11 @@ impl Orchestrator {
         &self,
         inv_id: &InvocationId,
         runner_id: &RunnerId,
-        skips_queue: bool,
+        not_started: bool,
         result: &mut Vec<InvocationId>,
     ) -> RustvelloResult<bool> {
         let control = &self.backends.invocation_control;
-        let taken = if skips_queue {
+        let taken = if not_started {
             control.claim_not_started(inv_id, runner_id).await
         } else {
             control

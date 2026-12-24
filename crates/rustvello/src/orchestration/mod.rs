@@ -406,9 +406,9 @@ impl Orchestrator {
         Ok(record)
     }
 
-    /// Take an admitted invocation for a worker: set `Pending`. One that skips
-    /// its queue is taken only while no worker has started it; the error is
-    /// `InvalidStatusTransition`, as for any lost race.
+    /// Take an admitted invocation for a worker: set `Pending`, if asked only
+    /// while no worker has started it. The error is `InvalidStatusTransition`,
+    /// as for any lost race.
     pub(crate) async fn take(
         &self,
         candidate: &Candidate,
@@ -416,7 +416,7 @@ impl Orchestrator {
     ) -> RustvelloResult<InvocationStatusRecord> {
         let id = &candidate.invocation_id;
         let status = InvocationStatus::Pending;
-        if !candidate.skips_queue {
+        if !candidate.not_started {
             return self.set_invocation_status(id, status, runner_id).await;
         }
         let (task_id, arguments) = if self.backends.trigger_manager.is_some() {
@@ -440,7 +440,18 @@ impl Orchestrator {
         let record = control.claim_not_started(id, runner_id).await?;
         self.record_status_change(id, &record, runner_id, &task_id, arguments)
             .await?;
+        if candidate.skips_queue {
+            self.forget_queue_entry(id).await;
+        }
         Ok(record)
+    }
+
+    /// Drop the queue entry of an invocation just taken without it. A failure
+    /// costs at most an early retry, so the invocation still runs.
+    async fn forget_queue_entry(&self, invocation_id: &InvocationId) {
+        if let Err(error) = self.backends.broker.forget_invocation(invocation_id).await {
+            tracing::warn!(%invocation_id, %error, "queue entry not removed");
+        }
     }
 
     /// History and trigger notification of a status that was just written.

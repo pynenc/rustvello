@@ -18,9 +18,12 @@ static NEXT_QUEUE_INDEX: AtomicUsize = AtomicUsize::new(0);
 /// An invocation admitted for a worker, which still has to take it.
 pub(crate) struct Candidate {
     pub invocation_id: InvocationId,
-    /// Offered because somebody waits for it, not delivered by its queue. It
-    /// may only be taken while no worker has started it.
+    /// Offered because somebody waits for it, not delivered by its queue.
     pub skips_queue: bool,
+    /// It may only be taken while no worker has started it. Set for one that
+    /// skips its queue, and for a queue entry seen before its first start:
+    /// neither may start a retry, which has an entry of its own.
+    pub not_started: bool,
 }
 
 impl Orchestrator {
@@ -60,6 +63,7 @@ impl Orchestrator {
                         return Ok(Some(Candidate {
                             invocation_id: invocation_id.clone(),
                             skips_queue: true,
+                            not_started: true,
                         }));
                     }
                 }
@@ -86,6 +90,10 @@ impl Orchestrator {
             let Some(invocation_id) = candidate else {
                 return Ok(None);
             };
+            // With transactional publication the retry replaces this entry, and
+            // the claim spares the extra read.
+            let not_started =
+                self.publication()?.is_none() && self.is_not_started(&invocation_id).await?;
             if self
                 .admit_candidate(config, task_catalog, &invocation_id)
                 .await?
@@ -93,6 +101,7 @@ impl Orchestrator {
                 return Ok(Some(Candidate {
                     invocation_id,
                     skips_queue: false,
+                    not_started,
                 }));
             }
         }

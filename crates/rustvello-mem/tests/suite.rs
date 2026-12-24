@@ -3,6 +3,11 @@
 mod broker_suite {
     use rustvello_mem::broker::MemBroker;
     rustvello_test_suite::broker_suite!(MemBroker::new());
+
+    #[tokio::test]
+    async fn suite_broker_forget_invocation() {
+        rustvello_test_suite::broker::test_forget_invocation(&MemBroker::new()).await;
+    }
 }
 
 mod orchestrator_suite {

@@ -127,6 +127,15 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         )
         .await?;
 
+    // Removes the entries of one invocation (`forget_invocation`).
+    broker_col
+        .create_index(
+            IndexModel::builder()
+                .keys(mongodb::bson::doc! { "invocation_id": 1 })
+                .build(),
+        )
+        .await?;
+
     let status_col = db.collection::<mongodb::bson::Document>("orch_status");
     status_col
         .create_index(
