@@ -3,9 +3,9 @@
 //! Every runner follows the same lifecycle for executing an invocation:
 //! claim → running → load data → middleware before → **execute** → middleware after → result handling.
 //! The only variation is the actual task execution mechanism (async, spawn_blocking, rayon pool).
-//! This module extracts that shared flow into [`execute_invocation_common`].
+//! This module extracts that shared flow into [`execute_invocation_common`]. While the
+//! body waits for other runs, it has a slot beside it (see [`super::lending`]).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,20 +15,24 @@ use rustvello_core::context::{
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::middleware::TaskMiddleware;
 use rustvello_core::observability::{
-    EventEmitter, LastResult, TaskAttemptContext, TaskLifecycleEvent, WorkerState,
-    WorkerTelemetryContext, WorkflowLifecycleEvent,
+    EventEmitter, LastResult, TaskAttemptContext, TaskLifecycleEvent, WorkerTelemetryContext,
+    WorkflowLifecycleEvent,
 };
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::steps::Suspended;
+use rustvello_core::waiting::WaitHandle;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::InvocationStatus;
+use tracing::Instrument;
 
 use crate::orchestration::workflow_events::is_workflow_root;
 use crate::orchestration::{Candidate, Orchestrator as InvocationOrchestrator};
 use crate::runner::attempt::{supervise, AttemptLimits, Interruption};
+use crate::runner::control_plane::{lock_workers, WorkerStates};
 use crate::runner::executor::TaskExecutor;
+use crate::runner::lending::{Lender, LentSlot, WaitingBody};
 use crate::runner::retry_policy;
 use crate::task_catalog::TaskCatalog;
 
@@ -49,7 +53,8 @@ pub(crate) fn unwrap_panic(panic: Box<dyn std::any::Any + Send>) -> RustvelloErr
     }
 }
 
-/// Shared dependencies for task execution, passed by reference from each runner.
+/// Shared dependencies for task execution, built by each runner. A lent slot works
+/// with those of the body it is lent to.
 pub(crate) struct ExecutionDeps {
     pub lifecycle: InvocationOrchestrator,
     pub state_backend: Arc<dyn StateBackend>,
@@ -57,46 +62,96 @@ pub(crate) struct ExecutionDeps {
     pub middlewares: Vec<Arc<dyn TaskMiddleware>>,
     pub task_catalog: Arc<TaskCatalog>,
     pub app_config: AppConfig,
-    pub worker_states: Option<Arc<std::sync::Mutex<HashMap<RunnerId, WorkerState>>>>,
+    pub worker_states: Option<WorkerStates>,
+    /// Lends slots to bodies that wait. `None`: they keep only the one they have.
+    pub lender: Option<Arc<Lender>>,
 }
 
-/// Execute an invocation using the shared lifecycle.
+/// Ends the waits of an attempt whose future is dropped half-way, so that a body on
+/// a thread, which nobody can stop, does not go on polling for its result.
+struct StopWaitsOnDrop(Option<WaitHandle>);
+
+impl StopWaitsOnDrop {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StopWaitsOnDrop {
+    fn drop(&mut self) {
+        if let Some(waits) = &self.0 {
+            waits.stop();
+        }
+    }
+}
+
+/// Execute an invocation as the worker of `worker_ctx`, using the shared lifecycle.
 ///
 /// The executor runs task code while this function owns the distributed
-/// invocation lifecycle around it.
+/// invocation lifecycle around it. `outer` is the body that waits, when this worker
+/// is the slot lent to it.
+///
+/// If the body waited, this returns once its lent slot has finished too. The outcome
+/// of the invocation is saved before that.
 pub(crate) async fn execute_invocation_common(
-    deps: &ExecutionDeps,
+    deps: &Arc<ExecutionDeps>,
     candidate: &Candidate,
-    worker_runner_id: &RunnerId,
     runner_label: &str,
     worker_ctx: &RunnerContext,
     executor: &dyn TaskExecutor,
+    outer: Option<&Arc<WaitingBody>>,
 ) -> RustvelloResult<()> {
-    // The orchestrator describes the observing worker in workflow events
-    // from the current runner context: make it this worker's.
-    RUNNER_CTX
-        .scope(
-            worker_ctx.clone(),
-            execute_invocation_scoped(
-                deps,
-                candidate,
-                worker_runner_id,
-                runner_label,
-                worker_ctx,
-                executor,
-            ),
-        )
-        .await
+    let span = tracing::info_span!(
+        "invocation",
+        invocation_id = %candidate.invocation_id,
+        task_id = tracing::field::Empty,
+    );
+    async {
+        let mut slot = None;
+        // The orchestrator describes the observing worker in workflow events
+        // from the current runner context: make it this worker's.
+        let outcome = RUNNER_CTX
+            .scope(
+                worker_ctx.clone(),
+                execute_invocation_scoped(
+                    deps,
+                    candidate,
+                    runner_label,
+                    worker_ctx,
+                    executor,
+                    outer,
+                    &mut slot,
+                ),
+            )
+            .await;
+        if let Some(slot) = slot {
+            if outcome.is_err() {
+                // The caller retires this worker, but only after the slot is done.
+                // Its heartbeats must end now: they would keep an invocation that is
+                // still RUNNING from recovery, and the slot may run one that waits
+                // for just that.
+                if let Some(workers) = &deps.worker_states {
+                    lock_workers(workers).remove(&worker_ctx.runner_id);
+                }
+            }
+            slot.finish().await;
+        }
+        outcome
+    }
+    .instrument(span)
+    .await
 }
 
 async fn execute_invocation_scoped(
-    deps: &ExecutionDeps,
+    deps: &Arc<ExecutionDeps>,
     candidate: &Candidate,
-    worker_runner_id: &RunnerId,
     runner_label: &str,
     worker_ctx: &RunnerContext,
     executor: &dyn TaskExecutor,
+    outer: Option<&Arc<WaitingBody>>,
+    slot: &mut Option<LentSlot>,
 ) -> RustvelloResult<()> {
+    let worker_runner_id = &worker_ctx.runner_id;
     // --- 1. Claim ownership ---
     let invocation_id = &candidate.invocation_id;
     match deps.lifecycle.take(candidate, worker_runner_id).await {
@@ -325,7 +380,9 @@ async fn execute_invocation_scoped(
         deps.app_config.cancellation_check_interval_seconds,
     );
     let attempt_signal = AttemptSignal::with_deadline(limits.deadline_from_now());
-    let (exec_result, interruption) = supervise(
+    let waits = attempt_signal.waits().clone();
+    let stop_waits = StopWaitsOnDrop(Some(waits.clone()));
+    let attempt = supervise(
         ATTEMPT_SIGNAL.scope(
             attempt_signal.clone(),
             executor.execute(Arc::clone(&task), arguments, inv_ctx, run_ctx),
@@ -334,9 +391,35 @@ async fn execute_invocation_scoped(
         &attempt_signal,
         &deps.lifecycle,
         invocation_id,
-    )
-    .await;
-    if interruption.is_some() {
+    );
+    let (exec_result, interruption) = match &deps.lender {
+        None => attempt.await,
+        Some(lender) => {
+            tokio::pin!(attempt);
+            tokio::select! {
+                biased;
+                ended = &mut attempt => ended,
+                () = waits.waiting() => {
+                    let body =
+                        WaitingBody::new(invocation_id.clone(), waits.clone(), outer.cloned());
+                    *slot = Some(LentSlot::start(lender, deps, body));
+                    attempt.await
+                }
+            }
+        }
+    };
+    if let Some(slot) = slot {
+        slot.body_ended();
+    }
+    if waits.has_waited() {
+        // Before the outcome is saved: a retry that still counts as waiting would
+        // not be offered to those who wait for it.
+        deps.lifecycle.clear_waiting(invocation_id).await;
+    }
+    if interruption.is_none() {
+        stop_waits.disarm();
+    } else {
+        drop(stop_waits);
         // Tell code the runner could not preempt (a Python coroutine on its
         // worker loop, a cooperative sync body) to stop. Hooks may take the GIL,
         // so they run off the async runtime.

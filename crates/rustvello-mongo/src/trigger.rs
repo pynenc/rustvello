@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use mongodb::bson::doc;
-use mongodb::error::{ErrorKind, WriteFailure};
+use mongodb::bson::{doc, Document};
+use mongodb::{ClientSession, Database};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::trigger::TriggerStore;
@@ -13,7 +14,10 @@ use rustvello_proto::trigger::{
     TriggerDefinitionId, TriggerRunId, TriggerRunQuery, TriggerRunRecord, ValidCondition,
 };
 
-use crate::connection::{mongo_err, MongoPool};
+use crate::connection::{is_duplicate_key, mongo_err, MongoPool};
+use crate::failpoints::boundary;
+use crate::publication::{find_all, upsert};
+use crate::transaction::{self, TxError};
 
 const COND_COL: &str = "trg_conditions";
 const TRIGGER_COL: &str = "trg_definitions";
@@ -33,6 +37,78 @@ impl MongoTriggerStore {
     pub fn new(pool: Arc<MongoPool>) -> Self {
         Self { pool }
     }
+}
+
+/// What is stored of a trigger run beside its `_id`.
+fn trigger_run_fields(run: &TriggerRunRecord) -> RustvelloResult<Document> {
+    let json = serde_json::to_string(run).map_err(|e| RustvelloError::Serialization {
+        message: e.to_string(),
+    })?;
+    Ok(doc! {
+        "data": json,
+        "claimed_at": run.claimed_at.to_rfc3339(),
+        "triggered_invocation_id": run.triggered_invocation_id.as_ref().map(ToString::to_string),
+        "pending": run.is_pending(),
+    })
+}
+
+/// Which of these documents exist.
+async fn existing(
+    db: &Database,
+    session: &mut ClientSession,
+    collection: &str,
+    ids: &[&str],
+) -> Result<HashSet<String>, TxError> {
+    let found = find_all(db, session, collection, doc! { "_id": { "$in": ids } }).await?;
+    Ok(found
+        .iter()
+        .filter_map(|document| document.get_str("_id").ok().map(ToOwned::to_owned))
+        .collect())
+}
+
+async fn claim_runs(
+    db: &Database,
+    session: &mut ClientSession,
+    records: &[TriggerRunRecord],
+    consumed: &[String],
+) -> Result<Vec<bool>, TxError> {
+    let ids: Vec<&str> = records
+        .iter()
+        .map(|record| record.trigger_run_id.as_str())
+        .collect();
+    let mut taken = existing(db, session, RUN_COL, &ids).await?;
+    let mut recorded = existing(db, session, TRIGGER_RUN_RECORD_COL, &ids).await?;
+    let mut claims = Vec::new();
+    let mut claimed = Vec::with_capacity(records.len());
+    for (record, id) in records.iter().zip(ids) {
+        let first = taken.insert(id.to_owned());
+        if first {
+            claims.push(doc! { "_id": id, "claimed": true });
+        }
+        if recorded.insert(id.to_owned()) || first {
+            let fields = trigger_run_fields(record)?;
+            upsert(db, session, TRIGGER_RUN_RECORD_COL, id, fields).await?;
+        }
+        claimed.push(first);
+    }
+    if !claims.is_empty() {
+        // Claimed by another process meanwhile: the transaction starts again.
+        db.collection::<Document>(RUN_COL)
+            .insert_many(claims)
+            .session(&mut *session)
+            .await?;
+    }
+    if !consumed.is_empty() {
+        db.collection::<Document>(VALID_COL)
+            .delete_many(doc! { "_id": { "$in": consumed } })
+            .session(&mut *session)
+            .await?;
+    }
+    let subject = records
+        .first()
+        .map_or("", |record| record.trigger_run_id.as_str());
+    boundary("trigger.claim.before_commit", subject).await?;
+    Ok(claimed)
 }
 
 #[async_trait]
@@ -362,16 +438,9 @@ impl TriggerStore for MongoTriggerStore {
 
         match result {
             Ok(r) => Ok(r.matched_count > 0 || r.upserted_id.is_some()),
-            Err(e) => {
-                // Duplicate key error (code 11000) means another runner raced us
-                // on the first execution — treat as "not claimed"
-                if matches!(*e.kind, ErrorKind::Write(WriteFailure::WriteError(ref we)) if we.code == 11000)
-                {
-                    Ok(false)
-                } else {
-                    Err(mongo_err(e))
-                }
-            }
+            // Another runner was faster on the first execution.
+            Err(e) if is_duplicate_key(&e) => Ok(false),
+            Err(e) => Err(mongo_err(e)),
         }
     }
 
@@ -381,16 +450,52 @@ impl TriggerStore for MongoTriggerStore {
         let doc = doc! { "_id": run_id.as_str().to_owned(), "claimed": true };
         match col.insert_one(doc).await {
             Ok(_) => Ok(true),
-            Err(e) => {
-                // Duplicate key error (code 11000) means already claimed
-                if matches!(*e.kind, ErrorKind::Write(WriteFailure::WriteError(ref we)) if we.code == 11000)
-                {
-                    Ok(false)
-                } else {
-                    Err(mongo_err(e))
-                }
-            }
+            Err(e) if is_duplicate_key(&e) => Ok(false),
+            Err(e) => Err(mongo_err(e)),
         }
+    }
+
+    fn atomic_trigger_claims(&self) -> bool {
+        self.pool.transactions()
+    }
+
+    async fn claim_trigger_runs_with_records(
+        &self,
+        records: &[TriggerRunRecord],
+        consumed: &[String],
+    ) -> RustvelloResult<Vec<bool>> {
+        if self.pool.transactions() {
+            let db = self.pool.db().await?;
+            let (runs, conditions) = (records.to_vec(), consumed.to_vec());
+            let claimed = transaction::run(&self.pool, async move |session| {
+                claim_runs(&db, session, &runs, &conditions).await
+            })
+            .await?;
+            let subject = records
+                .first()
+                .map_or("", |record| record.trigger_run_id.as_str());
+            boundary("trigger.claim.after_commit", subject).await?;
+            return Ok(claimed);
+        }
+        // The default of the trait: the next evaluation repairs what a kill left.
+        let mut claimed = Vec::with_capacity(records.len());
+        for record in records {
+            let run_id = record.trigger_run_id.as_str();
+            let first = self.claim_trigger_run(&record.trigger_run_id).await?;
+            rustvello_core::failpoints::boundary("trigger.claim.claimed", run_id).await?;
+            let recorded = !first
+                && self
+                    .get_trigger_run(&record.trigger_run_id)
+                    .await?
+                    .is_some();
+            if !recorded {
+                self.store_trigger_run(record).await?;
+            }
+            rustvello_core::failpoints::boundary("trigger.claim.recorded", run_id).await?;
+            claimed.push(first);
+        }
+        self.clear_valid_conditions(consumed).await?;
+        Ok(claimed)
     }
 
     async fn store_event(&self, event: &EventRecord) -> RustvelloResult<()> {
@@ -475,19 +580,9 @@ impl TriggerStore for MongoTriggerStore {
     async fn store_trigger_run(&self, run: &TriggerRunRecord) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(TRIGGER_RUN_RECORD_COL);
-        let json = serde_json::to_string(run).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
         col.update_one(
             doc! { "_id": run.trigger_run_id.as_str() },
-            doc! {
-                "$set": {
-                    "data": json,
-                    "claimed_at": run.claimed_at.to_rfc3339(),
-                    "triggered_invocation_id": run.triggered_invocation_id.as_ref().map(ToString::to_string),
-                    "pending": run.is_pending(),
-                }
-            },
+            doc! { "$set": trigger_run_fields(run)? },
         )
         .upsert(true)
         .await

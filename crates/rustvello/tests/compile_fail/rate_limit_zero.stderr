@@ -1,0 +1,5 @@
+error: invalid rate_limit "0/m": at least 1 start per period is needed
+ --> tests/compile_fail/rate_limit_zero.rs:1:32
+  |
+1 | #[rustvello::task(rate_limit = "0/m")]
+  |                                ^^^^^

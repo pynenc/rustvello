@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use redis::AsyncCommands;
 
-use rustvello_core::broker::{validate_routing, Broker, DEFAULT_QUEUE};
+use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
@@ -96,29 +96,120 @@ local function enqueue_delayed(p, id, queue, member, priority, task, delay_ms)
     redis.call('HSET', p .. 'broker:delayed_by_inv', id, queue .. '\31' .. member)
 end
 
-local function promote_due(p, queue, limit)
+local function promote(p, queue, member)
     local delayed_key = p .. 'broker:delayed:' .. queue
     local meta_key = p .. 'broker:delayed_meta:' .. queue
-    local due = redis.call('ZRANGEBYSCORE', delayed_key, '-inf', server_now_ms(), 'LIMIT', 0, limit)
-    for _, member in ipairs(due) do
-        local meta = redis.call('HGET', meta_key, member)
-        local split = string.find(member, ':', 1, true)
-        local id = string.sub(member, split + 1)
-        if meta and redis.call('HGET', p .. 'broker:delayed_by_inv', id) == queue .. '\31' .. member then
-            local priority, task = split_once(meta)
-            redis.call('HDEL', p .. 'broker:delayed_by_inv', id)
-            enqueue(p, id, queue, member, priority, task)
-        end
-        redis.call('ZREM', delayed_key, member)
-        redis.call('HDEL', meta_key, member)
+    local meta = redis.call('HGET', meta_key, member)
+    local split = string.find(member, ':', 1, true)
+    local id = string.sub(member, split + 1)
+    if meta and redis.call('HGET', p .. 'broker:delayed_by_inv', id) == queue .. '\31' .. member then
+        local priority, task = split_once(meta)
+        redis.call('HDEL', p .. 'broker:delayed_by_inv', id)
+        enqueue(p, id, queue, member, priority, task)
     end
+    redis.call('ZREM', delayed_key, member)
+    redis.call('HDEL', meta_key, member)
+end
+
+local function promote_due(p, queue, limit)
+    local delayed_key = p .. 'broker:delayed:' .. queue
+    local due = redis.call('ZRANGEBYSCORE', delayed_key, '-inf', server_now_ms(), 'LIMIT', 0, limit)
+    for _, member in ipairs(due) do promote(p, queue, member) end
     return #due
 end
+"#;
+
+/// Lua helpers of the scripts that hand out entries, after [`BROKER_LUA`].
+///
+/// `now` is the worker's clock in milliseconds, on which leases are kept.
+const DELIVERY_LUA: &str = r#"
+local function restore_expired(p, now)
+    local leases_key, payload_key = p .. 'broker:leases', p .. 'broker:lease_payload'
+    for _, member in ipairs(redis.call('ZRANGEBYSCORE', leases_key, '-inf', now)) do
+        local payload = redis.call('HGET', payload_key, member)
+        if payload then
+            -- id, queue, member, task (empty: none), priority
+            local fields = {}
+            for field in string.gmatch(payload .. '\31', '([^\31]*)\31') do table.insert(fields, field) end
+            if #fields == 5 and redis.call('HGET', p .. 'broker:leased_by_inv', fields[1]) == member then
+                redis.call('HDEL', p .. 'broker:leased_by_inv', fields[1])
+                enqueue(p, fields[1], fields[2], fields[3], fields[5], fields[4])
+            end
+        end
+        redis.call('ZREM', leases_key, member)
+        redis.call('HDEL', payload_key, member)
+    end
+end
+
+local function is_for_language(task, language)
+    if task == '' then return language == 'rust' end
+    return string.sub(task, 1, string.len(language) + 2) == language .. '::'
+end
+
+local function lease(p, id, queue, member, task, priority, expires)
+    redis.call('ZREM', p .. 'broker:queue:' .. queue, member)
+    redis.call('HDEL', p .. 'broker:metadata:' .. queue, member)
+    redis.call('HDEL', p .. 'broker:queued_by_inv', id)
+    redis.call('ZADD', p .. 'broker:leases', expires, member)
+    redis.call('HSET', p .. 'broker:lease_payload', member,
+        id .. '\31' .. queue .. '\31' .. member .. '\31' .. task .. '\31' .. priority)
+    redis.call('HSET', p .. 'broker:leased_by_inv', id, member)
+end
+"#;
+
+/// Body of [`Broker::deliver_waited`]: ARGV has the prefix, the language, the
+/// worker's clock, the lease, the number of queues, the queues, then the ids. It
+/// looks each id up, and reads no queue.
+const DELIVER_WAITED_LUA: &str = r#"
+local p, language, now = ARGV[1], ARGV[2], tonumber(ARGV[3])
+local first_id = 6 + tonumber(ARGV[5])
+local wanted = {}
+for n = 6, first_id - 1 do wanted[ARGV[n]] = true end
+restore_expired(p, now)
+local server_now, best = server_now_ms(), nil
+for n = first_id, #ARGV do
+    local id = ARGV[n]
+    local place = redis.call('HGET', p .. 'broker:queued_by_inv', id)
+    if not place then
+        local delayed = redis.call('HGET', p .. 'broker:delayed_by_inv', id)
+        if delayed then
+            local queue, member = split_once(delayed)
+            local due = redis.call('ZSCORE', p .. 'broker:delayed:' .. queue, member)
+            if wanted[queue] and due and tonumber(due) <= server_now then
+                promote(p, queue, member)
+                place = delayed
+            end
+        end
+    end
+    if place then
+        local queue, member = split_once(place)
+        if wanted[queue] then
+            local task = redis.call('HGET', p .. 'broker:metadata:' .. queue, member) or ''
+            local priority = redis.call('ZSCORE', p .. 'broker:queue:' .. queue, member)
+            if priority and is_for_language(task, language) then
+                -- Of two members with one priority the older one is larger.
+                local score = tonumber(priority)
+                if not best or score > best.score or (score == best.score and member > best.member) then
+                    best = {id = id, queue = queue, member = member, task = task,
+                        priority = priority, score = score}
+                end
+            end
+        end
+    end
+end
+if not best then return nil end
+lease(p, best.id, best.queue, best.member, best.task, best.priority, now + tonumber(ARGV[4]))
+return best.id
 "#;
 
 /// Build a script from [`BROKER_LUA`] followed by `body`.
 pub(crate) fn broker_script(body: &str) -> redis::Script {
     redis::Script::new(&[BROKER_LUA, body].concat())
+}
+
+/// The same for a script that hands out entries, with [`DELIVERY_LUA`].
+fn delivery_script(body: &str) -> redis::Script {
+    broker_script(&[DELIVERY_LUA, body].concat())
 }
 
 /// Delay in whole milliseconds, capped at [`MAX_DELAY_MS`].
@@ -192,13 +283,6 @@ impl RedisBroker {
             MAX_SEQUENCE - sequence,
             invocation_id.as_str()
         ))
-    }
-
-    fn invocation_id_from_member(member: &str) -> RustvelloResult<InvocationId> {
-        let (_, invocation_id) = member.split_once(':').ok_or_else(|| {
-            RustvelloError::broker_err(format!("invalid Redis broker member: {member}"))
-        })?;
-        Ok(InvocationId::from_string(invocation_id.to_owned()))
     }
 
     /// Names of every queue that has queued or delayed entries.
@@ -281,79 +365,41 @@ impl RedisBroker {
         mode: &str,
         value: &str,
     ) -> RustvelloResult<Option<InvocationId>> {
-        let script = broker_script(
+        let script = delivery_script(
             r#"
-            promote_due(ARGV[8], ARGV[7], tonumber(ARGV[9]))
-            local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[3])
-            for _, leased_member in ipairs(expired) do
-                local payload = redis.call('HGET', KEYS[4], leased_member)
-                if payload then
-                    local fields = {}
-                    for field in string.gmatch(payload, '([^\31]+)') do table.insert(fields, field) end
-                    if #fields == 5 and redis.call('HGET', KEYS[5], fields[1]) == leased_member then
-                        redis.call('ZADD', ARGV[4] .. fields[2], tonumber(fields[5]), fields[3])
-                        redis.call('HSET', ARGV[5] .. fields[2], fields[3], fields[4])
-                        redis.call('HSET', KEYS[6], fields[1], fields[2] .. '\31' .. fields[3])
-                        redis.call('HDEL', KEYS[5], fields[1])
-                    end
-                end
-                redis.call('ZREM', KEYS[3], leased_member)
-                redis.call('HDEL', KEYS[4], leased_member)
-            end
-            local members = redis.call('ZREVRANGE', KEYS[1], 0, -1)
-            for _, member in ipairs(members) do
-                local task = redis.call('HGET', KEYS[2], member) or ''
-                local matches = ARGV[1] == 'all'
-                if ARGV[1] == 'task' then
-                    matches = task == ARGV[2]
-                elseif ARGV[1] == 'language' then
-                    if task == '' then
-                        matches = ARGV[2] == 'rust'
-                    else
-                        matches = string.sub(task, 1, string.len(ARGV[2]) + 2) == ARGV[2] .. '::'
-                    end
-                end
-                if matches then
-                    local priority = redis.call('ZSCORE', KEYS[1], member) or '0'
-                    redis.call('ZREM', KEYS[1], member)
-                    redis.call('HDEL', KEYS[2], member)
+            local p, queue, now = ARGV[1], ARGV[2], tonumber(ARGV[3])
+            local mode, value = ARGV[6], ARGV[7]
+            promote_due(p, queue, tonumber(ARGV[5]))
+            restore_expired(p, now)
+            local queue_key = p .. 'broker:queue:' .. queue
+            local metadata_key = p .. 'broker:metadata:' .. queue
+            for _, member in ipairs(redis.call('ZREVRANGE', queue_key, 0, -1)) do
+                local task = redis.call('HGET', metadata_key, member) or ''
+                if mode == 'all' or (mode == 'task' and task == value)
+                    or (mode == 'language' and is_for_language(task, value)) then
+                    local priority = redis.call('ZSCORE', queue_key, member) or '0'
                     local split = string.find(member, ':', 1, true)
                     local id = string.sub(member, split + 1)
-                    redis.call('HDEL', KEYS[6], id)
-                    redis.call('ZADD', KEYS[3], tonumber(ARGV[3]) + tonumber(ARGV[6]), member)
-                    redis.call('HSET', KEYS[4], member,
-                        id .. '\31' .. ARGV[7] .. '\31' .. member .. '\31' .. task .. '\31' .. priority)
-                    redis.call('HSET', KEYS[5], id, member)
-                    return member
+                    lease(p, id, queue, member, task, priority, now + tonumber(ARGV[4]))
+                    return id
                 end
             end
             return nil
             "#,
         );
         let mut conn = self.pool.conn().await?;
-        let member: Option<String> = script
-            .key(self.queue_key(queue_name))
-            .key(self.metadata_key(queue_name))
-            .key(&self.leases_key)
-            .key(&self.lease_payload_key)
-            .key(&self.leased_by_inv_key)
-            .key(&self.queued_by_inv_key)
+        let id: Option<String> = script
+            .arg(&self.prefix)
+            .arg(queue_name)
+            .arg(chrono::Utc::now().timestamp_millis())
+            .arg(self.pool.options.delivery_lease_ms)
+            .arg(PROMOTE_BATCH)
             .arg(mode)
             .arg(value)
-            .arg(chrono::Utc::now().timestamp_millis())
-            .arg(&self.queue_prefix)
-            .arg(&self.metadata_prefix)
-            .arg(self.pool.options.delivery_lease_ms)
-            .arg(queue_name)
-            .arg(&self.prefix)
-            .arg(PROMOTE_BATCH)
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        member
-            .as_deref()
-            .map(Self::invocation_id_from_member)
-            .transpose()
+        Ok(id.map(InvocationId::from_string))
     }
 
     /// Promote every due delayed entry of `queue_name`, then count its queue.
@@ -476,6 +522,41 @@ impl Broker for RedisBroker {
         validate_routing(queue_name, 0.0)?;
         self.pop_matching(queue_name, "language", language.as_str())
             .await
+    }
+
+    fn delivers_waited(&self) -> bool {
+        true
+    }
+
+    /// Looks each id up in one script. A due entry that is still in the delayed
+    /// set counts as queued.
+    async fn deliver_waited(
+        &self,
+        ids: &[InvocationId],
+        language: TaskLanguage,
+        queues: &[String],
+    ) -> RustvelloResult<Option<Delivery>> {
+        for queue_name in queues {
+            validate_routing(queue_name, 0.0)?;
+        }
+        if ids.is_empty() || queues.is_empty() {
+            return Ok(None);
+        }
+        let ids: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+        let script = delivery_script(DELIVER_WAITED_LUA);
+        let mut conn = self.pool.conn().await?;
+        let id: Option<String> = script
+            .arg(&self.prefix)
+            .arg(language.as_str())
+            .arg(chrono::Utc::now().timestamp_millis())
+            .arg(self.pool.options.delivery_lease_ms)
+            .arg(queues.len())
+            .arg(queues)
+            .arg(ids)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(id.map(|id| Delivery::new(InvocationId::from_string(id), None)))
     }
 
     async fn retrieve_invocation_for_language(
@@ -651,6 +732,7 @@ mod tests {
             "server_now_ms",
             "forget_entry",
             "enqueue_delayed",
+            "promote",
             "promote_due",
         ] {
             assert!(script.contains(&format!("local function {helper}(")));

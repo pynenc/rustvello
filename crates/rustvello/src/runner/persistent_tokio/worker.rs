@@ -3,14 +3,15 @@ use std::time::{Duration, Instant};
 
 use rustvello_core::context::RunnerContext;
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::observability::{WorkerLifecycleEvent, WorkerState, WorkerTelemetryContext};
-use rustvello_core::runner::Runner;
+use rustvello_core::observability::{WorkerLifecycleEvent, WorkerTelemetryContext};
 use rustvello_core::trigger::TriggerManager;
 use rustvello_proto::identifiers::RunnerId;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use super::PersistentTokioRunner;
+use crate::runner::control_plane::RegisteredWorker;
+use crate::runner::lending::{max_lent_slots, Lender};
 
 impl PersistentTokioRunner {
     pub(super) async fn run_impl(&self) -> RustvelloResult<()> {
@@ -49,6 +50,23 @@ impl PersistentTokioRunner {
             ));
 
         let cancel = self.control_plane.cancellation_token();
+        // Until this returns or is dropped, so also while the workers drain.
+        let _heartbeats = self
+            .control_plane
+            .keep_alive(&self.runner_id, &self.worker_states);
+        let lender = Lender::new(
+            &self.control_plane,
+            &self.emitter,
+            Arc::clone(&self.executor),
+            &self.worker_states,
+            &main_ctx,
+            max_lent_slots(
+                &self.control_plane.config,
+                self.num_workers,
+                self.subprocess.is_some(),
+            ),
+            &self.lent_slots,
+        );
 
         // Spawn N workers, each with a unique UUID and child RunnerContext
         let mut worker_handles = tokio::task::JoinSet::new();
@@ -57,17 +75,7 @@ impl PersistentTokioRunner {
             let worker_ctx =
                 main_ctx.new_child_with_cls(worker_runner_id.clone(), "PersistentTokioWorker");
 
-            // Register per-worker state
-            {
-                let mut states = self
-                    .worker_states
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                states.insert(
-                    worker_runner_id.clone(),
-                    WorkerState::new(worker_runner_id.clone()),
-                );
-            }
+            let registered = RegisteredWorker::new(&self.worker_states, worker_runner_id.clone());
 
             // Store worker context in state backend for monitoring
             let worker_sb_ctx =
@@ -101,9 +109,8 @@ impl PersistentTokioRunner {
                 ));
 
             let worker = self.clone();
-            let w_id = worker_runner_id.clone();
-            let w_ctx = worker_ctx.clone();
             let w_cancel = cancel.clone();
+            let w_lender = lender.clone();
             let worker_span = tracing::info_span!(
                 "worker",
                 worker_id = %worker_runner_id,
@@ -112,14 +119,14 @@ impl PersistentTokioRunner {
             worker_handles.spawn(
                 async move {
                     worker
-                        .worker_loop(worker_idx, &w_id, &w_ctx, &w_cancel)
+                        .worker_loop(worker_idx, registered, worker_ctx, &w_cancel, w_lender)
                         .await
                 }
                 .instrument(worker_span),
             );
         }
 
-        // Management loop: heartbeats, recovery, triggers
+        // Management loop: recovery, triggers, purge
         let mgmt_result = self.management_loop().await;
 
         self.control_plane.request_shutdown();
@@ -133,6 +140,9 @@ impl PersistentTokioRunner {
         }
 
         tracing::info!("PersistentTokioRunner shutting down");
+        if let Some(lender) = &lender {
+            lender.close();
+        }
         self.emitter
             .on_worker_lifecycle(&WorkerLifecycleEvent::stopped(
                 WorkerTelemetryContext::from(&main_ctx),
@@ -140,20 +150,21 @@ impl PersistentTokioRunner {
         mgmt_result
     }
 
-    /// Worker loop: polls the broker and executes invocations.
+    /// Worker loop: polls the broker and executes invocations. The worker gets
+    /// heartbeats as long as `registered` lives.
     async fn worker_loop(
         &self,
         worker_idx: usize,
-        worker_runner_id: &RunnerId,
-        worker_ctx: &RunnerContext,
+        mut registered: RegisteredWorker,
+        mut worker_ctx: RunnerContext,
         cancel: &CancellationToken,
+        lender: Option<Arc<Lender>>,
     ) -> RustvelloResult<()> {
-        let mut worker_ctx = worker_ctx.clone();
-        let mut worker_runner_id = worker_runner_id.clone();
+        let mut worker_runner_id = worker_ctx.runner_id.clone();
         let mut consecutive_errors = 0u32;
         tracing::debug!("Worker {} ({}) started", worker_idx, worker_runner_id);
         while !self.is_shutdown() {
-            let did_work = match self.run_one_as_worker(&worker_runner_id, &worker_ctx).await {
+            let did_work = match self.run_one_as_worker(&worker_ctx, lender.as_ref()).await {
                 Ok(did_work) => {
                     consecutive_errors = 0;
                     did_work
@@ -166,18 +177,10 @@ impl PersistentTokioRunner {
                         .on_worker_lifecycle(&WorkerLifecycleEvent::stopped(
                             WorkerTelemetryContext::from(&worker_ctx),
                         ));
-                    {
-                        let mut states = self
-                            .worker_states
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        states.remove(&worker_runner_id);
-                        worker_runner_id = RunnerId::new();
-                        states.insert(
-                            worker_runner_id.clone(),
-                            WorkerState::new(worker_runner_id.clone()),
-                        );
-                    }
+                    worker_runner_id = RunnerId::new();
+                    // Ends the heartbeats of the old id.
+                    registered =
+                        RegisteredWorker::new(&self.worker_states, worker_runner_id.clone());
                     worker_ctx.runner_id = worker_runner_id.clone();
                     self.emitter
                         .on_worker_lifecycle(&WorkerLifecycleEvent::started(
@@ -219,22 +222,19 @@ impl PersistentTokioRunner {
             .on_worker_lifecycle(&WorkerLifecycleEvent::stopped(
                 WorkerTelemetryContext::from(&worker_ctx),
             ));
-        // Remove worker state on shutdown
-        if let Ok(mut states) = self.worker_states.lock() {
-            states.remove(&worker_runner_id);
-        }
+        drop(registered);
         Ok(())
     }
 
     /// Run one invocation as a specific worker.
     async fn run_one_as_worker(
         &self,
-        worker_runner_id: &RunnerId,
         worker_ctx: &RunnerContext,
+        lender: Option<&Arc<Lender>>,
     ) -> RustvelloResult<bool> {
         match self.control_plane.claim_next().await? {
             Some(candidate) => {
-                self.execute_invocation(&candidate, worker_runner_id, worker_ctx)
+                self.execute_invocation(&candidate, worker_ctx, lender)
                     .await?;
                 Ok(true)
             }
@@ -253,8 +253,6 @@ impl PersistentTokioRunner {
     }
 
     pub(super) async fn management_loop(&self) -> RustvelloResult<()> {
-        let heartbeat_interval =
-            Duration::from_secs(self.control_plane.config.heartbeat_interval_seconds);
         let recovery_interval =
             Duration::from_secs(self.control_plane.config.recovery_check_interval_seconds);
         let atomic_check_interval = Duration::from_secs_f64(
@@ -264,7 +262,6 @@ impl PersistentTokioRunner {
                 * 60.0,
         );
         let trigger_interval = Duration::from_secs(5);
-        let mut last_heartbeat = Instant::now();
         let mut last_recovery_check = Instant::now();
         let mut last_atomic_check = Instant::now();
         let mut last_trigger_eval = Instant::now();
@@ -289,17 +286,7 @@ impl PersistentTokioRunner {
             };
         }
 
-        let heartbeat_failures = super::super::failure_log::FailureLog::new("runner heartbeat");
         while !self.is_shutdown() {
-            if last_heartbeat.elapsed() >= heartbeat_interval {
-                heartbeat_failures.record(&self.heartbeat().await);
-                let worker_ids = self.active_worker_ids();
-                for wid in &worker_ids {
-                    heartbeat_failures.record(&self.control_plane.heartbeat(wid, false).await);
-                }
-                last_heartbeat = Instant::now();
-            }
-
             if last_recovery_check.elapsed() >= recovery_interval {
                 if let Err(e) = self.recover_stale_invocations().await {
                     tracing::error!("Recovery cycle failed: {}", e);

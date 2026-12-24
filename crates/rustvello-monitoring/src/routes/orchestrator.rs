@@ -12,7 +12,7 @@ use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
 
 use rustvello_proto::status::InvocationStatus;
 
-/// A blocking invocation row for the orchestrator stats.
+/// A run that somebody waits for and that no worker has.
 struct BlockingRow {
     invocation_id: String,
     short_id: String,
@@ -145,7 +145,7 @@ async fn collect_status_counts(app: &crate::AppInstance) -> Vec<(String, usize, 
 async fn collect_blocking(app: &crate::AppInstance) -> Vec<BlockingRow> {
     let blocking_ids = app
         .orchestrator
-        .get_blocking_invocations(10)
+        .get_waited_for(10)
         .await
         .unwrap_or_default();
 

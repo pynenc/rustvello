@@ -78,6 +78,14 @@ endblock %} {% block content %}
         <p class="fw-semibold mb-3">{{ runner_implementation }}</p>
         <div class="metric-grid">
           <div class="metric-item">
+            <span
+              class="metric-label"
+              title="Extra slots lent to task bodies that wait for other runs, with a recent heartbeat"
+              >Lent Slots</span
+            >
+            <span class="badge bg-info">{{ lent_slots }}</span>
+          </div>
+          <div class="metric-item">
             <span class="metric-label">Heartbeat Interval</span>
             <span class="badge bg-info">{{ heartbeat_interval_seconds }}s</span>
           </div>

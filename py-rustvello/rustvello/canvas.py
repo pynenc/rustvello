@@ -21,13 +21,12 @@ for that member, ``{"rustvello_error": {"invocation_id", "status",
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from rustvello.app import Invocation
+from rustvello.app import Invocation, _poll_rounds, _wait, _wait_async
 from rustvello.rustvello import InvocationCancelledError, InvocationId, InvocationStatus
 
 if TYPE_CHECKING:
@@ -124,6 +123,17 @@ class JoinHandle:
             raise RuntimeError(f"Task failed: {message}")
         return state == "submitted"
 
+    def _until_submitted(self, deadline: float, timeout: float) -> Generator[None, None, Any]:
+        """Wait for the members, whichever they are now: those of a chain change as it moves on."""
+
+        def poll() -> tuple[bool, None]:
+            submitted = self._check()
+            if not submitted and time.monotonic() >= deadline:
+                raise TimeoutError(f"join {self._join_id} still waiting after {timeout}s")
+            return submitted, None
+
+        return _poll_rounds(self._app, poll, lambda: [], self._stored_join_id())
+
     def result(self, timeout: float = 60.0, poll_interval: float = 0.05) -> Any:
         """Block until the final callback's result is available (same errors as :meth:`Invocation.result`).
 
@@ -132,10 +142,7 @@ class JoinHandle:
         if self._sync_invocation is not None:
             return self._sync_invocation.result()
         deadline = time.monotonic() + timeout
-        while not self._check():
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"join {self._join_id} still waiting after {timeout}s")
-            time.sleep(poll_interval)
+        _wait(self._until_submitted(deadline, timeout), poll_interval)
         remaining = max(0.0, deadline - time.monotonic())
         return Invocation(self._app, self._invocation_id).result(timeout=remaining, poll_interval=poll_interval)
 
@@ -144,10 +151,7 @@ class JoinHandle:
         if self._sync_invocation is not None:
             return self._sync_invocation.result()
         deadline = time.monotonic() + timeout
-        while not self._check():
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"join {self._join_id} still waiting after {timeout}s")
-            await asyncio.sleep(poll_interval)
+        await _wait_async(self._until_submitted(deadline, timeout), poll_interval)
         remaining = max(0.0, deadline - time.monotonic())
         return await Invocation(self._app, self._invocation_id).result_async(
             timeout=remaining, poll_interval=poll_interval

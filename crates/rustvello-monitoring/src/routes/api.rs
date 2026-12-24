@@ -8,6 +8,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::Router;
+use rustvello_core::guarantees::{MONGODB, MONGODB_STANDALONE};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::status::InvocationStatus;
 
@@ -60,6 +61,7 @@ async fn capabilities(State(state): State<AppState>) -> AppResult<impl IntoRespo
             "invocation_record": "/invocations/{invocation_id}/api",
             "invocation_history": "/invocations/{invocation_id}/history",
             "waiting": "`invocation` and `invocation_record` have a `waiting` object while a workflow sleeps or waits for a signal, else null: kind (sleep or signal), name, until (RFC3339 or null), since; its status is Retry",
+            "waits_for": "`invocation` and `invocation_record` have a `waits_for` object while a running task waits for its child runs, else null: runs (ids) and complete (false when it has more open child runs than were checked)",
             "cli": "rustvello investigate <invocation-id> --app-id <app-id> --db-path <sqlite-db> --format json",
         },
         "lists": {
@@ -269,14 +271,26 @@ async fn config(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     })))
 }
 
+/// The row that holds for this app. MongoDB with transactions, but with the queue
+/// in another broker, promises no more than a standalone server.
+fn effective_profile(
+    declared: Option<&'static str>,
+    atomic_publication: bool,
+) -> Option<&'static str> {
+    match declared {
+        Some(MONGODB) if !atomic_publication => Some(MONGODB_STANDALONE),
+        other => other,
+    }
+}
+
 /// Declared guarantees of the active app's backend plus the full matrix.
 fn guarantees(app: &crate::AppInstance) -> serde_json::Value {
-    let profile = app.orchestrator.guarantee_profile();
     let publication = app.orchestrator.runtime_publication().map(|p| p.domain());
     let atomic_publication = publication.is_some_and(|domain| {
         app.broker.publication_domain().as_ref() == Some(&domain)
             && app.state_backend.publication_domain().as_ref() == Some(&domain)
     });
+    let profile = effective_profile(app.orchestrator.guarantee_profile(), atomic_publication);
     serde_json::json!({
         "schema_version": 1,
         "documentation": "docs/guarantees.md",
@@ -298,5 +312,17 @@ mod tests {
     fn advertised_page_sizes_match_public_contract() {
         assert_eq!(PAGE_SIZES, [25, 50, 100, 200]);
         assert!(PAGE_SIZES.contains(&DEFAULT_PAGE_SIZE));
+    }
+
+    #[test]
+    fn mongodb_with_another_broker_shows_the_standalone_row() {
+        assert_eq!(effective_profile(Some(MONGODB), true), Some(MONGODB));
+        assert_eq!(
+            effective_profile(Some(MONGODB), false),
+            Some(MONGODB_STANDALONE)
+        );
+        for other in [Some("postgres"), Some(MONGODB_STANDALONE), None] {
+            assert_eq!(effective_profile(other, false), other);
+        }
     }
 }

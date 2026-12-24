@@ -499,10 +499,34 @@ id, trace carrier, workflow context) with `{"ok": true, "result": ...}` or
 `retry`). The same report is read for in-process Python tasks
 (`task_error_from_report`), so `retry_for_errors` matching and `Retry` work
 exactly as for in-process execution; a child that dies mid-task is reported as
-`WorkerProcessCrashed` and replaced. `py-rustvello` uses this executor for
+`WorkerProcessCrashed` and replaced. Before its answer, a child whose task waits for
+other runs writes `{"event": "wait", "on": [ids]}`, or `{"event": "wait", "join": id}` for
+a stored join, and `{"event": "resume"}` when the wait is over; each `wait` replaces the
+one before. `py-rustvello` uses this executor for
 `App.run(num_processes=N)` with `python -m rustvello.worker --child` as the
 child command, so N CPU-bound Python tasks run on N cores while claiming,
 heartbeats, recovery and trigger evaluation stay in the Rust control plane.
+
+#### Lent slots
+
+A task body that waits for other runs keeps its worker slot. So that those runs can
+start, the runner lends the body one extra slot from its first wait until its attempt
+ends:
+
+- The body says what it waits for through the `WaitHandle` of its attempt
+  (`rustvello_core::waiting`). `result()`, `wait_results()` and `InvocationHandle::wait` do
+  this; a worker process sends the lines above.
+- The lent slot takes the runs its own body waits for, else another run that somebody
+  waits for, and never new work. A child that waits gets a lent slot too, so the chain
+  goes on down to a run that waits for nothing.
+- It takes a run through its queue entry (`Broker::deliver_waited`), so the queue, the
+  language and the delay of a retry count as for any other run. RabbitMQ cannot hand out
+  one chosen message: there a run that never started is taken by its id.
+- It is a worker of its own, with an id, a heartbeat and the class `LentWorker`, so
+  recovery works as for the others. `max_lent_slots` limits how many a runner has.
+
+At most `num_workers` times the depth of the waits are open, and about `num_workers` of
+them compute.
 
 The public runner set is intentionally small. `PersistentTokioRunner` is the
 default and covers general workloads, including `blocking = true` tasks through
@@ -568,6 +592,17 @@ leases, and bounded connections recover after restart. The optional durable prof
 requires non-eviction plus AOF or RDB; private-CA TLS retains hostname validation.
 See {doc}`contributing/redis-runtime-profile`. Deployment still owns Redis backup,
 resource isolation and HA policy.
+
+### `rustvello-mongo`
+
+MongoDB 4.4 or newer. `MongoPool::connect` asks the server what it is. On a replica set it
+uses transactions for submissions, the end of an attempt, retries, recovery, triggers and
+signals. Taking a run is not a transaction but one atomic update of its status document,
+so a worker that dies while it takes a run blocks nobody; recovery completes what is
+missing. On a standalone server it writes in separate, ordered steps. The
+{doc}`guarantees` page has one row for each of the two.
+
+`rustvello-mongo3` is for servers from 3.6 and never uses transactions.
 
 ### `rustvello-monitoring`
 

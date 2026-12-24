@@ -5,6 +5,7 @@
 
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::{OnConcurrencyLimit, RetryJitter, TaskConfig};
+use rustvello_proto::rate::{RateLimit, RateLimitBy, MAX_RATE_BURST};
 use rustvello_proto::status::ConcurrencyControlType;
 
 /// Partial task config overrides (each field is optional).
@@ -46,6 +47,18 @@ pub struct TaskConfigOverride {
     pub max_recoveries: Option<Option<u32>>,
     #[serde(default)]
     pub on_concurrency_limit: Option<OnConcurrencyLimit>,
+    /// `Some(None)` removes a limit set in code.
+    #[serde(default)]
+    pub rate_limit: Option<Option<RateLimit>>,
+    #[serde(default)]
+    pub rate_limit_by: Option<RateLimitBy>,
+    #[serde(default)]
+    pub rate_limit_burst: Option<u32>,
+    /// Rate limit values that could not be read. They have no effect on a config,
+    /// so a runner must not start with them: see
+    /// [`TaskCatalog::rate_limits`](crate::task_catalog::TaskCatalog::rate_limits).
+    #[serde(default)]
+    pub rate_errors: Vec<String>,
 }
 
 pub(crate) fn concurrency_arguments(
@@ -142,6 +155,44 @@ impl TaskConfigOverride {
         }
         if let Some(v) = self.on_concurrency_limit {
             config.on_concurrency_limit = v;
+        }
+        if let Some(v) = self.rate_limit {
+            config.rate_limit = v;
+        }
+        if let Some(v) = self.rate_limit_by {
+            config.rate_limit_by = v;
+        }
+        if let Some(v) = self.rate_limit_burst {
+            config.rate_limit_burst = Some(v);
+        }
+    }
+
+    /// Set the three rate limit options from the text `read` finds for each name.
+    /// An empty `rate_limit` removes the limit. A bad value is kept in
+    /// [`Self::rate_errors`].
+    pub(crate) fn read_rate_options(&mut self, read: impl Fn(&str) -> Option<String>) {
+        match read("rate_limit").map(|text| match text.trim() {
+            "" => Ok(None),
+            text => text.parse::<RateLimit>().map(Some),
+        }) {
+            Some(Ok(limit)) => self.rate_limit = Some(limit),
+            Some(Err(error)) => self.rate_errors.push(error.to_string()),
+            None => {}
+        }
+        match read("rate_limit_by").map(|text| text.trim().parse::<RateLimitBy>()) {
+            Some(Ok(by)) => self.rate_limit_by = Some(by),
+            Some(Err(error)) => self.rate_errors.push(error.to_string()),
+            None => {}
+        }
+        if let Some(text) = read("rate_limit_burst") {
+            match text.trim().parse::<u32>() {
+                Ok(burst) if (1..=MAX_RATE_BURST).contains(&burst) => {
+                    self.rate_limit_burst = Some(burst);
+                }
+                _ => self.rate_errors.push(format!(
+                    "invalid rate_limit_burst {text:?}; expected 1 to {MAX_RATE_BURST}"
+                )),
+            }
         }
     }
 }

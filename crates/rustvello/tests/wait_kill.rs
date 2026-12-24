@@ -8,7 +8,8 @@
 //!
 //! SQLite runs in `make test-fault`. PostgreSQL runs in
 //! `make test-fault-postgres`, with `RUSTVELLO_POSTGRES_DSN` set to a
-//! disposable database.
+//! disposable database. MongoDB runs in `make test-fault-mongo`, on a replica
+//! set: there a kill also leaves a transaction open on the server.
 #![cfg(all(feature = "sqlite", feature = "fault-injection"))]
 
 use std::io::Write;
@@ -102,9 +103,16 @@ async fn app(backend: &str, location: &str, app_id: &str) -> RustvelloApp {
                 ..Default::default()
             },
         ),
+        #[cfg(feature = "mongodb")]
+        "mongodb" => builder.mongodb(location, "rvtest", app_id),
         other => panic!("unsupported backend {other}"),
     };
-    builder.build().await.unwrap()
+    let app = builder.build().await.unwrap();
+    if backend == "mongodb" {
+        // Without transactions the test would prove the wrong thing.
+        app.require_crash_consistent_publication().unwrap();
+    }
+    app
 }
 
 struct Process(Child);
@@ -135,8 +143,8 @@ impl Case {
             .env("WAIT_KILL_EFFECTS", self.dir.join("effects.log"))
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
-        // The runtime and each SQL backend read their own variables.
-        for part in ["", "SQLITE_", "POSTGRES_"] {
+        // The runtime and each backend read their own variables.
+        for part in ["", "SQLITE_", "POSTGRES_", "MONGO_"] {
             command
                 .env(format!("RUSTVELLO_{part}FAILPOINT"), failpoint)
                 .env(
@@ -269,6 +277,17 @@ async fn sqlite_waits_survive_kill_at_every_boundary() {
 async fn postgres_waits_survive_kill_at_every_boundary() {
     let dsn = std::env::var("RUSTVELLO_POSTGRES_DSN").expect("RUSTVELLO_POSTGRES_DSN");
     kill_at_every_boundary("postgres", |_| dsn.clone()).await;
+}
+
+/// Fails if the parts of a suspension or of a signal are committed one by one
+/// (a sleep without its entry, a signal nobody is woken for), or if the
+/// transaction of the killed process blocks the run for longer than the test.
+#[cfg(feature = "mongodb-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs RUSTVELLO_MONGODB_URI (disposable replica set)"]
+async fn mongodb_waits_survive_kill_at_every_boundary() {
+    let uri = std::env::var("RUSTVELLO_MONGODB_URI").expect("RUSTVELLO_MONGODB_URI");
+    kill_at_every_boundary("mongodb", |_| uri.clone()).await;
 }
 
 /// Child process body; a no-op unless spawned by the tests above.

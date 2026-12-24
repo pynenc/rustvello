@@ -1,17 +1,40 @@
 //! Invocation dispatch and concurrency admission.
+//!
+//! Runs that somebody waits for go first. They come from their queue entry too
+//! ([`Broker::deliver_waited`](rustvello_core::broker::Broker::deliver_waited)),
+//! so a wrong queue, a delay and a lease count for them as for any other run. A
+//! broker that cannot pick one entry has them taken by their id, and only while no
+//! worker has started them.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use rustvello_core::broker::{Delivery, MAX_WAITED_IDS};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::orchestrator::require_not_started;
-use rustvello_proto::config::{AppConfig, QueueSelectionStrategy};
-use rustvello_proto::identifiers::{InvocationId, TaskLanguage};
-use rustvello_proto::status::ConcurrencyControlType;
+use rustvello_core::orchestrator::{claim_refused, require_not_started, PLACE_GRACE};
+use rustvello_core::waiting::WaitTarget;
+use rustvello_proto::call::SerializedArguments;
+use rustvello_proto::config::{AppConfig, QueueSelectionStrategy, TaskConfig};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
+use rustvello_proto::invocation::InvocationDTO;
+use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
 use super::Orchestrator;
 use crate::task_catalog::TaskCatalog;
 
-const MAX_BLOCKING_CANDIDATES: usize = 8;
+/// Waited-for runs a claim asks for first. While the answer is full and this
+/// worker can take none of them, it asks for [`WAITED_GROWTH`] times more.
+pub(super) const WAITED_FIRST: usize = 64;
+const WAITED_GROWTH: usize = 16;
+/// Where the growth ends. The runs beyond are found when their turn comes in
+/// their queue.
+const MAX_WAITED: usize = WAITED_FIRST * WAITED_GROWTH * WAITED_GROWTH;
+/// The same for runs taken by id, which cost one read each.
+const MAX_WAITED_BY_ID: usize = WAITED_FIRST * WAITED_GROWTH;
+/// How long this process does not repeat a costly look that found nothing.
+const WAITED_LOOK_PAUSE: Duration = Duration::from_secs(1);
 const MAX_CC_RETRIES: usize = 8;
 static NEXT_QUEUE_INDEX: AtomicUsize = AtomicUsize::new(0);
 
@@ -26,10 +49,47 @@ pub(crate) struct Candidate {
     /// skips its queue, and for a queue entry seen before its first start:
     /// neither may start a retry, which has an entry of its own.
     pub not_started: bool,
+    /// The place it got under a concurrency limit.
+    pub place: Option<Box<HeldPlace>>,
+}
+
+/// A concurrency place, with what is needed to ask for it again.
+pub(crate) struct HeldPlace {
+    /// Just before the place was asked for, so never later than the backend's time.
+    pub(super) asked_at: Instant,
+    task_id: TaskId,
+    config: TaskConfig,
+    cc_arguments: Option<SerializedArguments>,
+}
+
+/// Whether the concurrency limit of its task lets a run start.
+enum Admission {
+    /// With its place, if the task has a limit.
+    Admitted(Option<Box<HeldPlace>>),
+    /// Not now. The run is dropped, parked, or somebody else has it.
+    Refused,
+}
+
+/// When this process last looked at many waited-for runs and could take none.
+#[derive(Default)]
+pub(super) struct WaitedLook(Mutex<Option<Instant>>);
+
+impl WaitedLook {
+    fn is_resting(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|last| last.elapsed() < WAITED_LOOK_PAUSE)
+    }
+
+    fn rest(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
 }
 
 impl Orchestrator {
-    /// Claim an invocation eligible for this runner's immutable language.
+    /// Claim an invocation eligible for this runner's immutable language: one
+    /// that somebody waits for, else the next of the queues.
     ///
     /// The broker lookup, concurrency admission, rejection, and rerouting are
     /// one orchestration use case. The returned invocation is admitted but is
@@ -40,85 +100,241 @@ impl Orchestrator {
         task_catalog: &TaskCatalog,
         runner_language: TaskLanguage,
     ) -> RustvelloResult<Option<Candidate>> {
-        match self
-            .backends
-            .invocation_control
-            .get_blocking_invocations(MAX_BLOCKING_CANDIDATES)
-            .await
+        if let Some(candidate) = self
+            .claim_waited_by_any(config, task_catalog, runner_language)
+            .await?
         {
-            Ok(blocking) => {
-                for invocation_id in &blocking {
-                    if !self
-                        .candidate_matches_language(invocation_id, runner_language)
-                        .await?
-                    {
-                        continue;
-                    }
-                    if !self.is_not_started(invocation_id).await? {
-                        continue;
-                    }
-                    if self
-                        .admit_candidate(config, task_catalog, invocation_id)
-                        .await?
-                    {
-                        tracing::debug!(%invocation_id, "prioritizing invocation with waiters");
-                        return Ok(Some(Candidate {
-                            invocation_id: invocation_id.clone(),
-                            skips_queue: true,
-                            entry: None,
-                            not_started: true,
-                        }));
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "blocking invocation query failed; using broker queues");
-            }
+            return Ok(Some(candidate));
         }
 
         for _ in 0..MAX_CC_RETRIES {
-            let mut candidate = None;
+            let mut delivery = None;
             for queue_name in queue_names_for_retrieval(config) {
-                if let Some(delivery) = self
+                delivery = self
                     .backends
                     .broker
                     .deliver_for_language_from_queue(runner_language, &queue_name)
-                    .await?
-                {
-                    candidate = Some(delivery);
+                    .await?;
+                if delivery.is_some() {
                     break;
                 }
             }
-
-            let Some(delivery) = candidate else {
+            let Some(delivery) = delivery else {
                 return Ok(None);
             };
-            let (invocation_id, entry) = (delivery.invocation_id, delivery.entry);
-            // With its entry the claim itself refuses a retry that is not due.
-            let not_started = entry.is_none() && self.is_not_started(&invocation_id).await?;
-            if self
-                .admit_candidate(config, task_catalog, &invocation_id)
-                .await?
-            {
-                return Ok(Some(Candidate {
-                    invocation_id,
-                    skips_queue: false,
-                    entry,
-                    not_started,
-                }));
+            if let Some(candidate) = self.admit_delivery(config, task_catalog, delivery).await? {
+                return Ok(Some(candidate));
             }
         }
 
         Ok(None)
     }
 
-    /// Whether a waited-for invocation may skip its queue. One that a worker has
-    /// must not hide the queues from the others, and a retry is delivered only
-    /// by its queue entry, once its delay is over.
-    pub(super) async fn is_not_started(
+    /// Claim work for the slot lent to a body that waits for `own`: one of those
+    /// runs, and, unless `own_only`, else any run that somebody waits for. Never
+    /// new work.
+    pub(crate) async fn claim_waited(
         &self,
-        invocation_id: &InvocationId,
-    ) -> RustvelloResult<bool> {
+        config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        runner_language: TaskLanguage,
+        own: &[WaitTarget],
+        own_only: bool,
+    ) -> RustvelloResult<Option<Candidate>> {
+        let own = self.waited_runs(own).await?;
+        let candidate = self
+            .claim_one_of(config, task_catalog, runner_language, &own)
+            .await?;
+        if candidate.is_some() || own_only {
+            return Ok(candidate);
+        }
+        self.claim_waited_by_any(config, task_catalog, runner_language)
+            .await
+    }
+
+    /// The runs behind `targets`, each once. A join stands for the members of the
+    /// link it has reached.
+    async fn waited_runs(&self, targets: &[WaitTarget]) -> RustvelloResult<Vec<InvocationId>> {
+        let mut seen = HashSet::new();
+        let mut runs = Vec::with_capacity(targets.len());
+        for target in targets {
+            let ids = match target {
+                WaitTarget::Invocation(id) => vec![id.clone()],
+                WaitTarget::Join(join_id) => self.open_join_runs(join_id).await?,
+                _ => continue,
+            };
+            runs.extend(ids.into_iter().filter(|id| seen.insert(id.clone())));
+        }
+        Ok(runs)
+    }
+
+    /// Claim a run that somebody in the app waits for, by the records in the
+    /// backend. One query when there is none.
+    async fn claim_waited_by_any(
+        &self,
+        config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        runner_language: TaskLanguage,
+    ) -> RustvelloResult<Option<Candidate>> {
+        let by_id = !self.backends.broker.delivers_waited();
+        let most = match (by_id, self.waited_look.is_resting()) {
+            (true, true) => return Ok(None),
+            (true, false) => MAX_WAITED_BY_ID,
+            (false, true) => WAITED_FIRST,
+            (false, false) => MAX_WAITED,
+        };
+        let mut asked = HashSet::new();
+        let mut limit = WAITED_FIRST;
+        loop {
+            let waited = match self.backends.invocation_control.get_waited_for(limit).await {
+                Ok(waited) => waited,
+                Err(error) => {
+                    tracing::warn!(%error, "query for waited-for runs failed; using broker queues");
+                    return Ok(None);
+                }
+            };
+            if waited.is_empty() {
+                return Ok(None);
+            }
+            let full = waited.len() >= limit;
+            let new: Vec<InvocationId> = waited
+                .into_iter()
+                .filter(|id| asked.insert(id.clone()))
+                .collect();
+            let candidate = self
+                .claim_one_of(config, task_catalog, runner_language, &new)
+                .await?;
+            if candidate.is_some() {
+                return Ok(candidate);
+            }
+            if !full || limit >= most {
+                if by_id || limit > WAITED_FIRST {
+                    self.waited_look.rest();
+                }
+                return Ok(None);
+            }
+            limit *= WAITED_GROWTH;
+        }
+    }
+
+    /// Claim one of the runs `ids`, which somebody waits for, if this worker may
+    /// run it now.
+    async fn claim_one_of(
+        &self,
+        config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        runner_language: TaskLanguage,
+        ids: &[InvocationId],
+    ) -> RustvelloResult<Option<Candidate>> {
+        let queues = served_queues(config);
+        for ids in ids.chunks(MAX_WAITED_IDS) {
+            if !self.backends.broker.delivers_waited() {
+                let candidate = self
+                    .claim_by_id(config, task_catalog, runner_language, ids)
+                    .await?;
+                if candidate.is_some() {
+                    return Ok(candidate);
+                }
+                continue;
+            }
+            for _ in 0..MAX_CC_RETRIES {
+                let Some(delivery) = self
+                    .backends
+                    .broker
+                    .deliver_waited(ids, runner_language, queues)
+                    .await?
+                else {
+                    break;
+                };
+                if let Some(candidate) = self.admit_delivery(config, task_catalog, delivery).await?
+                {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::claim_one_of`] past the queue, for a broker that cannot pick one
+    /// entry. A task unknown here is left to its queue: this process cannot tell
+    /// which one that is.
+    async fn claim_by_id(
+        &self,
+        config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        runner_language: TaskLanguage,
+        ids: &[InvocationId],
+    ) -> RustvelloResult<Option<Candidate>> {
+        let queues = served_queues(config);
+        let statuses = self
+            .backends
+            .invocation_control
+            .get_invocation_statuses(ids)
+            .await?;
+        for (invocation_id, status) in statuses {
+            if require_not_started(&invocation_id, status).is_err() {
+                continue;
+            }
+            let Ok(invocation) = self
+                .backends
+                .state_backend
+                .get_invocation(&invocation_id)
+                .await
+            else {
+                continue;
+            };
+            let runs_here = invocation.task_id.language() == runner_language
+                && task_catalog
+                    .routing_for(config, &invocation.task_id)
+                    .is_some_and(|(queue, _)| queues.contains(&queue));
+            if !runs_here {
+                continue;
+            }
+            if let Admission::Admitted(place) = self
+                .admit_invocation(config, task_catalog, &invocation)
+                .await?
+            {
+                tracing::debug!(%invocation_id, "prioritizing invocation with waiters");
+                return Ok(Some(Candidate {
+                    invocation_id,
+                    skips_queue: true,
+                    entry: None,
+                    not_started: true,
+                    place,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The candidate for what a queue handed out, or `None` when the concurrency
+    /// limit refused it.
+    async fn admit_delivery(
+        &self,
+        config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        delivery: Delivery,
+    ) -> RustvelloResult<Option<Candidate>> {
+        let (invocation_id, entry) = (delivery.invocation_id, delivery.entry);
+        // With its entry the claim itself refuses a retry that is not due.
+        let not_started = entry.is_none() && self.is_not_started(&invocation_id).await?;
+        let Admission::Admitted(place) = self
+            .admit_candidate(config, task_catalog, &invocation_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Candidate {
+            invocation_id,
+            skips_queue: false,
+            entry,
+            not_started,
+            place,
+        }))
+    }
+
+    /// Whether no worker has started the invocation yet.
+    async fn is_not_started(&self, invocation_id: &InvocationId) -> RustvelloResult<bool> {
         match self
             .backends
             .invocation_control
@@ -131,46 +347,41 @@ impl Orchestrator {
         }
     }
 
-    async fn candidate_matches_language(
-        &self,
-        invocation_id: &InvocationId,
-        runner_language: TaskLanguage,
-    ) -> RustvelloResult<bool> {
-        let invocation = match self
-            .backends
-            .state_backend
-            .get_invocation(invocation_id)
-            .await
-        {
-            Ok(invocation) => invocation,
-            Err(_) => return Ok(true),
-        };
-        Ok(invocation.task_id.language() == runner_language)
-    }
-
     async fn admit_candidate(
         &self,
         app_config: &AppConfig,
         task_catalog: &TaskCatalog,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<bool> {
-        let invocation = match self
+    ) -> RustvelloResult<Admission> {
+        match self
             .backends
             .state_backend
             .get_invocation(invocation_id)
             .await
         {
-            Ok(invocation) => invocation,
-            Err(_) => return Ok(true),
-        };
+            Ok(invocation) => {
+                self.admit_invocation(app_config, task_catalog, &invocation)
+                    .await
+            }
+            Err(_) => Ok(Admission::Admitted(None)),
+        }
+    }
+
+    async fn admit_invocation(
+        &self,
+        app_config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        invocation: &InvocationDTO,
+    ) -> RustvelloResult<Admission> {
+        let invocation_id = &invocation.invocation_id;
         let task = match task_catalog.get(&invocation.task_id) {
             Some(task) => task,
-            None => return Ok(true),
+            None => return Ok(Admission::Admitted(None)),
         };
         // Resolved: TOML and environment overrides apply to admission too.
         let config = task_catalog.resolve_config(app_config, &invocation.task_id, task.config());
         if config.concurrency_control == ConcurrencyControlType::Unlimited {
-            return Ok(true);
+            return Ok(Admission::Admitted(None));
         }
         // A second entry of a run that is already going (a wake-up by a signal
         // leaves the delayed one behind) must not take or free its place.
@@ -180,7 +391,7 @@ impl Orchestrator {
             .get_invocation_status(invocation_id)
             .await?;
         if !status.status.is_available_for_run() {
-            return Ok(false);
+            return Ok(Admission::Refused);
         }
 
         let call = match self
@@ -190,13 +401,14 @@ impl Orchestrator {
             .await
         {
             Ok(call) => call,
-            Err(_) => return Ok(true),
+            Err(_) => return Ok(Admission::Admitted(None)),
         };
         let cc_arguments = crate::task_config::concurrency_arguments(
             config.concurrency_control,
             &config.key_arguments,
             &call.serialized_arguments,
         );
+        let asked_at = Instant::now();
         if self
             .backends
             .invocation_control
@@ -208,7 +420,12 @@ impl Orchestrator {
             )
             .await?
         {
-            return Ok(true);
+            return Ok(Admission::Admitted(Some(Box::new(HeldPlace {
+                asked_at,
+                task_id: invocation.task_id.clone(),
+                config,
+                cc_arguments,
+            }))));
         }
 
         self.refuse_for_concurrency(
@@ -219,18 +436,69 @@ impl Orchestrator {
             None,
         )
         .await?;
-        Ok(false)
+        Ok(Admission::Refused)
+    }
+
+    /// Confirm the place of a run that is `Pending` now. Only a claim slower than
+    /// [`PLACE_GRACE`] has to: until then nobody takes the place back. If it is
+    /// gone and the limit is reached, the run returns to its queue and the claim
+    /// counts as lost.
+    pub(super) async fn confirm_place(
+        &self,
+        candidate: &Candidate,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<()> {
+        let Some(place) = candidate
+            .place
+            .as_deref()
+            .filter(|place| place.asked_at.elapsed() >= PLACE_GRACE)
+        else {
+            return Ok(());
+        };
+        let invocation_id = &candidate.invocation_id;
+        if self
+            .backends
+            .invocation_control
+            .try_acquire_concurrency_slot(
+                invocation_id,
+                &place.task_id,
+                &place.config,
+                place.cc_arguments.as_ref(),
+            )
+            .await?
+        {
+            return Ok(());
+        }
+        tracing::warn!(
+            %invocation_id,
+            "the claim took so long that its concurrency place was given away; back to the queue"
+        );
+        let route = (place.config.queue.clone(), place.config.priority);
+        self.reroute_invocations(
+            std::slice::from_ref(invocation_id),
+            runner_id,
+            &HashMap::from([(invocation_id.clone(), route)]),
+        )
+        .await?;
+        // `Pending`, not `Rerouted`: the caller must not free a place, because the
+        // next worker may have taken one for this run already.
+        Err(claim_refused(invocation_id, InvocationStatus::Pending))
+    }
+}
+
+/// The queues this worker takes work from.
+fn served_queues(config: &AppConfig) -> &[String] {
+    if config.runner_queues.is_empty() {
+        &config.broker_queues
+    } else {
+        &config.runner_queues
     }
 }
 
 pub(crate) fn queue_names_for_retrieval(config: &AppConfig) -> Vec<String> {
     use rand::seq::SliceRandom;
 
-    let mut queues = if config.runner_queues.is_empty() {
-        config.broker_queues.clone()
-    } else {
-        config.runner_queues.clone()
-    };
+    let mut queues = served_queues(config).to_vec();
     match config.queue_selection_strategy {
         QueueSelectionStrategy::Ordered => {}
         QueueSelectionStrategy::RoundRobin if !queues.is_empty() => {

@@ -279,7 +279,8 @@ impl PyTaskRunnerBuilder {
         Ok(slf)
     }
 
-    /// Set number of worker threads.
+    /// Set the number of tasks that run at once. Tasks that wait for other runs come
+    /// on top, up to `AppConfig.max_lent_slots`.
     fn with_num_workers(mut slf: PyRefMut<'_, Self>, n: usize) -> PyRefMut<'_, Self> {
         slf.num_workers = Some(n.max(1));
         slf

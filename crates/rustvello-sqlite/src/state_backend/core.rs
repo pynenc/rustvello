@@ -569,6 +569,9 @@ impl StateBackendCore for SqliteStateBackend {
                  DELETE FROM status_records;
                  DELETE FROM waiting_for;
                  DELETE FROM broker_queue;
+                 UPDATE rate_limits SET called = 0, waiting = 0
+                 WHERE called + waiting > 0;
+                 DELETE FROM rate_starts;
                  DELETE FROM workflow_runs;
                  DELETE FROM workflow_data;
                  DELETE FROM app_infos;

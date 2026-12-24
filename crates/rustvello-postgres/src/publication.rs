@@ -4,7 +4,10 @@ use crate::{
     bounded::Transaction,
     db::{parse_status, Database},
     failpoints::boundary,
-    orchestrator::parking,
+    orchestrator::{
+        parking,
+        rate::{self, Leaving},
+    },
     state_backend::decode_payload,
 };
 use async_trait::async_trait;
@@ -17,6 +20,7 @@ use rustvello_core::{
         PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
         SubmissionPublication, SuspendPublication,
     },
+    rate::{RateRequest, RatedClaim},
     suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY},
 };
 use rustvello_proto::{
@@ -25,6 +29,7 @@ use rustvello_proto::{
     status::{status_record_transition, InvocationStatus, InvocationStatusRecord},
 };
 use std::sync::Arc;
+use tokio_postgres::Row;
 
 pub(crate) struct PostgresPublication {
     pub(crate) db: Arc<Database>,
@@ -43,10 +48,10 @@ pub(crate) async fn publish(
     id: &str,
     task: Option<&str>,
     route: &PublicationRoute,
+    leaving: &mut Leaving,
 ) -> RustvelloResult<()> {
     validate_route(route)?;
-    tx.execute("DELETE FROM broker_queue WHERE invocation_id=$1", &[&id])
-        .await?;
+    leaving.unqueue(tx, id).await?;
     tx.execute(
         "INSERT INTO broker_queue (invocation_id,task_id,queue_name,priority) VALUES ($1,$2,$3,$4)",
         &[&id, &task, &route.queue, &route.priority],
@@ -80,7 +85,9 @@ pub(crate) async fn publish_routed(
             return Err(invalid(QUEUE_FULL));
         }
     }
-    publish(tx, id, task, route).await
+    let mut leaving = Leaving::default();
+    publish(tx, id, task, route, &mut leaving).await?;
+    leaving.settle(tx, id).await
 }
 
 pub(crate) const QUEUE_FULL: &str = "Postgres queue admission capacity reached";
@@ -118,12 +125,25 @@ async fn now(tx: &Transaction<'_>) -> RustvelloResult<DateTime<Utc>> {
     Ok(tx.query_one("SELECT clock_timestamp()", &[]).await?.get(0))
 }
 
+/// Locks the status row: nobody changes the status before the commit.
+pub(crate) const CURRENT: &str =
+    "SELECT status,runner_id,timestamp FROM status_records WHERE invocation_id=$1 FOR UPDATE";
+
 pub(crate) async fn current(
     tx: &Transaction<'_>,
     id: &InvocationId,
 ) -> RustvelloResult<InvocationStatusRecord> {
-    let row = tx.query_opt("SELECT status,runner_id,timestamp FROM status_records WHERE invocation_id=$1 FOR UPDATE", &[&id.as_str()]).await?
-        .ok_or_else(|| RustvelloError::InvocationNotFound { invocation_id: id.clone() })?;
+    let row = tx
+        .query_opt(CURRENT, &[&id.as_str()])
+        .await?
+        .ok_or_else(|| RustvelloError::InvocationNotFound {
+            invocation_id: id.clone(),
+        })?;
+    read_record(&row)
+}
+
+/// A row of [`CURRENT`].
+pub(crate) fn read_record(row: &Row) -> RustvelloResult<InvocationStatusRecord> {
     Ok(InvocationStatusRecord {
         status: parse_status(row.get::<_, &str>(0))?,
         runner_id: row.get::<_, Option<String>>(1).map(RunnerId::from_string),
@@ -148,6 +168,7 @@ async fn transition(
     runner: &RunnerId,
     old: &InvocationStatusRecord,
     status: InvocationStatus,
+    leaving: &mut Leaving,
 ) -> RustvelloResult<InvocationStatusRecord> {
     let mut record = status_record_transition(Some(old), status, Some(runner))
         .map_err(|e| status_machine_error_to_rustvello(e, id, old.status))?;
@@ -169,11 +190,7 @@ async fn transition(
     .await?;
     history(tx, id.as_str(), &record, runner).await?;
     if status == InvocationStatus::Pending || status.is_terminal() {
-        tx.execute(
-            "DELETE FROM broker_queue WHERE invocation_id=$1",
-            &[&id.as_str()],
-        )
-        .await?;
+        leaving.unqueue(tx, id.as_str()).await?;
     }
     Ok(record)
 }
@@ -184,6 +201,7 @@ async fn wake_task(
     tx: &Transaction<'_>,
     task: &str,
     runner: &RunnerId,
+    leaving: &mut Leaving,
 ) -> RustvelloResult<Vec<InvocationId>> {
     let mut woken = Vec::new();
     for key in parking::keys_of_task(tx, task).await? {
@@ -198,13 +216,21 @@ async fn wake_task(
                 runner,
                 &old,
                 InvocationStatus::Rerouted,
+                leaving,
             )
             .await?;
             let route = PublicationRoute {
                 queue: parked.queue.clone(),
                 priority: parked.priority,
             };
-            publish(tx, parked.invocation_id.as_str(), Some(task), &route).await?;
+            publish(
+                tx,
+                parked.invocation_id.as_str(),
+                Some(task),
+                &route,
+                leaving,
+            )
+            .await?;
             woken.push(parked.invocation_id);
         }
     }
@@ -223,7 +249,6 @@ impl PostgresPublication {
         boundary("status.PENDING.before_begin", id.as_str()).await?;
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
-        // Locks the row: nobody changes the status before the commit.
         let old = current(&tx, id).await?;
         match entry {
             None => require_not_started(id, old.status)?,
@@ -234,8 +259,12 @@ impl PostgresPublication {
             }
             Some(_) => {}
         }
-        let record = transition(&tx, id, runner, &old, InvocationStatus::Pending).await?;
+        // In a line only if the task just lost its rate limit.
+        let mut leaving = Leaving::default();
+        let pending = InvocationStatus::Pending;
+        let record = transition(&tx, id, runner, &old, pending, &mut leaving).await?;
         boundary("status.PENDING.status_history", id.as_str()).await?;
+        leaving.settle(&tx, id.as_str()).await?;
         boundary("status.PENDING.before_commit", id.as_str()).await?;
         tx.commit().await?;
         boundary("status.PENDING.after_commit", id.as_str()).await?;
@@ -264,7 +293,10 @@ impl RuntimePublication for PostgresPublication {
     ) -> RustvelloResult<Vec<InvocationId>> {
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
-        let woken = wake_task(&tx, &task_id.to_string(), runner_id).await?;
+        let task = task_id.to_string();
+        let mut leaving = Leaving::default();
+        let woken = wake_task(&tx, &task, runner_id, &mut leaving).await?;
+        leaving.settle(&tx, &task).await?;
         tx.commit().await?;
         Ok(woken)
     }
@@ -347,6 +379,22 @@ impl RuntimePublication for PostgresPublication {
         entry: i64,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
         self.claim(id, runner, Some(entry)).await.map(Some)
+    }
+
+    fn limits_rates(&self) -> bool {
+        true
+    }
+
+    async fn claim_rated(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: Option<i64>,
+        request: &RateRequest,
+    ) -> RustvelloResult<Option<RatedClaim>> {
+        rate::claim(&self.db, id, runner, entry, request)
+            .await
+            .map(Some)
     }
 
     async fn begin_execution(
@@ -433,6 +481,8 @@ impl RuntimePublication for PostgresPublication {
         let tx = client.transaction().await?;
         let mut old = current(&tx, id).await?;
         let was_parked = old.status == InvocationStatus::ConcurrencyControlled;
+        // Settled right before the commit, see the lock order in `rate`.
+        let mut leaving = Leaving::default();
         if let PublicationChange::Park(parked) = &change {
             let record = transition(
                 &tx,
@@ -440,18 +490,16 @@ impl RuntimePublication for PostgresPublication {
                 runner,
                 &old,
                 InvocationStatus::ConcurrencyControlled,
+                &mut leaving,
             )
             .await?;
             boundary("park.status_history", id.as_str()).await?;
-            tx.execute(
-                "DELETE FROM broker_queue WHERE invocation_id=$1",
-                &[&id.as_str()],
-            )
-            .await?;
+            leaving.unqueue(&tx, id.as_str()).await?;
             parking::park(&tx, parked).await?;
             boundary("park.parked", id.as_str()).await?;
             // A place freed between the refusal and this park wakes nobody else.
-            wake_task(&tx, &parked.task_id.to_string(), runner).await?;
+            wake_task(&tx, &parked.task_id.to_string(), runner, &mut leaving).await?;
+            leaving.settle(&tx, id.as_str()).await?;
             boundary("park.before_commit", id.as_str()).await?;
             tx.commit().await?;
             boundary("park.after_commit", id.as_str()).await?;
@@ -491,7 +539,7 @@ impl RuntimePublication for PostgresPublication {
                 if last_seen.is_some_and(|t| t >= cutoff) {
                     return Ok(None);
                 }
-                old = transition(&tx, id, runner, &old, *status).await?;
+                old = transition(&tx, id, runner, &old, *status, &mut leaving).await?;
                 boundary("recover.recovery_status", id.as_str()).await?;
                 Some(route)
             }
@@ -528,7 +576,7 @@ impl RuntimePublication for PostgresPublication {
                 reason: "completion requires current Running ownership".into(),
             });
         }
-        let record = transition(&tx, id, runner, &old, status).await?;
+        let record = transition(&tx, id, runner, &old, status, &mut leaving).await?;
         boundary(&format!("{operation}.status_history"), id.as_str()).await?;
         let mut delay = match &change {
             PublicationChange::DelayedRetry { delay, .. } => Some(*delay),
@@ -593,7 +641,7 @@ impl RuntimePublication for PostgresPublication {
                 )
                 .await?
                 .get(0);
-            publish(&tx, id.as_str(), Some(&task), route).await?;
+            publish(&tx, id.as_str(), Some(&task), route, &mut leaving).await?;
             if let Some(delay) = delay {
                 delay_delivery(&tx, id.as_str(), delay).await?;
             }
@@ -638,8 +686,9 @@ impl RuntimePublication for PostgresPublication {
                 )
                 .await?
                 .get(0);
-            wake_task(&tx, &task, runner).await?;
+            wake_task(&tx, &task, runner, &mut leaving).await?;
         }
+        leaving.settle(&tx, id.as_str()).await?;
         boundary(&format!("{operation}.before_commit"), id.as_str()).await?;
         tx.commit().await?;
         boundary(&format!("{operation}.after_commit"), id.as_str()).await?;

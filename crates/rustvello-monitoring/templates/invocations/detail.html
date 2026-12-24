@@ -93,6 +93,20 @@ Rustvello Monitor{% endblock %} {% block content %}
                           {% if let Some(w) = waiting %}
                           <div class="small mt-1">{{ w }}</div>
                           {% endif %}
+                          {% if let Some(w) = waits_for %}
+                          <details class="small mt-1">
+                            <summary>{{ w.text() }}</summary>
+                            {% for run in w.runs %}
+                            <div>
+                              <a
+                                href="/invocations/{{ run }}"
+                                class="text-decoration-none"
+                                ><code style="font-size: 11px">{{ run }}</code></a
+                              >
+                            </div>
+                            {% endfor %}
+                          </details>
+                          {% endif %}
                         </td>
                       </tr>
                       <tr>

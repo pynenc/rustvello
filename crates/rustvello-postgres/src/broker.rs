@@ -9,6 +9,28 @@ use rustvello_core::error::RustvelloResult;
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
 use crate::db::{pg_err, Database};
+use crate::orchestrator::rate::Leaving;
+
+/// Lease one of the runs `$1`: the first that is due, by priority, then age.
+///
+/// One index lookup per id finds the entries, however long the queues are. They
+/// are locked one at a time in their order until one is free, so other workers
+/// are not kept from the rest.
+pub(crate) const DELIVER_WAITED: &str =
+    "UPDATE broker_queue SET reserved_until=clock_timestamp() + $5 * interval '1 millisecond' WHERE id = (\
+       SELECT due.id FROM (\
+         SELECT e.id, e.priority FROM unnest($1::text[]) AS w(id) CROSS JOIN LATERAL (\
+           SELECT q.id, q.priority FROM broker_queue q WHERE q.invocation_id=w.id \
+             AND (q.queue_name = ANY($2::text[])) IS TRUE \
+             AND (q.reserved_until IS NULL OR q.reserved_until <= clock_timestamp()) \
+             AND ((q.task_id IS NULL AND $3::text = 'rust') OR q.task_id LIKE $4::text) LIMIT 1) e \
+         ORDER BY e.priority DESC, e.id) due \
+       CROSS JOIN LATERAL (\
+         SELECT q.id FROM broker_queue q WHERE q.id=due.id \
+           AND (q.reserved_until IS NULL OR q.reserved_until <= clock_timestamp()) \
+         FOR UPDATE SKIP LOCKED) free \
+       ORDER BY due.priority DESC, due.id LIMIT 1\
+     ) RETURNING invocation_id, id";
 
 /// PostgreSQL-backed broker with atomic priority dequeue via `SKIP LOCKED`.
 pub struct PostgresBroker {
@@ -19,6 +41,16 @@ impl PostgresBroker {
     pub fn new(db: Arc<Database>) -> Self {
         Self { db }
     }
+}
+
+/// The entry a delivery statement leased, after its commit.
+async fn delivered(row: Option<tokio_postgres::Row>) -> RustvelloResult<Option<Delivery>> {
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id = InvocationId::from_string(row.get::<_, String>(0));
+    crate::failpoints::boundary("delivery.after_commit", id.as_str()).await?;
+    Ok(Some(Delivery::new(id, Some(row.get(1)))))
 }
 
 #[async_trait]
@@ -187,19 +219,43 @@ impl Broker for PostgresBroker {
             )
             .await
             .map_err(pg_err)?;
-        let delivery = row.map(|row| {
-            Delivery::new(
-                InvocationId::from_string(row.get::<_, String>(0)),
-                Some(row.get(1)),
-            )
-        });
-        if let Some(Delivery {
-            invocation_id: id, ..
-        }) = &delivery
-        {
-            crate::failpoints::boundary("delivery.after_commit", id.as_str()).await?;
+        delivered(row).await
+    }
+
+    fn delivers_waited(&self) -> bool {
+        true
+    }
+
+    async fn deliver_waited(
+        &self,
+        ids: &[InvocationId],
+        language: TaskLanguage,
+        queues: &[String],
+    ) -> RustvelloResult<Option<Delivery>> {
+        for queue_name in queues {
+            validate_routing(queue_name, 0.0)?;
         }
-        Ok(delivery)
+        if ids.is_empty() || queues.is_empty() {
+            return Ok(None);
+        }
+        let ids: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+        let language = language.to_string();
+        let prefix = format!("{language}::%");
+        let client = self.db.conn().await?;
+        let row = client
+            .query_opt(
+                DELIVER_WAITED,
+                &[
+                    &ids,
+                    &queues,
+                    &language,
+                    &prefix,
+                    &(self.db.options.delivery_lease_ms as f64),
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        delivered(row).await
     }
 
     async fn retrieve_invocation_for_language(
@@ -222,16 +278,17 @@ impl Broker for PostgresBroker {
         let task_id = task_id.map(ToString::to_string);
         let mut count = 0i64;
         if queue_names.is_empty() {
+            // Runs that wait for their rate limit are not queued.
             let row = match task_id {
                 Some(task_id) => client
                     .query_one(
-                        "SELECT COUNT(*) FROM broker_queue WHERE task_id = $1 AND (reserved_until IS NULL OR reserved_until <= clock_timestamp())",
+                        "SELECT COUNT(*) FROM broker_queue WHERE task_id = $1 AND queue_name <> '~rate' AND (reserved_until IS NULL OR reserved_until <= clock_timestamp())",
                         &[&task_id],
                     )
                     .await
                     .map_err(pg_err)?,
                 None => client
-                    .query_one("SELECT COUNT(*) FROM broker_queue WHERE reserved_until IS NULL OR reserved_until <= clock_timestamp()", &[])
+                    .query_one("SELECT COUNT(*) FROM broker_queue WHERE queue_name <> '~rate' AND (reserved_until IS NULL OR reserved_until <= clock_timestamp())", &[])
                     .await
                     .map_err(pg_err)?,
             };
@@ -266,24 +323,15 @@ impl Broker for PostgresBroker {
     }
 
     async fn purge(&self, task_id: Option<&TaskId>) -> RustvelloResult<()> {
-        let client = self.db.conn().await?;
-        match task_id {
-            Some(task_id) => {
-                client
-                    .execute(
-                        "DELETE FROM broker_queue WHERE task_id = $1",
-                        &[&task_id.to_string()],
-                    )
-                    .await
-                    .map_err(pg_err)?;
-            }
-            None => {
-                client
-                    .execute("DELETE FROM broker_queue", &[])
-                    .await
-                    .map_err(pg_err)?;
-            }
-        }
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        let task = task_id.map(ToString::to_string);
+        let mut leaving = Leaving::default();
+        leaving.unqueue_all(&tx, task.as_deref()).await?;
+        leaving
+            .settle(&tx, task.as_deref().unwrap_or_default())
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

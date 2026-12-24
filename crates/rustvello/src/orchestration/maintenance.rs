@@ -16,10 +16,12 @@
 //! runs at most once), else the app's `max_invocation_recoveries` (`0`: no
 //! limit). It is read from the task catalog, also for foreign tasks.
 //!
-//! Each pass also sweeps stored joins (see `joins.rs`): an open join whose
+//! Each pass also takes back concurrency places lost in a crash, and wakes the
+//! runs parked for them. It sweeps stored joins (see `joins.rs`): an open join whose
 //! members are all final gets its callback submitted exactly once.
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
+use rustvello_core::orchestrator::PLACE_GRACE;
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::InvocationStatus;
@@ -30,6 +32,9 @@ use super::Orchestrator;
 
 /// Error type stored on an invocation that reached the recovery limit.
 pub(crate) const RECOVERY_LIMIT_ERROR: &str = "RecoveryLimitExceeded";
+
+/// Lost places taken back per pass; the rest wait for the next one.
+const STALE_PLACES_PER_PASS: usize = 500;
 
 /// What a recovery attempt did with one invocation.
 #[derive(Debug, PartialEq, Eq)]
@@ -89,14 +94,24 @@ impl Orchestrator {
             {
                 Ok(RecoveryOutcome::Rerouted) => recovered += 1,
                 Ok(RecoveryOutcome::Failed) => failed += 1,
-                Ok(RecoveryOutcome::Skipped) => {}
-                Err(error) => errors.push(format!("{invocation_id}: {error}")),
+                Ok(RecoveryOutcome::Skipped) => continue,
+                Err(error) => {
+                    errors.push(format!("{invocation_id}: {error}"));
+                    continue;
+                }
+            }
+            // The dead attempt may have waited; one that was only Pending did not.
+            if recovery_status == InvocationStatus::RunningRecovery {
+                self.clear_waiting(&invocation_id).await;
             }
         }
         if failed > 0 {
             tracing::error!(
                 "recovery: {failed} invocation(s) failed with {RECOVERY_LIMIT_ERROR} (recovery limit reached)"
             );
+        }
+        if let Err(error) = self.take_back_stale_places(runner_id).await {
+            tracing::error!("recovery: concurrency places not taken back: {error}");
         }
         // Parked runs: repair a park or a wake lost in a crash. No time
         // threshold: a key with a free place and a parked run is never right.
@@ -125,6 +140,21 @@ impl Orchestrator {
             tracing::error!("recovery: join sweep failed: {error}");
         }
         Ok(recovered)
+    }
+
+    /// Take back concurrency places lost in a crash and hand them to parked runs,
+    /// also to those of tasks this runner does not know.
+    async fn take_back_stale_places(&self, runner_id: &RunnerId) -> RustvelloResult<()> {
+        let tasks = self
+            .backends
+            .invocation_control
+            .release_stale_places(PLACE_GRACE, STALE_PLACES_PER_PASS)
+            .await?;
+        for task_id in &tasks {
+            tracing::warn!(%task_id, "concurrency places of dead attempts taken back");
+            self.wake_parked(task_id, runner_id).await?;
+        }
+        Ok(())
     }
 
     /// Invocations stuck in a recovery status for longer than the stale

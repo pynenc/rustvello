@@ -291,6 +291,7 @@ impl PyAppConfig {
         runner_queues = None,
         queue_selection_strategy = None,
         priority_rules = None,
+        max_lent_slots = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -307,10 +308,12 @@ impl PyAppConfig {
         runner_queues: Option<Vec<String>>,
         queue_selection_strategy: Option<&str>,
         priority_rules: Option<Vec<(String, f64)>>,
+        max_lent_slots: Option<u32>,
     ) -> PyResult<Self> {
         let mut inner = AppConfig::default();
         inner.app_id = app_id.to_string();
         inner.dev_mode_force_sync = dev_mode_force_sync;
+        inner.max_lent_slots = max_lent_slots;
         if let Some(v) = max_pending_seconds {
             inner.max_pending_seconds = v;
         }
@@ -512,6 +515,18 @@ impl PyAppConfig {
         self.inner.max_invocation_recoveries = value;
     }
 
+    /// Most extra slots one worker lends to tasks that wait for others (`0`: none;
+    /// `None`: 256 with threads, 4 times `num_processes` with processes).
+    #[getter]
+    fn max_lent_slots(&self) -> Option<u32> {
+        self.inner.max_lent_slots
+    }
+
+    #[setter]
+    fn set_max_lent_slots(&mut self, value: Option<u32>) {
+        self.inner.max_lent_slots = value;
+    }
+
     #[getter]
     fn heartbeat_interval_seconds(&self) -> u64 {
         self.inner.heartbeat_interval_seconds
@@ -704,6 +719,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(cfg.app_id(), "rustvello");
@@ -715,12 +731,13 @@ mod tests {
         assert_eq!(cfg.scheduler_interval_seconds(), 60);
         assert!(cfg.enable_scheduler());
         assert!(cfg.blocking_control());
+        assert_eq!(cfg.max_lent_slots(), None);
     }
 
     #[test]
     fn app_config_custom() {
         let cfg = PyAppConfig::new(
-            "my_app", true, None, None, None, None, None, None, None, None, None, None, None,
+            "my_app", true, None, None, None, None, None, None, None, None, None, None, None, None,
         )
         .unwrap();
         assert_eq!(cfg.app_id(), "my_app");
@@ -743,6 +760,7 @@ mod tests {
             Some(vec!["critical".to_owned()]),
             Some("ordered"),
             Some(vec![("billing.*".to_owned(), 50.0)]),
+            Some(8),
         )
         .unwrap();
         assert_eq!(cfg.max_pending_seconds(), 600);
@@ -755,6 +773,7 @@ mod tests {
         assert_eq!(cfg.broker_queues(), vec!["default", "critical"]);
         assert_eq!(cfg.runner_queues(), vec!["critical"]);
         assert_eq!(cfg.queue_selection_strategy(), "ordered");
+        assert_eq!(cfg.max_lent_slots(), Some(8));
         assert_eq!(cfg.priority_rules(), vec![("billing.*".to_owned(), 50.0)]);
     }
 
@@ -762,6 +781,7 @@ mod tests {
     fn app_config_repr() {
         let cfg = PyAppConfig::new(
             "test_app", false, None, None, None, None, None, None, None, None, None, None, None,
+            None,
         )
         .unwrap();
         let repr = cfg.__repr__();

@@ -45,8 +45,8 @@ are no longer used; they can be dropped.
 | Database name      | `<mongo_db>_<app_id>` (default `mongo_db="rustvello"`)                                                                                                                                                                                                     |
 | Exact name instead | `App(mongo_db="ops_tasks", mongo_db_verbatim=True)`                                                                                                                                                                                                        |
 | Collections        | `broker_queue`, `orch_*` (status, retries, auto purge, atomic service timeline), `state_*` (invocations, history, runner contexts, workflow runs), `trg_*` (conditions, definitions, events, trigger runs), `payloads` and `payload_chunks` (large values) |
-| Minimal role       | `readWrite` on that database                                                                                                                                                                                                                               |
-| Indexes            | Created on first connect; needs `readWrite` (a failure is logged and the app runs without them)                                                                                                                                                            |
+| Minimal role       | `readWrite` on that database, also for transactions                                                                                                                                                                                                        |
+| Indexes            | Created on first connect; needs `readWrite`. If it fails, a replica set (`backend="mongo"`) does not start; elsewhere the app logs it and runs without them                                                                                                |
 | `purge()`          | `delete_many` on every collection: `readWrite` is enough; `dropDatabase` is never needed                                                                                                                                                                   |
 
 `mongo_db` is a prefix, not the final name, so that several applications can
@@ -76,6 +76,55 @@ db.getSiblingDB("admin").createUser({
 
 The Python pool objects report the final name:
 `RustMongo3Pool(url, "rustvello", "shop").database_name == "rustvello_shop"`.
+
+### Replica set or standalone server
+
+MongoDB has transactions only as a **replica set**. One node is enough
+(`mongod --replSet rs0`, then `rs.initiate()` once). `backend="mongo"` then uses them by
+itself: there is no setting. It needs MongoDB 4.4 or newer. What you get when a process
+dies depends on the setup:
+
+| Setup                                      | Row in the [guarantee matrix](guarantees.md) |
+| ------------------------------------------ | -------------------------------------------- |
+| `backend="mongo"` on a replica set         | `mongodb`                                    |
+| `backend="mongo"` on a standalone server   | `mongodb-standalone`                         |
+| `backend="mongo"` with `broker="rabbitmq"` | `mongodb-standalone`                         |
+| `backend="mongo"` on a sharded cluster     | `mongodb-standalone` (not tested yet)        |
+| `backend="mongo3"`, whatever the server    | `mongodb3`                                   |
+
+The matrix says, for each column, what is guaranteed, what is best effort, and which test
+proves it. The monitor shows the row of the running app at `/api/capabilities`.
+
+**What stays best effort:** everything the matrix does not call guaranteed, and in any case
+a standalone server, RabbitMQ and `mongo3`. There, a submission and the end of a run are
+several writes. A process killed between two of them can leave a run without its queue
+entry or its history. Recovery repairs most of it, not all.
+
+**Not covered in any row:**
+
+- A task or a step can run twice, as on every backend: make its effects
+  [idempotent](idempotency.md).
+- One node is as durable as its disk. Use three to survive the loss of a machine.
+- A worker killed in the middle of a transaction leaves it open on the server. The run it
+  belongs to waits until another worker ends that transaction, or until the server does
+  (`transactionLifetimeLimitSeconds`, 60 seconds by default). Other runs go on.
+
+To refuse to start without transactions, call this after creating the app:
+
+```python
+app.require_crash_consistent_publication()  # ConfigurationError on a standalone server
+```
+
+The app connects when it is created and fails there if MongoDB is down.
+
+On a replica set a single submit takes more round trips than on a standalone server. To
+submit many tasks, use `task.submit_many([...])`: a block of up to 500 takes about as many
+as one task.
+
+**Changing the setup.** Moving a standalone server to a replica set needs no migration:
+restart the app's processes afterwards, because each looks only once. Before going back
+to a standalone server or to a version before 0.17.0, let the workers finish what is
+queued.
 
 ## PostgreSQL (`backend="postgres"`)
 

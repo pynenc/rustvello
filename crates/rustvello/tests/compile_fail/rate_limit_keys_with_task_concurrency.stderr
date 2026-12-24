@@ -1,0 +1,5 @@
+error: rate_limit_by="keys" does not work with concurrency="task": one key could hold every place of the task; use concurrency="argument" or rate_limit_by="task"
+ --> tests/compile_fail/rate_limit_keys_with_task_concurrency.rs:2:4
+  |
+2 | fn my_task(customer_id: u64) -> u64 {
+  |    ^^^^^^^

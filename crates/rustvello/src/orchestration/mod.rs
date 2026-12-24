@@ -9,6 +9,8 @@
 //! broker, trigger, and payload ports. It does not execute user task code.
 
 mod backends;
+#[cfg(all(test, feature = "mem"))]
+mod claim_tests;
 mod control;
 mod dispatch;
 mod joins;
@@ -56,6 +58,7 @@ use crate::task_catalog::TaskCatalog;
 pub struct Orchestrator {
     backends: backends::RuntimeBackends,
     stored_runner_cache: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    waited_look: Arc<dispatch::WaitedLook>,
     auto_purge_delay_secs: u64,
     event_emitter: Arc<dyn EventEmitter>,
     /// Receives workflow run events only. The app sets it with `event_emitter`;
@@ -121,6 +124,9 @@ impl Orchestrator {
         }
     }
 
+    /// The publication to write through. `None`: write one thing after another,
+    /// because the backend has none, or because the queue or the state are in
+    /// another database and it can do without them.
     fn publication(&self) -> RustvelloResult<Option<Arc<dyn RuntimePublication>>> {
         let Some(publication) = self.backends.invocation_control.runtime_publication() else {
             return Ok(None);
@@ -137,6 +143,9 @@ impl Orchestrator {
                 .publication_domain()
                 .is_none_or(|d| d != domain)
         {
+            if !publication.needs_own_queue() {
+                return Ok(None);
+            }
             return Err(rustvello_core::error::RustvelloError::Configuration {
                 message: "this backend needs its own queue: the queue, the status and the results change in one transaction, so they must be in the same database. Remove the separate broker. RabbitMQ works with the MongoDB and memory backends only".into(),
             });
@@ -179,6 +188,7 @@ impl Orchestrator {
             stored_runner_cache: Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
             ),
+            waited_look: Arc::default(),
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
             workflow_emitter: Arc::new(NoopEmitter),
@@ -204,6 +214,7 @@ impl Orchestrator {
             stored_runner_cache: Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
             ),
+            waited_look: Arc::default(),
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
             workflow_emitter: Arc::new(NoopEmitter),
@@ -274,6 +285,37 @@ impl Orchestrator {
         self.backends
             .invocation_control
             .set_waiting_for(waiter, waited_on)
+            .await
+    }
+
+    /// Record that `waiter` waits for all of `waited_on`.
+    pub async fn set_waiting_for_many(
+        &self,
+        waiter: &InvocationId,
+        waited_on: &[InvocationId],
+    ) -> RustvelloResult<()> {
+        self.backends
+            .invocation_control
+            .set_waiting_for_many(waiter, waited_on)
+            .await
+    }
+
+    /// Forget what `waiter` waits for: its attempt has ended. An error is only
+    /// logged, because a record left behind does no more than give a run priority.
+    pub(crate) async fn clear_waiting(&self, waiter: &InvocationId) {
+        if let Err(error) = self.backends.invocation_control.clear_waiting(waiter).await {
+            tracing::error!(invocation_id = %waiter, %error, "waiting records not removed");
+        }
+    }
+
+    /// The status of each run, in any order and without those that do not exist.
+    pub async fn get_invocation_statuses(
+        &self,
+        invocation_ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, InvocationStatus)>> {
+        self.backends
+            .invocation_control
+            .get_invocation_statuses(invocation_ids)
             .await
     }
 
@@ -415,6 +457,16 @@ impl Orchestrator {
     /// while no worker has started it. The error is `InvalidStatusTransition`,
     /// as for any lost race.
     pub(crate) async fn take(
+        &self,
+        candidate: &Candidate,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        let record = self.set_pending(candidate, runner_id).await?;
+        self.confirm_place(candidate, runner_id).await?;
+        Ok(record)
+    }
+
+    async fn set_pending(
         &self,
         candidate: &Candidate,
         runner_id: &RunnerId,

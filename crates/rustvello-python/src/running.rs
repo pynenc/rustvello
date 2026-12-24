@@ -7,7 +7,8 @@
 //! invocation in a context variable ([`carry_running_invocation`]), and what
 //! needs the invocation calls [`adopt`] first.
 //!
-//! The attempt's deadline signal is not carried: it belongs to the body's thread.
+//! The attempt's deadline signal is not carried: it belongs to the body's thread. Its
+//! wait handle is, so that waiting for a child in another thread counts as well.
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -16,12 +17,15 @@ use rustvello_core::context::{
     get_or_create_runner_context, set_thread_invocation_context, set_thread_runner_context,
     InvocationContext, RunnerContext,
 };
+use rustvello_core::waiting::{current_wait_handle, set_thread_wait_handle, WaitHandle};
 
 /// Value of the context variable; Python code only passes it on.
 #[pyclass(name = "RunningInvocation", frozen)]
 struct RunningInvocation {
     invocation: InvocationContext,
     runner: RunnerContext,
+    /// `None` in a worker process, which has no attempt signal.
+    waits: Option<WaitHandle>,
 }
 
 static RUNNING: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -47,6 +51,7 @@ pub fn carry_running_invocation(py: Python<'_>) -> PyResult<Option<Bound<'_, PyA
     let running = RunningInvocation {
         invocation,
         runner: get_or_create_runner_context(),
+        waits: current_wait_handle(),
     };
     context_variable(py)?
         .call_method1("set", (Py::new(py, running)?,))
@@ -76,12 +81,14 @@ pub(crate) fn adopt(py: Python<'_>) -> Adopted {
     let running = running.get();
     set_thread_runner_context(running.runner.clone());
     set_thread_invocation_context(running.invocation.clone());
+    set_thread_wait_handle(running.waits.clone());
     Adopted(true)
 }
 
 impl Drop for Adopted {
     fn drop(&mut self) {
         if self.0 {
+            set_thread_wait_handle(None);
             clear_thread_invocation_context();
             clear_thread_runner_context();
         }

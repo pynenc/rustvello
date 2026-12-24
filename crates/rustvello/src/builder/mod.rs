@@ -616,6 +616,11 @@ pub(super) fn parse_task_config_override(
     if let Some(toml::Value::String(v)) = table.get("on_concurrency_limit") {
         o.on_concurrency_limit = v.parse().ok();
     }
+    // Any other type becomes a text too, so that it is refused and not ignored.
+    o.read_rate_options(|key| match table.get(key)? {
+        toml::Value::String(text) => Some(text.clone()),
+        value => Some(value.to_string()),
+    });
 
     o
 }
@@ -943,6 +948,35 @@ heartbeat_interval_seconds = 11
         assert_eq!(o.timeout_grace_ms, Some(500));
         let empty = parse_task_config_override(&toml::map::Map::new());
         assert_eq!(empty.timeout_grace_ms, None);
+    }
+
+    #[test]
+    fn task_override_reads_the_rate_options() {
+        use rustvello_proto::rate::RateLimitBy;
+        let parse = |text: &str| parse_task_config_override(&toml::from_str(text).unwrap());
+
+        let all = parse("rate_limit = \"10/m\"\nrate_limit_by = \"keys\"\nrate_limit_burst = 3");
+        assert_eq!(all.rate_limit, Some(Some("10/m".parse().unwrap())));
+        assert_eq!(all.rate_limit_by, Some(RateLimitBy::Keys));
+        assert_eq!(all.rate_limit_burst, Some(3));
+        assert!(all.rate_errors.is_empty());
+
+        assert_eq!(parse("rate_limit = \"\"").rate_limit, Some(None));
+        assert_eq!(parse("max_retries = 1").rate_limit, None);
+        for (bad, says) in [
+            ("rate_limit = \"10/x\"", "10/x"),
+            ("rate_limit = 10", "\"10/s\""),
+            ("rate_limit = [1]", "rate_limit"),
+            ("rate_limit_by = \"customer\"", "task or keys"),
+            ("rate_limit_burst = 0", "1 to 1000"),
+            ("rate_limit_burst = -1", "1 to 1000"),
+            ("rate_limit_burst = 1.5", "1 to 1000"),
+        ] {
+            let read = parse(bad);
+            assert_eq!(read.rate_errors.len(), 1, "{bad}");
+            assert!(read.rate_errors[0].contains(says), "{:?}", read.rate_errors);
+            assert_eq!(read.rate_limit, None);
+        }
     }
 
     /// Verify that AppConfig::default() matches the expected hardcoded defaults,

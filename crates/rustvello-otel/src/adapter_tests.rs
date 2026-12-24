@@ -12,7 +12,8 @@ use prost::Message;
 use rustvello_core::context::RunnerContext;
 use rustvello_core::observability::{
     allocate_execution_trace_context, AsyncExportConfig, BoundedAsyncEmitter, EventEmitter,
-    TraceContextCarrier, WorkflowLifecycleEvent, WorkflowOutcome,
+    TraceContextCarrier, WorkflowLifecycleEvent, WorkflowOutcome, RATE_LIMIT_DELAYED_METRIC,
+    RATE_LIMIT_WAIT_METRIC,
 };
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::WorkflowIdentity;
@@ -788,6 +789,65 @@ fn metric_delta_intervals_do_not_overlap_or_include_attempt_identity() {
             keys,
             HashSet::from(["rustvello.task.id", "rustvello.queue", "outcome"])
         );
+    }
+}
+
+#[test]
+fn rate_limit_waits_are_counted_and_measured_by_task_only() {
+    let receiver = Receiver::new(|_| Reply::default());
+    let mut exporter = receiver.exporter();
+    let context = attempt("orders", "limited", "worker", 0);
+    let (worker, task) = (context.worker, context.task_id);
+    let waited = Duration::from_secs(15);
+    exporter
+        .export(&[
+            LifecycleEvent::RateLimit(Box::new(RateLimitEvent::delayed(
+                worker.clone(),
+                task.clone(),
+            ))),
+            LifecycleEvent::RateLimit(Box::new(RateLimitEvent::started(
+                worker,
+                task.clone(),
+                waited,
+            ))),
+        ])
+        .unwrap();
+    let stats = exporter.export_stats();
+    assert_eq!((stats.metrics.acknowledged, stats.logs.attempted), (2, 0));
+
+    let requests = receiver.requests();
+    assert_eq!(requests.len(), 1);
+    let request =
+        metrics::v1::ExportMetricsServiceRequest::decode(requests[0].body.as_slice()).unwrap();
+    let metrics: Vec<_> = request
+        .resource_metrics
+        .iter()
+        .map(|resource| &resource.scope_metrics[0].metrics[0])
+        .collect();
+    let names: Vec<_> = metrics.iter().map(|metric| metric.name.as_str()).collect();
+    assert_eq!(names, [RATE_LIMIT_DELAYED_METRIC, RATE_LIMIT_WAIT_METRIC]);
+
+    let Some(metric::Data::Sum(delayed)) = &metrics[0].data else {
+        panic!("expected a counter")
+    };
+    assert!(delayed.is_monotonic);
+    let Some(metric::Data::Histogram(wait)) = &metrics[1].data else {
+        panic!("expected a histogram")
+    };
+    assert_eq!(metrics[1].unit, "s");
+    let point = &wait.data_points[0];
+    assert_eq!((point.count, point.sum), (1, Some(15.0)));
+    assert_eq!(point.bucket_counts.len(), point.explicit_bounds.len() + 1);
+    let bucket = point.bucket_counts.iter().position(|count| *count == 1);
+    assert_eq!(
+        point.explicit_bounds[bucket.unwrap()],
+        15.0,
+        "the bound is inclusive"
+    );
+    assert!(point.start_time_unix_nano >= delayed.data_points[0].time_unix_nano);
+    for attributes in [&delayed.data_points[0].attributes, &point.attributes] {
+        let keys: Vec<_> = attributes.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, ["rustvello.task.id"]);
     }
 }
 

@@ -11,7 +11,7 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err};
 
-use super::SqliteOrchestrator;
+use super::{rate, SqliteOrchestrator};
 
 /// PURGE RECORDS (control, SQLite): every table holding one invocation's
 /// control records, as `(table, invocation column)`. Deleted in this order in
@@ -105,8 +105,7 @@ impl SqliteOrchestrator {
             if status == InvocationStatus::Pending {
                 // Ownership and delivery acknowledgment are one durable commit.
                 // The queue deletion trigger also removes each reservation.
-                tx.execute("DELETE FROM broker_queue WHERE invocation_id = ?1", [invocation_id.as_str()])
-                    .map_err(sql_err)?;
+                rate::remove_entries(&tx, "invocation_id = ?1", [invocation_id.as_str()])?;
             }
 
             tx.commit().map_err(sql_err)?;
@@ -134,6 +133,10 @@ impl OrchestratorStatus for SqliteOrchestrator {
         Some(Arc::new(crate::publication::SqlitePublication::new(
             Arc::clone(&self.db),
         )))
+    }
+
+    fn rate_limits(&self) -> Option<Arc<dyn rustvello_core::rate::RateLimitStore>> {
+        Some(Arc::new(rate::SqliteRateLimits::new(Arc::clone(&self.db))))
     }
 
     async fn register_invocation(&self, call: &CallDTO) -> RustvelloResult<InvocationId> {
@@ -251,8 +254,13 @@ impl OrchestratorStatus for SqliteOrchestrator {
             let conn = db.conn.lock().map_err(lock_err)?;
             let tx = conn.unchecked_transaction().map_err(sql_err)?;
             for (table, column) in CONTROL_RECORDS {
+                let filter = format!("{column} = ?1");
+                if *table == "broker_queue" {
+                    rate::remove_entries(&tx, &filter, [invocation_id.as_str()])?;
+                    continue;
+                }
                 tx.execute(
-                    &format!("DELETE FROM {table} WHERE {column} = ?1"),
+                    &format!("DELETE FROM {table} WHERE {filter}"),
                     [invocation_id.as_str()],
                 )
                 .map_err(sql_err)?;
@@ -333,6 +341,9 @@ impl OrchestratorStatus for SqliteOrchestrator {
                  DELETE FROM retries;
                  DELETE FROM runner_heartbeats;
                  DELETE FROM auto_purge_schedule;
+                 DELETE FROM broker_queue WHERE rate_key IS NOT NULL;
+                 DELETE FROM rate_limits;
+                 DELETE FROM rate_starts;
                  DELETE FROM invocations;",
             )
             .map_err(sql_err)?;

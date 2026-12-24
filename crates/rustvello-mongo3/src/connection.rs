@@ -255,6 +255,16 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         )
         .await?;
 
+    // What a run waits for, and the runs somebody waits for
+    db.collection::<mongodb::bson::Document>("orch_waiters")
+        .create_index(
+            IndexModel::builder()
+                .keys(mongodb::bson::doc! { "waiters": 1 })
+                .build(),
+            None,
+        )
+        .await?;
+
     // State backend: history indexes for runner and time-range queries
     let history_col = db.collection::<mongodb::bson::Document>("state_history");
     history_col

@@ -1,6 +1,5 @@
-use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use rustvello_core::broker::Broker;
 use rustvello_core::context::RunnerContext;
@@ -9,7 +8,7 @@ use rustvello_core::error::RustvelloError;
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::middleware::TaskMiddleware;
 use rustvello_core::observability::{
-    CompositeEmitter, EventEmitter, EventLevel, NoopEmitter, WorkerLifecycleEvent, WorkerState,
+    CompositeEmitter, EventEmitter, EventLevel, NoopEmitter, WorkerLifecycleEvent,
     WorkerTelemetryContext,
 };
 use rustvello_core::orchestrator::InvocationControlBackend;
@@ -21,9 +20,10 @@ use rustvello_proto::identifiers::{ExecutorKind, RunnerId, TaskLanguage};
 
 use tracing::Instrument;
 
-use super::control_plane::RunnerControlPlane;
+use super::control_plane::{lock_workers, RegisteredWorker, RunnerControlPlane, WorkerStates};
 use super::executor::RayonExecutor;
 use super::executor_common::{execute_invocation_common, ExecutionDeps};
+use super::lending::{max_lent_slots, Lender};
 use crate::orchestration::Candidate;
 
 /// A runner that executes tasks on a rayon thread pool.
@@ -34,6 +34,10 @@ use crate::orchestration::Candidate;
 ///
 /// Each invocation gets a unique `RunnerId` and child `RunnerContext` —
 /// same hierarchical identity model as other runners.
+///
+/// A task that waits for other runs keeps its Rayon thread. It gets one extra slot,
+/// with a pool of one thread, which runs only work that somebody waits for; at most
+/// `max_lent_slots` of the configuration.
 ///
 /// Best for: CPU-bound tasks that would block the tokio runtime.
 ///
@@ -48,9 +52,10 @@ pub struct RayonRunner {
     middlewares: Vec<Arc<dyn TaskMiddleware>>,
     emitter: Arc<dyn EventEmitter>,
     /// Tracks active workers on the rayon pool.
-    active_tasks: Arc<std::sync::Mutex<HashMap<RunnerId, WorkerState>>>,
+    active_tasks: WorkerStates,
     /// Stable logical worker identities leased while a Rayon slot is active.
     worker_slots: Arc<std::sync::Mutex<Vec<RunnerId>>>,
+    lent_slots: Arc<AtomicUsize>,
     /// Number of rayon threads (= max concurrent tasks).
     num_threads: usize,
     executor: RayonExecutor,
@@ -65,6 +70,7 @@ impl Clone for RayonRunner {
             emitter: Arc::clone(&self.emitter),
             active_tasks: Arc::clone(&self.active_tasks),
             worker_slots: Arc::clone(&self.worker_slots),
+            lent_slots: Arc::clone(&self.lent_slots),
             num_threads: self.num_threads,
             executor: self.executor.clone(),
         }
@@ -106,8 +112,9 @@ impl RayonRunner {
             .with_executor_kind(ExecutorKind::Rayon),
             middlewares: Vec::new(),
             emitter: Arc::new(NoopEmitter),
-            active_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_tasks: WorkerStates::default(),
             worker_slots: Arc::new(std::sync::Mutex::new(Self::build_worker_slots(num_threads))),
+            lent_slots: Arc::default(),
             num_threads,
             executor: RayonExecutor::new(num_threads)?,
         })
@@ -146,6 +153,11 @@ impl RayonRunner {
             .push(worker_id);
     }
 
+    /// Extra slots lent now to tasks that wait for other runs.
+    pub fn lent_slots(&self) -> usize {
+        self.lent_slots.load(Ordering::Relaxed)
+    }
+
     pub fn with_middleware(mut self, middleware: impl TaskMiddleware + 'static) -> Self {
         self.middlewares.push(Arc::new(middleware));
         self
@@ -155,7 +167,7 @@ impl RayonRunner {
     /// large results. Without it the runner handles only values under the
     /// inline threshold (64 KiB).
     pub fn with_payloads(mut self, payloads: Arc<rustvello_core::payload::PayloadManager>) -> Self {
-        self.control_plane.payloads = Some(payloads);
+        self.control_plane.set_payloads(payloads);
         self
     }
 
@@ -205,26 +217,10 @@ impl RayonRunner {
     async fn execute_invocation(
         &self,
         candidate: &Candidate,
-        worker_runner_id: &RunnerId,
-        _worker_ctx: &RunnerContext,
+        worker_ctx: &RunnerContext,
+        lender: Option<&Arc<Lender>>,
     ) -> RustvelloResult<()> {
-        let inv_span = tracing::info_span!(
-            "invocation",
-            invocation_id = %candidate.invocation_id,
-            task_id = tracing::field::Empty,
-        );
-        self.execute_invocation_inner(candidate, worker_runner_id, _worker_ctx)
-            .instrument(inv_span)
-            .await
-    }
-
-    async fn execute_invocation_inner(
-        &self,
-        candidate: &Candidate,
-        worker_runner_id: &RunnerId,
-        _worker_ctx: &RunnerContext,
-    ) -> RustvelloResult<()> {
-        let deps = ExecutionDeps {
+        let deps = Arc::new(ExecutionDeps {
             lifecycle: self
                 .control_plane
                 .lifecycle()
@@ -234,18 +230,64 @@ impl RayonRunner {
             middlewares: self.middlewares.clone(),
             task_catalog: Arc::clone(&self.control_plane.task_catalog),
             app_config: self.control_plane.config.clone(),
-            worker_states: None,
-        };
+            worker_states: Some(Arc::clone(&self.active_tasks)),
+            lender: lender.cloned(),
+        });
 
         execute_invocation_common(
             &deps,
             candidate,
-            worker_runner_id,
             "RayonRunner worker",
-            _worker_ctx,
+            worker_ctx,
             &self.executor,
+            None,
         )
         .await
+    }
+
+    /// Give the slot of a failed worker a new id. The old one may still own an
+    /// invocation, which heartbeats of the next task would keep from recovery.
+    async fn renew(&self, lease: &mut SlotLease, worker_ctx: &RunnerContext) {
+        let id = RunnerId::new();
+        let mut worker_ctx = worker_ctx.clone();
+        worker_ctx.runner_id = id.clone();
+        let stored = rustvello_core::state_backend::StoredRunnerContext::from_runtime(&worker_ctx);
+        if let Err(error) = self
+            .control_plane
+            .state_backend
+            .store_runner_context(&stored)
+            .await
+        {
+            tracing::warn!(worker_id = %id, %error, "context of a renewed worker not stored");
+        }
+        lease.id = id;
+    }
+}
+
+/// The worker slot of one running task. The slot is free again when this is
+/// dropped, also by a panic.
+struct SlotLease {
+    slots: Arc<std::sync::Mutex<Vec<RunnerId>>>,
+    id: RunnerId,
+    /// `None` once the heartbeats have to end.
+    registered: Option<RegisteredWorker>,
+    /// The next task may use the id: the task before it has ended.
+    unharmed: bool,
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        // Before the id is free: who takes it next registers it again.
+        self.registered = None;
+        let id = if self.unharmed {
+            self.id.clone()
+        } else {
+            RunnerId::new()
+        };
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id);
     }
 }
 
@@ -264,12 +306,7 @@ impl Runner for RayonRunner {
     }
 
     fn active_worker_ids(&self) -> Vec<RunnerId> {
-        self.active_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect()
+        lock_workers(&self.active_tasks).keys().cloned().collect()
     }
 
     async fn run(&self) -> RustvelloResult<()> {
@@ -340,21 +377,22 @@ impl Runner for RayonRunner {
 
             let cancel = self.control_plane.cancellation_token();
 
-            let heartbeat_interval =
-                Duration::from_secs(self.control_plane.config.heartbeat_interval_seconds);
-            let mut last_heartbeat = Instant::now();
+            // Until this returns or is dropped. The loop below may stand still, and
+            // the last tasks end after it.
+            let _heartbeats = self
+                .control_plane
+                .keep_alive(&self.runner_id, &self.active_tasks);
+            let lender = Lender::new(
+                &self.control_plane,
+                &self.emitter,
+                Arc::new(self.executor.clone()),
+                &self.active_tasks,
+                &main_ctx,
+                max_lent_slots(&self.control_plane.config, self.num_threads, false),
+                &self.lent_slots,
+            );
 
-            let heartbeat_failures = super::failure_log::FailureLog::new("runner heartbeat");
             while !self.is_shutdown() {
-                if last_heartbeat.elapsed() >= heartbeat_interval {
-                    heartbeat_failures.record(&self.heartbeat().await);
-                    for worker_id in self.active_worker_ids() {
-                        heartbeat_failures
-                            .record(&self.control_plane.heartbeat(&worker_id, false).await);
-                    }
-                    last_heartbeat = Instant::now();
-                }
-
                 let permit = tokio::select! {
                     p = Arc::clone(&semaphore).acquire_owned() => {
                         match p {
@@ -383,14 +421,16 @@ impl Runner for RayonRunner {
                 let worker_ctx =
                     main_ctx.new_child_with_cls(worker_runner_id.clone(), "RayonWorker");
                 let runner = self.clone();
-                let w_id = worker_runner_id.clone();
-
-                if let Ok(mut tasks) = self.active_tasks.lock() {
-                    tasks.insert(
+                let lender = lender.clone();
+                let lease = SlotLease {
+                    slots: Arc::clone(&self.worker_slots),
+                    id: worker_runner_id.clone(),
+                    registered: Some(RegisteredWorker::new(
+                        &self.active_tasks,
                         worker_runner_id.clone(),
-                        WorkerState::new(worker_runner_id.clone()),
-                    );
-                }
+                    )),
+                    unharmed: false,
+                };
                 if let Err(e) = self.control_plane.heartbeat(&worker_runner_id, false).await {
                     tracing::warn!(
                         "rayon worker:{} initial heartbeat failed: {}",
@@ -403,18 +443,21 @@ impl Runner for RayonRunner {
                 // We spawn a tokio task to manage the async orchestration around it.
                 let worker_span = tracing::info_span!(
                     "worker",
-                    worker_id = %w_id,
+                    worker_id = %worker_runner_id,
                 );
                 handles.spawn(
                     async move {
+                        // Dropped after the lease, so who gets the permit finds a slot.
+                        let _permit = permit;
+                        let mut lease = lease;
                         let result = runner
-                            .execute_invocation(&candidate, &w_id, &worker_ctx)
+                            .execute_invocation(&candidate, &worker_ctx, lender.as_ref())
                             .await;
-                        if let Ok(mut tasks) = runner.active_tasks.lock() {
-                            tasks.remove(&w_id);
+                        if result.is_err() {
+                            lease.registered = None;
+                            runner.renew(&mut lease, &worker_ctx).await;
                         }
-                        runner.release_worker_slot(w_id.clone());
-                        drop(permit);
+                        lease.unharmed = true;
                         result
                     }
                     .instrument(worker_span),
@@ -438,6 +481,9 @@ impl Runner for RayonRunner {
             }
 
             tracing::info!("RayonRunner shutting down");
+            if let Some(lender) = &lender {
+                lender.close();
+            }
             for worker_runner_id in self.worker_slot_ids() {
                 self.emitter
                     .on_worker_lifecycle(&WorkerLifecycleEvent::stopped(
@@ -508,7 +554,7 @@ impl Runner for RayonRunner {
                     self.control_plane
                         .heartbeat(&worker_runner_id, false)
                         .await?;
-                    self.execute_invocation(&candidate, &worker_runner_id, &worker_ctx)
+                    self.execute_invocation(&candidate, &worker_ctx, None)
                         .await?;
                     Ok(true)
                 }

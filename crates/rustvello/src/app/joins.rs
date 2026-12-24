@@ -27,6 +27,7 @@
 use std::time::Duration;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::waiting::{current_wait_handle, WaitHandle};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinStep};
@@ -214,7 +215,19 @@ impl JoinHandle {
     /// callback's error when the callback failed, and after `timeout`.
     pub async fn result(&self, app: &RustvelloApp, timeout: Duration) -> RustvelloResult<String> {
         let deadline = tokio::time::Instant::now() + timeout;
+        // Inside a task body, tell the runner what this body waits for, so that
+        // it can lend a slot to it.
+        let waits = current_wait_handle();
+        let _guard = waits
+            .as_ref()
+            .map(|waits| waits.begin_wait([self.join_id.clone().into()]));
         loop {
+            if waits.as_ref().is_some_and(WaitHandle::is_stopped) {
+                return Err(RustvelloError::runner_err(format!(
+                    "stopped waiting for join {}: the attempt that waited was abandoned",
+                    self.join_id
+                )));
+            }
             match self.outcome(app).await? {
                 JoinOutcome::Failed { member, status } => {
                     let error = app.state_backend().get_error(&member).await?;

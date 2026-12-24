@@ -64,10 +64,10 @@ import sys
 import threading
 import time
 import warnings
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from enum import Enum
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from rustvello.backends import create_backends as _create_backends
 from rustvello.rustvello import (
@@ -245,11 +245,32 @@ def _deliver_deadline_signal(signum: int, frame: Any) -> None:
     late signal never hits the worker's own code) or cancels the running coroutine.
     """
     del signum, frame
+    if getattr(_worker_loops, "deadline_held", False):
+        _worker_loops.deadline_due = True
+        return
     if task_body_armed():
         raise TaskTimeoutError(_SIGNAL_TIMEOUT_MESSAGE)
     attempt: _CoroutineAttempt | None = getattr(_worker_loops, "attempt", None)
     if attempt is not None:
         attempt.time_out()
+
+
+@contextmanager
+def _hold_deadline() -> Iterator[None]:
+    """Deliver this thread's deadline signal after the block instead of inside it.
+
+    For a protocol line written from a task body: half a line would break the
+    connection to the runner.
+    """
+    _worker_loops.deadline_due = False
+    _worker_loops.deadline_held = True
+    try:
+        yield
+    finally:
+        _worker_loops.deadline_held = False
+        if _worker_loops.deadline_due:
+            _worker_loops.deadline_due = False
+            _deliver_deadline_signal(0, None)
 
 
 def _run_coroutine(coro: Any) -> Any:
@@ -344,6 +365,82 @@ class CurrentInvocation:
     """Id of the stored join (group, chord or chain) this invocation is a member of, if any."""
 
 
+class _OpenWait(Protocol):
+    """A task body waits for other runs, and its worker knows; until ``end()``."""
+
+    def narrow(self, invocation_ids: list[str]) -> None:
+        """Wait only for these runs from now on."""
+
+    def check(self) -> None:
+        """Called at every poll; raises when the worker gave up this attempt."""
+
+    def end(self) -> None: ...
+
+
+# How the body of this context tells the runner in another process that it waits;
+# set by ``rustvello.worker``.
+_report_wait: contextvars.ContextVar[Callable[[list[str], str | None], _OpenWait] | None] = contextvars.ContextVar(
+    "rustvello_report_wait", default=None
+)
+
+
+def _poll_rounds(
+    app: App,
+    poll: Callable[[], tuple[bool, Any]],
+    waited_for: Callable[[], list[str]],
+    join_id: str | None = None,
+) -> Generator[None, None, Any]:
+    """Call ``poll()`` until it is done and return its value; yields before each further round.
+
+    Every wait for other runs goes through here. Inside a task body, the worker is
+    told about the runs of ``waited_for()`` and the join ``join_id``, and lends them a
+    slot while this lasts. Drive it with :func:`_wait` or :func:`_wait_async`.
+    """
+    done, value = poll()
+    if done:
+        return value
+    runs = waited_for()
+    wait: _OpenWait | None = app._engine.begin_wait(runs, join_id)
+    if wait is None and (report := _report_wait.get()) is not None:
+        wait = report(runs, join_id)
+    try:
+        while True:
+            yield
+            if wait is not None:
+                wait.check()
+            done, value = poll()
+            if done:
+                return value
+            if wait is not None and len(still := waited_for()) < len(runs):
+                runs = still
+                wait.narrow(runs)
+    finally:
+        if wait is not None:
+            wait.end()
+
+
+def _wait(rounds: Generator[None, None, Any], poll_interval: float) -> Any:
+    try:
+        while True:
+            next(rounds)
+            time.sleep(poll_interval)
+    except StopIteration as done:
+        return done.value
+    finally:
+        rounds.close()  # ends the wait now, not when the traceback is dropped
+
+
+async def _wait_async(rounds: Generator[None, None, Any], poll_interval: float) -> Any:
+    try:
+        while True:
+            next(rounds)
+            await asyncio.sleep(poll_interval)
+    except StopIteration as done:
+        return done.value
+    finally:
+        rounds.close()
+
+
 class Invocation:
     """Handle to a submitted task invocation.
 
@@ -401,25 +498,23 @@ class Invocation:
     def result(self, timeout: float = 60.0, poll_interval: float = 0.05) -> Any:
         """Block until the result is available or *timeout* seconds have elapsed.
 
-        Returns the deserialized result (parsed from JSON).
+        Returns the deserialized result (parsed from JSON). Inside a task, the
+        worker lends an extra slot to the run waited for, so it can start although
+        this task keeps its own slot; see ``AppConfig.max_lent_slots``.
 
         Raises:
             RuntimeError: if the invocation reached a FAILED terminal state
                 (a task that exceeded its ``timeout`` fails with
                 ``TaskTimeoutError`` in the message).
-            InvocationCancelledError: if the invocation was cancelled.
+            InvocationCancelledError: if the invocation was cancelled, or the
+                waiting task itself.
+            CycleDetectedError: if a task waits for its own result.
             TimeoutError: if the timeout is reached before a terminal state.
         """
         # Fast path: sync mode — result already computed
         if self._sync_result is not _SENTINEL:
             return self._sync_result
-        self._mark_waiting()
-        deadline = time.monotonic() + timeout
-        while True:
-            done, value = self._poll(deadline, timeout)
-            if done:
-                return value
-            time.sleep(poll_interval)
+        return _wait(self._rounds(timeout), poll_interval)
 
     async def result_async(self, timeout: float = 60.0, poll_interval: float = 0.05) -> Any:
         """Await the result without blocking the event loop (for ``async def`` tasks).
@@ -428,36 +523,30 @@ class Invocation:
         """
         if self._sync_result is not _SENTINEL:
             return self._sync_result
-        self._mark_waiting()
+        return await _wait_async(self._rounds(timeout), poll_interval)
+
+    def _rounds(self, timeout: float) -> Generator[None, None, Any]:
         deadline = time.monotonic() + timeout
-        while True:
-            done, value = self._poll(deadline, timeout)
-            if done:
-                return value
-            await asyncio.sleep(poll_interval)
 
-    def _mark_waiting(self) -> None:
-        """Inside a running task, record that it waits on this invocation."""
-        current_invocation_id = get_current_invocation_id()
-        if current_invocation_id is not None:
-            current = InvocationId.from_string(current_invocation_id)
-            if str(current) != str(self._invocation_id):
-                self._app._engine.set_waiting_for(current, self._invocation_id)
+        def poll() -> tuple[bool, Any]:
+            status = self.status
+            if status.is_terminal():
+                return True, self._outcome(status)
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Invocation {self._invocation_id} still {status} after {timeout}s")
+            return False, None
 
-    def _poll(self, deadline: float, timeout: float) -> tuple[bool, Any]:
-        """One status check: ``(True, result)`` when terminal; raises on failure, cancel or timeout."""
-        status = self.status
-        if status.is_terminal():
-            str_status = str(status)
-            if str_status == "FAILED":
-                raise RuntimeError(f"Task failed: {self._app._failure_message(self._invocation_id)}")
-            if str_status == "CANCELLED":
-                raise InvocationCancelledError(f"invocation {self._invocation_id} was cancelled")
-            raw = self._app._engine.get_result(self._invocation_id)
-            return True, None if raw is None else json.loads(raw)
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Invocation {self._invocation_id} still {status} after {timeout}s")
-        return False, None
+        return _poll_rounds(self._app, poll, lambda: [str(self._invocation_id)])
+
+    def _outcome(self, status: InvocationStatus) -> Any:
+        """The result of this run, which ended with ``status``; raises when it failed or was cancelled."""
+        str_status = str(status)
+        if str_status == "FAILED":
+            raise RuntimeError(f"Task failed: {self._app._failure_message(self._invocation_id)}")
+        if str_status == "CANCELLED":
+            raise InvocationCancelledError(f"invocation {self._invocation_id} was cancelled")
+        raw = self._app._engine.get_result(self._invocation_id)
+        return None if raw is None else json.loads(raw)
 
 
 class TaskHandle:
@@ -644,6 +733,7 @@ class App:
         redis_url: Redis connection URL (for ``backend="redis"``).
         postgres_url: PostgreSQL connection string (for ``backend="postgres"``).
         mongo_url: MongoDB connection URI (``backend="mongo"`` or ``"mongo3"``).
+            ``"mongo"`` connects here, so the app fails at start when MongoDB is down.
         mongo_db: MongoDB database name *prefix* (``backend="mongo"`` or
             ``"mongo3"``): the data lives in ``<mongo_db>_<app_id>``, so the
             default ``"rustvello"`` and ``app_id="shop"`` use ``rustvello_shop``.
@@ -1051,7 +1141,9 @@ class App:
         manages heartbeats and recovery.
 
         Args:
-            num_workers: Number of concurrent worker slots (in-process threads).
+            num_workers: How many tasks run at once (in-process threads). Tasks that
+                wait for other runs come on top: the worker lends each of them one
+                extra slot, up to ``AppConfig.max_lent_slots``.
             idle_sleep_ms: Sleep interval when no work is available (ms).
             evaluate_triggers: Whether this runner should evaluate trigger conditions.
             block: If ``True`` (default), blocks until :meth:`stop` is
@@ -1059,7 +1151,8 @@ class App:
             num_processes: Run task code in this many worker processes instead of
                 threads. Each worker is its own interpreter (own GIL), so CPU-bound
                 Python tasks run in parallel; the control plane stays here. The
-                workers import the app through :attr:`import_path`.
+                workers import the app through :attr:`import_path`. A slot lent to a
+                waiting task is one more process.
             queues: Restrict this runner to these broker queues (overrides
                 ``runner_queues`` from the configuration).
             import_path: ``"module:attribute"`` of this app for the worker
@@ -1272,6 +1365,16 @@ class App:
 
     # --- Operations ------------------------------------------------------
 
+    def require_crash_consistent_publication(self) -> None:
+        """Raise ``ConfigurationError`` unless the backend saves a submission, and the end of a run, as a whole.
+
+        Call it at start-up when a task must not get lost if a process is killed in
+        the middle. SQLite, PostgreSQL and MongoDB as a replica set pass; a standalone
+        MongoDB server, RabbitMQ, Redis and memory do not. The guarantee matrix in the
+        documentation says what is proven for each backend.
+        """
+        self._engine.require_crash_consistent_publication()
+
     def purge(self) -> None:
         """Delete every queued invocation, control record, stored state and trigger."""
         assert self._backend_objects is not None
@@ -1447,22 +1550,30 @@ class App:
         """Block until every invocation is terminal; results in the same order.
 
         Raises RuntimeError on the first failed invocation and TimeoutError when the
-        deadline passes; one poll loop covers all invocations instead of one per child.
+        deadline passes. Each poll reads the status of all open invocations together,
+        with one statement per 500 of them.
         """
-        pending = dict(enumerate(invocations))
-        results: list[Any] = [None] * len(invocations)
+        results: list[Any] = [invocation._sync_result for invocation in invocations]
+        pending = {index: inv for index, inv in enumerate(invocations) if results[index] is _SENTINEL}
         deadline = time.monotonic() + timeout
-        while pending:
+
+        def waited_for() -> list[str]:
+            return [str(invocation.id) for invocation in pending.values()]
+
+        def poll() -> tuple[bool, list[Any]]:
+            statuses = self._engine.get_statuses(waited_for()) if pending else {}
             for index, invocation in list(pending.items()):
-                if not invocation.status.is_terminal():
-                    continue
-                results[index] = invocation.result(timeout=0)  # terminal: returns or raises without waiting
-                del pending[index]
-            if pending:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"{len(pending)} invocation(s) still pending after {timeout}s")
-                time.sleep(poll_interval)
-        return results
+                status = statuses.get(str(invocation.id))
+                if status is None:
+                    status = invocation.status  # raises: nobody knows this id
+                if status.is_terminal():
+                    results[index] = invocation._outcome(status)
+                    del pending[index]
+            if pending and time.monotonic() >= deadline:
+                raise TimeoutError(f"{len(pending)} invocation(s) still pending after {timeout}s")
+            return not pending, results
+
+        return list(_wait(_poll_rounds(self, poll, waited_for), poll_interval))
 
     def group(self, invocations: Sequence[Invocation]) -> Group:
         """Group already-submitted invocations; ``.then(callback)`` runs the callback once all are final.

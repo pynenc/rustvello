@@ -85,6 +85,22 @@ jobs:
       - name: make test-fault-postgres
         run: make test-fault-postgres
 
+  mongodb-suites:
+    name: MongoDB suites and process kills
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # compliance on a replica set and on a standalone server, races, and
+      # publication, trigger, retry, step, sleep and signal process kills. It
+      # starts its own servers: a service container cannot be a replica set
+      - name: make test-fault-mongo
+        run: make test-fault-mongo
+
   backend-suites:
     name: Backend suite (${{ matrix.package }})
     runs-on: ubuntu-latest

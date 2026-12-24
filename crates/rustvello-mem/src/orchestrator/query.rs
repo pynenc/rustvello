@@ -11,6 +11,30 @@ use rustvello_proto::status::InvocationStatus;
 
 use super::MemOrchestrator;
 
+impl MemOrchestrator {
+    /// Runs somebody waits for with one of `statuses`, ordered by id, without
+    /// those that wait themselves.
+    async fn waited_for(&self, statuses: &[InvocationStatus], limit: usize) -> Vec<InvocationId> {
+        let state = self.state.lock().await;
+        let mut ids: Vec<&Arc<str>> = state
+            .waiters
+            .keys()
+            .filter(|id| {
+                !state.waiting_for.contains_key(*id)
+                    && state
+                        .status_records
+                        .get(*id)
+                        .is_some_and(|record| statuses.contains(&record.status))
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .take(limit)
+            .map(|id| InvocationId::from_string(Arc::clone(id)))
+            .collect()
+    }
+}
+
 #[async_trait]
 impl OrchestratorQuery for MemOrchestrator {
     async fn get_invocations_by_task(
@@ -161,31 +185,31 @@ impl OrchestratorQuery for MemOrchestrator {
     }
 
     async fn get_blocking_invocations(&self, max_num: usize) -> RustvelloResult<Vec<InvocationId>> {
+        let statuses = [InvocationStatus::Registered, InvocationStatus::Rerouted];
+        Ok(self.waited_for(&statuses, max_num).await)
+    }
+
+    async fn get_waited_for(&self, limit: usize) -> RustvelloResult<Vec<InvocationId>> {
+        let statuses = [
+            InvocationStatus::Registered,
+            InvocationStatus::Rerouted,
+            InvocationStatus::Retry,
+        ];
+        Ok(self.waited_for(&statuses, limit).await)
+    }
+
+    async fn get_invocation_statuses(
+        &self,
+        invocation_ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, InvocationStatus)>> {
         let state = self.state.lock().await;
-        // Find invocations that have waiters, are not started yet,
-        // and are NOT themselves waiting on another invocation (circular dep filter).
-        let mut result = Vec::new();
-        for (waited_on, waiter_ids) in &state.waiters {
-            if waiter_ids.is_empty() {
-                continue;
-            }
-            // Exclude invocations that are themselves waiting on something
-            if state.waiting_for.contains_key(waited_on) {
-                continue;
-            }
-            if let Some(record) = state.status_records.get(waited_on) {
-                if matches!(
-                    record.status,
-                    InvocationStatus::Registered | InvocationStatus::Rerouted
-                ) {
-                    result.push(InvocationId::from_string(Arc::clone(waited_on)));
-                    if result.len() >= max_num {
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(result)
+        Ok(invocation_ids
+            .iter()
+            .filter_map(|id| {
+                let record = state.status_records.get(id.as_str())?;
+                Some((id.clone(), record.status))
+            })
+            .collect())
     }
 
     async fn get_existing_invocations(

@@ -6,9 +6,11 @@ use rusqlite::OptionalExtension;
 
 use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::rate::RATE_QUEUE;
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
-use crate::db::{blocking, lock_err, sql_err, Database};
+use crate::db::{blocking, id_list, lock_err, sql_err, Database};
+use crate::orchestrator::rate::remove_entries;
 
 /// SQLite-backed broker with atomic named-queue priority retrieval.
 pub struct SqliteBroker {
@@ -61,16 +63,16 @@ impl SqliteBroker {
             .map_err(sql_err)?;
             // Bound cleanup per poll. A duplicate publication for an owned or
             // terminal invocation must not redeliver forever after lease expiry.
-            tx.execute(
-                "DELETE FROM broker_queue WHERE id IN (
+            remove_entries(
+                &tx,
+                "id IN (
                     SELECT q.id FROM broker_queue q JOIN status_records s
                         ON s.invocation_id = q.invocation_id
                     WHERE q.queue_name = ?1
                       AND s.status NOT IN ('REGISTERED', 'RETRY', 'REROUTED')
                     LIMIT 128)",
                 [&queue],
-            )
-            .map_err(sql_err)?;
+            )?;
             let now = chrono::Utc::now().timestamp_millis();
             let row: Option<(i64, String)> = tx
                 .query_row(
@@ -245,6 +247,69 @@ impl Broker for SqliteBroker {
         self.reserve(queue_name, None, Some(language)).await
     }
 
+    fn delivers_waited(&self) -> bool {
+        true
+    }
+
+    /// One statement picks the entry and takes the lease.
+    async fn deliver_waited(
+        &self,
+        ids: &[InvocationId],
+        language: TaskLanguage,
+        queues: &[String],
+    ) -> RustvelloResult<Option<Delivery>> {
+        for queue in queues {
+            validate_routing(queue, 0.0)?;
+        }
+        if ids.is_empty() || queues.is_empty() {
+            return Ok(None);
+        }
+        let db = Arc::clone(&self.db);
+        let ids = id_list(ids)?;
+        let queues =
+            serde_json::to_string(queues).map_err(|error| RustvelloError::Serialization {
+                message: error.to_string(),
+            })?;
+        let language = language.to_string();
+        let lease_ms = self.reservation_lease.as_millis() as i64;
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let now = chrono::Utc::now().timestamp_millis();
+            // CROSS JOIN fixes the order: the ids first. Read to the end, so that
+            // the statement's own transaction commits before the answer.
+            let delivered = conn
+                .prepare_cached(
+                    "INSERT INTO broker_reservations (queue_id, expires_at_ms)
+                     SELECT q.id, ?5 FROM json_each(?1) w
+                     CROSS JOIN broker_queue q ON q.invocation_id = w.value
+                     LEFT JOIN broker_reservations r ON r.queue_id = q.id
+                     WHERE q.queue_name IN (SELECT value FROM json_each(?2))
+                       AND ((q.task_id IS NULL AND ?3 = 'rust') OR q.task_id LIKE ?3 || '::%')
+                       AND (r.queue_id IS NULL OR r.expires_at_ms <= ?4)
+                       AND NOT EXISTS (SELECT 1 FROM status_records s
+                            WHERE s.invocation_id = q.invocation_id
+                              AND s.status NOT IN ('REGISTERED', 'RETRY', 'REROUTED'))
+                     ORDER BY q.priority DESC, q.id LIMIT 1
+                     ON CONFLICT (queue_id) DO UPDATE SET expires_at_ms = excluded.expires_at_ms
+                     RETURNING queue_id,
+                         (SELECT invocation_id FROM broker_queue WHERE id = queue_id)",
+                )
+                .map_err(sql_err)?
+                .query_map(
+                    rusqlite::params![ids, queues, language, now, now + lease_ms],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sql_err)?;
+            Ok(delivered
+                .into_iter()
+                .next()
+                .map(|(entry, id)| Delivery::new(InvocationId::from_string(id), Some(entry))))
+        })
+        .await
+    }
+
     async fn retrieve_invocation_for_language(
         &self,
         language: TaskLanguage,
@@ -266,27 +331,35 @@ impl Broker for SqliteBroker {
         let task_id = task_id.map(ToString::to_string);
         blocking(move || {
             let conn = db.conn.lock().map_err(lock_err)?;
-            let queues = if queue_names.is_empty() {
-                vec![None]
+            // Every queue a user can name sorts before the one of runs that wait
+            // for their rate, which are not queued.
+            let (queue_filter, queues) = if queue_names.is_empty() {
+                ("q.queue_name < ?1", vec![RATE_QUEUE.to_owned()])
             } else {
-                queue_names.into_iter().map(Some).collect()
+                ("q.queue_name = ?1", queue_names)
             };
+            let task_filter = if task_id.is_some() {
+                "q.task_id = ?2"
+            } else {
+                "?2 IS NULL"
+            };
+            let sql = format!(
+                "SELECT COUNT(*) FROM broker_queue q
+                 LEFT JOIN broker_reservations r ON r.queue_id = q.id
+                 WHERE {queue_filter} AND {task_filter}
+                   AND (r.queue_id IS NULL OR r.expires_at_ms <= ?3)
+                   AND NOT EXISTS (SELECT 1 FROM status_records s
+                        WHERE s.invocation_id = q.invocation_id
+                          AND s.status NOT IN ('REGISTERED', 'RETRY', 'REROUTED'))"
+            );
+            let mut statement = conn.prepare_cached(&sql).map_err(sql_err)?;
             let now = chrono::Utc::now().timestamp_millis();
             let mut count = 0i64;
             for queue in queues {
-                count += conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM broker_queue q
-                     LEFT JOIN broker_reservations r ON r.queue_id = q.id
-                     WHERE (?1 IS NULL OR q.queue_name = ?1)
-                       AND (?2 IS NULL OR q.task_id = ?2)
-                       AND (r.queue_id IS NULL OR r.expires_at_ms <= ?3)
-                       AND NOT EXISTS (SELECT 1 FROM status_records s
-                            WHERE s.invocation_id = q.invocation_id
-                              AND s.status NOT IN ('REGISTERED', 'RETRY', 'REROUTED'))",
-                        rusqlite::params![queue, task_id, now],
-                        |row| row.get::<_, i64>(0),
-                    )
+                count += statement
+                    .query_row(rusqlite::params![queue, task_id, now], |row| {
+                        row.get::<_, i64>(0)
+                    })
                     .map_err(sql_err)?;
             }
             Ok(count as usize)
@@ -303,17 +376,32 @@ impl Broker for SqliteBroker {
         let task_id = task_id.map(ToString::to_string);
         blocking(move || {
             let conn = db.conn.lock().map_err(lock_err)?;
-            match task_id {
-                Some(task_id) => {
-                    conn.execute("DELETE FROM broker_queue WHERE task_id = ?1", [task_id])
-                        .map_err(sql_err)?;
-                }
-                None => {
-                    conn.execute("DELETE FROM broker_queue", [])
-                        .map_err(sql_err)?;
-                }
+            let tx = rusqlite::Transaction::new_unchecked(
+                &conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(sql_err)?;
+            // The lines of rate limits are empty then. `next_at` stays: a purge
+            // allows no extra start.
+            for (all, of_task) in [
+                (
+                    "DELETE FROM broker_queue",
+                    "DELETE FROM broker_queue WHERE task_id = ?1",
+                ),
+                (
+                    "UPDATE rate_limits SET called = 0, waiting = 0
+                     WHERE called + waiting > 0",
+                    "UPDATE rate_limits SET called = 0, waiting = 0
+                     WHERE called + waiting > 0 AND task_id = ?1",
+                ),
+            ] {
+                let done = match &task_id {
+                    Some(task_id) => tx.execute(of_task, [task_id]),
+                    None => tx.execute(all, []),
+                };
+                done.map_err(sql_err)?;
             }
-            Ok(())
+            tx.commit().map_err(sql_err)
         })
         .await
     }

@@ -15,15 +15,25 @@ impl OrchestratorBlocking for MemOrchestrator {
         waiter: &InvocationId,
         waited_on: &InvocationId,
     ) -> RustvelloResult<()> {
+        self.set_waiting_for_many(waiter, std::slice::from_ref(waited_on))
+            .await
+    }
+
+    async fn set_waiting_for_many(
+        &self,
+        waiter: &InvocationId,
+        waited_on: &[InvocationId],
+    ) -> RustvelloResult<()> {
+        let waiter: Arc<str> = Arc::from(waiter.as_str());
         let mut state = self.state.lock().await;
-        state
-            .waiting_for
-            .insert(Arc::from(waiter.as_str()), Arc::from(waited_on.as_str()));
-        state
-            .waiters
-            .entry(Arc::from(waited_on.as_str()))
-            .or_default()
-            .insert(Arc::from(waiter.as_str()));
+        for id in waited_on {
+            state.add_waiting(&waiter, id);
+        }
+        Ok(())
+    }
+
+    async fn clear_waiting(&self, waiter: &InvocationId) -> RustvelloResult<()> {
+        self.state.lock().await.clear_waiting(waiter.as_str());
         Ok(())
     }
 
@@ -45,14 +55,10 @@ impl OrchestratorBlocking for MemOrchestrator {
         completed: &InvocationId,
     ) -> RustvelloResult<Vec<InvocationId>> {
         let mut state = self.state.lock().await;
-        let waiter_ids = state.waiters.remove(completed.as_str()).unwrap_or_default();
-        let released: Vec<InvocationId> = waiter_ids
-            .iter()
-            .map(|id| {
-                state.waiting_for.remove(id);
-                InvocationId::from_string(Arc::clone(id))
-            })
-            .collect();
-        Ok(released)
+        Ok(state
+            .release_waiters(completed.as_str())
+            .into_iter()
+            .map(InvocationId::from_string)
+            .collect())
     }
 }

@@ -9,7 +9,8 @@ Two entry points share this module:
   process pool starts for every worker slot. The child speaks a JSON-lines protocol on
   stdin/stdout (see ``crates/rustvello/src/runner/executor/subprocess.rs``): it prints a
   ready line after importing the app, then answers one request per line. Anything the
-  task prints goes to stderr so the protocol stream stays clean.
+  task prints goes to stderr so the protocol stream stays clean. A body that waits for
+  other runs is announced in lines before its answer; see :class:`WaitLines`.
 
 A request's ``deadline_ms`` arms ``SIGALRM`` for the attempt's deadline. Its handler
 raises ``rustvello.TaskTimeoutError`` inside a running synchronous body (interrupting
@@ -28,8 +29,11 @@ import logging
 import os
 import signal
 import sys
+import threading
 import traceback
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from itertools import chain
+from time import monotonic
 from typing import IO, TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -38,6 +42,94 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
+
+_RESUME: dict[str, Any] = {"event": "resume"}
+_WAIT_LINE_SECONDS = 0.2
+
+
+class _ReportedWait:
+    """One open wait of the running body; see ``rustvello.app._OpenWait``."""
+
+    def __init__(self, lines: WaitLines, invocation_ids: list[str], join_id: str | None) -> None:
+        self._lines = lines
+        self.invocation_ids = invocation_ids
+        self.join_id = join_id
+
+    def narrow(self, invocation_ids: list[str]) -> None:
+        self.invocation_ids = invocation_ids
+
+    def check(self) -> None:
+        # The runner kills this process to end an abandoned attempt, so there is
+        # nothing to raise: only tell what changed since the last line.
+        self._lines.keep(self)
+
+    def end(self) -> None:
+        self._lines.drop(self)
+
+
+class WaitLines:
+    """Tells the runner what the body of one request waits for, so that it lends a slot.
+
+    ``{"event": "wait", "on": [invocation ids]}``, or ``{"event": "wait", "join": id}`` for a
+    stored join. Each line replaces the one before, because a body can have several waits
+    open (``asyncio.gather``, threads). ``{"event": "resume"}`` says that none is left.
+    Runs come first when a body waits for runs and for joins: a line has only one of them.
+
+    The first wait and the resume are written at once, changes in between at most
+    every 0.2 seconds, with the next poll of any open wait.
+    """
+
+    def __init__(self, write: Callable[[str], None]) -> None:
+        self._write = write
+        self._lock = threading.Lock()
+        self._open: dict[_ReportedWait, None] = {}  # in the order they began
+        self._told = _RESUME
+        self._told_at = 0.0
+        self._closed = False
+
+    def begin(self, invocation_ids: list[str], join_id: str | None) -> _ReportedWait:
+        wait = _ReportedWait(self, invocation_ids, join_id)
+        try:
+            self.keep(wait)
+        except BaseException:  # the timeout of the body can be raised here
+            self.drop(wait)
+            raise
+        return wait
+
+    def keep(self, wait: _ReportedWait) -> None:
+        self._update(lambda: self._open.setdefault(wait))
+
+    def drop(self, wait: _ReportedWait) -> None:
+        self._update(lambda: self._open.pop(wait, None))
+
+    def close(self) -> None:
+        """The body ended: a thread it left behind must not write between later answers."""
+        with self._lock:
+            self._closed = True
+
+    def _update(self, change: Callable[[], object]) -> None:
+        from rustvello.app import _hold_deadline
+
+        with _hold_deadline(), self._lock:
+            change()
+            if self._closed:
+                return
+            waited = monotonic() - self._told_at
+            if self._open and self._told is not _RESUME and waited < _WAIT_LINE_SECONDS:
+                return
+            line = self._line()
+            if line != self._told:
+                self._write(json.dumps(line))
+                self._told, self._told_at = line, monotonic()
+
+    def _line(self) -> dict[str, Any]:
+        if not self._open:
+            return _RESUME
+        runs = list(dict.fromkeys(chain.from_iterable(wait.invocation_ids for wait in self._open)))
+        joins = [wait.join_id for wait in self._open if wait.join_id is not None]
+        if joins and not runs:
+            return {"event": "wait", "join": joins[0]}
+        return {"event": "wait", "on": runs}
 
 
 def load_app(import_path: str) -> App:
@@ -85,9 +177,14 @@ def _disarm_deadline(armed: bool) -> None:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def execute_request(app: App, request: dict[str, Any]) -> dict[str, Any]:
-    """Run one task request from the Rust executor and build the response line."""
-    from rustvello.app import _run_python_task
+def execute_request(
+    app: App, request: dict[str, Any], write_line: Callable[[str], None] | None = None
+) -> dict[str, Any]:
+    """Run one task request from the Rust executor and build the response line.
+
+    ``write_line`` sends the lines that come before the response (:class:`WaitLines`).
+    """
+    from rustvello.app import _report_wait, _run_python_task
     from rustvello.rustvello import clear_current_invocation_context, set_current_invocation_context
 
     if request.get("protocol") != PROTOCOL_VERSION:
@@ -104,11 +201,16 @@ def execute_request(app: App, request: dict[str, Any]) -> dict[str, Any]:
             traceparent=request.get("traceparent"),
             tracestate=request.get("tracestate"),
         )
+        waits = WaitLines(write_line) if write_line is not None else None
+        reporting = _report_wait.set(waits.begin if waits is not None else None)
         armed = _arm_deadline(request.get("deadline_ms"))
         try:
             result = _run_python_task(handle._func, json.dumps(request.get("args") or {}))
         finally:
             _disarm_deadline(armed)
+            _report_wait.reset(reporting)
+            if waits is not None:
+                waits.close()
             clear_current_invocation_context()
     except BaseException as exc:  # noqa: BLE001 - every failure must reach the executor as a response
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -131,8 +233,12 @@ def serve(app: App, requests: IO[str], responses: IO[str]) -> None:
         "app": app._import_path,
         "tasks": sorted(app.tasks),
     }
-    responses.write(json.dumps(ready) + "\n")
-    responses.flush()
+
+    def write_line(text: str) -> None:
+        responses.write(text + "\n")
+        responses.flush()
+
+    write_line(json.dumps(ready))
     for line in requests:
         line = line.strip()
         if not line:
@@ -142,9 +248,8 @@ def serve(app: App, requests: IO[str], responses: IO[str]) -> None:
         except json.JSONDecodeError as exc:
             response = _error_response(exc)
         else:
-            response = execute_request(app, request)
-        responses.write(json.dumps(response) + "\n")
-        responses.flush()
+            response = execute_request(app, request, write_line)
+        write_line(json.dumps(response))
 
 
 def run_child(import_path: str) -> int:

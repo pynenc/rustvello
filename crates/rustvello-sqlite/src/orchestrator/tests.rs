@@ -309,3 +309,57 @@ async fn test_stale_running_with_old_heartbeat() {
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0], inv_id);
 }
+
+/// The one statement that checks and spends a start does what
+/// [`RateState::decide`](rustvello_core::rate::RateState::decide) says.
+#[test]
+fn a_start_is_decided_as_by_the_contract() {
+    use rustvello_core::publication::PublicationRoute;
+    use rustvello_core::rate::{RateDecision, RateKey, RateRequest, RateState};
+    use rustvello_proto::rate::RatePolicy;
+
+    let db = Database::in_memory().unwrap();
+    let conn = db.conn.lock().unwrap();
+    let now = 1_800_000_000_000_000_i64;
+    for (limit, burst) in [("10/m", 1), ("7/s", 3), ("1/d", 5)] {
+        let policy = RatePolicy::new(limit.parse().unwrap(), Some(burst)).unwrap();
+        let route = PublicationRoute {
+            queue: "default".into(),
+            priority: 0.0,
+        };
+        let key = RateKey::new(TaskId::new("test", "rate"), "k");
+        let task = key.task_id.to_string();
+        let request = RateRequest::new(key, "", policy, route);
+        let mut offsets = vec![-now, i64::MAX - now];
+        for gaps in -1..=i64::from(burst) + 2 {
+            offsets.extend([-1, 0, 1].map(|us| gaps * policy.gap_us() + us));
+        }
+        for offset in offsets {
+            for (called, waiting) in [(0, 0), (1, 0), (0, 2), (3, 7)] {
+                let state = RateState {
+                    next_at: now + offset,
+                    called,
+                    waiting,
+                };
+                for was_called in [false, true] {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO rate_limits VALUES (?1, 'k', '', '1/s', 1, ?2, ?3, ?4)",
+                        rusqlite::params![task, state.next_at, called, waiting],
+                    )
+                    .unwrap();
+                    let spent =
+                        super::rate::spend(&conn, &task, &request, was_called, now).unwrap();
+                    let expected = match state.decide(policy, now, was_called) {
+                        RateDecision::Start { next_at } => Some(RateState {
+                            next_at,
+                            called: called.saturating_sub(u32::from(was_called)),
+                            waiting,
+                        }),
+                        RateDecision::Wait { .. } => None,
+                    };
+                    assert_eq!(spent, expected, "{limit} {burst} {state:?} {was_called}");
+                }
+            }
+        }
+    }
+}

@@ -3,7 +3,7 @@
 //! Each function tests a specific behavior of the [`Broker`] trait.
 //! Backend crates call these with their concrete implementation.
 
-use rustvello_core::broker::Broker;
+use rustvello_core::broker::{Broker, MAX_WAITED_IDS};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
 use crate::helpers::{generate_invocation_ids, test_foreign_task_id, test_task_id};
@@ -852,5 +852,233 @@ macro_rules! async_broker_suite {
             let (_c, broker) = $setup.await;
             $crate::broker::test_delayed_delivery_due_entries_respect_priority(&broker).await;
         }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Runs that somebody waits for
+// ---------------------------------------------------------------------------
+
+fn queues(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+async fn route(broker: &dyn Broker, task: &TaskId, queue: &str, priority: f64) -> InvocationId {
+    let id = InvocationId::new();
+    broker
+        .route_invocation_with_options(&id, Some(task), queue, priority)
+        .await
+        .unwrap();
+    id
+}
+
+async fn deliver_waited(
+    broker: &dyn Broker,
+    ids: &[InvocationId],
+    language: TaskLanguage,
+    names: &[&str],
+) -> Option<InvocationId> {
+    let delivery = broker
+        .deliver_waited(ids, language, &queues(names))
+        .await
+        .unwrap();
+    delivery.map(|delivery| delivery.invocation_id)
+}
+
+/// The backend says it can pick one entry, and tells the entry as the normal
+/// delivery does.
+pub async fn test_waited_delivery_capability(broker: &dyn Broker) {
+    assert!(
+        broker.delivers_waited(),
+        "the {} broker must deliver runs by id",
+        broker.backend_name()
+    );
+    let task = test_task_id("waited_entry");
+    let normal = route(broker, &task, "default", 0.0).await;
+    let delivery = broker
+        .deliver_for_language_from_queue(TaskLanguage::Rust, "default")
+        .await
+        .unwrap()
+        .expect("the entry is due");
+    assert_eq!(delivery.invocation_id, normal);
+    let waited = route(broker, &task, "default", 0.0).await;
+    let picked = broker
+        .deliver_waited(
+            std::slice::from_ref(&waited),
+            TaskLanguage::Rust,
+            &queues(&["default"]),
+        )
+        .await
+        .unwrap()
+        .expect("the entry is due");
+    assert_eq!(picked.invocation_id, waited);
+    assert_eq!(picked.entry.is_some(), delivery.entry.is_some());
+    assert!(picked.entry.is_none() || picked.entry != delivery.entry);
+}
+
+/// Of the asked ids the first by priority, then age, whatever their order, and
+/// never another entry.
+pub async fn test_waited_delivery_order(broker: &dyn Broker) {
+    let task = test_task_id("waited_order");
+    let old = route(broker, &task, "default", 0.0).await;
+    let new = route(broker, &task, "default", 0.0).await;
+    let high = route(broker, &task, "default", 5.0).await;
+    let not_asked = route(broker, &task, "default", 9.0).await;
+    let asked = [new.clone(), high.clone(), InvocationId::new(), old.clone()];
+    for expected in [Some(high), Some(old), Some(new), None] {
+        let got = deliver_waited(broker, &asked, TaskLanguage::Rust, &["default"]).await;
+        assert_eq!(got, expected);
+    }
+    assert_eq!(
+        broker
+            .retrieve_invocation_from_queue("default", None)
+            .await
+            .unwrap(),
+        Some(not_asked)
+    );
+}
+
+/// A delayed entry is not due, and one that a worker has is not delivered again,
+/// whichever way it was delivered first.
+pub async fn test_waited_delivery_only_when_due(broker: &dyn Broker) {
+    let task = test_task_id("waited_due");
+    let delayed = InvocationId::new();
+    broker
+        .route_invocation_after(
+            &delayed,
+            Some(&task),
+            "default",
+            0.0,
+            std::time::Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    let taken = route(broker, &task, "default", 0.0).await;
+    let normal = broker
+        .retrieve_invocation_for_language_from_queue(TaskLanguage::Rust, "default")
+        .await
+        .unwrap();
+    assert_eq!(normal.as_ref(), Some(&taken));
+    let ids = [delayed, taken];
+    let got = deliver_waited(broker, &ids, TaskLanguage::Rust, &["default"]).await;
+    assert_eq!(got, None);
+
+    let waited = route(broker, &task, "default", 0.0).await;
+    let ids = std::slice::from_ref(&waited);
+    let got = deliver_waited(broker, ids, TaskLanguage::Rust, &["default"]).await;
+    assert_eq!(got.as_ref(), Some(&waited));
+    let normal = broker
+        .retrieve_invocation_for_language_from_queue(TaskLanguage::Rust, "default")
+        .await
+        .unwrap();
+    assert_eq!(normal, None);
+}
+
+/// Only from the worker's queues, which are equal here.
+pub async fn test_waited_delivery_queues(broker: &dyn Broker) {
+    let task = test_task_id("waited_queues");
+    let first = route(broker, &task, "default", 0.0).await;
+    let high = route(broker, &task, "reports", 5.0).await;
+    let foreign = route(broker, &task, "payments", 9.0).await;
+    let ids = [first.clone(), high.clone(), foreign.clone()];
+    let mine = ["default", "reports"];
+    for expected in [Some(high), Some(first), None] {
+        let got = deliver_waited(broker, &ids, TaskLanguage::Rust, &mine).await;
+        assert_eq!(got, expected);
+    }
+    let got = deliver_waited(broker, &ids, TaskLanguage::Rust, &["payments"]).await;
+    assert_eq!(got, Some(foreign));
+}
+
+/// Only work for the worker's language; an entry without a task is Rust work.
+pub async fn test_waited_delivery_language(broker: &dyn Broker) {
+    let python = test_foreign_task_id(TaskLanguage::Python, "waited_language");
+    let train = route(broker, &python, "default", 5.0).await;
+    let add = route(broker, &test_task_id("waited_language"), "default", 1.0).await;
+    let without_task = InvocationId::new();
+    broker.route_invocation(&without_task).await.unwrap();
+    let ids = [train.clone(), add.clone(), without_task.clone()];
+    for (language, expected) in [
+        (TaskLanguage::Rust, Some(add)),
+        (TaskLanguage::Rust, Some(without_task)),
+        (TaskLanguage::Rust, None),
+        (TaskLanguage::Python, Some(train)),
+        (TaskLanguage::Python, None),
+    ] {
+        let got = deliver_waited(broker, &ids, language, &["default"]).await;
+        assert_eq!(got, expected, "{language}");
+    }
+}
+
+/// Nothing asked gives nothing, and a full block of ids works.
+pub async fn test_waited_delivery_block(broker: &dyn Broker) {
+    let task = test_task_id("waited_block");
+    let id = route(broker, &task, "default", 0.0).await;
+    let got = deliver_waited(broker, &[], TaskLanguage::Rust, &["default"]).await;
+    assert_eq!(got, None);
+    let got = deliver_waited(broker, std::slice::from_ref(&id), TaskLanguage::Rust, &[]).await;
+    assert_eq!(got, None);
+    let mut ids = generate_invocation_ids(MAX_WAITED_IDS - 1);
+    ids.push(id.clone());
+    let got = deliver_waited(broker, &ids, TaskLanguage::Rust, &["default"]).await;
+    assert_eq!(got, Some(id));
+}
+
+/// Workers that ask at the same moment get different runs.
+pub async fn test_waited_delivery_at_once(broker: &dyn Broker) {
+    let task = test_task_id("waited_at_once");
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(route(broker, &task, "default", 0.0).await);
+    }
+    let ask = || deliver_waited(broker, &ids, TaskLanguage::Rust, &["default"]);
+    // An answer may be empty while another worker holds the entry, but no run
+    // is delivered twice, and none stays behind.
+    let (a, b, c) = tokio::join!(ask(), ask(), ask());
+    let mut got: Vec<_> = [a, b, c].into_iter().flatten().collect();
+    while let Some(id) = ask().await {
+        got.push(id);
+    }
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_ne!(got[0], got[1]);
+}
+
+/// Tests of [`Broker::deliver_waited`], for brokers whose
+/// [`delivers_waited`](Broker::delivers_waited) is true. Beside [`broker_suite!`],
+/// not in it, because a broker need not have it.
+///
+/// `$setup` yields `(guard, broker)` with an empty queue for each test, and may
+/// use `.await`; the guard is `()` if nothing has to live as long as the test.
+/// With `ignored:` the tests are `#[ignore = "requires Docker"]`.
+///
+/// ```rust,ignore
+/// mod waited_delivery_suite {
+///     use super::*;
+///     rustvello_test_suite::waited_delivery_suite!(((), MemBroker::new()));
+///     // or, with a container: waited_delivery_suite!(ignored: make_broker().await);
+/// }
+/// ```
+#[macro_export]
+macro_rules! waited_delivery_suite {
+    (ignored: $setup:expr) => {
+        $crate::__waited_delivery_tests!([ignore = "requires Docker"] $setup);
+    };
+    ($setup:expr) => {
+        $crate::__waited_delivery_tests!([] $setup);
+    };
+}
+
+/// The tests of [`waited_delivery_suite!`]; not for direct use.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __waited_delivery_tests {
+    ([$($attr:meta)?] $setup:expr) => {
+        $crate::__suite_test!([$($attr)?] $setup, suite_waited_delivery_capability, b => $crate::broker::test_waited_delivery_capability(&b));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waited_delivery_order, b => $crate::broker::test_waited_delivery_order(&b));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waited_delivery_only_when_due, b => $crate::broker::test_waited_delivery_only_when_due(&b));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waited_delivery_queues, b => $crate::broker::test_waited_delivery_queues(&b));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waited_delivery_language, b => $crate::broker::test_waited_delivery_language(&b));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waited_delivery_block, b => $crate::broker::test_waited_delivery_block(&b));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waited_delivery_at_once, b => $crate::broker::test_waited_delivery_at_once(&b));
     };
 }

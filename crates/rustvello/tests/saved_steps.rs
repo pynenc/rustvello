@@ -388,6 +388,65 @@ async fn sqlite_replaced_attempt_cannot_save() {
     replaced_attempt_cannot_save(&app).await;
 }
 
+/// A MongoDB app on the replica set of `make test-fault-mongo`.
+#[cfg(feature = "mongodb")]
+fn mongodb_builder(name: &str) -> rustvello::builder::RustvelloBuilder {
+    let uri = std::env::var("RUSTVELLO_MONGODB_URI").expect("RUSTVELLO_MONGODB_URI");
+    let app_id = format!("{name}{}", std::process::id());
+    Rustvello::builder()
+        .app_id(app_id.clone())
+        .auto_discover_tasks()
+        .mongodb(&uri, "rvtest", &app_id)
+}
+
+/// Fails if a save does not look at the attempt. A save at the same moment as a
+/// new attempt is in the races of `rustvello-mongo/src/acceptance.rs`.
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+#[ignore = "needs RUSTVELLO_MONGODB_URI (disposable replica set)"]
+async fn mongodb_replaced_attempt_cannot_save() {
+    let app = mongodb_builder("steps").build().await.unwrap();
+    app.require_crash_consistent_publication().unwrap();
+    replaced_attempt_cannot_save(&app).await;
+}
+
+/// With its queue in RabbitMQ a replica set does without the publication.
+/// Fails if such an app is refused, or if a change still writes its queue entry
+/// to MongoDB, where no worker looks.
+#[cfg(all(feature = "mongodb", feature = "rabbitmq"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs RUSTVELLO_MONGODB_URI (disposable replica set) and RUSTVELLO_RABBITMQ_URI"]
+async fn mongodb_with_rabbitmq_retries_and_keeps_its_steps() {
+    let rabbitmq = std::env::var("RUSTVELLO_RABBITMQ_URI").expect("RUSTVELLO_RABBITMQ_URI");
+    let app = mongodb_builder("rabbit")
+        .rabbitmq(&rabbitmq, &unique("rabbit"))
+        .build()
+        .await
+        .unwrap();
+    assert!(app.require_crash_consistent_publication().is_err());
+    let case = unique("rabbit");
+    let params = ChargeThenFailParams { case: case.clone() };
+    let handle = app
+        .submit_call(&ChargeThenFailTask::new(), params)
+        .await
+        .unwrap();
+    let id = handle.invocation_id().clone();
+    let state = app.state_backend();
+    let runner = app.into_runner().with_num_workers(1);
+    // RabbitMQ may need a moment before it hands out what it confirmed.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let result = loop {
+        while runner.run_one().await.unwrap() {}
+        if let Some(result) = state.get_result(&id).await.unwrap() {
+            break result;
+        }
+        assert!(std::time::Instant::now() < deadline, "not finished");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(result.as_inline(), Some("\"paid in attempt 0, receipt 0\""));
+    assert_eq!(effects(&case), [format!("{id}:step:1"), "receipt".into()]);
+}
+
 #[rustvello::task]
 fn ship(order: String) -> String {
     effect(&order, "shipped");

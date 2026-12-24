@@ -93,6 +93,19 @@ have a `waiting` object, which is `null` when the workflow does not wait:
 the signal. The dashboard cannot send signals; use
 [`rustvello signal`](../cli/index.md) or your application.
 
+### Tasks That Wait for Other Runs
+
+A running task that waits for its children says so on its invocation page: "Waits for 3
+runs", with a link to each. The JSON of an invocation has the same as `waits_for`
+(`runs` and `complete`; `complete` is `false` when the task has more open children than the
+page checks, 50).
+
+The runner pages show the slots a worker lends to such tasks: "2 lent" next to a runner,
+and **Lent Slots** for the whole app. They come on top of `num_workers`; see
+[Tasks that wait for other tasks](../workflows.md#tasks-that-wait-for-other-tasks). The
+orchestrator page lists waited-for runs that no worker has taken yet. A run that stays there
+usually has no worker for its queue or language.
+
 ### Timeline Controls
 
 The invocation timeline supports bounded time ranges, task filters, workflow type

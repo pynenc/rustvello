@@ -1,0 +1,5 @@
+error: invalid rate_limit_by: customer; expected task or keys
+ --> tests/compile_fail/rate_limit_unknown_by.rs:1:56
+  |
+1 | #[rustvello::task(rate_limit = "10/m", rate_limit_by = "customer")]
+  |                                                        ^^^^^^^^^^

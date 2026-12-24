@@ -1,5 +1,7 @@
 //! Runner monitoring views.
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
@@ -11,6 +13,9 @@ use crate::query::{load_invocation_rows, PageRequest, TotalCount};
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
 use crate::view::{InvocationRowView, PaginationView};
+
+/// Class of the workers that run in a slot lent to a waiting task body.
+const LENT_WORKER_CLS: &str = "LentWorker";
 
 #[derive(serde::Deserialize, Default)]
 pub struct RunnerDetailQuery {
@@ -28,6 +33,7 @@ struct RunnersOverviewTemplate {
     total_runners: usize,
     atomic_eligible: usize,
     runners_with_history: usize,
+    lent_slots: usize,
     heartbeat_timeout_minutes: f64,
     atomic_check_interval_minutes: f64,
     heartbeat_interval_seconds: u64,
@@ -54,6 +60,36 @@ pub(crate) struct RunnerRow {
     last_service_duration_secs: String,
     parent_runner_id: Option<String>,
     parent_runner_cls: Option<String>,
+    /// Active lent slots below this runner, at any depth.
+    lent_slots: usize,
+}
+
+impl RunnerRow {
+    fn is_lent_slot(&self) -> bool {
+        self.is_active && self.runner_cls == LENT_WORKER_CLS
+    }
+}
+
+/// Count each active lent slot at every runner above it: a lent slot can hang from
+/// a worker, whose runner is the one an operator looks at.
+fn count_lent_slots(rows: &mut [RunnerRow]) {
+    let parents: HashMap<String, String> = rows
+        .iter()
+        .filter_map(|row| Some((row.runner_id.clone(), row.parent_runner_id.clone()?)))
+        .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for row in rows.iter().filter(|row| row.is_lent_slot()) {
+        // Bounded, should stored contexts ever name each other as parents.
+        let mut above = parents.get(&row.runner_id);
+        for _ in 0..rows.len() {
+            let Some(parent) = above else { break };
+            *counts.entry(parent.clone()).or_default() += 1;
+            above = parents.get(parent);
+        }
+    }
+    for row in rows {
+        row.lent_slots = counts.get(&row.runner_id).copied().unwrap_or(0);
+    }
 }
 
 #[derive(Template)]
@@ -86,6 +122,7 @@ struct RunnerDetailTemplate {
     last_service_duration_secs: String,
     // Workers (child runners)
     workers: Vec<RunnerWorkerRow>,
+    lent_slots: usize,
     // Invocations
     invocation_count: usize,
     invocations: Vec<InvocationRowView>,
@@ -181,8 +218,10 @@ pub(crate) async fn collect_runner_rows(app: &crate::AppInstance) -> Vec<RunnerR
             last_service_duration_secs,
             parent_runner_id: ctx.as_ref().and_then(|c| c.parent_runner_id.clone()),
             parent_runner_cls: ctx.as_ref().and_then(|c| c.parent_runner_cls.clone()),
+            lent_slots: 0,
         });
     }
+    count_lent_slots(&mut rows);
     rows.sort_by(|a, b| a.runner_id.cmp(&b.runner_id));
     rows
 }
@@ -194,6 +233,7 @@ async fn overview(State(state): State<AppState>) -> AppResult<impl IntoResponse>
     let total_runners = runners.len();
     let atomic_eligible = runners.iter().filter(|r| r.is_atomic_eligible).count();
     let runners_with_history = runners.iter().filter(|r| r.has_execution_history).count();
+    let lent_slots = runners.iter().filter(|r| r.is_lent_slot()).count();
     // Determine runner implementation from the first parent runner (non-child)
     let runner_implementation = runners
         .iter()
@@ -207,6 +247,7 @@ async fn overview(State(state): State<AppState>) -> AppResult<impl IntoResponse>
         total_runners,
         atomic_eligible,
         runners_with_history,
+        lent_slots,
         heartbeat_timeout_minutes: config.runner_dead_after_seconds as f64 / 60.0,
         atomic_check_interval_minutes: config.atomic_service_check_interval_minutes,
         heartbeat_interval_seconds: config.heartbeat_interval_seconds,
@@ -317,6 +358,10 @@ async fn detail(
         })
         .collect();
     workers.sort_by(|a, b| a.runner_id.cmp(&b.runner_id));
+    let lent_slots = workers
+        .iter()
+        .filter(|worker| worker.is_active && worker.runner_cls == LENT_WORKER_CLS)
+        .count();
 
     // Collect invocations processed by this runner (and its workers) using state backend index
     let mut all_runner_ids = vec![runner_id.clone()];
@@ -422,6 +467,7 @@ async fn detail(
         last_service_start,
         last_service_duration_secs,
         workers,
+        lent_slots,
         invocation_count: total_count,
         invocations,
         pagination: PaginationView::new(

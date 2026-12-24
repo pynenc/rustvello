@@ -4,6 +4,50 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+Tasks can wait for other tasks without jamming the worker, and MongoDB uses transactions
+when it runs as a replica set. No migration.
+
+**Update all workers of an app together.** Older workers still jam, still take waited-for
+runs of any queue, and on MongoDB they do not see the places that new workers take under a
+`running_concurrency` limit, so the limit can be passed while both run.
+
+### Tasks that wait
+
+- **Waiting tasks no longer block their children.** Before, a worker with 4 slots and 8
+  tasks that waited for children stopped for good: every slot was taken by a waiting task.
+  Now the worker lends each waiting task an extra slot, which runs only what somebody waits
+  for. It works with threads, worker processes and Rayon, for `result()`,
+  `result_async()`, `wait_results()`, the handle of a join, and `wait(..)` in Rust. See
+  [Tasks that wait for other tasks](workflows.md#tasks-that-wait-for-other-tasks).
+- **More tasks can be open than `num_workers`.** The setting now counts tasks that run;
+  waiting ones come on top. The new `max_lent_slots` is the most a worker adds: 256 with
+  threads, 4 times `num_processes` with processes, `0` to turn it off.
+- **Changed: a waited-for child runs only on workers of its queue.** Before, a worker of
+  any queue could take it. If you relied on that, start a worker for the child's queue.
+- **`wait_results()` reads all states with one query per 500 tasks**, not one per task at
+  every poll.
+- **A wait ends when the waiting task is cancelled** or runs past its timeout, also in a
+  plain `def` task. A task that waits for itself gets an error at once.
+- A worker that shuts down still runs the children its open tasks wait for.
+- The monitor shows what a task waits for and how many slots a worker lends.
+
+### MongoDB
+
+- **A replica set now uses transactions**, with one node or more and no setting: a
+  submission, and the end of a run with its result, its status and its next queue entry,
+  are saved together. What this promises, and what is tested, is in the rows `mongodb` and
+  `mongodb-standalone` of the [guarantee matrix](guarantees.md).
+- **Still best effort:** a standalone server, MongoDB with RabbitMQ, a sharded cluster, and
+  `mongo3`. See
+  [Replica set or standalone server](storage-and-permissions.md#replica-set-or-standalone-server).
+- **Changed: a single submit on a replica set takes more round trips** than before. Use
+  `submit_many()` for many tasks: a block of 500 takes about as many as one.
+- **Changed: the app fails when it is created if MongoDB is down**, not at the first task.
+  This is for `backend="mongo"`; `mongo3` still connects at its first use.
+- `app.require_crash_consistent_publication()` in Python raises unless the backend saves
+  such changes together, for example on a standalone MongoDB server.
+- Before you go back to an older version, let the workers finish what is queued.
+
 ## 0.16.3 - 2026-12-24
 
 The rest of the retry fix of 0.16.2, and an early error for a RabbitMQ setup that cannot

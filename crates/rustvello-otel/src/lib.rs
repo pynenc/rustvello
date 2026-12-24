@@ -13,10 +13,10 @@ use opentelemetry_sdk::logs::{SdkLogRecord, SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::trace::SpanData;
 use opentelemetry_sdk::Resource;
 use rustvello_core::observability::{
-    extract_w3c_trace_context, LifecycleEvent, LifecycleExporter, TaskAttemptContext,
-    TaskLifecycleEvent, TaskLifecycleKind, WorkerLifecycleEvent, WorkerLifecycleKind,
-    WorkerTelemetryContext, WorkflowLifecycleEvent, WorkflowLifecycleKind, WorkflowOutcome,
-    LIFECYCLE_CONTEXT_VERSION,
+    extract_w3c_trace_context, LifecycleEvent, LifecycleExporter, RateLimitEvent, RateLimitKind,
+    TaskAttemptContext, TaskLifecycleEvent, TaskLifecycleKind, WorkerLifecycleEvent,
+    WorkerLifecycleKind, WorkerTelemetryContext, WorkflowLifecycleEvent, WorkflowLifecycleKind,
+    WorkflowOutcome, LIFECYCLE_CONTEXT_VERSION,
 };
 
 pub const MAPPING_REVISION: &str = "rustvello-otel.v1";
@@ -105,6 +105,15 @@ impl OtlpLifecycleConfig {
 struct WorkerPipeline {
     resource: opentelemetry_proto::transform::common::tonic::ResourceAttributesWithSchema,
     metric_time: SystemTime,
+}
+
+impl WorkerPipeline {
+    /// The interval of the next metric: from the end of the last one to now.
+    fn next_interval(&mut self) -> (SystemTime, SystemTime) {
+        let start = self.metric_time;
+        self.metric_time = SystemTime::now().max(start + Duration::from_nanos(1));
+        (start, self.metric_time)
+    }
 }
 
 /// An observed start, with no auto-ending SDK span.
@@ -363,16 +372,23 @@ impl OtlpLifecycleExporter {
                     .update(|stats| stats.unsampled_attempts += 1);
             }
             let pipeline = self.workers.get_mut(&key).expect("validated resource");
-            let start = pipeline.metric_time;
-            pipeline.metric_time = SystemTime::now().max(start + Duration::from_nanos(1));
-            let request = transport::completion_metric(
-                &pipeline.resource,
-                event,
-                start,
-                pipeline.metric_time,
-            )?;
-            self.pending.metrics.extend(request.resource_metrics);
+            let interval = pipeline.next_interval();
+            let metric = transport::completion_metric(&pipeline.resource, event, interval)?;
+            self.pending.metrics.push(metric);
         }
+        Ok(())
+    }
+
+    /// Only metrics, no log: a busy limit delays many runs.
+    fn process_rate_limit(&mut self, event: &RateLimitEvent) -> Result<(), String> {
+        self.pipeline(&event.worker)?;
+        let pipeline = self
+            .workers
+            .get_mut(&worker_key(&event.worker))
+            .expect("validated resource");
+        let interval = pipeline.next_interval();
+        let metric = transport::rate_limit_metric(&pipeline.resource, event, interval)?;
+        self.pending.metrics.push(metric);
         Ok(())
     }
 }
@@ -402,6 +418,7 @@ impl LifecycleExporter for OtlpLifecycleExporter {
                 LifecycleEvent::Worker(event) => self.process_worker(event),
                 LifecycleEvent::Task(event) => self.process_task(event),
                 LifecycleEvent::Workflow(event) => self.process_workflow(event),
+                LifecycleEvent::RateLimit(event) => self.process_rate_limit(event),
                 _ => Err("unsupported native lifecycle event".to_owned()),
             };
             if let Err(error) = result {

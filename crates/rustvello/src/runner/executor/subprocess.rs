@@ -11,6 +11,11 @@
 //!   "name", "args": {key: json}, "num_retries", "parent_invocation_id",
 //!   "traceparent", "tracestate", "workflow": {...} | null,
 //!   "is_workflow_defining", "deadline_ms": <ms> | null}`;
+//! - while the body runs, any number of event lines: `{"event": "wait", "on":
+//!   ["<invocation id>", ...]}` when it waits for other runs, `{"event": "wait",
+//!   "join": "<join id>"}` when it waits for a stored join, and `{"event":
+//!   "resume"}` when it waits for nothing any more. A new `wait` replaces the one
+//!   before. The runner lends the body a slot meanwhile ([`crate::runner::lending`]);
 //! - response: `{"ok": true, "result": "<json>"}` or `{"ok": false, ...}`
 //!   with the error report read by
 //!   [`task_error_from_report`](rustvello_core::error::task_error_from_report)
@@ -37,8 +42,10 @@ use rustvello_core::context::{current_attempt_signal, InvocationContext, RunnerC
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::payload::expect_inline;
 use rustvello_core::task::DynTask;
+use rustvello_core::waiting::{WaitGuard, WaitTarget};
 use rustvello_proto::call::SerializedArguments;
-use rustvello_proto::identifiers::ExecutorKind;
+use rustvello_proto::identifiers::{ExecutorKind, InvocationId};
+use rustvello_proto::join::JoinId;
 
 use super::TaskExecutor;
 
@@ -67,8 +74,10 @@ struct WorkerProcess {
 #[derive(Clone)]
 pub(crate) struct SubprocessExecutor {
     spec: Arc<SubprocessSpec>,
+    /// Shared with the lent executors.
     idle: Arc<Mutex<Vec<WorkerProcess>>>,
     permits: Arc<Semaphore>,
+    /// Size of the pool, and most processes kept for the next task.
     size: usize,
 }
 
@@ -104,6 +113,22 @@ fn missing_tasks(expected: &[String], announcement: &serde_json::Value) -> Optio
         .cloned()
         .collect();
     (!missing.is_empty()).then_some(missing)
+}
+
+/// What an event line says the body waits for; empty when it names nothing.
+fn wait_targets(event: &serde_json::Value) -> Vec<WaitTarget> {
+    let runs = event
+        .get("on")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|id| WaitTarget::Invocation(InvocationId::from_string(id)));
+    let join = event
+        .get("join")
+        .and_then(serde_json::Value::as_str)
+        .map(|id| WaitTarget::Join(JoinId::from_string(id)));
+    runs.chain(join).collect()
 }
 
 impl SubprocessExecutor {
@@ -202,6 +227,18 @@ impl SubprocessExecutor {
         self.spawn_worker().await
     }
 
+    /// Keep the worker for the next task, or end it when enough are kept: lent
+    /// slots start more than `size`.
+    async fn check_in(&self, worker: WorkerProcess) {
+        let mut idle = self.idle.lock().await;
+        if idle.len() < self.size {
+            idle.push(worker);
+        } else {
+            drop(idle);
+            drop(worker);
+        }
+    }
+
     fn request_json(
         task: &dyn DynTask,
         args: &SerializedArguments,
@@ -258,20 +295,7 @@ impl SubprocessExecutor {
             .flush()
             .await
             .map_err(|error| worker_crash(format!("cannot flush worker stdin: {error}")))?;
-        let mut line = String::new();
-        let read = worker
-            .stdout
-            .read_line(&mut line)
-            .await
-            .map_err(|error| worker_crash(format!("cannot read from worker: {error}")))?;
-        if read == 0 {
-            return Err(worker_crash(
-                "worker process exited while executing the task",
-            ));
-        }
-        let response: serde_json::Value = serde_json::from_str(line.trim()).map_err(|error| {
-            worker_crash(format!("worker returned invalid JSON ({error}): {line:?}"))
-        })?;
+        let response = Self::read_response(worker).await?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
             return Ok(response
                 .get("result")
@@ -281,12 +305,57 @@ impl SubprocessExecutor {
         }
         Err(rustvello_core::error::task_error_from_report(&response))
     }
+
+    /// Read up to the response. The event lines before it open and end the wait of
+    /// the attempt; the wait also ends when this returns or is dropped.
+    async fn read_response(worker: &mut WorkerProcess) -> RustvelloResult<serde_json::Value> {
+        let signal = current_attempt_signal();
+        let mut wait: Option<WaitGuard> = None;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = worker
+                .stdout
+                .read_line(&mut line)
+                .await
+                .map_err(|error| worker_crash(format!("cannot read from worker: {error}")))?;
+            if read == 0 {
+                return Err(worker_crash(
+                    "worker process exited while executing the task",
+                ));
+            }
+            let message: serde_json::Value =
+                serde_json::from_str(line.trim()).map_err(|error| {
+                    worker_crash(format!("worker returned invalid JSON ({error}): {line:?}"))
+                })?;
+            match message.get("event").and_then(serde_json::Value::as_str) {
+                None => return Ok(message),
+                Some("wait") => match (&wait, &signal) {
+                    (Some(open), _) => open.set_targets(wait_targets(&message)),
+                    (None, Some(signal)) => {
+                        wait = Some(signal.waits().begin_wait(wait_targets(&message)));
+                    }
+                    (None, None) => {}
+                },
+                Some("resume") => wait = None,
+                Some(event) => tracing::debug!(event, "unknown event of a worker process"),
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl TaskExecutor for SubprocessExecutor {
     fn kind(&self) -> ExecutorKind {
         self.spec.kind
+    }
+
+    /// One more process beside the pool.
+    fn lend(&self) -> RustvelloResult<Arc<dyn TaskExecutor>> {
+        Ok(Arc::new(Self {
+            permits: Arc::new(Semaphore::new(1)),
+            ..self.clone()
+        }))
     }
 
     /// Spawn the first worker now: its ready line proves the command starts,
@@ -323,7 +392,7 @@ impl TaskExecutor for SubprocessExecutor {
             match Self::request_json(task.as_ref(), &args, &invocation_context, deadline_ms) {
                 Ok(request) => request,
                 Err(error) => {
-                    self.idle.lock().await.push(worker);
+                    self.check_in(worker).await;
                     return Err(error);
                 }
             };
@@ -335,7 +404,7 @@ impl TaskExecutor for SubprocessExecutor {
             {
                 let _ = worker.child.kill().await;
             }
-            _ => self.idle.lock().await.push(worker),
+            _ => self.check_in(worker).await,
         }
         outcome
     }
@@ -498,6 +567,104 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
         assert_eq!(executor.idle.lock().await.len(), 1);
+    }
+
+    /// Executes under an attempt signal while `watch` looks at its waits.
+    async fn execute_watched(
+        executor: &SubprocessExecutor,
+        watch: impl AsyncFnOnce(rustvello_core::waiting::WaitHandle),
+    ) -> (
+        RustvelloResult<String>,
+        rustvello_core::context::AttemptSignal,
+    ) {
+        use rustvello_core::context::{AttemptSignal, ATTEMPT_SIGNAL};
+
+        let signal = AttemptSignal::new();
+        let run = ATTEMPT_SIGNAL.scope(
+            signal.clone(),
+            executor.execute(task(), SerializedArguments::new(), invocation(0), runner()),
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(run, watch(signal.waits().clone()))
+        })
+        .await
+        .expect("the worker answered and its waits were seen");
+        (result, signal)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn event_lines_open_replace_and_end_the_wait() {
+        // Goes on only after the test has seen the step before.
+        let dir = tempfile::tempdir().unwrap();
+        let Some(mut command) = python_worker(
+            "import os, time\n\
+             def seen(name):\n    while not os.path.exists(os.path.join(sys.argv[1], name)): time.sleep(0.005)\n\
+             def say(**line): print(json.dumps(line), flush=True)\n\
+             sys.stdin.readline()\n\
+             say(event='wait', on=['a', 'b'])\n\
+             seen('runs')\n\
+             say(event='wait', join='j')\n\
+             seen('join')\n\
+             say(event='resume')\n\
+             seen('resumed')\n\
+             say(event='news')\n\
+             say(event='wait', on=['c'])\n\
+             say(ok=True, result='1')\n\
+             sys.stdin.read()",
+        ) else {
+            return;
+        };
+        command.push(dir.path().to_str().unwrap().to_owned());
+        let executor = SubprocessExecutor::new(spec(command), 1);
+        let run = |id: &str| WaitTarget::Invocation(InvocationId::from_string(id));
+        let (result, signal) = execute_watched(&executor, async |waits| {
+            let targets = async |expected: Vec<WaitTarget>| {
+                while waits.targets() != expected {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            };
+            targets(vec![run("a"), run("b")]).await;
+            std::fs::write(dir.path().join("runs"), "").unwrap();
+            targets(vec![WaitTarget::Join(JoinId::from_string("j"))]).await;
+            std::fs::write(dir.path().join("join"), "").unwrap();
+            waits.resumed().await;
+            std::fs::write(dir.path().join("resumed"), "").unwrap();
+        })
+        .await;
+        assert_eq!(result.unwrap(), "1");
+        assert!(!signal.waits().is_waiting(), "the answer ends the wait");
+        assert_eq!(executor.idle.lock().await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_that_dies_while_waiting_waits_no_more() {
+        let Some(command) = python_worker(
+            "sys.stdin.readline()\nprint(json.dumps({'event': 'wait', 'on': ['a']}), flush=True)\nsys.exit(3)",
+        ) else {
+            return;
+        };
+        let executor = SubprocessExecutor::new(spec(command), 1);
+        let (result, signal) = execute_watched(&executor, async |_| ()).await;
+        assert!(result.unwrap_err().to_string().contains("exited"));
+        assert!(signal.waits().has_waited() && !signal.waits().is_waiting());
+        assert!(executor.idle.lock().await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lent_executor_runs_beside_a_full_pool_and_keeps_no_extra_process() {
+        let Some(command) = echo_worker() else { return };
+        let executor = SubprocessExecutor::new(spec(command), 1);
+        let _busy = Arc::clone(&executor.permits).acquire_owned().await.unwrap();
+        let kept = executor.spawn_worker().await.unwrap();
+        let lent = executor.lend().unwrap();
+        for _ in 0..2 {
+            lent.execute(task(), SerializedArguments::new(), invocation(0), runner())
+                .await
+                .unwrap();
+        }
+        assert_eq!(executor.idle.lock().await.len(), 1, "one is kept for reuse");
+        executor.check_in(kept).await;
+        assert_eq!(executor.idle.lock().await.len(), 1, "a second one is ended");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -20,6 +20,7 @@ use crate::orchestrator::SqliteOrchestrator;
 use crate::publication::SqlitePublication;
 use crate::state_backend::SqliteStateBackend;
 
+mod rate;
 mod suspension;
 
 fn submission() -> SubmissionPublication {

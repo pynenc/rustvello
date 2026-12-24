@@ -195,7 +195,28 @@ Every runner may evaluate triggers; the atomic service lets one runner at a
 time do it, and each firing publishes one invocation even across crashes
 (trigger atomicity in the [guarantee matrix](guarantees.md)).
 
-## Canvas → joins and workflows
+## Canvas → plain code, or joins
+
+In Celery a task must not wait for another task, so the order of tasks is written as a
+canvas. In Rustvello a task may wait: submit, wait, submit the next one.
+
+```python
+@app.workflow
+def checkout(order_id: str, skus: list[str]) -> str:
+    prices = app.wait_results([fetch_price(sku) for sku in skus], timeout=60)
+    amount = sum(prices)
+    return send_receipt(amount, order_id).result(timeout=30)
+```
+
+This also covers what a fixed shape cannot express: branches, loops, a variable number
+of rounds. The worker lends each waiting task an extra slot for its children, so waiting
+tasks do not block them ([Tasks that wait for other
+tasks](workflows.md#tasks-that-wait-for-other-tasks)). If the body is retried, it runs
+from the top and submits its children again. Submit them as [saved
+steps](workflows.md#saved-steps), or key each child's side effect with the workflow's
+invocation id ([Idempotency](idempotency.md)).
+
+Where nothing should wait, a stored join replaces the canvas one to one:
 
 | Celery                       | Rustvello                                                                                             |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -207,7 +228,7 @@ time do it, and each firing publishes one invocation even across crashes
 | `map` / `starmap` / `chunks` | Not supported: submit a list of calls in a loop or a workflow body                                    |
 
 Native joins are stored in the backend: no worker slot waits for the members,
-and a worker crash loses nothing. Use them for fan-out and fan-in.
+and the callback is submitted also when a worker dies ([Durability](workflows.md#group-chain-and-chord)).
 
 ```python
 # Celery
@@ -234,23 +255,6 @@ job = app.chain(
 )
 ```
 
-A workflow body (`@app.workflow`) is still the better fit when the next step
-depends on the results in ways a fixed shape cannot express (branches, loops,
-a variable number of rounds):
-
-```python
-@app.workflow
-def checkout(order_id: str, skus: list[str]) -> str:
-    prices = app.wait_results([fetch_price(sku) for sku in skus], timeout=60)
-    amount = sum(prices)
-    return send_receipt(amount, order_id).result(timeout=30)
-```
-
-A workflow holds one worker slot while it waits, so give the runner more slots
-than the workflows that run at the same time. If its body is retried, it runs
-from the top and submits its children again; key each child's side effect
-with the workflow's invocation id ([Idempotency](idempotency.md)).
-
 ## Checklist
 
 1. Choose SQLite (one host) or PostgreSQL, and create the `App`.
@@ -259,7 +263,7 @@ with the workflow's invocation id ([Idempotency](idempotency.md)).
 4. Replace singleton locks with `running_concurrency` and `on_concurrency_limit`.
 5. Declare queues in `AppConfig(broker_queues=...)`; set `queue=` per task.
 6. Replace `beat_schedule` entries with triggers.
-7. Rewrite canvas as `app.group`/`app.chord`/`app.chain`, or a workflow body.
+7. Rewrite canvas as a workflow body that waits for its tasks, or as a join.
 8. Make side effects idempotent ([Idempotency](idempotency.md)).
 9. Run workers with `python -m rustvello.worker module:app`.
 10. Grant the backend rights from [Storage layout and permissions](storage-and-permissions.md)

@@ -3,13 +3,13 @@
 //! Each function tests a specific behavior of the [`Orchestrator`] trait.
 
 use rustvello_core::error::RustvelloError;
-use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::orchestrator::{InvocationControlBackend, MAX_WAITING_BLOCK};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::TaskConfig;
-use rustvello_proto::identifiers::TaskId;
+use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::status::InvocationStatus;
 
-use crate::helpers::test_task_id;
+use crate::helpers::{generate_invocation_ids, test_task_id};
 
 fn make_call(task_id: &TaskId) -> CallDTO {
     CallDTO::new(task_id.clone(), SerializedArguments::default())
@@ -931,5 +931,171 @@ macro_rules! async_orchestrator_suite {
             let (_c, orch) = $setup.await;
             $crate::orchestrator::test_fresh_running_without_heartbeat_is_not_stale(&orch).await;
         }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Runs that wait for other runs
+// ---------------------------------------------------------------------------
+
+async fn register(
+    orch: &dyn InvocationControlBackend,
+    name: &str,
+    count: usize,
+) -> Vec<InvocationId> {
+    let call = make_call(&test_task_id(name));
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        ids.push(orch.register_invocation(&call).await.unwrap());
+    }
+    ids
+}
+
+fn sorted(mut ids: Vec<InvocationId>) -> Vec<InvocationId> {
+    ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    ids
+}
+
+/// One call records every pair, also more than one block; repeats and pairs
+/// that exist do not matter.
+pub async fn test_set_waiting_for_many(orch: &dyn InvocationControlBackend) {
+    let waiter = InvocationId::new();
+    orch.set_waiting_for_many(&waiter, &[]).await.unwrap();
+    let mut waited = generate_invocation_ids(MAX_WAITING_BLOCK + 1);
+    orch.set_waiting_for(&waiter, &waited[1]).await.unwrap();
+    waited.push(waited[0].clone());
+    for _ in 0..2 {
+        orch.set_waiting_for_many(&waiter, &waited).await.unwrap();
+    }
+    for id in [&waited[0], &waited[1], &waited[MAX_WAITING_BLOCK]] {
+        assert_eq!(
+            orch.get_waiters(id).await.unwrap(),
+            std::slice::from_ref(&waiter)
+        );
+    }
+}
+
+/// Clearing removes everything one run waits for, and nothing of the others.
+pub async fn test_clear_waiting(orch: &dyn InvocationControlBackend) {
+    let children = sorted(register(orch, "clear_waiting", 3).await);
+    let waiters = generate_invocation_ids(2);
+    orch.set_waiting_for_many(&waiters[0], &children)
+        .await
+        .unwrap();
+    orch.set_waiting_for_many(&waiters[1], &children[..1])
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        orch.clear_waiting(&waiters[0]).await.unwrap();
+        assert_eq!(orch.get_waiters(&children[0]).await.unwrap(), waiters[1..]);
+        assert!(orch.get_waiters(&children[1]).await.unwrap().is_empty());
+        assert_eq!(orch.get_waited_for(8).await.unwrap(), children[..1]);
+    }
+    orch.clear_waiting(&InvocationId::new()).await.unwrap();
+}
+
+/// Offered are the runs that a worker could take, also in their retry, but not
+/// those that wait themselves.
+pub async fn test_waited_for_can_be_taken(orch: &dyn InvocationControlBackend) {
+    let ids = register(orch, "waited_for_status", 3).await;
+    let (waiter, middle, leaf) = (&ids[0], &ids[1], &ids[2]);
+    orch.set_waiting_for(waiter, middle).await.unwrap();
+    orch.set_waiting_for(middle, leaf).await.unwrap();
+    let offered = || async { orch.get_waited_for(8).await.unwrap() };
+    assert_eq!(offered().await, std::slice::from_ref(leaf));
+    orch.clear_waiting(middle).await.unwrap();
+    assert_eq!(offered().await, std::slice::from_ref(middle));
+
+    let runner = rustvello_proto::identifiers::RunnerId::new();
+    for (status, available) in [
+        (InvocationStatus::Pending, false),
+        (InvocationStatus::Running, false),
+        (InvocationStatus::Retry, true),
+        (InvocationStatus::Pending, false),
+        (InvocationStatus::PendingRecovery, false),
+        (InvocationStatus::Rerouted, true),
+        (InvocationStatus::Cancelled, false),
+    ] {
+        orch.set_invocation_status(middle, status, Some(&runner))
+            .await
+            .unwrap();
+        let offered = offered().await;
+        assert_eq!(offered.contains(middle), available, "{status}");
+    }
+}
+
+/// The order is by id, so a larger limit gives the same runs and more; a run
+/// that two others wait for comes once.
+pub async fn test_waited_for_order(orch: &dyn InvocationControlBackend) {
+    let children = register(orch, "waited_for_order", 6).await;
+    for waiter in generate_invocation_ids(2) {
+        orch.set_waiting_for_many(&waiter, &children).await.unwrap();
+    }
+    let children = sorted(children);
+    for limit in [1, 4, 6, 100] {
+        let expected = &children[..limit.min(6)];
+        assert_eq!(orch.get_waited_for(limit).await.unwrap(), expected);
+    }
+}
+
+/// The statuses of many runs at once; unknown ones are left out.
+pub async fn test_get_invocation_statuses(orch: &dyn InvocationControlBackend) {
+    assert!(orch.get_invocation_statuses(&[]).await.unwrap().is_empty());
+    let known = register(orch, "many_statuses", 3).await;
+    let runner = rustvello_proto::identifiers::RunnerId::new();
+    orch.set_invocation_status(&known[1], InvocationStatus::Pending, Some(&runner))
+        .await
+        .unwrap();
+    // More than one block, with known runs in both.
+    let mut asked = vec![known[0].clone()];
+    asked.extend(generate_invocation_ids(500));
+    asked.extend_from_slice(&known[1..]);
+    let mut statuses = orch.get_invocation_statuses(&asked).await.unwrap();
+    statuses.sort_by_key(|(id, _)| known.iter().position(|known| known == id));
+    let expected = [
+        InvocationStatus::Registered,
+        InvocationStatus::Pending,
+        InvocationStatus::Registered,
+    ];
+    let expected: Vec<_> = known.into_iter().zip(expected).collect();
+    assert_eq!(statuses, expected);
+}
+
+/// Tests of the waiting records and of
+/// [`get_invocation_statuses`](rustvello_core::orchestrator::OrchestratorQuery::get_invocation_statuses).
+/// Beside [`orchestrator_suite!`], not in it, because the methods have defaults
+/// that do less; every built-in backend passes them.
+///
+/// `$setup` yields `(guard, orchestrator)` with an empty database for each test,
+/// and may use `.await`; the guard is `()` if nothing has to live as long as the
+/// test. With `ignored:` the tests are `#[ignore = "requires Docker"]`.
+///
+/// ```rust,ignore
+/// mod waiting_suite {
+///     use super::*;
+///     rustvello_test_suite::waiting_suite!(((), MemOrchestrator::new()));
+///     // or, with a container: waiting_suite!(ignored: make_orchestrator().await);
+/// }
+/// ```
+#[macro_export]
+macro_rules! waiting_suite {
+    (ignored: $setup:expr) => {
+        $crate::__waiting_tests!([ignore = "requires Docker"] $setup);
+    };
+    ($setup:expr) => {
+        $crate::__waiting_tests!([] $setup);
+    };
+}
+
+/// The tests of [`waiting_suite!`]; not for direct use.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __waiting_tests {
+    ([$($attr:meta)?] $setup:expr) => {
+        $crate::__suite_test!([$($attr)?] $setup, suite_waiting_set_many, o => $crate::orchestrator::test_set_waiting_for_many(&o));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waiting_clear, o => $crate::orchestrator::test_clear_waiting(&o));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waiting_can_be_taken, o => $crate::orchestrator::test_waited_for_can_be_taken(&o));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waiting_order, o => $crate::orchestrator::test_waited_for_order(&o));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waiting_many_statuses, o => $crate::orchestrator::test_get_invocation_statuses(&o));
     };
 }

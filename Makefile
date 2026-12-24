@@ -80,6 +80,45 @@ test-fault-postgres: ## Run the PostgreSQL suites and process kills (needs RUSTV
 		--test wait_kill \
 		-- --include-ignored --test-threads=1 postgres_
 
+# Servers of `test-fault-mongo`: a replica set of one node and a standalone. Docker
+# removes them, with their data, when they stop. The data is not in memory: it
+# would fill the 4 GB that Docker often has. A transaction that a killed client leaves open ends after 3 s
+# here, not after 60 s; the test that needs the default starts its own server.
+MONGO_TEST_RUN = docker run -d --rm -p 127.0.0.1::27017 mongo:7 --wiredTigerCacheSizeGB 0.5
+
+.PHONY: test-fault-mongo
+test-fault-mongo: ## Run the MongoDB suites (replica set and standalone) and process kills (needs Docker, starts its own servers)
+	@set -e; ids=""; \
+	trap 'docker stop -t 2 $$ids >/dev/null || true' EXIT; trap 'exit 130' INT TERM; \
+	replica_set=$$($(MONGO_TEST_RUN) --replSet rs --oplogSize 990 --setParameter transactionLifetimeLimitSeconds=3); ids="$$replica_set"; \
+	standalone=$$($(MONGO_TEST_RUN)); ids="$$ids $$standalone"; \
+	rabbitmq=$$(docker run -d --rm -p 127.0.0.1::5672 rabbitmq:3.13.7-alpine); ids="$$ids $$rabbitmq"; \
+	ready() { \
+		tries=0; \
+		until "$$@" >/dev/null 2>&1; do \
+			tries=$$((tries + 1)); \
+			test $$tries -lt 60 || { echo "not ready: $$*" >&2; exit 1; }; \
+			sleep 1; \
+		done; \
+	}; \
+	ready docker exec $$replica_set mongosh --quiet --eval 'try { rs.initiate({_id: "rs", members: [{_id: 0, host: "localhost:27017"}]}) } catch (e) {}; quit(db.hello().isWritablePrimary ? 0 : 1)'; \
+	ready docker exec $$standalone mongosh --quiet --eval 'db.hello()'; \
+	ready docker exec $$rabbitmq rabbitmq-diagnostics -q check_port_connectivity; \
+	export RUSTVELLO_MONGODB_URI="mongodb://$$(docker port $$replica_set 27017)/?directConnection=true"; \
+	export RUSTVELLO_MONGODB_STANDALONE_URI="mongodb://$$(docker port $$standalone 27017)/?directConnection=true"; \
+	export RUSTVELLO_RABBITMQ_URI="amqp://guest:guest@$$(docker port $$rabbitmq 5672)/%2f"; \
+	echo "🚀 Testing Rust: MongoDB process kills, races and an abandoned transaction"; \
+	cargo test -p rustvello-mongo --features fault-injection --lib -- --include-ignored --test-threads=4; \
+	echo "🚀 Testing Rust: MongoDB compliance on a replica set, then on a standalone server"; \
+	cargo test -p rustvello-mongo --features fault-injection --test suite -- --include-ignored --test-threads=8; \
+	RUSTVELLO_MONGODB_URI="$$RUSTVELLO_MONGODB_STANDALONE_URI" \
+		cargo test -p rustvello-mongo --features fault-injection --test suite -- --include-ignored --test-threads=8; \
+	echo "🚀 Testing Rust: MongoDB trigger, delayed-retry, saved-step, sleep and signal process kills"; \
+	cargo test -p rustvello --features sqlite,rabbitmq,mongodb-fault-injection \
+		--test trigger_crash_acceptance --test durable_retry_kill --test step_kill \
+		--test wait_kill --test limit_kill --test saved_steps \
+		-- --include-ignored --test-threads=3 mongodb_
+
 .PHONY: test
 test: test-rust test-fault test-python ## Run all tests (Rust + fault suites + Python)
 

@@ -10,9 +10,19 @@ mod broker_suite {
     }
 }
 
+mod waited_delivery_suite {
+    use rustvello_mem::broker::MemBroker;
+    rustvello_test_suite::waited_delivery_suite!(((), MemBroker::new()));
+}
+
 mod orchestrator_suite {
     use rustvello_mem::orchestrator::MemOrchestrator;
     rustvello_test_suite::orchestrator_suite!(MemOrchestrator::new());
+}
+
+mod waiting_suite {
+    use rustvello_mem::orchestrator::MemOrchestrator;
+    rustvello_test_suite::waiting_suite!(((), MemOrchestrator::new()));
 }
 
 mod state_backend_suite {

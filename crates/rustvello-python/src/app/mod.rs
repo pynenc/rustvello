@@ -423,6 +423,20 @@ impl PyRustvello {
         })
     }
 
+    /// Raise `ConfigurationError` unless a submission, and the end of an attempt, are
+    /// saved as a whole or not at all, also when a process is killed in between.
+    fn require_crash_consistent_publication(&self, py: Python<'_>) -> PyResult<()> {
+        let app = Arc::clone(&self.inner);
+        py.detach(|| {
+            shared_runtime()?.block_on(async {
+                app.lock()
+                    .await
+                    .require_crash_consistent_publication()
+                    .map_err(to_py_err)
+            })
+        })
+    }
+
     /// Execute a task synchronously, bypassing the broker and runner.
     ///
     /// Calls the registered task function directly in the current thread and

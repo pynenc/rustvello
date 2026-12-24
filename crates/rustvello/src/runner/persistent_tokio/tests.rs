@@ -7,7 +7,7 @@ use rustvello_core::observability::{
 use rustvello_core::orchestrator::InvocationControlBackend;
 use rustvello_core::runner::Runner;
 use rustvello_core::state_backend::StateBackend;
-use rustvello_core::task::{TaskDefinition, TaskRegistry};
+use rustvello_core::task::{TaskDefinition, TaskFn, TaskRegistry};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
@@ -2141,13 +2141,22 @@ async fn test_left_behind_queue_entry_does_not_start_the_retry() {
 /// worker has run it, must not start the retry either.
 #[tokio::test]
 async fn test_late_claim_does_not_start_the_retry() {
-    let (runner, orchestrator, parent, child) = runner_with_failing_child().await;
+    let (runner, orchestrator, _parent, child) = runner_with_failing_child().await;
     let late = runner.control_plane.claim_next().await.unwrap().unwrap();
     assert_eq!(late.invocation_id, child);
     assert!(!late.skips_queue);
 
-    orchestrator.set_waiting_for(&parent, &child).await.unwrap();
-    assert!(runner.run_one().await.unwrap());
+    let other = RunnerId::new();
+    for status in [
+        InvocationStatus::Pending,
+        InvocationStatus::Running,
+        InvocationStatus::Retry,
+    ] {
+        orchestrator
+            .set_invocation_status(&child, status, Some(&other))
+            .await
+            .unwrap();
+    }
 
     let refused = runner
         .control_plane
@@ -2160,4 +2169,283 @@ async fn test_late_claim_does_not_start_the_retry() {
     );
     let status = orchestrator.get_invocation_status(&child).await.unwrap();
     assert_eq!(status.status, InvocationStatus::Retry);
+}
+
+// --- Slots lent to tasks that wait (the journeys are in tests/waiting_slots.rs) ---
+
+/// One worker. The task `parent` waits for the run in `awaited` until that ends;
+/// the task `child` says who runs it, then goes on once `released` is set.
+struct LendingFixture {
+    runner: PersistentTokioRunner,
+    orchestrator: Arc<dyn InvocationControlBackend>,
+    state_backend: Arc<dyn StateBackend>,
+    awaited: Arc<Mutex<Option<InvocationId>>>,
+    child_worker: Arc<Mutex<Option<RunnerContext>>>,
+    released: Arc<AtomicBool>,
+}
+
+fn lending_fixture(config: AppConfig) -> LendingFixture {
+    let orchestrator: Arc<dyn InvocationControlBackend> =
+        Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new());
+    let awaited = Arc::new(Mutex::new(None::<InvocationId>));
+    let child_worker = Arc::new(Mutex::new(None));
+    let released = Arc::new(AtomicBool::new(false));
+
+    let parent: TaskFn = {
+        let (orchestrator, awaited) = (Arc::clone(&orchestrator), Arc::clone(&awaited));
+        Arc::new(move |_| {
+            let id = loop {
+                if let Some(id) = awaited.lock().unwrap().clone() {
+                    break id;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            let waits = rustvello_core::waiting::current_wait_handle().unwrap();
+            let _guard = waits.begin_wait([id.clone().into()]);
+            let runtime = tokio::runtime::Handle::current();
+            while !waits.is_stopped() {
+                let record = runtime.block_on(orchestrator.get_invocation_status(&id))?;
+                if record.status.is_terminal() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok("null".to_owned())
+        })
+    };
+    let child: TaskFn = {
+        let (child_worker, released) = (Arc::clone(&child_worker), Arc::clone(&released));
+        Arc::new(move |_| {
+            *child_worker.lock().unwrap() =
+                Some(rustvello_core::context::get_or_create_runner_context());
+            while !released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok("null".to_owned())
+        })
+    };
+    let mut registry = TaskRegistry::new();
+    let mut task_config = TaskConfig::default();
+    task_config.blocking = true;
+    for (name, function) in [("parent", parent), ("child", child)] {
+        registry
+            .register(TaskDefinition::new(
+                TaskId::new("lending", name),
+                task_config.clone(),
+                function,
+            ))
+            .unwrap();
+    }
+    let state_backend: Arc<dyn StateBackend> =
+        Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
+    let runner = PersistentTokioRunner::new(
+        "lending".to_string(),
+        config,
+        Arc::new(rustvello_mem::broker::MemBroker::new()),
+        Arc::clone(&orchestrator),
+        Arc::clone(&state_backend),
+        Arc::new(registry),
+        None,
+    )
+    .with_num_workers(1)
+    .with_idle_sleep(5);
+    LendingFixture {
+        runner,
+        orchestrator,
+        state_backend,
+        awaited,
+        child_worker,
+        released,
+    }
+}
+
+impl LendingFixture {
+    async fn submit(&self, task: &str) -> InvocationId {
+        submit_invocation(
+            &*self.orchestrator,
+            &*self.state_backend,
+            &*self.runner.control_plane.broker,
+            &TaskId::new("lending", task),
+            SerializedArguments::new(),
+        )
+        .await
+    }
+
+    async fn status(&self, id: &InvocationId) -> InvocationStatus {
+        self.orchestrator
+            .get_invocation_status(id)
+            .await
+            .unwrap()
+            .status
+    }
+
+    fn start(&self) -> tokio::task::JoinHandle<RustvelloResult<()>> {
+        let runner = self.runner.clone();
+        tokio::spawn(async move { runner.run().await })
+    }
+}
+
+async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !holds().await {
+        assert!(start.elapsed() < Duration::from_secs(30), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn stopped(run: tokio::task::JoinHandle<RustvelloResult<()>>) {
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("the runner drains")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lent_slot_is_a_worker_of_its_own() {
+    let fixture = lending_fixture(AppConfig::default());
+    let parent = fixture.submit("parent").await;
+    let run = fixture.start();
+    eventually("the parent runs", async || {
+        fixture.status(&parent).await == InvocationStatus::Running
+    })
+    .await;
+    assert_eq!(fixture.runner.lent_slots(), 0, "it does not wait yet");
+    let child = fixture.submit("child").await;
+    *fixture.awaited.lock().unwrap() = Some(child.clone());
+    eventually("the child runs", async || {
+        fixture.child_worker.lock().unwrap().is_some()
+    })
+    .await;
+
+    let worker = fixture.child_worker.lock().unwrap().clone().unwrap();
+    assert_eq!(&*worker.runner_cls, "LentWorker");
+    assert_eq!(worker.root_runner_id(), fixture.runner.runner_id());
+    assert_eq!(fixture.runner.lent_slots(), 1);
+    let beating = fixture.runner.active_worker_ids();
+    assert_eq!(beating.len(), 2);
+    assert!(beating.contains(&worker.runner_id));
+    let known = fixture
+        .orchestrator
+        .get_active_runner_ids(300)
+        .await
+        .unwrap();
+    assert!(
+        known.contains(&worker.runner_id),
+        "heartbeat before a claim"
+    );
+    let stored = fixture
+        .state_backend
+        .get_runner_context(worker.runner_id.as_str())
+        .await
+        .unwrap()
+        .expect("stored context");
+    assert_eq!(stored.runner_cls, "LentWorker");
+
+    fixture.released.store(true, Ordering::SeqCst);
+    eventually("the parent ends", async || {
+        fixture.status(&parent).await == InvocationStatus::Success
+    })
+    .await;
+    assert_eq!(fixture.status(&child).await, InvocationStatus::Success);
+    eventually("the slot is given back", async || {
+        fixture.runner.lent_slots() == 0
+    })
+    .await;
+    assert!(!fixture
+        .runner
+        .active_worker_ids()
+        .contains(&worker.runner_id));
+    fixture.runner.shutdown().await.unwrap();
+    stopped(run).await;
+}
+
+/// A shutdown must not leave a running task without the run it waits for, and must
+/// not start anything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draining_runner_starts_only_what_its_tasks_wait_for() {
+    let fixture = lending_fixture(AppConfig::default());
+    let parent = fixture.submit("parent").await;
+    let run = fixture.start();
+    eventually("the parent runs", async || {
+        fixture.status(&parent).await == InvocationStatus::Running
+    })
+    .await;
+    fixture.runner.shutdown().await.unwrap();
+    let (other, somebody) = (fixture.submit("child").await, InvocationId::new());
+    fixture
+        .orchestrator
+        .set_waiting_for(&somebody, &other)
+        .await
+        .unwrap();
+    let child = fixture.submit("child").await;
+    fixture.released.store(true, Ordering::SeqCst);
+    *fixture.awaited.lock().unwrap() = Some(child.clone());
+
+    stopped(run).await;
+    assert_eq!(fixture.status(&parent).await, InvocationStatus::Success);
+    assert_eq!(fixture.status(&child).await, InvocationStatus::Success);
+    assert_eq!(fixture.status(&other).await, InvocationStatus::Registered);
+    assert!(fixture.runner.active_worker_ids().is_empty());
+    assert_eq!(fixture.runner.lent_slots(), 0);
+}
+
+/// While it drains, a runner still owns running work: without heartbeats another
+/// one would run it a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draining_runner_keeps_its_heartbeats() {
+    let mut config = AppConfig::default();
+    config.heartbeat_interval_seconds = 1;
+    let fixture = lending_fixture(config);
+    let child = fixture.submit("child").await;
+    let run = fixture.start();
+    eventually("the task runs", async || {
+        fixture.child_worker.lock().unwrap().is_some()
+    })
+    .await;
+    let worker = fixture.child_worker.lock().unwrap().clone().unwrap();
+    fixture.runner.shutdown().await.unwrap();
+    // One heartbeat may have been on its way: ask for two after the shutdown.
+    for beat in ["first", "second"] {
+        let since = chrono::Utc::now();
+        eventually(beat, async || {
+            let active = fixture
+                .orchestrator
+                .get_active_runners(300, None)
+                .await
+                .unwrap();
+            active
+                .iter()
+                .any(|info| info.runner_id == worker.runner_id && info.last_heartbeat > since)
+        })
+        .await;
+    }
+    fixture.released.store(true, Ordering::SeqCst);
+    stopped(run).await;
+    assert_eq!(fixture.status(&child).await, InvocationStatus::Success);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_runner_ends_its_lent_slots_and_heartbeats() {
+    let fixture = lending_fixture(AppConfig::default());
+    let parent = fixture.submit("parent").await;
+    let child = fixture.submit("child").await;
+    *fixture.awaited.lock().unwrap() = Some(child.clone());
+    let run = fixture.start();
+    eventually("the child runs in the lent slot", async || {
+        fixture.child_worker.lock().unwrap().is_some()
+    })
+    .await;
+    assert_eq!(fixture.runner.lent_slots(), 1);
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    eventually("nobody beats for the aborted workers", async || {
+        fixture.runner.active_worker_ids().is_empty() && fixture.runner.lent_slots() == 0
+    })
+    .await;
+    // Recovery's work, once the heartbeats are old.
+    for id in [&parent, &child] {
+        assert_eq!(fixture.status(id).await, InvocationStatus::Running);
+    }
+    fixture.released.store(true, Ordering::SeqCst);
 }

@@ -19,6 +19,7 @@ use crate::context::get_invocation_context;
 use crate::error::{RustvelloError, RustvelloResult};
 use crate::orchestrator::InvocationControlBackend;
 use crate::state_backend::StateBackend;
+use crate::waiting::current_wait_handle;
 
 /// Handle to a submitted invocation with typed result access.
 ///
@@ -126,21 +127,51 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
     ///
     /// Returns the typed result once the invocation reaches a terminal state.
     ///
+    /// Inside a task body the worker is told of the wait ([`crate::waiting`]), so
+    /// that the invocation can run although the body keeps its slot. The wait ends
+    /// with an error when the body's attempt is abandoned (timeout, cancellation).
+    /// A body that waits for its own invocation gets an error at once.
+    ///
     /// **Note:** Uses a fixed poll interval with no backoff. For long-running
     /// tasks, prefer a longer interval (e.g., 500ms–2s) to reduce backend load.
     pub async fn wait(&self, poll_interval: Duration) -> RustvelloResult<R> {
-        if let Some(ctx) = get_invocation_context() {
-            if ctx.invocation_id != self.invocation_id {
-                self.orchestrator
-                    .set_waiting_for(&ctx.invocation_id, &self.invocation_id)
-                    .await?;
-            }
+        let waiter = get_invocation_context().map(|context| context.invocation_id);
+        if waiter.as_ref() == Some(&self.invocation_id) {
+            return Err(RustvelloError::runner_err(format!(
+                "invocation {} waits for itself, which would never end",
+                self.invocation_id
+            )));
+        }
+        // Finished already: no slot is lent for it and nothing is recorded.
+        if self.is_done().await? {
+            return self.result().await;
+        }
+        let waits = current_wait_handle();
+        let _guard = waits
+            .as_ref()
+            .map(|waits| waits.begin_wait([self.invocation_id.clone().into()]));
+        if let Some(waiter) = &waiter {
+            self.orchestrator
+                .set_waiting_for(waiter, &self.invocation_id)
+                .await?;
         }
         loop {
+            match &waits {
+                Some(waits) => {
+                    // Whichever comes first: the next poll, or the end of the attempt.
+                    let _ = tokio::time::timeout(poll_interval, waits.stopped()).await;
+                    if waits.is_stopped() {
+                        return Err(RustvelloError::runner_err(format!(
+                            "stopped waiting for invocation {}: the attempt that waited was abandoned",
+                            self.invocation_id
+                        )));
+                    }
+                }
+                None => tokio::time::sleep(poll_interval).await,
+            }
             if self.is_done().await? {
                 return self.result().await;
             }
-            tokio::time::sleep(poll_interval).await;
         }
     }
 

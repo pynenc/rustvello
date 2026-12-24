@@ -1,6 +1,9 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rustvello_core::broker::Broker;
+use rustvello_core::observability::WorkerState;
 use rustvello_core::orchestrator::InvocationControlBackend;
 use rustvello_core::payload::PayloadManager;
 use rustvello_core::state_backend::StateBackend;
@@ -13,8 +16,43 @@ use rustvello_core::error::RustvelloResult;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::orchestration::Candidate;
+use super::executor::AbortOnDrop;
+use super::failure_log::FailureLog;
+use crate::orchestration::{Candidate, Orchestrator};
 use crate::task_catalog::TaskCatalog;
+
+/// The workers of a runner that may own work, lent ones included. The runner sends
+/// a heartbeat for every one of them.
+pub(crate) type WorkerStates = Arc<Mutex<HashMap<RunnerId, WorkerState>>>;
+
+pub(crate) fn lock_workers(
+    workers: &WorkerStates,
+) -> MutexGuard<'_, HashMap<RunnerId, WorkerState>> {
+    workers.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A worker that gets heartbeats until this is dropped, also by a panic: a
+/// heartbeat without a worker would keep the run it left behind from recovery.
+pub(crate) struct RegisteredWorker {
+    workers: WorkerStates,
+    id: RunnerId,
+}
+
+impl RegisteredWorker {
+    pub(crate) fn new(workers: &WorkerStates, id: RunnerId) -> Self {
+        lock_workers(workers).insert(id.clone(), WorkerState::new(id.clone()));
+        Self {
+            workers: Arc::clone(workers),
+            id,
+        }
+    }
+}
+
+impl Drop for RegisteredWorker {
+    fn drop(&mut self) {
+        lock_workers(&self.workers).remove(&self.id);
+    }
+}
 
 /// Shared runner process dependencies and immutable language identity.
 ///
@@ -31,9 +69,9 @@ pub(crate) struct RunnerControlPlane {
     pub(crate) state_backend: Arc<dyn StateBackend>,
     pub(crate) task_catalog: Arc<TaskCatalog>,
     pub(crate) trigger_manager: Option<Arc<TriggerManager>>,
-    /// Payload layer of the backends. `None` (a runner built without one)
-    /// handles only values under the inline threshold.
-    pub(crate) payloads: Option<Arc<PayloadManager>>,
+    /// One for the whole runner: its copies share what they remember between
+    /// claims.
+    lifecycle: Orchestrator,
     shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
@@ -49,20 +87,16 @@ impl RunnerControlPlane {
         task_registry: Arc<TaskRegistry>,
         trigger_manager: Option<TriggerManager>,
     ) -> Self {
-        let (shutdown_tx, _) = watch::channel(false);
-        Self {
-            runner_language: language,
-            executor_kind: default_executor_for(language),
-            app_id: Arc::from(app_id),
+        Self::with_catalog(
+            language,
+            app_id,
             config,
             broker,
             orchestrator,
             state_backend,
-            task_catalog: Arc::new(TaskCatalog::from_registry((*task_registry).clone())),
-            trigger_manager: trigger_manager.map(Arc::new),
-            payloads: None,
-            shutdown_tx: Arc::new(shutdown_tx),
-        }
+            Arc::new(TaskCatalog::from_registry((*task_registry).clone())),
+            trigger_manager,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -77,6 +111,14 @@ impl RunnerControlPlane {
         trigger_manager: Option<TriggerManager>,
     ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let lifecycle = Orchestrator::for_runner(
+            Arc::clone(&orchestrator),
+            Arc::clone(&state_backend),
+            Arc::clone(&broker),
+            trigger_manager.clone(),
+            None,
+            config.auto_final_invocation_purge_hours,
+        );
         Self {
             runner_language: language,
             executor_kind: default_executor_for(language),
@@ -87,9 +129,22 @@ impl RunnerControlPlane {
             state_backend,
             task_catalog,
             trigger_manager: trigger_manager.map(Arc::new),
-            payloads: None,
+            lifecycle,
             shutdown_tx: Arc::new(shutdown_tx),
         }
+    }
+
+    /// Use the payload layer of the backends. Without it the runner handles only
+    /// values under the inline threshold.
+    pub(crate) fn set_payloads(&mut self, payloads: Arc<PayloadManager>) {
+        self.lifecycle = Orchestrator::for_runner(
+            Arc::clone(&self.orchestrator),
+            Arc::clone(&self.state_backend),
+            Arc::clone(&self.broker),
+            self.trigger_manager.as_deref().cloned(),
+            Some(payloads),
+            self.config.auto_final_invocation_purge_hours,
+        );
     }
 
     #[cfg(feature = "rayon")]
@@ -230,6 +285,34 @@ impl RunnerControlPlane {
             .await
     }
 
+    /// Send the heartbeats of the runner and of all its `workers` until the guard is
+    /// dropped. They have their own task: if full workers, a slow recovery or a long
+    /// drain after a shutdown held them up, another runner would take the running
+    /// work for lost.
+    pub(crate) fn keep_alive(&self, runner_id: &RunnerId, workers: &WorkerStates) -> AbortOnDrop {
+        let every = Duration::from_secs(self.config.heartbeat_interval_seconds.max(1));
+        let control_plane = self.clone();
+        let runner_id = runner_id.clone();
+        let workers = Arc::clone(workers);
+        let heartbeats = tokio::spawn(async move {
+            let failures = FailureLog::new("runner heartbeat");
+            loop {
+                tokio::time::sleep(every).await;
+                // A runner that drains does no maintenance any more.
+                let maintains = !control_plane.is_shutdown();
+                failures.record(&control_plane.heartbeat(&runner_id, maintains).await);
+                let ids: Vec<RunnerId> = lock_workers(&workers).keys().cloned().collect();
+                for id in ids {
+                    // It may have retired in the meantime.
+                    if lock_workers(&workers).contains_key(&id) {
+                        failures.record(&control_plane.heartbeat(&id, false).await);
+                    }
+                }
+            }
+        });
+        AbortOnDrop(heartbeats.abort_handle())
+    }
+
     /// Recover stale invocations. A recovery that fails a workflow's root
     /// ends that run, reported to `emitter`.
     pub(crate) async fn recover_stale_invocations(
@@ -258,15 +341,8 @@ impl RunnerControlPlane {
             .await
     }
 
-    pub(crate) fn lifecycle(&self) -> crate::orchestration::Orchestrator {
-        crate::orchestration::Orchestrator::for_runner(
-            Arc::clone(&self.orchestrator),
-            Arc::clone(&self.state_backend),
-            Arc::clone(&self.broker),
-            self.trigger_manager.as_deref().cloned(),
-            self.payloads.clone(),
-            self.config.auto_final_invocation_purge_hours,
-        )
+    pub(crate) fn lifecycle(&self) -> Orchestrator {
+        self.lifecycle.clone()
     }
 }
 

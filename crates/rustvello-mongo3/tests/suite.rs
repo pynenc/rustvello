@@ -163,6 +163,16 @@ mod orchestrator_suite {
     rustvello_test_suite::async_orchestrator_suite!(make_orchestrator());
 }
 
+mod waited_delivery_suite {
+    use super::*;
+    rustvello_test_suite::waited_delivery_suite!(ignored: make_broker().await);
+}
+
+mod waiting_suite {
+    use super::*;
+    rustvello_test_suite::waiting_suite!(ignored: make_orchestrator().await);
+}
+
 mod state_backend_suite {
     use super::*;
     rustvello_test_suite::async_state_backend_suite!(make_state_backend());

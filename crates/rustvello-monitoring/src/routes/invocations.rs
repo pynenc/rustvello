@@ -20,6 +20,7 @@ use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
 use crate::util::waiting::{count_retries, load_waiting, waiting_json, waiting_text};
 use crate::view::{FilterSummaryItem, InvocationRowView, PaginationView};
 
+use rustvello_proto::identifiers::InvocationId;
 use rustvello_proto::status::InvocationStatus;
 
 // ---------------------------------------------------------------------------
@@ -87,6 +88,7 @@ struct InvocationDetailTemplate {
     status: String,
     status_class: String,
     waiting: Option<String>,
+    waits_for: Option<WaitsFor>,
     num_retries: usize,
     parent_invocation_id: Option<String>,
     workflow_type: Option<String>,
@@ -101,6 +103,75 @@ struct InvocationDetailTemplate {
     arguments: Vec<(String, PayloadView)>,
     timeline_url: String,
     workflow_timeline_url: Option<String>,
+}
+
+/// Open child runs checked for one page: each costs a query.
+const MAX_CHECKED_CHILDREN: usize = 50;
+
+/// The runs a running task body waits for.
+struct WaitsFor {
+    runs: Vec<String>,
+    /// Whether every open child run was checked.
+    complete: bool,
+}
+
+impl WaitsFor {
+    fn text(&self) -> String {
+        let count = self.runs.len();
+        let at_least = if self.complete { "" } else { "at least " };
+        let runs = if count == 1 { "run" } else { "runs" };
+        format!("Waits for {at_least}{count} {runs}")
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "runs": self.runs, "complete": self.complete })
+    }
+}
+
+/// The child runs that this run waits for now. The backends answer who waits for a
+/// run, not the reverse, so the open children are asked one by one. Reads nothing
+/// unless `status` is `Running`.
+async fn load_waits_for(
+    app: &crate::AppInstance,
+    invocation_id: &InvocationId,
+    status: InvocationStatus,
+) -> Option<WaitsFor> {
+    if status != InvocationStatus::Running {
+        return None;
+    }
+    let children = app
+        .state_backend
+        .get_child_invocations(invocation_id)
+        .await
+        .unwrap_or_default();
+    if children.is_empty() {
+        return None;
+    }
+    let mut open: Vec<InvocationId> = app
+        .orchestrator
+        .get_invocation_statuses(&children)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, status)| !status.is_terminal())
+        .map(|(id, _)| id)
+        .collect();
+    open.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut runs = Vec::new();
+    for child in open.iter().take(MAX_CHECKED_CHILDREN) {
+        let waiters = app
+            .orchestrator
+            .get_waiters(child)
+            .await
+            .unwrap_or_default();
+        if waiters.contains(invocation_id) {
+            runs.push(child.to_string());
+        }
+    }
+    (!runs.is_empty()).then_some(WaitsFor {
+        runs,
+        complete: open.len() <= MAX_CHECKED_CHILDREN,
+    })
 }
 
 struct HistoryEntry {
@@ -880,6 +951,7 @@ async fn detail(
     let badge = status_colors::badge_class(&status);
 
     let waiting = load_waiting(&app, &inv_id_typed, status).await;
+    let waits_for = load_waits_for(&app, &inv_id_typed, status).await;
     let num_retries = count_retries(&app, &inv_id_typed, &history_records).await;
 
     // Batch-fetch runner contexts for all unique runner IDs
@@ -1008,6 +1080,7 @@ async fn detail(
         waiting: waiting
             .as_ref()
             .map(|waiting| waiting_text(waiting, chrono::Utc::now())),
+        waits_for,
         num_retries,
         parent_invocation_id,
         workflow_type: workflow_type.clone(),
@@ -1515,6 +1588,7 @@ async fn api_json(
                     .last()
                     .map_or(inv.status, |last| last.status_record.status);
                 let waiting = load_waiting(&app, &inv_id_typed, status).await;
+                let waits_for = load_waits_for(&app, &inv_id_typed, status).await;
                 let retries = count_retries(&app, &inv_id_typed, &history).await;
                 let task_language = inv.task_id.language().to_string();
                 axum::response::Json(serde_json::json!({
@@ -1524,6 +1598,7 @@ async fn api_json(
                     "call_id": inv.call_id.to_string(),
                     "status": format!("{status:?}"),
                     "waiting": waiting.as_ref().map(waiting_json),
+                    "waits_for": waits_for.as_ref().map(WaitsFor::json),
                     "retries": retries,
                     "created_at": inv.created_at.to_rfc3339(),
                     "updated_at": inv.updated_at.to_rfc3339(),
@@ -1688,6 +1763,7 @@ async fn invocation_investigation_json(
         .last()
         .map_or(invocation.status, |last| last.status_record.status);
     let waiting = load_waiting(&app, &invocation_id, status).await;
+    let waits_for = load_waits_for(&app, &invocation_id, status).await;
     // Stored error of a failed attempt (bounded: the traceback keeps its last lines).
     let error = app
         .state_backend
@@ -1771,6 +1847,7 @@ async fn invocation_investigation_json(
             "member_of_joins": member_of_joins,
         },
         "waiting": waiting.as_ref().map(waiting_json),
+        "waits_for": waits_for.as_ref().map(WaitsFor::json),
         "arguments": arguments,
         "result": result,
         "error": error,

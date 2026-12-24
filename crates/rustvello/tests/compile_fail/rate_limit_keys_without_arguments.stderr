@@ -1,0 +1,5 @@
+error: rate_limit_by="keys" needs key_arguments: the arguments that share one limit
+ --> tests/compile_fail/rate_limit_keys_without_arguments.rs:2:4
+  |
+2 | fn my_task(customer_id: u64) -> u64 {
+  |    ^^^^^^^

@@ -10,6 +10,7 @@ use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::status::InvocationStatus;
 
+use super::dispatch::WAITED_FIRST;
 use super::Orchestrator;
 
 impl Orchestrator {
@@ -19,7 +20,8 @@ impl Orchestrator {
 
     /// Retrieve invocations ready to run, handling blocking priority and CC.
     ///
-    /// 1. Prioritise blocking invocations (those with waiters)
+    /// 1. Prioritise blocking invocations (those with waiters), if their task is
+    ///    known and belongs to one of `queue_names`
     /// 2. Fill remaining slots from broker queue
     /// 3. For each candidate: check CC, set PENDING or apply the task's
     ///    `on_concurrency_limit` (drop it, or park it until a place frees up)
@@ -36,17 +38,25 @@ impl Orchestrator {
         let mut result = Vec::new();
 
         // --- Phase 1: blocking-priority invocations ---
-        if let Ok(blocking) = self
-            .backends
-            .invocation_control
-            .get_blocking_invocations(max_num_invocations)
+        let control = &self.backends.invocation_control;
+        let waited = control
+            .get_waited_for(max_num_invocations.max(WAITED_FIRST))
             .await
-        {
-            for inv_id in &blocking {
+            .unwrap_or_default();
+        if !waited.is_empty() {
+            let statuses = control
+                .get_invocation_statuses(&waited)
+                .await
+                .unwrap_or_default();
+            for (inv_id, status) in &statuses {
                 if result.len() >= max_num_invocations {
                     break;
                 }
-                if !matches!(self.is_not_started(inv_id).await, Ok(true)) {
+                if require_not_started(inv_id, *status).is_err()
+                    || !self
+                        .is_in_queues(inv_id, queue_names, config_for_task)
+                        .await
+                {
                     continue;
                 }
                 if !self
@@ -124,6 +134,22 @@ impl Orchestrator {
     // -----------------------------------------------------------------------
     // Private helpers (used by get_invocations_to_run)
     // -----------------------------------------------------------------------
+
+    /// Whether the task of a run is known and routed to one of `queue_names`.
+    async fn is_in_queues(
+        &self,
+        invocation_id: &InvocationId,
+        queue_names: &[String],
+        config_for_task: &dyn Fn(&TaskId) -> Option<TaskConfig>,
+    ) -> bool {
+        self.backends
+            .state_backend
+            .get_invocation(invocation_id)
+            .await
+            .ok()
+            .and_then(|invocation| config_for_task(&invocation.task_id))
+            .is_some_and(|config| queue_names.contains(&config.queue))
+    }
 
     /// Apply `on_concurrency_limit` to a candidate the limit refused.
     async fn refuse_candidate(

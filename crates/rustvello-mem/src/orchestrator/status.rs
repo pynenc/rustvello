@@ -179,19 +179,8 @@ impl OrchestratorStatus for MemOrchestrator {
             }
         }
         // Waiting edges in both directions.
-        if let Some(waited_on) = state.waiting_for.remove(inv_key) {
-            if let Some(set) = state.waiters.get_mut(&waited_on) {
-                set.remove(inv_key);
-                if set.is_empty() {
-                    state.waiters.remove(&waited_on);
-                }
-            }
-        }
-        if let Some(waiters) = state.waiters.remove(inv_key) {
-            for waiter in waiters {
-                state.waiting_for.remove(&waiter);
-            }
-        }
+        state.clear_waiting(inv_key);
+        state.release_waiters(inv_key);
         state.unpark(inv_key);
         // The schedule entry goes last.
         state.unschedule_purge(inv_key);

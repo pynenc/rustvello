@@ -245,6 +245,8 @@ impl OrchestratorStatus for RedisOrchestrator {
             format!("{}*", self.task_inv_prefix),
             format!("{}*", self.call_inv_prefix),
             format!("{}*", self.waiters_prefix),
+            format!("{}orch:waiting_for:*", self.pool.prefix()),
+            format!("{}orch:waited_for", self.pool.prefix()),
             format!("{}*", self.cc_prefix),
             format!("{}*", self.cc_rev_prefix),
             format!("{}*", self.heartbeat_prefix),

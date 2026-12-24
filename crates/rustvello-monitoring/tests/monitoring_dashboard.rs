@@ -1859,7 +1859,14 @@ async fn test_monitoring_capabilities_api() {
     let guarantees = &body["guarantees"];
     assert_eq!(guarantees["schema_version"], 1);
     let matrix = guarantees["matrix"].as_array().expect("guarantee matrix");
-    for backend in ["sqlite", "postgres", "redis", "mongodb", "memory"] {
+    for backend in [
+        "sqlite",
+        "postgres",
+        "redis",
+        "mongodb",
+        "mongodb-standalone",
+        "memory",
+    ] {
         let row = matrix
             .iter()
             .find(|row| row["backend"] == backend)

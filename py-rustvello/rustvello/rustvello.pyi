@@ -232,6 +232,7 @@ class AppConfig:
         runner_queues: list[str] | None = None,
         queue_selection_strategy: str | None = None,
         priority_rules: list[tuple[str, float]] | None = None,
+        max_lent_slots: int | None = None,
     ) -> None: ...
     @staticmethod
     def from_env(file: str | None = None, app_id: str | None = None) -> AppConfig: ...
@@ -265,6 +266,14 @@ class AppConfig:
     def max_invocation_recoveries(self) -> int: ...
     @max_invocation_recoveries.setter
     def max_invocation_recoveries(self, value: int) -> None: ...
+    @property
+    def max_lent_slots(self) -> int | None:
+        """Most extra slots a worker lends to waiting tasks (``0``: none).
+
+        ``None``: 256 with threads, 4 times ``num_processes`` with processes.
+        """
+    @max_lent_slots.setter
+    def max_lent_slots(self, value: int | None) -> None: ...
     @property
     def heartbeat_interval_seconds(self) -> int: ...
     @property
@@ -311,6 +320,15 @@ class InvocationResult:
 # ============================================================================
 # Main Application
 # ============================================================================
+
+class OpenWait:
+    """A task body waits for other runs, and its worker lends them a slot; until ``end()``."""
+
+    def narrow(self, invocation_ids: list[str]) -> None: ...
+    def check(self) -> None:
+        """Raise ``InvocationCancelledError`` when the worker gave up this attempt."""
+
+    def end(self) -> None: ...
 
 class Rustvello:
     def __init__(self, config: AppConfig | None = None) -> None: ...
@@ -382,6 +400,10 @@ class Rustvello:
     def flush_telemetry(self, timeout_ms: int = 5000) -> dict[str, int]: ...
     def shutdown_telemetry(self, timeout_ms: int = 5000) -> dict[str, int]: ...
     def set_waiting_for(self, waiter: InvocationId, waited_on: InvocationId) -> None: ...
+    def begin_wait(self, invocation_ids: list[str], join_id: str | None = None) -> OpenWait | None:
+        """The running task body waits for these runs or this join (``None`` outside one)."""
+
+    def require_crash_consistent_publication(self) -> None: ...
     def call_sync(
         self,
         module: str,
@@ -389,6 +411,9 @@ class Rustvello:
         kwargs: dict[str, str] | None = None,
     ) -> str | None: ...
     def get_status(self, invocation_id: InvocationId) -> InvocationStatus: ...
+    def get_statuses(self, invocation_ids: list[str]) -> dict[str, InvocationStatus]:
+        """The status of each run by id, in one statement per 500; unknown ones are left out."""
+
     def cancel(self, invocation_id: InvocationId) -> bool: ...
     def send_signal(self, workflow_id: InvocationId, name: str, value_json: str) -> bool: ...
     def get_result(self, invocation_id: InvocationId) -> str | None: ...
@@ -517,6 +542,9 @@ class RustRedisPool:
 
 class RustMongoPool:
     def __init__(self, uri: str, db_name: str, app_id: str, verbatim: bool = False) -> None: ...
+    def connect(self) -> None:
+        """Connect and find out whether the server has transactions; call it before the pool is used."""
+
     @property
     def database_name(self) -> str: ...
 

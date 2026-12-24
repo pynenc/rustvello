@@ -20,6 +20,10 @@
 //! A hold that comes after it can only name a value nobody used for the
 //! whole grace period (an hour by default), while a value is sealed, which
 //! refreshes `used_at`, seconds before it is held.
+//!
+//! On a replica set every write here waits for the journal of most nodes, so a
+//! transaction that stores a reference never outlives the value it names. The
+//! sweep there also deletes the calls that a purge had to leave.
 
 use std::sync::Arc;
 
@@ -35,7 +39,8 @@ use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::payload::{PayloadStore, StoredPayload, CHUNK_SIZE};
 use rustvello_proto::payload::{Codec, PayloadRef};
 
-use crate::connection::{mongo_err, MongoPool};
+use crate::connection::{mongo_err, MongoPool, DUPLICATE_KEY};
+use crate::state_backend::sweep_unused_calls;
 
 pub(crate) const PAYLOADS_COL: &str = "payloads";
 pub(crate) const CHUNKS_COL: &str = "payload_chunks";
@@ -43,9 +48,6 @@ pub(crate) const HOLDERS_COL: &str = "payload_holders";
 
 /// Chunks sent in one `insert_many`, to bound the memory of one command.
 const CHUNKS_PER_INSERT: usize = 8;
-
-/// MongoDB duplicate-key error code.
-const DUPLICATE_KEY: i32 = 11000;
 
 /// MongoDB-backed payload store.
 #[non_exhaustive]
@@ -112,7 +114,7 @@ fn manifest_ref(digest: &str, manifest: &Document) -> RustvelloResult<(PayloadRe
 }
 
 /// Whether every write error of a failed insert is a duplicate key.
-fn only_duplicates(error: &mongodb::error::Error) -> bool {
+pub(crate) fn only_duplicates(error: &mongodb::error::Error) -> bool {
     match &*error.kind {
         ErrorKind::InsertMany(failure) => {
             failure.write_concern_error.is_none()
@@ -406,6 +408,9 @@ impl PayloadStore for MongoPayloadStore {
                     .await
                     .map_err(mongo_err)?;
             }
+        }
+        if self.pool.transactions() {
+            sweep_unused_calls(&self.pool.db().await?).await?;
         }
         Ok(removed)
     }

@@ -1,5 +1,6 @@
 //! Same-database publication transactions. No awaits or external I/O inside a transaction.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,6 +13,7 @@ use rustvello_core::publication::{
     PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
     SubmissionPublication, SuspendPublication,
 };
+use rustvello_core::rate::{waited_message, RateRequest, RatedClaim};
 use rustvello_core::suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::payload::Payload;
@@ -19,7 +21,7 @@ use rustvello_proto::status::{status_record_transition, InvocationStatus, Invoca
 
 use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err, Database};
 use crate::failpoints::boundary;
-use crate::orchestrator::parking;
+use crate::orchestrator::{parking, rate};
 use crate::state_backend::decode_payload;
 
 pub(crate) struct SqlitePublication {
@@ -47,6 +49,11 @@ fn validate_route(route: &PublicationRoute) -> RustvelloResult<()> {
     Ok(())
 }
 
+/// Delete the queue entries of a run; one in the line of a rate limit leaves it.
+fn dequeue(tx: &Transaction<'_>, id: &str) -> RustvelloResult<()> {
+    rate::remove_entries(tx, "invocation_id = ?1", [id])
+}
+
 fn publish(
     tx: &Transaction<'_>,
     id: &str,
@@ -55,8 +62,7 @@ fn publish(
 ) -> RustvelloResult<()> {
     validate_route(route)?;
     // Replace any old reservation/delivery without changing the invocation identity.
-    tx.execute("DELETE FROM broker_queue WHERE invocation_id = ?1", [id])
-        .map_err(sql_err)?;
+    dequeue(tx, id)?;
     tx.execute("INSERT INTO broker_queue (invocation_id, task_id, queue_name, priority) VALUES (?1, ?2, ?3, ?4)",
         params![id, task, route.queue, route.priority]).map_err(sql_err)?;
     Ok(())
@@ -100,9 +106,10 @@ fn history(
     id: &str,
     record: &InvocationStatusRecord,
     runner: &RunnerId,
+    message: Option<&str>,
 ) -> RustvelloResult<()> {
-    tx.execute("INSERT INTO history (invocation_id, status, runner_id, timestamp, history_timestamp) VALUES (?1, ?2, ?3, ?4, ?4)",
-        params![id, record.status.to_string(), runner.as_str(), record.timestamp.to_rfc3339()]).map_err(sql_err)?;
+    tx.execute("INSERT INTO history (invocation_id, status, runner_id, timestamp, history_timestamp, message) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+        params![id, record.status.to_string(), runner.as_str(), record.timestamp.to_rfc3339(), message]).map_err(sql_err)?;
     Ok(())
 }
 
@@ -125,15 +132,26 @@ fn current(tx: &Transaction<'_>, id: &InvocationId) -> RustvelloResult<Invocatio
     })
 }
 
-fn transition(
-    tx: &Transaction<'_>,
+/// The checked next status; writes nothing.
+fn next_record(
     id: &InvocationId,
     runner: &RunnerId,
     old: &InvocationStatusRecord,
     status: InvocationStatus,
 ) -> RustvelloResult<InvocationStatusRecord> {
-    let record = status_record_transition(Some(old), status, Some(runner))
-        .map_err(|e| status_machine_error_to_rustvello(e, id, old.status))?;
+    status_record_transition(Some(old), status, Some(runner))
+        .map_err(|e| status_machine_error_to_rustvello(e, id, old.status))
+}
+
+/// Write a status with its history entry.
+fn save_status(
+    tx: &Transaction<'_>,
+    id: &InvocationId,
+    runner: &RunnerId,
+    record: &InvocationStatusRecord,
+    message: Option<&str>,
+) -> RustvelloResult<()> {
+    let status = record.status;
     tx.execute(
         "UPDATE status_records SET status=?1, runner_id=?2, timestamp=?3 WHERE invocation_id=?4",
         params![
@@ -153,13 +171,20 @@ fn transition(
         ],
     )
     .map_err(sql_err)?;
-    history(tx, id.as_str(), &record, runner)?;
+    history(tx, id.as_str(), record, runner, message)
+}
+
+fn transition(
+    tx: &Transaction<'_>,
+    id: &InvocationId,
+    runner: &RunnerId,
+    old: &InvocationStatusRecord,
+    status: InvocationStatus,
+) -> RustvelloResult<InvocationStatusRecord> {
+    let record = next_record(id, runner, old, status)?;
+    save_status(tx, id, runner, &record, None)?;
     if status == InvocationStatus::Pending || status.is_terminal() {
-        tx.execute(
-            "DELETE FROM broker_queue WHERE invocation_id=?1",
-            [id.as_str()],
-        )
-        .map_err(sql_err)?;
+        dequeue(tx, id.as_str())?;
     }
     Ok(record)
 }
@@ -274,6 +299,7 @@ fn submit_in(tx: &Transaction<'_>, s: &SubmissionPublication) -> RustvelloResult
             timestamp: now,
         },
         &s.runner_id,
+        None,
     )?;
     boundary("submit.history", id)?;
     if let Some(args) = &s.cc_arguments {
@@ -281,7 +307,14 @@ fn submit_in(tx: &Transaction<'_>, s: &SubmissionPublication) -> RustvelloResult
             tx.execute("INSERT INTO cc_arg_pairs (invocation_id,task_id,arg_key,arg_value) VALUES (?1,?2,?3,?4)", params![id,inv.task_id.to_string(),key,value]).map_err(sql_err)?;
         }
     }
-    publish(tx, id, &inv.task_id.to_string(), &s.route)?;
+    let task = inv.task_id.to_string();
+    if let Some(rate) = &s.rate {
+        validate_route(&rate.route)?;
+        let since = now.timestamp_micros();
+        rate::enqueue(tx, id, &task, &rate.key.key, &rate.route, since)?;
+    } else {
+        publish(tx, id, &task, &s.route)?;
+    }
     boundary("submit.queue", id)?;
     tx.execute(
         "INSERT INTO submission_publications (invocation_id,identity_json) VALUES (?1,?2)",
@@ -289,6 +322,87 @@ fn submit_in(tx: &Transaction<'_>, s: &SubmissionPublication) -> RustvelloResult
     )
     .map_err(sql_err)?;
     Ok(true)
+}
+
+/// Let the runs of a block that were queued as waiting join their lines: once per
+/// key, however many they are.
+fn join_lines(
+    tx: &Transaction<'_>,
+    submissions: &[SubmissionPublication],
+    created: &[bool],
+) -> RustvelloResult<()> {
+    let mut joined: BTreeMap<(String, &str), (&RateRequest, u64)> = BTreeMap::new();
+    for (submission, created) in submissions.iter().zip(created) {
+        if let (Some(rate), true) = (&submission.rate, *created) {
+            let key = (rate.key.task_id.to_string(), rate.key.key.as_str());
+            joined.entry(key).or_insert((rate, 0)).1 += 1;
+        }
+    }
+    for ((task, _), (rate, runs)) in joined {
+        rate::join(tx, &task, rate, runs, rate::now_us())?;
+    }
+    Ok(())
+}
+
+/// Whether a worker that got `entry` from the queue may still take the run: a
+/// retry only while that entry is queued.
+fn require_queued(
+    id: &InvocationId,
+    status: InvocationStatus,
+    queued: bool,
+) -> RustvelloResult<()> {
+    if status == InvocationStatus::Retry && !queued {
+        return Err(claim_refused(id, status));
+    }
+    Ok(())
+}
+
+/// `claim_rated` inside the caller's transaction.
+fn claim_rated_in(
+    tx: &Transaction<'_>,
+    id: &InvocationId,
+    runner: &RunnerId,
+    entry: Option<i64>,
+    request: &RateRequest,
+) -> RustvelloResult<RatedClaim> {
+    let point = |stage: &str| boundary(&format!("claim_rated.{stage}"), id.as_str());
+    let old = current(tx, id)?;
+    let entries = rate::entries(tx, id.as_str())?;
+    match entry {
+        Some(entry) => {
+            let queued = entries.iter().any(|queued| queued.id == entry);
+            require_queued(id, old.status, queued)?;
+        }
+        None => require_not_started(id, old.status)?,
+    }
+    let record = next_record(id, runner, &old, InvocationStatus::Pending)?;
+    let now = rate::now_us();
+    let (state, since) = match rate::attempt(tx, id.as_str(), entries, request, now)? {
+        rate::Attempt::Wait { due } => {
+            point("refused")?;
+            return Ok(RatedClaim::waiting(due));
+        }
+        rate::Attempt::Start { state, since } => (state, since),
+    };
+    point("spent")?;
+    let message = since.map(waited_message);
+    save_status(tx, id, runner, &record, message.as_deref())?;
+    point("status_history")?;
+    // The start already took the run out of the counters of its line.
+    tx.execute(
+        "DELETE FROM broker_queue WHERE invocation_id=?1",
+        [id.as_str()],
+    )
+    .map_err(sql_err)?;
+    let task = request.key.task_id.to_string();
+    rate::count_start(tx, &task, request, now)?;
+    point("counted")?;
+    rate::call_next(tx, &task, &request.key.key, request.policy, state, now)?;
+    let waited = since.map(|since| {
+        let waited = now.saturating_sub(since.timestamp_micros());
+        std::time::Duration::from_micros(u64::try_from(waited).unwrap_or(0))
+    });
+    Ok(RatedClaim::started(record, waited))
 }
 
 impl SqlitePublication {
@@ -396,10 +510,11 @@ impl RuntimePublication for SqlitePublication {
             if Waiting::current(status, identity.as_ref(), waiting.as_ref())?
                 .is_some_and(|waiting| waiting.is_for_signal(&name))
             {
-                // An entry without a reservation is due now.
+                // An entry without a reservation is due now. One in the line of a
+                // rate limit keeps its turn.
                 tx.execute(
                     "DELETE FROM broker_reservations WHERE queue_id IN
-                     (SELECT id FROM broker_queue WHERE invocation_id=?1)",
+                     (SELECT id FROM broker_queue WHERE invocation_id=?1 AND rate_key IS NULL)",
                     [id.as_str()],
                 )
                 .map_err(sql_err)?;
@@ -429,19 +544,48 @@ impl RuntimePublication for SqlitePublication {
         entry: i64,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
         let still_queued = move |tx: &Transaction<'_>, id: &InvocationId, status| {
-            if status == InvocationStatus::Retry {
-                tx.query_row(
+            if status != InvocationStatus::Retry {
+                return Ok(());
+            }
+            let queued = tx
+                .query_row(
                     "SELECT 1 FROM broker_queue WHERE id=?1",
                     [entry],
                     |_| Ok(()),
                 )
                 .optional()
-                .map_err(sql_err)?
-                .ok_or_else(|| claim_refused(id, status))?;
-            }
-            Ok(())
+                .map_err(sql_err)?;
+            require_queued(id, status, queued.is_some())
         };
         self.claim(id, runner, still_queued).await.map(Some)
+    }
+
+    fn limits_rates(&self) -> bool {
+        true
+    }
+
+    async fn claim_rated(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: Option<i64>,
+        rate: &RateRequest,
+    ) -> RustvelloResult<Option<RatedClaim>> {
+        let db = Arc::clone(&self.db);
+        let (id, runner, rate) = (id.clone(), runner.clone(), rate.clone());
+        blocking(move || {
+            let point = |stage: &str| boundary(&format!("claim_rated.{stage}"), id.as_str());
+            point("before_begin")?;
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let claim = claim_rated_in(&tx, &id, &runner, entry, &rate)?;
+            point("before_commit")?;
+            tx.commit().map_err(sql_err)?;
+            point("after_commit")?;
+            Ok(Some(claim))
+        })
+        .await
     }
 
     async fn begin_execution(
@@ -515,6 +659,7 @@ impl RuntimePublication for SqlitePublication {
             if !created.contains(&true) {
                 return Ok(created);
             }
+            join_lines(&tx, &submissions, &created)?;
             boundary("submit.before_commit", id)?;
             tx.commit().map_err(sql_err)?;
             boundary("submit.after_commit", id)?;
@@ -556,7 +701,7 @@ impl RuntimePublication for SqlitePublication {
             if let PublicationChange::Park(parked) = &change {
                 let record = transition(&tx, &id, &runner, &old, InvocationStatus::ConcurrencyControlled)?;
                 point("status_history")?;
-                tx.execute("DELETE FROM broker_queue WHERE invocation_id=?1", [id.as_str()]).map_err(sql_err)?;
+                dequeue(&tx, id.as_str())?;
                 parking::park(&tx, parked)?;
                 point("parked")?;
                 // A place freed between the refusal and this park wakes nobody else.

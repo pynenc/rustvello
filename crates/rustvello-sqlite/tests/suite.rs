@@ -13,10 +13,40 @@ mod broker_suite {
     rustvello_test_suite::broker_suite!(SqliteBroker::new(make_db()));
 }
 
+mod waited_delivery_suite {
+    use super::*;
+    use rustvello_sqlite::broker::SqliteBroker;
+    rustvello_test_suite::waited_delivery_suite!(((), SqliteBroker::new(make_db())));
+}
+
 mod orchestrator_suite {
     use super::*;
     use rustvello_sqlite::orchestrator::SqliteOrchestrator;
     rustvello_test_suite::orchestrator_suite!(SqliteOrchestrator::new(make_db()));
+}
+
+mod waiting_suite {
+    use super::*;
+    use rustvello_sqlite::orchestrator::SqliteOrchestrator;
+    rustvello_test_suite::waiting_suite!(((), SqliteOrchestrator::new(make_db())));
+}
+
+fn make_triple() -> rustvello_test_suite::lifecycle::BackendTriple {
+    use rustvello_sqlite::broker::SqliteBroker;
+    use rustvello_sqlite::orchestrator::SqliteOrchestrator;
+    use rustvello_sqlite::state_backend::SqliteStateBackend;
+
+    let db = make_db();
+    rustvello_test_suite::lifecycle::BackendTriple {
+        broker: Arc::new(SqliteBroker::new(Arc::clone(&db))),
+        orchestrator: Arc::new(SqliteOrchestrator::new(Arc::clone(&db))),
+        state_backend: Arc::new(SqliteStateBackend::new(db)),
+    }
+}
+
+mod rate_suite {
+    use super::*;
+    rustvello_test_suite::rate_publication_suite!(((), make_triple()));
 }
 
 mod state_backend_suite {
@@ -51,19 +81,7 @@ mod concurrency_suite {
 
 mod lifecycle_suite {
     use super::*;
-    use rustvello_sqlite::broker::SqliteBroker;
-    use rustvello_sqlite::orchestrator::SqliteOrchestrator;
-    use rustvello_sqlite::state_backend::SqliteStateBackend;
-    use rustvello_test_suite::lifecycle::BackendTriple;
-
-    rustvello_test_suite::lifecycle_suite!({
-        let db = make_db();
-        BackendTriple {
-            broker: Arc::new(SqliteBroker::new(Arc::clone(&db))),
-            orchestrator: Arc::new(SqliteOrchestrator::new(Arc::clone(&db))),
-            state_backend: Arc::new(SqliteStateBackend::new(db)),
-        }
-    });
+    rustvello_test_suite::lifecycle_suite!(make_triple());
 }
 
 mod purge_suite {

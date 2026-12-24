@@ -1,0 +1,5 @@
+error: invalid rate_limit "10": the period is missing; for 10 starts per second write "10/s"
+ --> tests/compile_fail/rate_limit_without_period.rs:1:32
+  |
+1 | #[rustvello::task(rate_limit = "10")]
+  |                                ^^^^

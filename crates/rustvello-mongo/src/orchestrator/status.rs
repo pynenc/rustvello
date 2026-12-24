@@ -1,19 +1,54 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use mongodb::bson::doc;
+use mongodb::bson::{doc, Document};
+use mongodb::{ClientSession, Database};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{OrchestratorConcurrency, OrchestratorStatus};
+use rustvello_core::publication::RuntimePublication;
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use super::{deserialize_record, serialize_record, MongoOrchestrator, AUTO_PURGE_COL, STATUS_COL};
-use crate::connection::mongo_err;
+use crate::connection::{is_duplicate_key, mongo_err};
+use crate::publication::{remove_entries, status_fields, MongoPublication};
+use crate::submission::{forget_submissions, SUBMISSIONS_COL};
+use crate::transaction::{self, TxError};
 
 /// PURGE RECORDS (control, MongoDB): collections holding one invocation's
 /// control records under its `_id`.
-const CONTROL_RECORDS: &[&str] = &[STATUS_COL, super::WAITERS_COL, "orch_retries"];
+const CONTROL_RECORDS: &[&str] = &[
+    STATUS_COL,
+    super::WAITERS_COL,
+    MongoOrchestrator::RETRIES_COL,
+];
+
+/// Collections that the transactions of this crate write too.
+impl MongoOrchestrator {
+    pub(crate) const WAITERS_COL: &'static str = super::WAITERS_COL;
+    pub(crate) const HEARTBEAT_COL: &'static str = super::HEARTBEAT_COL;
+    pub(crate) const RETRIES_COL: &'static str = "orch_retries";
+}
+
+/// Everything the orchestrator and the queue know of one run. The status document
+/// goes first, so no other transaction about this run commits beside it.
+async fn remove_records(
+    db: &Database,
+    session: &mut ClientSession,
+    id: &InvocationId,
+) -> Result<(), TxError> {
+    let more = [super::PARKED_COL, SUBMISSIONS_COL, AUTO_PURGE_COL];
+    for &collection in CONTROL_RECORDS.iter().chain(&more) {
+        db.collection::<Document>(collection)
+            .delete_one(doc! { "_id": id.as_str() })
+            .session(&mut *session)
+            .await?;
+    }
+    remove_entries(db, session, id).await
+}
 
 #[async_trait]
 impl OrchestratorStatus for MongoOrchestrator {
@@ -22,7 +57,12 @@ impl OrchestratorStatus for MongoOrchestrator {
     }
 
     fn guarantee_profile(&self) -> Option<&'static str> {
-        Some("mongodb")
+        Some(self.pool.guarantee_profile())
+    }
+
+    fn runtime_publication(&self) -> Option<Arc<dyn RuntimePublication>> {
+        let publication = MongoPublication::new(&self.pool)?;
+        Some(Arc::new(publication))
     }
 
     async fn register_invocation(&self, call: &CallDTO) -> RustvelloResult<InvocationId> {
@@ -93,11 +133,7 @@ impl OrchestratorStatus for MongoOrchestrator {
             "_id": invocation_id.to_string(),
             "status_name": current_record.status.to_string(),
         };
-        let update = doc! { "$set": {
-            "record": serialize_record(&new_record)?,
-            "status_name": new_record.status.to_string(),
-            "runner_id": new_record.runner_id.as_ref().map(std::string::ToString::to_string),
-        } };
+        let update = doc! { "$set": status_fields(&new_record)? };
         let result = col.update_one(filter, update).await.map_err(mongo_err)?;
         if result.matched_count == 0 {
             return Err(RustvelloError::state_backend(
@@ -131,11 +167,8 @@ impl OrchestratorStatus for MongoOrchestrator {
         // Insert only if not already present; ignore duplicate key error
         match col.insert_one(doc_to_insert).await {
             Ok(_) => {}
-            Err(e) => {
-                if !e.to_string().contains("E11000") {
-                    return Err(mongo_err(e));
-                }
-            }
+            Err(e) if is_duplicate_key(&e) => {}
+            Err(e) => return Err(mongo_err(e)),
         }
         Ok(record)
     }
@@ -145,7 +178,7 @@ impl OrchestratorStatus for MongoOrchestrator {
         invocation_id: &InvocationId,
     ) -> RustvelloResult<u32> {
         let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>("orch_retries");
+        let col = db.collection::<mongodb::bson::Document>(Self::RETRIES_COL);
         let filter = doc! { "_id": invocation_id.to_string() };
         let update = doc! { "$inc": { "count": 1 } };
         col.update_one(filter, update)
@@ -165,7 +198,7 @@ impl OrchestratorStatus for MongoOrchestrator {
 
     async fn get_invocation_retries(&self, invocation_id: &InvocationId) -> RustvelloResult<u32> {
         let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>("orch_retries");
+        let col = db.collection::<mongodb::bson::Document>(Self::RETRIES_COL);
         let result = col
             .find_one(doc! { "_id": invocation_id.to_string() })
             .await
@@ -179,6 +212,13 @@ impl OrchestratorStatus for MongoOrchestrator {
         // PURGE RECORDS (control, MongoDB): ordered deletes; the task and call
         // indexes are fields of the status document. Schedule entry last.
         self.remove_from_concurrency_index(invocation_id).await?;
+        if self.pool.transactions() {
+            let id = invocation_id.clone();
+            return transaction::run(&self.pool, async move |session| {
+                remove_records(&db, session, &id).await
+            })
+            .await;
+        }
         self.remove_parked_invocation(invocation_id).await?;
         for col_name in CONTROL_RECORDS {
             db.collection::<mongodb::bson::Document>(col_name)
@@ -195,12 +235,16 @@ impl OrchestratorStatus for MongoOrchestrator {
 
     async fn purge(&self) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
+        if self.pool.transactions() {
+            forget_submissions(&db).await?;
+        }
         for col_name in [
             STATUS_COL,
             super::WAITERS_COL,
             super::CC_COL,
+            super::ADMISSION_COL,
             super::HEARTBEAT_COL,
-            "orch_retries",
+            Self::RETRIES_COL,
             AUTO_PURGE_COL,
             super::PARKED_COL,
         ] {

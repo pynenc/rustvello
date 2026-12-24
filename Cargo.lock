@@ -4444,6 +4444,7 @@ version = "0.16.3"
 dependencies = [
  "proc-macro2",
  "quote",
+ "rustvello-proto",
  "syn 3.0.7",
 ]
 
@@ -4470,11 +4471,13 @@ dependencies = [
  "chrono",
  "futures-util",
  "mongodb 3.9.1",
+ "rand 0.10.3",
  "rustvello-core",
  "rustvello-proto",
  "rustvello-test-suite",
  "serde",
  "serde_json",
+ "tempfile",
  "testcontainers",
  "testcontainers-modules",
  "tokio",
