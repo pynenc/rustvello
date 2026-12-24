@@ -102,7 +102,7 @@ migration-example: develop ## Run the Celery migration example: the Celery app (
 	@cd py-rustvello/examples/celery_migration && uv run --no-sync python rustvello_app.py
 
 .PHONY: bench-up
-bench-up: ## Start the benchmark's Redis, RabbitMQ and PostgreSQL containers (benchmarks/docker-compose.yml)
+bench-up: ## Start the benchmark's Redis, RabbitMQ, MongoDB and PostgreSQL containers (benchmarks/docker-compose.yml)
 	@docker compose -f benchmarks/docker-compose.yml up -d --wait
 
 .PHONY: bench

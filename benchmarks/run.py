@@ -55,10 +55,24 @@ HERE = Path(__file__).resolve().parent
 # Working files live next to the harness: /tmp is often kept in memory on Linux, and
 # a SQLite file there would never reach a disk.
 WORK = HERE / ".work"
-SYSTEMS = ["rustvello-sqlite", "rustvello-postgres", "celery-redis", "celery-rabbitmq", "dbos-postgres"]
+SYSTEMS = [
+    "rustvello-sqlite",
+    "rustvello-postgres",
+    "rustvello-redis",
+    "rustvello-mongo",
+    "rustvello-rabbitmq",
+    "celery-redis",
+    "celery-rabbitmq",
+    "dbos-postgres",
+]
 SLOTS = 4
 # What a reader must know about a number that does not mean quite the same for a system.
 NOTES = {
+    "rustvello-redis": {"durability": "Best effort: these promises are not proven by process-kill tests."},
+    "rustvello-mongo": {"durability": "Best effort: a submit is several writes, not one transaction."},
+    "rustvello-rabbitmq": {
+        "durability": "Best effort: a submit is several writes to MongoDB and one confirmed message, not one transaction.",
+    },
     "dbos-postgres": {
         "recovery": (
             "The replacement worker starts with the same executor id, so DBOS recovers the workflow at "
@@ -73,6 +87,7 @@ def ports() -> dict[str, int]:
         "redis": int(os.environ.get("RVBENCH_REDIS_PORT", "56379")),
         "amqp": int(os.environ.get("RVBENCH_AMQP_PORT", "55673")),
         "postgres": int(os.environ.get("RVBENCH_POSTGRES_PORT", "55433")),
+        "mongo": int(os.environ.get("RVBENCH_MONGO_PORT", "57017")),
     }
 
 
@@ -90,6 +105,8 @@ def system_env(system: str, workdir: Path, args: argparse.Namespace) -> dict[str
         BENCH_POSTGRES_URL=f"postgresql://bench:bench@127.0.0.1:{p['postgres']}/rustvello",
         BENCH_CELERY_DB_URL=f"postgresql+psycopg://bench:bench@127.0.0.1:{p['postgres']}/celery",
         BENCH_REDIS_URL=f"redis://127.0.0.1:{p['redis']}/0",
+        # journal=true: acknowledged when it is in the journal on disk, like the others.
+        BENCH_MONGO_URL=f"mongodb://127.0.0.1:{p['mongo']}/?w=1&journal=true",
         BENCH_AMQP_URL=f"amqp://guest:guest@127.0.0.1:{p['amqp']}//",
         PYTHONPATH=str(HERE) + os.pathsep + env.get("PYTHONPATH", ""),
         PYTHONUNBUFFERED="1",
@@ -111,9 +128,23 @@ def reset_storage(system: str) -> None:
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
-    if system == "celery-redis":
+    if system in ("celery-redis", "rustvello-redis"):
         subprocess.run(
             ["docker", "exec", "rvbench-redis", "redis-cli", "FLUSHALL"], check=True, stdout=subprocess.DEVNULL
+        )
+    if system in ("rustvello-mongo", "rustvello-rabbitmq"):
+        drop = "db.getMongo().getDBNames().filter(n => n.startsWith('rustvello')).forEach(n => db.getSiblingDB(n).dropDatabase())"
+        subprocess.run(
+            ["docker", "exec", "rvbench-mongo", "mongosh", "--quiet", "--eval", drop],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+    if system == "rustvello-rabbitmq":  # its queues are named after the app
+        script = (
+            'for q in $(rabbitmqctl -q --no-table-headers list_queues name); do rabbitmqctl -q delete_queue "$q"; done'
+        )
+        subprocess.run(
+            ["docker", "exec", "rvbench-rabbitmq", "sh", "-c", script], check=True, stdout=subprocess.DEVNULL
         )
     if system == "celery-rabbitmq":
         subprocess.run(
@@ -200,7 +231,8 @@ class RustvelloClient(Client):
         super().__init__(tasks, args)
         self.worker_poll_s = args.idle_sleep_ms / 1000
         if hasattr(tasks.stamp, "submit_many"):  # since 0.14.0
-            self.bulk_call = "submit_many (one transaction per 500 tasks)"
+            blocks = tasks.SYSTEM in ("rustvello-sqlite", "rustvello-postgres")
+            self.bulk_call = f"submit_many ({'one transaction per 500 tasks' if blocks else 'one task after another'})"
 
     def submit(self, name: str, *args: Any) -> Any:
         return getattr(self.tasks, name)(*args)
@@ -463,6 +495,9 @@ def phase_recovery(
 CONTAINERS = {
     "rustvello-sqlite": [],
     "rustvello-postgres": ["rvbench-postgres"],
+    "rustvello-redis": ["rvbench-redis"],
+    "rustvello-mongo": ["rvbench-mongo"],
+    "rustvello-rabbitmq": ["rvbench-rabbitmq", "rvbench-mongo"],
     "celery-redis": ["rvbench-redis"],
     "celery-rabbitmq": ["rvbench-rabbitmq", "rvbench-postgres"],
     "dbos-postgres": ["rvbench-postgres"],

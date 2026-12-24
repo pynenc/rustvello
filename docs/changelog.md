@@ -22,10 +22,14 @@ work. No migration; the fix holds once every worker runs this version.
 
 ### Documentation
 
+- **The benchmark page has new numbers.** Rustvello 0.16.0 on SQLite, PostgreSQL, Redis,
+  MongoDB and RabbitMQ, next to Celery and DBOS, measured five times each on a quiet
+  Linux machine. See [Benchmark](benchmarks.md).
 - Limits of several runs at once: `running_concurrency` sets how many; the table said
   "at most one".
 - Delayed retries on Redis, MongoDB and RabbitMQ are stored, not refused; and what
   RabbitMQ and PostgreSQL are used for.
+- The online docs build without compiling Rust, and two broken links are repaired.
 
 ## 0.16.2 - 2026-12-24
 

@@ -42,6 +42,20 @@ services:
       start_interval: 3s
       interval: 1h
 
+  mongo:
+    image: mongo:8.0.17
+    container_name: rvbench-mongo
+    # Durable through the client: `journal=true` in the URL (run.py), so a write is
+    # acknowledged once it is in the journal on disk.
+    ports:
+      - "127.0.0.1:${RVBENCH_MONGO_PORT:-57017}:27017"
+    healthcheck:
+      test:
+        ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      start_period: 120s
+      start_interval: 3s
+      interval: 1h
+
   postgres:
     image: postgres:16
     container_name: rvbench-postgres
