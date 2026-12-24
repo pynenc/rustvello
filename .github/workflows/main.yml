@@ -130,6 +130,9 @@ jobs:
       # declared Python version.
       matrix: ${{ fromJSON(needs.python-compatibility.outputs.matrix) }}
       fail-fast: false
+    env:
+      # Otherwise uv takes the version in .python-version for every job.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -155,6 +158,9 @@ jobs:
 
       - name: Install dependencies and build the extension
         run: make install
+
+      - name: Check that the tests run on the Python version of this job
+        run: uv run --no-sync python -c 'import os, sys; v = sys.version.split()[0]; print(v); assert v.startswith(os.environ["UV_PYTHON"] + ".")'
 
       - name: Run the Python tests
         run: make test-python-only
