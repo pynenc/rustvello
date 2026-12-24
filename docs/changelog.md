@@ -4,6 +4,24 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
+## 0.16.2 - 2026-12-24
+
+Two fixes for tasks and workflows that wait for a child with `.result()`. No migration;
+the fixes hold once every worker runs this version.
+
+### Fixes
+
+- **Waiting for a running child no longer stops the other workers.** While a task waited
+  for a child that was already running, idle workers tried to take that child over and
+  over, kept a CPU busy and did not start other queued tasks until it ended.
+- **A child's `retry_delay` is kept while its parent waits.** Another worker could start
+  the retry at once, so a child that calls a service that is down used up its retries
+  within moments. On SQLite, PostgreSQL and the memory backend this cannot happen any
+  more. On Redis and MongoDB the check and the claim are two steps, so a retry that is
+  stored exactly between them can still start early.
+
+Both affect every backend but not `app.wait_results()`, which never had the problem.
+
 ## 0.16.1 - 2026-12-24
 
 One fix, for Python tasks that move work to another thread. No migration.

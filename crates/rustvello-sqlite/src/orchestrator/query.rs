@@ -235,7 +235,7 @@ impl OrchestratorQuery for SqliteOrchestrator {
                 .prepare(
                     "SELECT DISTINCT wf.waited_on_id FROM waiting_for wf
                      JOIN status_records sr ON wf.waited_on_id = sr.invocation_id
-                     WHERE sr.status IN ('REGISTERED', 'PENDING', 'RUNNING')
+                     WHERE sr.status IN ('REGISTERED', 'REROUTED')
                        AND NOT EXISTS (
                            SELECT 1 FROM waiting_for wf2
                            WHERE wf2.waiter_id = wf.waited_on_id

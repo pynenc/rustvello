@@ -13,6 +13,7 @@ use rustvello_core::error::RustvelloResult;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::orchestration::Candidate;
 use crate::task_catalog::TaskCatalog;
 
 /// Shared runner process dependencies and immutable language identity.
@@ -125,7 +126,7 @@ impl RunnerControlPlane {
         token
     }
 
-    pub(crate) async fn claim_next(&self) -> RustvelloResult<Option<InvocationId>> {
+    pub(crate) async fn claim_next(&self) -> RustvelloResult<Option<Candidate>> {
         super::dispatcher::claim_next(self).await
     }
 

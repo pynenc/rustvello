@@ -6,13 +6,73 @@ use chrono::{DateTime, Utc};
 use tracing::instrument;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::orchestrator::OrchestratorStatus;
+use rustvello_core::orchestrator::{require_not_started, OrchestratorStatus};
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::InvocationDTO;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use super::MemOrchestrator;
+
+impl MemOrchestrator {
+    /// The checked status change; `not_started` as in `claim_not_started`.
+    async fn change_status(
+        &self,
+        invocation_id: &InvocationId,
+        status: InvocationStatus,
+        runner_id: Option<&RunnerId>,
+        not_started: bool,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        use rustvello_proto::status::status_record_transition;
+
+        let mut state = self.state.lock().await;
+
+        let current = state
+            .status_records
+            .get(invocation_id.as_str())
+            .ok_or_else(|| RustvelloError::InvocationNotFound {
+                invocation_id: invocation_id.clone(),
+            })?;
+        if not_started {
+            require_not_started(invocation_id, current.status)?;
+        }
+
+        let new_record =
+            status_record_transition(Some(current), status, runner_id).map_err(|e| {
+                rustvello_core::error::status_machine_error_to_rustvello(
+                    e,
+                    invocation_id,
+                    current.status,
+                )
+            })?;
+
+        state
+            .status_records
+            .insert(Arc::from(invocation_id.as_str()), new_record.clone());
+
+        // Update the DTO status as well
+        if let Some(dto) = state.invocations.get_mut(invocation_id.as_str()) {
+            dto.status = status;
+            dto.updated_at = chrono::Utc::now();
+        }
+
+        // Prune terminal invocations from CC index to avoid O(n) growth
+        if status.is_terminal() {
+            if let Some(triples) = state.cc_reverse.remove(invocation_id.as_str()) {
+                for key in &triples {
+                    if let Some(inv_set) = state.cc_index.get_mut(key) {
+                        inv_set.remove(invocation_id.as_str());
+                        if inv_set.is_empty() {
+                            state.cc_index.remove(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(new_record)
+    }
+}
 
 #[async_trait]
 impl OrchestratorStatus for MemOrchestrator {
@@ -159,51 +219,22 @@ impl OrchestratorStatus for MemOrchestrator {
         status: InvocationStatus,
         runner_id: Option<&RunnerId>,
     ) -> RustvelloResult<InvocationStatusRecord> {
-        use rustvello_proto::status::status_record_transition;
+        self.change_status(invocation_id, status, runner_id, false)
+            .await
+    }
 
-        let mut state = self.state.lock().await;
-
-        let current = state
-            .status_records
-            .get(invocation_id.as_str())
-            .ok_or_else(|| RustvelloError::InvocationNotFound {
-                invocation_id: invocation_id.clone(),
-            })?;
-
-        let new_record =
-            status_record_transition(Some(current), status, runner_id).map_err(|e| {
-                rustvello_core::error::status_machine_error_to_rustvello(
-                    e,
-                    invocation_id,
-                    current.status,
-                )
-            })?;
-
-        state
-            .status_records
-            .insert(Arc::from(invocation_id.as_str()), new_record.clone());
-
-        // Update the DTO status as well
-        if let Some(dto) = state.invocations.get_mut(invocation_id.as_str()) {
-            dto.status = status;
-            dto.updated_at = chrono::Utc::now();
-        }
-
-        // Prune terminal invocations from CC index to avoid O(n) growth
-        if status.is_terminal() {
-            if let Some(triples) = state.cc_reverse.remove(invocation_id.as_str()) {
-                for key in &triples {
-                    if let Some(inv_set) = state.cc_index.get_mut(key) {
-                        inv_set.remove(invocation_id.as_str());
-                        if inv_set.is_empty() {
-                            state.cc_index.remove(key);
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(new_record)
+    async fn claim_not_started(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        self.change_status(
+            invocation_id,
+            InvocationStatus::Pending,
+            Some(runner_id),
+            true,
+        )
+        .await
     }
 
     fn backend_name(&self) -> &'static str {

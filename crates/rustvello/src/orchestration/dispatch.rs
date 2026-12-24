@@ -2,7 +2,8 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustvello_core::error::RustvelloResult;
+use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::orchestrator::require_not_started;
 use rustvello_proto::config::{AppConfig, QueueSelectionStrategy};
 use rustvello_proto::identifiers::{InvocationId, TaskLanguage};
 use rustvello_proto::status::ConcurrencyControlType;
@@ -13,6 +14,14 @@ use crate::task_catalog::TaskCatalog;
 const MAX_BLOCKING_CANDIDATES: usize = 8;
 const MAX_CC_RETRIES: usize = 8;
 static NEXT_QUEUE_INDEX: AtomicUsize = AtomicUsize::new(0);
+
+/// An invocation admitted for a worker, which still has to take it.
+pub(crate) struct Candidate {
+    pub invocation_id: InvocationId,
+    /// Offered because somebody waits for it, not delivered by its queue. It
+    /// may only be taken while no worker has started it.
+    pub skips_queue: bool,
+}
 
 impl Orchestrator {
     /// Claim an invocation eligible for this runner's immutable language.
@@ -25,7 +34,7 @@ impl Orchestrator {
         config: &AppConfig,
         task_catalog: &TaskCatalog,
         runner_language: TaskLanguage,
-    ) -> RustvelloResult<Option<InvocationId>> {
+    ) -> RustvelloResult<Option<Candidate>> {
         match self
             .backends
             .invocation_control
@@ -40,12 +49,18 @@ impl Orchestrator {
                     {
                         continue;
                     }
+                    if !self.is_not_started(invocation_id).await? {
+                        continue;
+                    }
                     if self
                         .admit_candidate(config, task_catalog, invocation_id)
                         .await?
                     {
                         tracing::debug!(%invocation_id, "prioritizing invocation with waiters");
-                        return Ok(Some(invocation_id.clone()));
+                        return Ok(Some(Candidate {
+                            invocation_id: invocation_id.clone(),
+                            skips_queue: true,
+                        }));
                     }
                 }
             }
@@ -75,11 +90,33 @@ impl Orchestrator {
                 .admit_candidate(config, task_catalog, &invocation_id)
                 .await?
             {
-                return Ok(Some(invocation_id));
+                return Ok(Some(Candidate {
+                    invocation_id,
+                    skips_queue: false,
+                }));
             }
         }
 
         Ok(None)
+    }
+
+    /// Whether a waited-for invocation may skip its queue. One that a worker has
+    /// must not hide the queues from the others, and a retry is delivered only
+    /// by its queue entry, once its delay is over.
+    pub(super) async fn is_not_started(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        match self
+            .backends
+            .invocation_control
+            .get_invocation_status(invocation_id)
+            .await
+        {
+            Ok(record) => Ok(require_not_started(invocation_id, record.status).is_ok()),
+            Err(RustvelloError::InvocationNotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn candidate_matches_language(

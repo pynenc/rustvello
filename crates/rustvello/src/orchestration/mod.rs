@@ -23,7 +23,7 @@ mod triggers;
 pub(crate) mod workflow_events;
 
 pub use control::CancelOutcome;
-pub(crate) use dispatch::queue_names_for_retrieval;
+pub(crate) use dispatch::{queue_names_for_retrieval, Candidate};
 pub use joins::{JoinOutcome, JOIN_ERROR_KEY};
 pub use routing::RouteCallResult;
 
@@ -33,7 +33,7 @@ use std::sync::Arc;
 use rustvello_core::broker::Broker;
 use rustvello_core::error::{RustvelloResult, TaskError};
 use rustvello_core::observability::{EventEmitter, NoopEmitter};
-use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::orchestrator::{require_not_started, InvocationControlBackend};
 use rustvello_core::payload::PayloadManager;
 use rustvello_core::publication::{PublicationChange, PublicationRoute, RuntimePublication};
 use rustvello_core::state_backend::StateBackend;
@@ -401,6 +401,58 @@ impl Orchestrator {
             }
         }
 
+        self.record_status_change(invocation_id, &record, runner_id, task_id, arguments)
+            .await?;
+        Ok(record)
+    }
+
+    /// Take an admitted invocation for a worker: set `Pending`. One that skips
+    /// its queue is taken only while no worker has started it; the error is
+    /// `InvalidStatusTransition`, as for any lost race.
+    pub(crate) async fn take(
+        &self,
+        candidate: &Candidate,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        let id = &candidate.invocation_id;
+        let status = InvocationStatus::Pending;
+        if !candidate.skips_queue {
+            return self.set_invocation_status(id, status, runner_id).await;
+        }
+        let (task_id, arguments) = if self.backends.trigger_manager.is_some() {
+            self.get_trigger_context(id).await
+        } else {
+            (TaskId::new("_", "_"), BTreeMap::new())
+        };
+        let control = &self.backends.invocation_control;
+        if let Some(publication) = self.publication()? {
+            if let Some(record) = publication.claim_not_started(id, runner_id).await? {
+                self.report_published_status(id, runner_id, status, &task_id, arguments)
+                    .await?;
+                return Ok(record);
+            }
+            // Not in one transaction: check, then write.
+            require_not_started(id, control.get_invocation_status(id).await?.status)?;
+            return self
+                .set_invocation_status_with_context(id, status, runner_id, &task_id, arguments)
+                .await;
+        }
+        let record = control.claim_not_started(id, runner_id).await?;
+        self.record_status_change(id, &record, runner_id, &task_id, arguments)
+            .await?;
+        Ok(record)
+    }
+
+    /// History and trigger notification of a status that was just written.
+    async fn record_status_change(
+        &self,
+        invocation_id: &InvocationId,
+        record: &InvocationStatusRecord,
+        runner_id: &RunnerId,
+        task_id: &TaskId,
+        arguments: BTreeMap<String, Payload>,
+    ) -> RustvelloResult<()> {
+        let status = record.status;
         // 3. Record history
         let history = InvocationHistory::new(invocation_id.clone(), record.clone(), None)
             .with_runner(runner_id.clone());
@@ -423,7 +475,7 @@ impl Orchestrator {
             self.report_workflow_finished(invocation_id, status).await;
         }
 
-        Ok(record)
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

@@ -2,6 +2,7 @@
 //!
 //! Each function tests a specific behavior of the [`Orchestrator`] trait.
 
+use rustvello_core::error::RustvelloError;
 use rustvello_core::orchestrator::InvocationControlBackend;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::TaskConfig;
@@ -373,6 +374,75 @@ pub async fn test_cc_argument_same_args_blocked(orch: &dyn InvocationControlBack
     assert!(allowed, "Different args should be allowed");
 }
 
+/// A waited-for invocation may skip the queue only until a worker has it, and
+/// never while it waits for its retry.
+pub async fn test_blocking_invocations_are_not_started(orch: &dyn InvocationControlBackend) {
+    let call = make_call(&test_task_id("waited_for"));
+    let waiter = orch.register_invocation(&call).await.unwrap();
+    let child = orch.register_invocation(&call).await.unwrap();
+    orch.set_waiting_for(&waiter, &child).await.unwrap();
+    let blocking = orch.get_blocking_invocations(8).await.unwrap();
+    assert_eq!(blocking, std::slice::from_ref(&child));
+
+    let runner_id = rustvello_proto::identifiers::RunnerId::new();
+    for status in [
+        InvocationStatus::Pending,
+        InvocationStatus::Running,
+        InvocationStatus::Retry,
+    ] {
+        orch.set_invocation_status(&child, status, Some(&runner_id))
+            .await
+            .unwrap();
+        let blocking = orch.get_blocking_invocations(8).await.unwrap();
+        assert!(blocking.is_empty(), "{status}: {blocking:?}");
+    }
+}
+
+/// Taking an invocation past its queue fails once a worker has started it, also
+/// while it waits for its retry, and then changes nothing.
+pub async fn test_claim_not_started(orch: &dyn InvocationControlBackend) {
+    let call = make_call(&test_task_id("claim_not_started"));
+    let id = orch.register_invocation(&call).await.unwrap();
+    let first = rustvello_proto::identifiers::RunnerId::new();
+    let second = rustvello_proto::identifiers::RunnerId::new();
+    let record = orch.claim_not_started(&id, &first).await.unwrap();
+    assert_eq!(record.status, InvocationStatus::Pending);
+    assert_eq!(record.runner_id.as_ref(), Some(&first));
+
+    for status in [
+        InvocationStatus::Pending,
+        InvocationStatus::Running,
+        InvocationStatus::Retry,
+    ] {
+        if status != InvocationStatus::Pending {
+            orch.set_invocation_status(&id, status, Some(&first))
+                .await
+                .unwrap();
+        }
+        let refused = orch.claim_not_started(&id, &second).await;
+        assert!(
+            matches!(refused, Err(RustvelloError::InvalidStatusTransition { .. })),
+            "{status}: {refused:?}"
+        );
+        if let Some(publication) = orch.runtime_publication() {
+            let refused = publication.claim_not_started(&id, &second).await;
+            assert!(!matches!(refused, Ok(Some(_))), "{status}: {refused:?}");
+        }
+        let stored = orch.get_invocation_status(&id).await.unwrap();
+        assert_eq!(stored.status, status);
+    }
+    if let Some(publication) = orch.runtime_publication() {
+        let other = orch.register_invocation(&call).await.unwrap();
+        if let Some(record) = publication.claim_not_started(&other, &first).await.unwrap() {
+            assert_eq!(record.status, InvocationStatus::Pending);
+        }
+    }
+    // The queue still delivers the retry.
+    orch.set_invocation_status(&id, InvocationStatus::Pending, Some(&second))
+        .await
+        .unwrap();
+}
+
 /// CC type = Argument with key_arguments subset: only the subset determines blocking.
 pub async fn test_cc_key_arguments_subset(orch: &dyn InvocationControlBackend) {
     let task_id = test_task_id("cc_keyarg");
@@ -644,6 +714,18 @@ macro_rules! orchestrator_suite {
         }
 
         #[tokio::test]
+        async fn suite_orch_blocking_invocations_are_not_started() {
+            let orch = $setup;
+            $crate::orchestrator::test_blocking_invocations_are_not_started(&orch).await;
+        }
+
+        #[tokio::test]
+        async fn suite_orch_claim_not_started() {
+            let orch = $setup;
+            $crate::orchestrator::test_claim_not_started(&orch).await;
+        }
+
+        #[tokio::test]
         async fn suite_orch_cc_key_arguments_subset() {
             let orch = $setup;
             $crate::orchestrator::test_cc_key_arguments_subset(&orch).await;
@@ -799,6 +881,20 @@ macro_rules! async_orchestrator_suite {
         async fn suite_orch_cc_argument_same_args_blocked() {
             let (_c, orch) = $setup.await;
             $crate::orchestrator::test_cc_argument_same_args_blocked(&orch).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_orch_blocking_invocations_are_not_started() {
+            let (_c, orch) = $setup.await;
+            $crate::orchestrator::test_blocking_invocations_are_not_started(&orch).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_orch_claim_not_started() {
+            let (_c, orch) = $setup.await;
+            $crate::orchestrator::test_claim_not_started(&orch).await;
         }
 
         #[tokio::test]

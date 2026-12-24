@@ -24,6 +24,7 @@ use tracing::Instrument;
 use super::control_plane::RunnerControlPlane;
 use super::executor::RayonExecutor;
 use super::executor_common::{execute_invocation_common, ExecutionDeps};
+use crate::orchestration::Candidate;
 
 /// A runner that executes tasks on a rayon thread pool.
 ///
@@ -203,23 +204,23 @@ impl RayonRunner {
     /// The actual task execution is dispatched to the rayon pool via a oneshot channel.
     async fn execute_invocation(
         &self,
-        invocation_id: &InvocationId,
+        candidate: &Candidate,
         worker_runner_id: &RunnerId,
         _worker_ctx: &RunnerContext,
     ) -> RustvelloResult<()> {
         let inv_span = tracing::info_span!(
             "invocation",
-            invocation_id = %invocation_id,
+            invocation_id = %candidate.invocation_id,
             task_id = tracing::field::Empty,
         );
-        self.execute_invocation_inner(invocation_id, worker_runner_id, _worker_ctx)
+        self.execute_invocation_inner(candidate, worker_runner_id, _worker_ctx)
             .instrument(inv_span)
             .await
     }
 
     async fn execute_invocation_inner(
         &self,
-        invocation_id: &InvocationId,
+        candidate: &Candidate,
         worker_runner_id: &RunnerId,
         _worker_ctx: &RunnerContext,
     ) -> RustvelloResult<()> {
@@ -238,7 +239,7 @@ impl RayonRunner {
 
         execute_invocation_common(
             &deps,
-            invocation_id,
+            candidate,
             worker_runner_id,
             "RayonRunner worker",
             _worker_ctx,
@@ -364,8 +365,8 @@ impl Runner for RayonRunner {
                     _ = self.wait_for_shutdown() => break,
                 };
 
-                let inv_id = match self.control_plane.claim_next().await? {
-                    Some(id) => id,
+                let candidate = match self.control_plane.claim_next().await? {
+                    Some(candidate) => candidate,
                     None => {
                         drop(permit);
                         if !self.control_plane.broker.wait_for_work(&cancel).await {
@@ -406,7 +407,9 @@ impl Runner for RayonRunner {
                 );
                 handles.spawn(
                     async move {
-                        let result = runner.execute_invocation(&inv_id, &w_id, &worker_ctx).await;
+                        let result = runner
+                            .execute_invocation(&candidate, &w_id, &worker_ctx)
+                            .await;
                         if let Ok(mut tasks) = runner.active_tasks.lock() {
                             tasks.remove(&w_id);
                         }
@@ -501,11 +504,11 @@ impl Runner for RayonRunner {
             }
 
             match self.control_plane.claim_next().await? {
-                Some(inv_id) => {
+                Some(candidate) => {
                     self.control_plane
                         .heartbeat(&worker_runner_id, false)
                         .await?;
-                    self.execute_invocation(&inv_id, &worker_runner_id, &worker_ctx)
+                    self.execute_invocation(&candidate, &worker_runner_id, &worker_ctx)
                         .await?;
                     Ok(true)
                 }

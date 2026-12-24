@@ -45,22 +45,7 @@ impl Orchestrator {
                 if result.len() >= max_num_invocations {
                     break;
                 }
-                let status_rec = match self
-                    .backends
-                    .invocation_control
-                    .get_invocation_status(inv_id)
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-                // A Retry invocation may be in durable backoff: only its
-                // broker entry may deliver it, once it is due.
-                if status_rec.status == InvocationStatus::Retry
-                    || !status_rec
-                        .status
-                        .can_transition_to(InvocationStatus::Pending)
-                {
+                if !matches!(self.is_not_started(inv_id).await, Ok(true)) {
                     continue;
                 }
                 if !self
@@ -70,7 +55,7 @@ impl Orchestrator {
                     continue;
                 }
                 if self
-                    .try_transition_to_pending(inv_id, runner_id, &mut result)
+                    .try_transition_to_pending(inv_id, runner_id, true, &mut result)
                     .await?
                 {
                     continue;
@@ -125,7 +110,7 @@ impl Orchestrator {
                 continue;
             }
 
-            self.try_transition_to_pending(&inv_id, runner_id, &mut result)
+            self.try_transition_to_pending(&inv_id, runner_id, false, &mut result)
                 .await?;
         }
 
@@ -184,14 +169,18 @@ impl Orchestrator {
         &self,
         inv_id: &InvocationId,
         runner_id: &RunnerId,
+        skips_queue: bool,
         result: &mut Vec<InvocationId>,
     ) -> RustvelloResult<bool> {
-        match self
-            .backends
-            .invocation_control
-            .set_invocation_status(inv_id, InvocationStatus::Pending, Some(runner_id))
-            .await
-        {
+        let control = &self.backends.invocation_control;
+        let taken = if skips_queue {
+            control.claim_not_started(inv_id, runner_id).await
+        } else {
+            control
+                .set_invocation_status(inv_id, InvocationStatus::Pending, Some(runner_id))
+                .await
+        };
+        match taken {
             Ok(record) => {
                 let inv_dto = self
                     .backends

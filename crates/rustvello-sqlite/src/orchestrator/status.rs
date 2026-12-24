@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::orchestrator::OrchestratorStatus;
+use rustvello_core::orchestrator::{require_not_started, OrchestratorStatus};
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
@@ -28,6 +28,95 @@ const CONTROL_RECORDS: &[(&str, &str)] = &[
     ("invocations", "invocation_id"),
     ("auto_purge_schedule", "invocation_id"),
 ];
+
+impl SqliteOrchestrator {
+    /// The checked status change; `not_started` as in `claim_not_started`.
+    async fn change_status(
+        &self,
+        invocation_id: &InvocationId,
+        status: InvocationStatus,
+        runner_id: Option<&RunnerId>,
+        not_started: bool,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        let db = Arc::clone(&self.db);
+        let invocation_id = invocation_id.clone();
+        let runner_id = runner_id.cloned();
+        blocking(move || {
+
+            use rustvello_proto::status::status_record_transition;
+
+            let conn = db.conn.lock().map_err(lock_err)?;
+
+            // Reserve the writer before reading ownership; deferred upgrades can
+            // fail with SQLITE_BUSY_SNAPSHOT under independent process claims.
+            let tx = rusqlite::Transaction::new_unchecked(
+                &conn, rusqlite::TransactionBehavior::Immediate,
+            ).map_err(sql_err)?;
+
+            let (current_status_str, current_runner_id_str, current_ts_str): (
+                String,
+                Option<String>,
+                String,
+            ) = tx
+                .query_row(
+                    "SELECT status, runner_id, timestamp FROM status_records WHERE invocation_id = ?1",
+                    [invocation_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|_| RustvelloError::InvocationNotFound {
+                    invocation_id: invocation_id.clone(),
+                })?;
+            let current_status = parse_status(&current_status_str)?;
+            if not_started {
+                require_not_started(&invocation_id, current_status)?;
+            }
+            let current_record = InvocationStatusRecord {
+                status: current_status,
+                runner_id: current_runner_id_str.map(RunnerId::from_string),
+                timestamp: chrono::DateTime::parse_from_rfc3339(&current_ts_str)
+                    .map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc)),
+            };
+
+            let new_record = status_record_transition(Some(&current_record), status, runner_id.as_ref())
+                .map_err(|e| {
+                    rustvello_core::error::status_machine_error_to_rustvello(
+                        e,
+                        &invocation_id,
+                        current_status,
+                    )
+                })?;
+
+            let now_str = new_record.timestamp.to_rfc3339();
+            let status_str = status.to_string();
+            let runner_id_str = new_record.runner_id.as_ref().map(|r| r.as_str().to_owned());
+
+            tx.execute(
+                "UPDATE status_records SET status = ?1, runner_id = ?2, timestamp = ?3 WHERE invocation_id = ?4",
+                rusqlite::params![&status_str, &runner_id_str, &now_str, invocation_id.as_str()],
+            )
+            .map_err(sql_err)?;
+
+            tx.execute(
+                "UPDATE invocations SET status = ?1, updated_at = ?2 WHERE invocation_id = ?3",
+                rusqlite::params![&status_str, &now_str, invocation_id.as_str()],
+            )
+            .map_err(sql_err)?;
+
+            if status == InvocationStatus::Pending {
+                // Ownership and delivery acknowledgment are one durable commit.
+                // The queue deletion trigger also removes each reservation.
+                tx.execute("DELETE FROM broker_queue WHERE invocation_id = ?1", [invocation_id.as_str()])
+                    .map_err(sql_err)?;
+            }
+
+            tx.commit().map_err(sql_err)?;
+
+            Ok(new_record)
+
+        })
+        .await
+    }
+}
 
 #[async_trait]
 impl OrchestratorStatus for SqliteOrchestrator {
@@ -210,79 +299,21 @@ impl OrchestratorStatus for SqliteOrchestrator {
         status: InvocationStatus,
         runner_id: Option<&RunnerId>,
     ) -> RustvelloResult<InvocationStatusRecord> {
-        let db = Arc::clone(&self.db);
-        let invocation_id = invocation_id.clone();
-        let runner_id = runner_id.cloned();
-        blocking(move || {
+        self.change_status(invocation_id, status, runner_id, false)
+            .await
+    }
 
-            use rustvello_proto::status::status_record_transition;
-
-            let conn = db.conn.lock().map_err(lock_err)?;
-
-            // Reserve the writer before reading ownership; deferred upgrades can
-            // fail with SQLITE_BUSY_SNAPSHOT under independent process claims.
-            let tx = rusqlite::Transaction::new_unchecked(
-                &conn, rusqlite::TransactionBehavior::Immediate,
-            ).map_err(sql_err)?;
-
-            let (current_status_str, current_runner_id_str, current_ts_str): (
-                String,
-                Option<String>,
-                String,
-            ) = tx
-                .query_row(
-                    "SELECT status, runner_id, timestamp FROM status_records WHERE invocation_id = ?1",
-                    [invocation_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .map_err(|_| RustvelloError::InvocationNotFound {
-                    invocation_id: invocation_id.clone(),
-                })?;
-            let current_status = parse_status(&current_status_str)?;
-            let current_record = InvocationStatusRecord {
-                status: current_status,
-                runner_id: current_runner_id_str.map(RunnerId::from_string),
-                timestamp: chrono::DateTime::parse_from_rfc3339(&current_ts_str)
-                    .map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc)),
-            };
-
-            let new_record = status_record_transition(Some(&current_record), status, runner_id.as_ref())
-                .map_err(|e| {
-                    rustvello_core::error::status_machine_error_to_rustvello(
-                        e,
-                        &invocation_id,
-                        current_status,
-                    )
-                })?;
-
-            let now_str = new_record.timestamp.to_rfc3339();
-            let status_str = status.to_string();
-            let runner_id_str = new_record.runner_id.as_ref().map(|r| r.as_str().to_owned());
-
-            tx.execute(
-                "UPDATE status_records SET status = ?1, runner_id = ?2, timestamp = ?3 WHERE invocation_id = ?4",
-                rusqlite::params![&status_str, &runner_id_str, &now_str, invocation_id.as_str()],
-            )
-            .map_err(sql_err)?;
-
-            tx.execute(
-                "UPDATE invocations SET status = ?1, updated_at = ?2 WHERE invocation_id = ?3",
-                rusqlite::params![&status_str, &now_str, invocation_id.as_str()],
-            )
-            .map_err(sql_err)?;
-
-            if status == InvocationStatus::Pending {
-                // Ownership and delivery acknowledgment are one durable commit.
-                // The queue deletion trigger also removes each reservation.
-                tx.execute("DELETE FROM broker_queue WHERE invocation_id = ?1", [invocation_id.as_str()])
-                    .map_err(sql_err)?;
-            }
-
-            tx.commit().map_err(sql_err)?;
-
-            Ok(new_record)
-
-        })
+    async fn claim_not_started(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        self.change_status(
+            invocation_id,
+            InvocationStatus::Pending,
+            Some(runner_id),
+            true,
+        )
         .await
     }
 
