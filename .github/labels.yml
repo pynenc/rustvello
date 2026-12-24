@@ -49,6 +49,9 @@
 - name: testing
   description: Adding missing tests or correcting existing tests
   color: "79e57f"
+- name: all-wheels
+  description: Build the macOS wheels on this pull request too
+  color: "ededed"
 - name: skip-changelog
   description: Changes that should be omitted from the release notes
   color: "ededed"

@@ -42,14 +42,14 @@ jobs:
       is_release: ${{ steps.check-version.outputs.is_release }}
       version: ${{ steps.compute-version.outputs.version }}
       tag: ${{ steps.check-version.outputs.tag }}
+      wheels: ${{ steps.wheels.outputs.wheels }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Choose the wheels to build (all of them)
+        id: wheels
+        run: python3 scripts/ci_wheels.py >> "$GITHUB_OUTPUT"
 
       - name: Check if version is published on PyPI
         id: check-version
@@ -85,12 +85,29 @@ jobs:
     # Dependabot PRs build no wheels and upload nothing to TestPyPI: their
     # tests run in Main CI, and their uploads filled TestPyPI's 10 GB quota.
     if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
+      wheels: ${{ steps.wheels.outputs.wheels }}
       version: ${{ steps.set-version.outputs.version }}
       pep440_version: ${{ steps.set-version.outputs.pep440_version }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
+
+      # The labels as they are now, not as they were in the event: after adding
+      # `all-wheels`, re-running this workflow is enough.
+      - name: Choose the wheels to build (macOS only with the label all-wheels)
+        id: wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: |
+          labels="$RUNNER_TEMP/labels.txt"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST" --jq '.labels[].name' > "$labels.part" \
+            && mv "$labels.part" "$labels" || echo "::warning::could not read the labels; building every wheel"
+          python3 scripts/ci_wheels.py --labels "$labels" >> "$GITHUB_OUTPUT"
 
       - name: Set PR version
         id: set-version
@@ -185,22 +202,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64
-            manylinux: auto
-          - os: ubuntu-latest
-            target: aarch64
-            manylinux: "2_28"
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            manylinux: "off"
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            manylinux: "off"
-          - os: windows-latest
-            target: x86_64
-            manylinux: "off"
+        # scripts/ci_wheels.py: every platform on main, no macOS on pull requests.
+        include: ${{ fromJSON(needs.check-version.outputs.wheels || needs.pr-version.outputs.wheels) }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -209,6 +212,17 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+
+      # macOS and Windows take 13 minutes, about half of it before the last crate
+      # and most of that for dependencies. Linux builds in a container and is not
+      # the slowest. Only main writes the cache; the workspace's own crates are
+      # never in it.
+      - name: Reuse the compiled dependencies
+        if: runner.os != 'Linux'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wheel-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Patch version for non-release builds
         if: >-
@@ -291,6 +305,17 @@ jobs:
           fi
           ls dist
 
+      - name: Every platform has its wheel
+        env:
+          WHEELS: ${{ needs.check-version.outputs.wheels }}
+        run: |
+          expected=$(jq length <<< "$WHEELS")
+          found=$(find dist -type f -name '*.whl' | wc -l)
+          if [ "$found" -ne "$expected" ]; then
+            echo "::error::$found wheels, expected $expected"
+            exit 1
+          fi
+
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -350,23 +375,44 @@ jobs:
     needs: [pr-version, build-wheels]
     if: always() && needs.pr-version.result == 'success' && needs.build-wheels.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       actions: read
     steps:
+      # A job that gets no macOS machine is cancelled after about 15 minutes and
+      # Main CI ends as failed, until someone re-runs that job. So: any job that
+      # really failed ends the wait, only cancelled jobs keep it waiting for the
+      # re-run, and nothing but a Main CI that passed lets the build through.
       - name: Wait for Main CI on this commit
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          for _ in $(seq 1 170); do
-            state=$(gh run list -R "$REPO" --workflow "Main CI" --commit "$SHA" \
-              --json status,conclusion -q '.[0] | "\(.status) \(.conclusion)"')
-            case "$state" in
-              "completed success") echo "Main CI passed on $SHA"; exit 0 ;;
-              completed*) echo "::error::Main CI ended with '$state'; this build is not published"; exit 1 ;;
-            esac
+          warned=""
+          while [ "$SECONDS" -lt $((115 * 60)) ]; do
+            run=$(gh api "repos/$REPO/actions/workflows/main.yml/runs?head_sha=$SHA&event=pull_request&per_page=1" \
+              --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.conclusion)"' || true)
+            read -r id status conclusion <<< "$run"
+            if [ "$status $conclusion" = "completed success" ]; then
+              echo "Main CI passed on $SHA"
+              exit 0
+            fi
+            if [ "$status" = completed ]; then
+              verdict=$(gh api "repos/$REPO/actions/runs/$id/jobs?filter=latest&per_page=100" --jq '
+                [.jobs[] | .conclusion // "running"]
+                | if any(IN("success", "skipped", "neutral", "cancelled", "running") | not) then "failed"
+                  elif any(IN("cancelled", "running")) then "cancelled"
+                  else "failed" end' || true)
+              if [ "$verdict" = failed ]; then
+                echo "::error::Main CI ended with '$conclusion'; this build is not published"
+                exit 1
+              fi
+              if [ "$verdict" = cancelled ] && [ -z "$warned" ]; then
+                echo "::warning::Main CI has cancelled jobs and no failed one: re-run them, this build waits"
+                warned=yes
+              fi
+            fi
             sleep 30
           done
           echo "::error::Main CI did not finish in time; this build is not published"
@@ -458,6 +504,8 @@ jobs:
               '```bash',
               `pip install --index-url https://test.pypi.org/simple/ rustvello==${version}`,
               '```',
+              '',
+              'macOS wheels are built only with the label `all-wheels`; without it, pip builds from source there.',
             ].join('\n');
             github.rest.issues.createComment({
               issue_number: context.issue.number,

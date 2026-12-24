@@ -51,6 +51,10 @@ jobs:
   quality:
     name: Code quality (lint, format, clippy)
     runs-on: ubuntu-latest
+    env:
+      # `uv run` would first build the extension on its own, without the cache,
+      # and `make install` then builds it again: 5 to 7 minutes for nothing.
+      UV_NO_SYNC: "1"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -111,6 +115,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-tests
+          # A pull request reads main's caches. Its own would push them out of
+          # the repository's 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run the Rust workspace tests
         run: make test-rust
@@ -133,6 +140,9 @@ jobs:
     env:
       # Otherwise uv takes the version in .python-version for every job.
       UV_PYTHON: ${{ matrix.python-version }}
+      # `uv run` would first build the extension on its own, without the cache,
+      # and `make install` then builds it again: 5 to 7 minutes for nothing.
+      UV_NO_SYNC: "1"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -155,6 +165,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: python-extension
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies and build the extension
         run: make install
@@ -176,6 +187,10 @@ jobs:
   check-docs:
     name: Documentation build
     runs-on: ubuntu-latest
+    env:
+      # The pages do not import the extension: do not spend 6 minutes building it.
+      UV_NO_INSTALL_WORKSPACE: "1"
+      UV_NO_SYNC: "1"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -215,6 +230,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: README blocks match the example files
         run: python scripts/readme_examples.py check

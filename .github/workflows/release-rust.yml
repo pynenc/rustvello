@@ -66,21 +66,27 @@ jobs:
 
   verify-tests:
     name: Verify tests pass
-    runs-on: ubuntu-latest
+    # The system, Python version and command of "Rust tests" in main.yml, so its
+    # cache of compiled dependencies fits.
+    runs-on: ubuntu-24.04
     needs: check-version
     if: needs.check-version.outputs.is_release == 'true' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
 
-      # rustvello-python embeds Python through PyO3 0.22, which supports up
-      # to 3.13; the runner's own Python is newer on Ubuntu 26.04.
+      # The rustvello-python crate's own tests link libpython.
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.12"
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-tests
+          save-if: false
 
       - name: Run tests
         run: cargo test --workspace --exclude py-rustvello
@@ -115,8 +121,8 @@ jobs:
             for attempt in $(seq 1 $max_retries); do
               if output=$(cargo publish -p "$crate" --no-verify 2>&1); then
                 echo "$output"
+                # cargo returns once the crate is in the index, so the next one can go out
                 echo "✅ $crate published"
-                sleep 30
                 return 0
               fi
               echo "$output"
@@ -131,11 +137,18 @@ jobs:
                 sleep 300
                 continue
               fi
+              # cargo waits a minute at most for the index; a crate that depends on
+              # one published just before may still have to wait for it
+              if echo "$output" | grep -qE "no matching package|failed to select a version"; then
+                echo "⏳ A dependency is not in the index yet, retrying in 30 seconds ($attempt/$max_retries)..."
+                sleep 30
+                continue
+              fi
               # anything else fails the job: a swallowed error published nothing for 0.5.0 and 0.5.1
               echo "❌ $crate failed to publish"
               return 1
             done
-            echo "❌ $crate still rate limited after $max_retries attempts"
+            echo "❌ $crate not published after $max_retries attempts"
             return 1
           }
 
