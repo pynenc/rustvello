@@ -62,8 +62,7 @@ def _cmd_list(_: argparse.Namespace) -> int:
 
 
 def _cmd_api_surface(args: argparse.Namespace) -> int:
-    installed = api_surface.introspect()
-    text = json.dumps(installed, indent=2, sort_keys=True) + "\n"
+    text = api_surface.snapshot_text(api_surface.introspect())
     if args.write:
         api_surface.SNAPSHOT.write_text(text)
         print(f"wrote {api_surface.SNAPSHOT}")

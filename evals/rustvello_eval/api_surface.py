@@ -3,7 +3,8 @@
 The surface is introspected from the installed ``rustvello`` wheel. A snapshot
 (``evals/api_surface.json``) is committed so the grader also works where the wheel
 is not installed; ``python evals/run.py api-surface --write`` refreshes it and the
-harness tests fail when the snapshot and the installed wheel disagree.
+harness tests fail when the snapshot and the installed wheel disagree. The snapshot
+has no version, so a release that does not change the API does not touch it.
 """
 
 from __future__ import annotations
@@ -11,12 +12,14 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import tomllib
 
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 SNAPSHOT = Path(__file__).resolve().parent.parent / "api_surface.json"
+WORKSPACE = SNAPSHOT.parent.parent / "Cargo.toml"
 
 # Methods of builtins every object has; never reported as unknown.
 _OBJECT_ATTRS = set(dir(object))
@@ -64,7 +67,14 @@ def load(prefer_installed: bool = True) -> dict[str, Any]:
             return introspect()
         except ImportError:
             pass
-    return json.loads(SNAPSHOT.read_text())
+    version = tomllib.loads(WORKSPACE.read_text())["workspace"]["package"]["version"]
+    return {**json.loads(SNAPSHOT.read_text()), "version": version}
+
+
+def snapshot_text(surface: dict[str, Any]) -> str:
+    """What the snapshot file holds for ``surface``."""
+    unversioned = {name: value for name, value in surface.items() if name != "version"}
+    return json.dumps(unversioned, indent=2, sort_keys=True) + "\n"
 
 
 @dataclass
