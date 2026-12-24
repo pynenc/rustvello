@@ -16,6 +16,7 @@ getting_started
 architecture
 async_tasks
 workflows
+python_and_rust
 retries-timeouts-cancellation
 idempotency
 configuration/index
@@ -135,9 +136,9 @@ they pass. An accepted task is not lost, and it has one final result. In a
 workflow, a saved step does not run again, and a sleep or a signal is not lost.
 
 A task can run more than once: a worker may die after a side effect and before
-it saved the result. {doc}`idempotency` shows how to make that safe. Redis,
-MongoDB and RabbitMQ work with weaker promises; {doc}`guarantees` lists each
-backend and the test behind each guarantee.
+it saved the result. {doc}`idempotency` shows how to make that safe. Redis
+and MongoDB work with weaker promises; {doc}`guarantees` lists each backend and the
+test behind each guarantee.
 
 ## See what happened
 
@@ -199,21 +200,29 @@ Arguments and results up to 1 GiB by default, stored once in the same database.
 ::::{grid-item-card} Python and Rust together
 Workers in both languages share one queue and call each other's tasks.
 
-{doc}`architecture`
+{doc}`python_and_rust`
 ::::
 
 :::::
 
+## Samples
+
+Each one runs with one command and needs no server:
+
+- [An AI agent that survives `kill -9`](https://github.com/pynenc/samples/tree/main/agent_survives_kill)
+- [A Celery app, before and after](https://github.com/pynenc/samples/tree/main/celery_before_after)
+- [A Python web app with one Rust task](https://github.com/pynenc/samples/tree/main/web_app_rust_task)
+
 ## Backends
 
-| Backend    | Rust feature    | Use it for                                      |
-| ---------- | --------------- | ----------------------------------------------- |
-| SQLite     | `sqlite`        | One machine; the file holds queue and results   |
-| PostgreSQL | `postgres`      | Several machines                                |
-| Memory     | `mem` (default) | Tests and local tries                           |
-| Redis      | `redis`         | Where Redis is already required (weaker)        |
-| MongoDB    | `mongodb`       | Where MongoDB is already required (weaker)      |
-| RabbitMQ   | `rabbitmq`      | Broker only; needs another backend for the rest |
+| Backend    | Rust feature    | Use it for                                    |
+| ---------- | --------------- | --------------------------------------------- |
+| SQLite     | `sqlite`        | One machine; the file holds queue and results |
+| PostgreSQL | `postgres`      | Several machines                              |
+| Memory     | `mem` (default) | Tests and local tries                         |
+| Redis      | `redis`         | Where Redis is already required (weaker)      |
+| MongoDB    | `mongodb`       | Where MongoDB is already required (weaker)    |
+| RabbitMQ   | `rabbitmq`      | The queue only, together with MongoDB         |
 
 The Python package includes all of them. "Weaker" is explained in
 {doc}`guarantees`.
