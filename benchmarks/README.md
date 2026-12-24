@@ -33,7 +33,8 @@ What it does:
 
 - **Refuses to start** (exit code 2) when the CPU is more than 10% busy, the load
   average is high, disk or memory is short, or the checkout is on a file system in
-  memory. It waits for a quiet machine again before every single measurement.
+  memory. It waits for a quiet machine again before every single measurement, up to
+  30 minutes; after that the measurement is skipped and the run ends with an error.
 - **Records** CPU model, cores, memory, kernel, operating system, CPU governor,
   virtualization, file system, the time of one fsync on both sides, Docker and
   package versions, load at the start and end, and CPU use before each system. It

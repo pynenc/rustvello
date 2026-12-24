@@ -335,7 +335,7 @@ def measure(args: argparse.Namespace, work: Path, run_id: str, cells: list[tuple
             name = " ".join([system, *extra])
             say(f"repetition {repetition}/{args.repetitions}, {number}/{len(cells)}: {name}")
             try:
-                before = wait_until_quiet(args, check_load=False, limit_s=300)
+                before = wait_until_quiet(args, check_load=False, limit_s=1800)
                 started = time.monotonic()
                 result = run_cell(python, system, extra, settings, work, run_id)
                 result["before"] = before
