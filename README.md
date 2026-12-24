@@ -100,9 +100,9 @@ before it saved the result, and then the whole task runs again. The invocation
 id stays the same, so you can use it as an idempotency key:
 [how to make side effects safe](docs/idempotency.md).
 
-Redis, MongoDB and RabbitMQ work too, with weaker promises. The
-[guarantee matrix](docs/guarantees.md) lists each backend, and the test behind
-each guarantee.
+Redis and MongoDB work too, with weaker promises, and RabbitMQ can hold the queue of
+an app on MongoDB. The [guarantee matrix](docs/guarantees.md) lists each backend, and
+the test behind each guarantee.
 
 ## Work that takes days
 
@@ -199,6 +199,17 @@ killed. The same data is available as JSON and through
 
 For tests, `App(dev_mode_force_sync=True)` runs tasks inline, without a worker.
 
+## Samples
+
+Each one runs with one command and needs no server:
+
+- [An AI agent that survives `kill -9`](https://github.com/pynenc/samples/tree/main/agent_survives_kill):
+  its worker is killed twice, and it waits for a person while no worker runs.
+- [A Celery app, before and after](https://github.com/pynenc/samples/tree/main/celery_before_after):
+  one small shop, written both ways.
+- [A Python web app with one Rust task](https://github.com/pynenc/samples/tree/main/web_app_rust_task):
+  FastAPI calls the Rust task like a Python one.
+
 ## Rust
 
 The same engine, with typed tasks. It needs Rust 1.99 or later; with an older
@@ -269,10 +280,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Python and Rust workers can share one queue and call each other's tasks. Other
-features: `postgres`, `redis`, `mongodb`, `rabbitmq`, or `full` for all of them.
-`cargo install rustvello-cli` adds a command line tool to inspect a SQLite
-database.
+Python and Rust workers can share one queue and call each other's tasks
+([guide](docs/python_and_rust.md)).
+
+Other features: `postgres`, `redis`, `mongodb`, `rabbitmq` (together with MongoDB), or
+`full` for all of them. `cargo install rustvello-cli` adds a command line tool to
+inspect a SQLite database.
 
 ## How it is built
 
