@@ -81,6 +81,7 @@ from rustvello.rustvello import (
     TaskConfig,
     TaskTimeoutError,
     call_task_body,
+    carry_running_invocation,
     get_current_invocation_id,
     get_current_num_retries,
     get_current_trace_context,
@@ -315,8 +316,13 @@ def _call_task_function(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
 def _run_python_task(fn: Callable[..., Any], args_json: str) -> str:
     args_dict: dict[str, str] = json.loads(args_json)
     deserialized = {key: json.loads(value) for key, value in args_dict.items()}
-    with _invocation_trace_context():
-        return json.dumps(_call_task_function(fn, deserialized))
+    carried = carry_running_invocation()
+    try:
+        with _invocation_trace_context():
+            return json.dumps(_call_task_function(fn, deserialized))
+    finally:
+        if carried is not None:
+            carried.var.reset(carried)
 
 
 class TaskLanguage(str, Enum):
@@ -1398,7 +1404,11 @@ class App:
         return Invocation(self, inv_id)
 
     def current_invocation(self) -> CurrentInvocation | None:
-        """Identity, retry count, arguments and retry carry of the task attempt running in this thread."""
+        """Identity, retry count, arguments and retry carry of the running task attempt.
+
+        Also in threads that got the attempt's context variables, such as those of
+        ``asyncio.to_thread``. ``None`` outside a task attempt.
+        """
         invocation_id = get_current_invocation_id()
         if invocation_id is None:
             return None

@@ -255,6 +255,7 @@ impl PyRustvello {
         traceparent: Option<String>,
         tracestate: Option<String>,
     ) -> PyResult<PyInvocationId> {
+        let _running = crate::running::adopt(py);
         let task_id = TaskId::try_for_language(TaskLanguage::Python, module, name)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         // Each value is already JSON text; the app stores large ones.
@@ -292,6 +293,7 @@ impl PyRustvello {
         tracestate: Option<String>,
         invocation_id: Option<&PyInvocationId>,
     ) -> PyResult<PyInvocationId> {
+        let _running = crate::running::adopt(py);
         let task_id = parse_task_id(language, module, name)?;
         // Each value is already JSON text; the app stores large ones.
         let args = SerializedArguments::from_inline(kwargs.unwrap_or_default());
@@ -340,6 +342,7 @@ impl PyRustvello {
         traceparent: Option<String>,
         tracestate: Option<String>,
     ) -> PyResult<PyInvocationId> {
+        let _running = crate::running::adopt(py);
         let task_id = parse_task_id(language, module, name)?;
         let slot = slot.take()?;
         let app = Arc::clone(&self.inner);
@@ -374,6 +377,7 @@ impl PyRustvello {
         traceparent: Option<String>,
         tracestate: Option<String>,
     ) -> PyResult<Vec<PyInvocationId>> {
+        let _running = crate::running::adopt(py);
         let task_id = parse_task_id(language, module, name)?;
         let args = kwargs_list
             .into_iter()
@@ -435,6 +439,7 @@ impl PyRustvello {
         name: &str,
         kwargs: Option<BTreeMap<String, String>>,
     ) -> PyResult<Option<String>> {
+        let _running = crate::running::adopt(py);
         let task_id = TaskId::try_for_language(TaskLanguage::Python, module, name)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         // Each value is already JSON text; the app stores large ones.
@@ -461,6 +466,7 @@ impl PyRustvello {
     /// ``AppConfig.cancellation_check_interval_seconds``; its late result is
     /// discarded, but side effects it already performed are not undone.
     fn cancel(&self, py: Python<'_>, invocation_id: &PyInvocationId) -> PyResult<bool> {
+        let _running = crate::running::adopt(py);
         let app = Arc::clone(&self.inner);
         let inv_id = invocation_id.inner.clone();
         py.detach(|| {
@@ -485,6 +491,7 @@ impl PyRustvello {
         name: &str,
         value_json: String,
     ) -> PyResult<bool> {
+        let _running = crate::running::adopt(py);
         let app = Arc::clone(&self.inner);
         let workflow_id = workflow_id.inner.clone();
         py.detach(|| {

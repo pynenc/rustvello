@@ -394,6 +394,7 @@ macro_rules! impl_py_trigger_store {
                 event_code: &str,
                 payload_json: &str,
             ) -> pyo3::PyResult<String> {
+                let _running = crate::running::adopt(py);
                 let payload: serde_json::Value =
                     serde_json::from_str(payload_json).map_err(|e| {
                         pyo3::exceptions::PyValueError::new_err(e.to_string())

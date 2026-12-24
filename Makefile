@@ -38,6 +38,11 @@ test-python: develop ## Run Python tests with pytest
 	@echo "🚀 Testing Python: Running pytest"
 	@uv run python -m pytest py-rustvello/ --cov --cov-config=pyproject.toml --cov-report=xml
 
+.PHONY: test-mixed-versions
+test-mixed-versions: ## Run a 0.15.0 worker (from PyPI) beside the installed extension
+	@echo "🚀 Testing Python: an older worker on the same queue"
+	@RUSTVELLO_TEST_MIXED_VERSIONS=1 uv run python -m pytest py-rustvello/tests/test_mixed_versions.py
+
 .PHONY: test-python-only
 test-python-only: ## Run Python tests in parallel against the already installed extension (CI, after make install)
 	@echo "🚀 Testing Python: Running pytest -n auto"
