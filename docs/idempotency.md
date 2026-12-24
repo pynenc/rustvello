@@ -31,11 +31,11 @@ may happen more than once.
 | **A timeout or cancellation of an async body.**                                                                | The body stops at its next `.await`/`await`. An effect split across awaits can be left half done, and the retry starts from the top.                                                                                       | `retry_timeout_cancel.rs::async_body_past_its_deadline_is_aborted_and_retried`, `test_retry_timeout_cancel.py::test_async_timeout_cancels_the_coroutine_and_retries` |
 | **A client repeats a submission** after an ambiguous acknowledgement (timeout, dropped connection).            | With a plain submit, this creates a second invocation. Submit with an explicit id or an idempotency key (below) to get the same invocation back.                                                                           | `publication_crash_acceptance.rs::submission_kill_at_every_boundary_and_lost_ack_replay`                                                                             |
 
-Two backend notes. **Delayed retries** are durable on SQLite and PostgreSQL
-only; on Redis, MongoDB and RabbitMQ the backend refuses the delay and the retry
-runs immediately (`suite_broker_delayed_delivery_capability`), so a
-rate-limited downstream API sees the retry sooner than configured. This does
-not duplicate a run, but it removes the spacing you may rely on. **Stale-owner
+Two backend notes. **Delayed retries** are stored by every backend, but only SQLite and
+PostgreSQL are tested with kills. On Redis, MongoDB and RabbitMQ a retry can start
+early in rare cases, so a rate-limited API may see it sooner than configured; see
+[Retries](retries-timeouts-cancellation.md#durable-delayed-retries). This does not
+duplicate a run. **Stale-owner
 recovery** is heartbeat based and not kill-tested on Redis and MongoDB (see the
 [guarantee matrix](guarantees.md)): expect the same duplicate runs there,
 with no test that bounds them.

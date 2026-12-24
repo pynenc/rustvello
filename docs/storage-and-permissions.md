@@ -104,7 +104,10 @@ next to it). Every process of the app must use the same path.
 
 ## RabbitMQ (`broker="rabbitmq"`)
 
-RabbitMQ carries only the queue; state and results stay in the backend.
+RabbitMQ carries only the queue; state and results stay in the backend. It works with
+`backend="mongo"`, `"mongo3"` and `"memory"`. SQLite, PostgreSQL and Redis need their
+own queue, because they change the queue and the status together: with them, creating
+the app fails with a configuration error.
 Queues are durable and messages persistent.
 
 | Setting        | Value                                                                                                                                                                                                                          |

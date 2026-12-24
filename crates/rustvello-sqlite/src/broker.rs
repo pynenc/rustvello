@@ -4,7 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rusqlite::OptionalExtension;
 
-use rustvello_core::broker::{validate_routing, Broker, DEFAULT_QUEUE};
+use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
@@ -45,7 +45,7 @@ impl SqliteBroker {
         queue: &str,
         task: Option<&TaskId>,
         language: Option<TaskLanguage>,
-    ) -> RustvelloResult<Option<InvocationId>> {
+    ) -> RustvelloResult<Option<Delivery>> {
         validate_routing(queue, 0.0)?;
         let db = Arc::clone(&self.db);
         let queue = queue.to_owned();
@@ -98,7 +98,10 @@ impl SqliteBroker {
                 )
                 .map_err(sql_err)?;
                 tx.commit().map_err(sql_err)?;
-                Ok(Some(InvocationId::from_string(invocation_id)))
+                Ok(Some(Delivery::new(
+                    InvocationId::from_string(invocation_id),
+                    Some(row_id),
+                )))
             } else {
                 tx.commit().map_err(sql_err)?;
                 Ok(None)
@@ -213,7 +216,8 @@ impl Broker for SqliteBroker {
         queue_name: &str,
         task_id: Option<&TaskId>,
     ) -> RustvelloResult<Option<InvocationId>> {
-        self.reserve(queue_name, task_id, None).await
+        let delivery = self.reserve(queue_name, task_id, None).await?;
+        Ok(delivery.map(|delivery| delivery.invocation_id))
     }
 
     async fn retrieve_invocation(
@@ -229,6 +233,15 @@ impl Broker for SqliteBroker {
         language: TaskLanguage,
         queue_name: &str,
     ) -> RustvelloResult<Option<InvocationId>> {
+        let delivery = self.reserve(queue_name, None, Some(language)).await?;
+        Ok(delivery.map(|delivery| delivery.invocation_id))
+    }
+
+    async fn deliver_for_language_from_queue(
+        &self,
+        language: TaskLanguage,
+        queue_name: &str,
+    ) -> RustvelloResult<Option<Delivery>> {
         self.reserve(queue_name, None, Some(language)).await
     }
 

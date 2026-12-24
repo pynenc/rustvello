@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustvello_core::broker::Broker;
 use rustvello_core::orchestrator::{
     OrchestratorConcurrency, OrchestratorQuery, OrchestratorStatus,
 };
@@ -9,10 +10,11 @@ use rustvello_core::publication::{
 };
 use rustvello_core::state_backend::StateBackendCore;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
-use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
 use rustvello_proto::invocation::{InvocationDTO, WorkflowIdentity};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
+use crate::broker::SqliteBroker;
 use crate::db::{Database, SqliteOptions, SqliteSynchronous};
 use crate::orchestrator::SqliteOrchestrator;
 use crate::publication::SqlitePublication;
@@ -330,4 +332,56 @@ async fn purging_either_port_cannot_acknowledge_a_removed_submission_replay() {
             .contains("was removed"));
         assert!(p.submit(submission()).await.unwrap());
     }
+}
+
+/// A worker got the task from the queue and is slow to take it. Meanwhile another
+/// one ran it past the queue and it failed: the slow one must not start the retry.
+#[tokio::test]
+async fn a_late_claim_does_not_start_the_retry_before_its_delay() {
+    let db = Arc::new(Database::in_memory().unwrap());
+    let publication = SqlitePublication::new(Arc::clone(&db));
+    let broker = SqliteBroker::new(Arc::clone(&db));
+    let control = SqliteOrchestrator::new(Arc::clone(&db));
+    let submission = submission();
+    let (id, route) = (
+        submission.invocation.invocation_id.clone(),
+        submission.route.clone(),
+    );
+    publication.submit(submission).await.unwrap();
+    let deliver = || broker.deliver_for_language_from_queue(TaskLanguage::Rust, "critical");
+    let (slow, fast) = (RunnerId::new(), RunnerId::new());
+
+    let late = deliver().await.unwrap().unwrap();
+    assert_eq!(late.invocation_id, id);
+    publication.claim_not_started(&id, &fast).await.unwrap();
+    let delay = Duration::from_millis(300);
+    for change in [
+        PublicationChange::Status(InvocationStatus::Running),
+        PublicationChange::DelayedRetry { route, delay },
+    ] {
+        publication.change(&id, &fast, change, true).await.unwrap();
+    }
+
+    let refused = publication
+        .claim_delivered(&id, &slow, late.entry.unwrap())
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(rustvello_core::error::RustvelloError::InvalidStatusTransition { .. })
+        ),
+        "{refused:?}"
+    );
+    let stored = control.get_invocation_status(&id).await.unwrap();
+    assert_eq!(stored.status, InvocationStatus::Retry);
+    assert!(deliver().await.unwrap().is_none(), "the retry is not due");
+
+    tokio::time::sleep(delay + Duration::from_millis(50)).await;
+    let due = deliver().await.unwrap().unwrap();
+    let record = publication
+        .claim_delivered(&id, &slow, due.entry.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, InvocationStatus::Pending);
 }
