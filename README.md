@@ -91,7 +91,9 @@ does not ship unless they pass. They check that:
 - an accepted task is not lost;
 - a task has one final result, even if a stalled worker comes back later;
 - a retry that waits for its delay survives a crash, and so does a trigger that
-  is firing.
+  is firing;
+- in a workflow, a saved step does not run again, and a sleep or a signal is not
+  lost.
 
 **A task can run more than once.** A worker may die after it charged a card and
 before it saved the result, and then the whole task runs again. The invocation
@@ -101,6 +103,68 @@ id stays the same, so you can use it as an idempotency key:
 Redis, MongoDB and RabbitMQ work too, with weaker promises. The
 [guarantee matrix](docs/guarantees.md) lists each backend, and the test behind
 each guarantee.
+
+## Work that takes days
+
+A workflow is one function that can wait for a person, or sleep for two weeks:
+
+<!-- readme-example: docs/_static/examples/approval.py -->
+
+```python
+"""A refund that waits for a person, and holds no worker while it waits."""
+
+from datetime import timedelta
+
+from rustvello import App, workflow_root
+
+app = App(backend="sqlite", db_path="./tasks.db")
+
+
+def ask_manager(order_id: str) -> None:
+    """Send your mail or chat message here."""
+    print(f"refund {order_id}?")
+
+
+@app.workflow
+def refund(order_id: str) -> str:
+    """Ask once, then wait for up to a week."""
+    root = workflow_root()
+    root.step("ask", ask_manager, order_id)
+    answer = root.wait_signal("approval", timeout=timedelta(days=7))
+    return f"{order_id} {'refunded' if answer['ok'] else 'refused'}"
+
+
+if __name__ == "__main__":
+    app.run(block=False)
+    workflow = refund("order-1")
+    # From your web app, days later:
+    app.send_signal(workflow, "approval", {"ok": True})
+    print(workflow.result(timeout=30))
+    app.stop()
+```
+
+It prints `refund order-1?` and `order-1 refunded`. While a workflow waits it holds
+no worker, and the wait survives a crash. `root.sleep("trial", timedelta(days=14))`
+works the same way. After a wait, a retry or a dead worker, the body runs again from
+the start, and a finished step returns its saved result instead of running again
+([guide](docs/workflows.md#saved-steps)).
+
+**AI agents.** With `pip install "rustvello[pydantic-ai]"`, each model request and
+each tool call of a [Pydantic AI](https://pydantic.dev/docs/ai/) agent is a saved step,
+so a crash does not make you pay again for the finished ones.
+[This demo](docs/_static/examples/pydantic_ai_agent.py) needs no API key. It kills the
+worker inside the `book` tool, and lists what ran:
+
+```text
+model …:step:1
+weather …:step:2
+book …:step:3
+book …:step:3
+model …:step:4
+```
+
+`book` was interrupted, so it ran again, with the same key for the hotel's system
+([guide](docs/pydantic_ai.md)).
 
 ## See what happened
 
@@ -127,11 +191,9 @@ killed. The same data is available as JSON and through
   a time for each customer.
 - **Queues and priorities**, and idempotency keys for repeated submissions.
 - **Normal and `async` functions**, in Python and in Rust.
-- **Workflows when you need them**: groups, chains and chords that hold no
-  worker while they wait ([guide](docs/workflows.md)).
-- **Saved steps in a workflow**: after a retry or a dead worker the body runs
-  again from the start, and a finished step returns its saved result instead of
-  running again ([guide](docs/workflows.md#saved-steps)).
+- **Workflows when you need them**: saved steps, sleeps and signals, and groups,
+  chains and chords. None of them holds a worker while it waits
+  ([guide](docs/workflows.md)).
 - **Large arguments and results**, up to 1 GiB by default, stored once in the
   same database ([guide](docs/payloads.md)).
 
