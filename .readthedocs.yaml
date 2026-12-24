@@ -10,5 +10,6 @@ build:
     python: "3.12"
   commands:
     - pip install uv
-    - uv sync --all-extras --group docs
-    - uv run --group docs python -m sphinx -b html docs/ $READTHEDOCS_OUTPUT/html
+    # The docs read no compiled code: do not build the Rust extension here.
+    - uv sync --only-group docs
+    - uv run --no-sync python -m sphinx -b html docs/ $READTHEDOCS_OUTPUT/html
