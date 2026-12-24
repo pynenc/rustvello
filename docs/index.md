@@ -131,7 +131,8 @@ default is 5 minutes ({doc}`configuration/index`).
 
 On **SQLite** and **PostgreSQL**, tests kill the process at each step of
 submitting, retrying and finishing a task, and a release does not ship unless
-they pass. An accepted task is not lost, and it has one final result.
+they pass. An accepted task is not lost, and it has one final result. In a
+workflow, a saved step does not run again, and a sleep or a signal is not lost.
 
 A task can run more than once: a worker may die after a side effect and before
 it saved the result. {doc}`idempotency` shows how to make that safe. Redis,
@@ -175,11 +176,18 @@ One run at a time per task, per set of arguments or per key, such as a customer.
 ::::
 
 ::::{grid-item-card} Workflows when you need them
-Groups, chains and chords that hold no worker while they wait. A retried
-workflow runs its body again from the start, and its finished steps return their
-saved result instead of running again.
+Sleep for two weeks or wait for a person, and hold no worker meanwhile. After a
+wait or a retry the body runs again from the start, and its finished steps return
+their saved result instead of running again.
 
 {doc}`workflows`
+::::
+
+::::{grid-item-card} AI agents
+Each model request and tool call of a Pydantic AI agent is a saved step, so a
+crash does not make you pay again for the finished ones.
+
+{doc}`pydantic_ai`
 ::::
 
 ::::{grid-item-card} Large values
