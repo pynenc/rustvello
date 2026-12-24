@@ -16,6 +16,9 @@ from typing import Any
 MAIN = {
     "rustvello-sqlite (idle_sleep_ms=50)": "rustvello-sqlite",
     "rustvello-postgres (idle_sleep_ms=50)": "rustvello-postgres",
+    "rustvello-redis (idle_sleep_ms=50)": "rustvello-redis",
+    "rustvello-mongo (idle_sleep_ms=50)": "rustvello-mongo",
+    "rustvello-rabbitmq (idle_sleep_ms=50)": "rustvello-rabbitmq",
     "celery-redis": "celery-redis",
     "celery-rabbitmq": "celery-rabbitmq",
     "dbos-postgres (poll_ms=1000, slots=4)": "dbos-postgres, 1 s poll (its default)",
@@ -30,6 +33,9 @@ TUNED = {
 SERVICES = {
     "rustvello-sqlite": "none",
     "rustvello-postgres": "PostgreSQL",
+    "rustvello-redis": "Redis",
+    "rustvello-mongo": "MongoDB",
+    "rustvello-rabbitmq": "RabbitMQ + MongoDB",
     "celery-redis": "Redis",
     "celery-rabbitmq": "RabbitMQ + PostgreSQL",
     "dbos-postgres": "PostgreSQL",

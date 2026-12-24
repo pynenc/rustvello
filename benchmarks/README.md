@@ -34,7 +34,7 @@ What it does:
 - **Refuses to start** (exit code 2) when the CPU is more than 10% busy, the load
   average is high, disk or memory is short, or the checkout is on a file system in
   memory. It waits for a quiet machine again before every single measurement, up to
-  30 minutes; after that the measurement is skipped and the run ends with an error.
+  4 hours; after that the measurement is skipped and the run ends with an error.
 - **Records** CPU model, cores, memory, kernel, operating system, CPU governor,
   virtualization, file system, the time of one fsync on both sides, Docker and
   package versions, load at the start and end, and CPU use before each system. It
@@ -70,7 +70,8 @@ make bench-down     # remove the containers and their volumes
 
 `make bench` measures each system once and does not check whether the machine is
 quiet. Options: `uv run --no-project --with psutil python benchmarks/run.py --help`. Ports can be moved
-with `RVBENCH_REDIS_PORT`, `RVBENCH_AMQP_PORT` and `RVBENCH_POSTGRES_PORT`.
+with `RVBENCH_REDIS_PORT`, `RVBENCH_AMQP_PORT`, `RVBENCH_POSTGRES_PORT` and
+`RVBENCH_MONGO_PORT`.
 
 Versions are pinned in [`requirements.txt`](requirements.txt) (Python packages) and
 [`docker-compose.yml`](docker-compose.yml) (images).
@@ -81,9 +82,20 @@ Versions are pinned in [`requirements.txt`](requirements.txt) (Python packages) 
 | -------------------- | ----------------------------------------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `rustvello-sqlite`   | SQLite file (host disk)                   | same SQLite file           | WAL, `synchronous=FULL`; queue, state and result change in one transaction                                                   |
 | `rustvello-postgres` | PostgreSQL 16 (container)                 | same database              | PostgreSQL defaults: `fsync=on`, `synchronous_commit=on`                                                                     |
+| `rustvello-redis`    | Redis 7.4 (container)                     | same Redis                 | as `celery-redis`: `appendonly yes`, `appendfsync always`                                                                    |
+| `rustvello-mongo`    | MongoDB 8.0 (container)                   | same database              | `w=1`, `journal=true`: a write is confirmed once it is in the journal on disk                                                |
+| `rustvello-rabbitmq` | RabbitMQ 3.13 (container), durable queues | MongoDB 8.0 (container)    | persistent messages, publisher confirms; MongoDB as above                                                                    |
 | `celery-redis`       | Redis 7.4 (container)                     | same Redis                 | `appendonly yes`, `appendfsync always`; `task_acks_late`, `task_reject_on_worker_lost`, `visibility_timeout`                 |
 | `celery-rabbitmq`    | RabbitMQ 3.13 (container), durable queues | PostgreSQL 16 (SQLAlchemy) | persistent messages (Celery default), publisher confirms (`confirm_publish`), `task_acks_late`, `task_reject_on_worker_lost` |
 | `dbos-postgres`      | PostgreSQL 16 (container)                 | same database              | PostgreSQL defaults, as above; every enqueue, start and result is a committed row                                            |
+
+**Not all promises are equal.** Every system writes to disk before it confirms a task.
+But only Rustvello on SQLite and PostgreSQL changes queue, state and result in one
+transaction, with tests that kill the process at each step. On Redis, MongoDB and
+RabbitMQ most promises are "best effort"
+([guarantee matrix](../docs/guarantees.md)): compare their numbers with that in mind.
+RabbitMQ carries only the queue, and works with MongoDB (or memory) for the rest, not
+with SQLite, PostgreSQL or Redis.
 
 Common settings: 4 worker slots (Rustvello: 4 threads in one worker process;
 Celery: prefork pool with 4 children; DBOS: a queue with `worker_concurrency=4`
