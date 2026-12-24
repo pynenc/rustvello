@@ -1,0 +1,752 @@
+{
+    "started": "2026-12-24T06:41:22+00:00",
+    "command": "benchmarks/run_all.py --rustvello-version 0.16.0",
+    "repetition": 3,
+    "settings": {
+        "rate": 20.0,
+        "latency_tasks": 200,
+        "burst_tasks": 300,
+        "recovery_trials": 3,
+        "recover_after": 5,
+        "poll_ms": 5.0
+    },
+    "machine": {
+        "platform": "Linux-6.18.65-x86_64-with-glibc2.36",
+        "kernel": "Linux 6.18.65",
+        "machine": "x86_64",
+        "cpu": "AMD Ryzen 7 5700G with Radeon Graphics",
+        "cpus": 16,
+        "physical_cores": 8,
+        "memory_gb": 66.7,
+        "python": "3.12.12",
+        "os": "Debian GNU/Linux 12 (bookworm)",
+        "cpu_governor": "powersave",
+        "load_average_at_start": [3.87, 22.67, 24.42],
+        "docker_engine": "29.9.3",
+        "other_running_containers": 3,
+        "sqlite_file_system": "ext4",
+        "sqlite_fsync_median_ms": 2.791,
+        "container_storage_driver": "overlay2",
+        "container_fsync_mean_ms": 2.814,
+        "load_average_at_end": [1.58, 4.85, 11.48]
+    },
+    "versions": {
+        "rustvello": "0.16.0",
+        "celery": "5.6.3",
+        "dbos": "3.9.0",
+        "kombu": "5.6.2",
+        "redis": "8.1.0",
+        "SQLAlchemy": "2.1.1",
+        "psycopg": "3.3.6",
+        "psutil": "7.2.2"
+    },
+    "images": {
+        "rvbench-redis": "redis:7.4.1-alpine sha256:87b460005bd3a6621dabf2855ec42bf96b1b6d044b6109bd9736128ab178ddec",
+        "rvbench-rabbitmq": "rabbitmq:3.13.7-alpine sha256:5f3394787e6c8e30dbe74334e06fca9426943d21dbf1e5abd38b234c5ec1a5cd",
+        "rvbench-postgres": "postgres:16 sha256:ed7ec702e8139f8857382358c4cdd18602c4f57bfc30e03d7f53ddc1ca3fe4e5"
+    },
+    "results": [
+        {
+            "system": "rustvello-sqlite (idle_sleep_ms=50)",
+            "worker_ready_s": 0.8,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 50,
+                "end_to_end_ms": {
+                    "p50": 34.6,
+                    "p95": 55.1,
+                    "p99": 60.2,
+                    "max": 63.5,
+                    "mean": 36.3
+                },
+                "submit_to_executed_ms": {
+                    "p50": 29.6,
+                    "p95": 50.0,
+                    "p99": 53.3,
+                    "max": 58.7,
+                    "mean": 30.1
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 204.0,
+                "completed_per_s": 49.9,
+                "all_results_read_s": 6.03,
+                "worker_cpu_s": 0.6,
+                "client_cpu_s": 0.57,
+                "worker_peak_rss_mb": 43.9,
+                "worker_pss_mb": 33.3,
+                "storage_cpu_s": {},
+                "storage_memory": {}
+            },
+            "bulk": {
+                "call": "submit_many (one transaction per 500 tasks)",
+                "tasks": 300,
+                "submit_per_s": 7572.5,
+                "completed_per_s": 62.3,
+                "all_results_read_s": 4.82,
+                "worker_cpu_s": 0.62,
+                "client_cpu_s": 0.37,
+                "worker_peak_rss_mb": 44.3,
+                "worker_pss_mb": 33.6,
+                "storage_cpu_s": {},
+                "storage_memory": {}
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.24,
+                "storage_cpu_s": {}
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [6.51, 7.49, 7.51],
+                "median_s": 7.49,
+                "body_executions": [2, 2, 2]
+            },
+            "before": {
+                "cpu_busy_percent": 10.0,
+                "cpu_iowait_percent": 0.2,
+                "cpu_steal_percent": 0.0,
+                "load_average": [3.77, 14.68, 22.21],
+                "memory_available_gb": 56.2
+            },
+            "wall_s": 58
+        },
+        {
+            "system": "rustvello-postgres (idle_sleep_ms=50)",
+            "worker_ready_s": 0.64,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 50,
+                "end_to_end_ms": {
+                    "p50": 30.1,
+                    "p95": 56.2,
+                    "p99": 61.8,
+                    "max": 105.2,
+                    "mean": 32.9
+                },
+                "submit_to_executed_ms": {
+                    "p50": 23.9,
+                    "p95": 50.3,
+                    "p99": 55.5,
+                    "max": 77.6,
+                    "mean": 27.2
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 332.5,
+                "completed_per_s": 282.5,
+                "all_results_read_s": 1.07,
+                "worker_cpu_s": 0.37,
+                "client_cpu_s": 0.29,
+                "worker_peak_rss_mb": 41.2,
+                "worker_pss_mb": 30.8,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 1.37
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "83.8MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "submit_many (one transaction per 500 tasks)",
+                "tasks": 300,
+                "submit_per_s": 10369.9,
+                "completed_per_s": 239.7,
+                "all_results_read_s": 1.26,
+                "worker_cpu_s": 0.36,
+                "client_cpu_s": 0.16,
+                "worker_peak_rss_mb": 41.3,
+                "worker_pss_mb": 30.8,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 1.17
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "84.23MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.14,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.91
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [6.77, 7.0, 7.15],
+                "median_s": 7.0,
+                "body_executions": [2, 2, 2]
+            },
+            "before": {
+                "cpu_busy_percent": 9.4,
+                "cpu_iowait_percent": 0.6,
+                "cpu_steal_percent": 0.0,
+                "load_average": [2.84, 12.45, 20.97],
+                "memory_available_gb": 56.8
+            },
+            "wall_s": 52
+        },
+        {
+            "system": "celery-redis",
+            "worker_ready_s": 1.07,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 0,
+                "end_to_end_ms": {
+                    "p50": 12.0,
+                    "p95": 13.1,
+                    "p99": 15.6,
+                    "max": 24.1,
+                    "mean": 12.2
+                },
+                "submit_to_executed_ms": {
+                    "p50": 8.1,
+                    "p95": 9.2,
+                    "p99": 11.4,
+                    "max": 17.2,
+                    "mean": 8.3
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 174.8,
+                "completed_per_s": 85.0,
+                "all_results_read_s": 3.63,
+                "worker_cpu_s": 0.69,
+                "client_cpu_s": 0.67,
+                "worker_peak_rss_mb": 249.6,
+                "worker_pss_mb": 135.1,
+                "storage_cpu_s": {
+                    "rvbench-redis": 0.17
+                },
+                "storage_memory": {
+                    "rvbench-redis": "7.59MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "group().apply_async() (one message per task)",
+                "tasks": 300,
+                "submit_per_s": 174.6,
+                "completed_per_s": 83.2,
+                "all_results_read_s": 3.74,
+                "worker_cpu_s": 0.76,
+                "client_cpu_s": 0.81,
+                "worker_peak_rss_mb": 251.5,
+                "worker_pss_mb": 138.5,
+                "storage_cpu_s": {
+                    "rvbench-redis": 0.2
+                },
+                "storage_memory": {
+                    "rvbench-redis": "8.27MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.0,
+                "storage_cpu_s": {
+                    "rvbench-redis": 0.07
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [102.96, 103.01, 102.96],
+                "median_s": 102.96,
+                "body_executions": [2, 2, 2]
+            },
+            "before": {
+                "cpu_busy_percent": 9.2,
+                "cpu_iowait_percent": 0.2,
+                "cpu_steal_percent": 0.0,
+                "load_average": [1.75, 6.94, 14.6],
+                "memory_available_gb": 44.9
+            },
+            "wall_s": 343
+        },
+        {
+            "system": "celery-rabbitmq",
+            "worker_ready_s": 1.51,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 0,
+                "end_to_end_ms": {
+                    "p50": 17.1,
+                    "p95": 19.7,
+                    "p99": 23.0,
+                    "max": 46.0,
+                    "mean": 17.6
+                },
+                "submit_to_executed_ms": {
+                    "p50": 2.1,
+                    "p95": 2.6,
+                    "p99": 3.2,
+                    "max": 4.0,
+                    "mean": 2.2
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 255.5,
+                "completed_per_s": 256.0,
+                "all_results_read_s": 4.87,
+                "worker_cpu_s": 0.83,
+                "client_cpu_s": 2.4,
+                "worker_peak_rss_mb": 367.2,
+                "worker_pss_mb": 207.9,
+                "storage_cpu_s": {
+                    "rvbench-rabbitmq": 0.17,
+                    "rvbench-postgres": 2.27
+                },
+                "storage_memory": {
+                    "rvbench-rabbitmq": "122.3MiB / 62.16GiB",
+                    "rvbench-postgres": "77.14MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "group().apply_async() (one message per task)",
+                "tasks": 300,
+                "submit_per_s": 259.4,
+                "completed_per_s": 260.1,
+                "all_results_read_s": 4.86,
+                "worker_cpu_s": 0.71,
+                "client_cpu_s": 2.39,
+                "worker_peak_rss_mb": 367.3,
+                "worker_pss_mb": 208.0,
+                "storage_cpu_s": {
+                    "rvbench-rabbitmq": 0.16,
+                    "rvbench-postgres": 2.27
+                },
+                "storage_memory": {
+                    "rvbench-rabbitmq": "122.2MiB / 62.16GiB",
+                    "rvbench-postgres": "76.86MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.0,
+                "storage_cpu_s": {
+                    "rvbench-rabbitmq": 0.05,
+                    "rvbench-postgres": 0.03
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [3.43, 3.44, 3.52],
+                "median_s": 3.44,
+                "body_executions": [2, 2, 2]
+            },
+            "before": {
+                "cpu_busy_percent": 7.8,
+                "cpu_iowait_percent": 0.2,
+                "cpu_steal_percent": 0.0,
+                "load_average": [2.92, 3.97, 10.47],
+                "memory_available_gb": 57.3
+            },
+            "wall_s": 53
+        },
+        {
+            "system": "dbos-postgres (poll_ms=1000, slots=4)",
+            "worker_ready_s": 10.05,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 1000,
+                "end_to_end_ms": {
+                    "p50": 537.8,
+                    "p95": 1000.7,
+                    "p99": 1023.4,
+                    "max": 1032.5,
+                    "mean": 539.4
+                },
+                "submit_to_executed_ms": {
+                    "p50": 530.7,
+                    "p95": 997.1,
+                    "p99": 1019.2,
+                    "max": 1029.8,
+                    "mean": 534.1
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 538.5,
+                "completed_per_s": 3.9,
+                "all_results_read_s": 76.42,
+                "worker_cpu_s": 1.32,
+                "client_cpu_s": 16.32,
+                "worker_peak_rss_mb": 74.8,
+                "worker_pss_mb": 63.1,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 3.05
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "96.47MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "enqueue_in_transaction (one transaction, one insert per task)",
+                "tasks": 300,
+                "submit_per_s": 448.8,
+                "completed_per_s": 3.9,
+                "all_results_read_s": 77.77,
+                "worker_cpu_s": 2.22,
+                "client_cpu_s": 26.0,
+                "worker_peak_rss_mb": 74.9,
+                "worker_pss_mb": 63.1,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 5.13
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "97.79MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.13,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.1
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [4.97, 4.59, 4.79],
+                "median_s": 4.79,
+                "body_executions": [2, 2, 2]
+            },
+            "notes": {
+                "recovery": "The replacement worker starts with the same executor id, so DBOS recovers the workflow at startup. Without DBOS Conductor no other worker notices the death by itself."
+            },
+            "before": {
+                "cpu_busy_percent": 6.7,
+                "cpu_iowait_percent": 0.3,
+                "cpu_steal_percent": 0.0,
+                "load_average": [2.53, 3.72, 10.01],
+                "memory_available_gb": 57.6
+            },
+            "wall_s": 412
+        },
+        {
+            "system": "rustvello-sqlite (idle_sleep_ms=5)",
+            "worker_ready_s": 0.61,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 5,
+                "end_to_end_ms": {
+                    "p50": 24.5,
+                    "p95": 34.7,
+                    "p99": 40.7,
+                    "max": 42.7,
+                    "mean": 25.6
+                },
+                "submit_to_executed_ms": {
+                    "p50": 18.0,
+                    "p95": 27.5,
+                    "p99": 35.8,
+                    "max": 36.0,
+                    "mean": 19.2
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 75.7,
+                "completed_per_s": 48.3,
+                "all_results_read_s": 6.22,
+                "worker_cpu_s": 0.67,
+                "client_cpu_s": 0.56,
+                "worker_peak_rss_mb": 43.9,
+                "worker_pss_mb": 33.4,
+                "storage_cpu_s": {},
+                "storage_memory": {}
+            },
+            "bulk": {
+                "call": "submit_many (one transaction per 500 tasks)",
+                "tasks": 300,
+                "submit_per_s": 8601.7,
+                "completed_per_s": 63.5,
+                "all_results_read_s": 4.74,
+                "worker_cpu_s": 0.64,
+                "client_cpu_s": 0.37,
+                "worker_peak_rss_mb": 44.3,
+                "worker_pss_mb": 33.7,
+                "storage_cpu_s": {},
+                "storage_memory": {}
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 1.39,
+                "storage_cpu_s": {}
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [6.53, 6.85, 6.79],
+                "median_s": 6.79,
+                "body_executions": [2, 2, 2]
+            },
+            "before": {
+                "cpu_busy_percent": 8.6,
+                "cpu_iowait_percent": 7.9,
+                "cpu_steal_percent": 0.0,
+                "load_average": [8.76, 15.1, 19.27],
+                "memory_available_gb": 50.9
+            },
+            "wall_s": 55
+        },
+        {
+            "system": "rustvello-postgres (idle_sleep_ms=5)",
+            "worker_ready_s": 0.52,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 5,
+                "end_to_end_ms": {
+                    "p50": 19.1,
+                    "p95": 19.5,
+                    "p99": 19.6,
+                    "max": 24.8,
+                    "mean": 17.7
+                },
+                "submit_to_executed_ms": {
+                    "p50": 12.2,
+                    "p95": 15.6,
+                    "p99": 16.7,
+                    "max": 16.8,
+                    "mean": 12.5
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 339.9,
+                "completed_per_s": 290.5,
+                "all_results_read_s": 1.04,
+                "worker_cpu_s": 0.37,
+                "client_cpu_s": 0.27,
+                "worker_peak_rss_mb": 41.2,
+                "worker_pss_mb": 30.9,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 1.32
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "83.57MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "submit_many (one transaction per 500 tasks)",
+                "tasks": 300,
+                "submit_per_s": 9505.1,
+                "completed_per_s": 282.0,
+                "all_results_read_s": 1.07,
+                "worker_cpu_s": 0.39,
+                "client_cpu_s": 0.14,
+                "worker_peak_rss_mb": 41.3,
+                "worker_pss_mb": 31.0,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 1.1
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "84.25MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.61,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 3.18
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [7.49, 7.47, 7.49],
+                "median_s": 7.49,
+                "body_executions": [2, 2, 2]
+            },
+            "before": {
+                "cpu_busy_percent": 6.7,
+                "cpu_iowait_percent": 2.1,
+                "cpu_steal_percent": 0.0,
+                "load_average": [9.79, 12.64, 16.14],
+                "memory_available_gb": 57.4
+            },
+            "wall_s": 50
+        },
+        {
+            "system": "dbos-postgres (poll_ms=5, slots=4)",
+            "worker_ready_s": 2.09,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 5,
+                "end_to_end_ms": {
+                    "p50": 16.3,
+                    "p95": 22.8,
+                    "p99": 24.0,
+                    "max": 48.3,
+                    "mean": 18.1
+                },
+                "submit_to_executed_ms": {
+                    "p50": 12.9,
+                    "p95": 16.0,
+                    "p99": 17.7,
+                    "max": 42.5,
+                    "mean": 12.8
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 505.4,
+                "completed_per_s": 282.4,
+                "all_results_read_s": 1.07,
+                "worker_cpu_s": 0.59,
+                "client_cpu_s": 0.43,
+                "worker_peak_rss_mb": 74.6,
+                "worker_pss_mb": 63.1,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.41
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "96.99MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "enqueue_in_transaction (one transaction, one insert per task)",
+                "tasks": 300,
+                "submit_per_s": 1300.2,
+                "completed_per_s": 224.8,
+                "all_results_read_s": 1.34,
+                "worker_cpu_s": 0.7,
+                "client_cpu_s": 0.54,
+                "worker_peak_rss_mb": 74.6,
+                "worker_pss_mb": 63.1,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.56
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "101MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 1.78,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.66
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [2.96, 2.94, 2.94],
+                "median_s": 2.94,
+                "body_executions": [2, 2, 2]
+            },
+            "notes": {
+                "recovery": "The replacement worker starts with the same executor id, so DBOS recovers the workflow at startup. Without DBOS Conductor no other worker notices the death by itself."
+            },
+            "before": {
+                "cpu_busy_percent": 3.9,
+                "cpu_iowait_percent": 0.3,
+                "cpu_steal_percent": 0.0,
+                "load_average": [4.99, 10.91, 15.37],
+                "memory_available_gb": 58.3
+            },
+            "wall_s": 40
+        },
+        {
+            "system": "dbos-postgres (poll_ms=1000, slots=no limit)",
+            "worker_ready_s": 10.13,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 1000,
+                "end_to_end_ms": {
+                    "p50": 538.8,
+                    "p95": 1002.3,
+                    "p99": 1031.9,
+                    "max": 1036.9,
+                    "mean": 542.0
+                },
+                "submit_to_executed_ms": {
+                    "p50": 531.1,
+                    "p95": 995.9,
+                    "p99": 1026.4,
+                    "max": 1029.6,
+                    "mean": 536.4
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 513.3,
+                "completed_per_s": 261.8,
+                "all_results_read_s": 1.26,
+                "worker_cpu_s": 0.32,
+                "client_cpu_s": 0.46,
+                "worker_peak_rss_mb": 78.5,
+                "worker_pss_mb": 67.8,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.43
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "134.9MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "enqueue_in_transaction (one transaction, one insert per task)",
+                "tasks": 300,
+                "submit_per_s": 1355.7,
+                "completed_per_s": 323.9,
+                "all_results_read_s": 1.04,
+                "worker_cpu_s": 0.23,
+                "client_cpu_s": 0.45,
+                "worker_peak_rss_mb": 82.6,
+                "worker_pss_mb": 71.5,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.24
+                },
+                "storage_memory": {
+                    "rvbench-postgres": "136.1MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.07,
+                "storage_cpu_s": {
+                    "rvbench-postgres": 0.07
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [4.03, 3.99, 4.0],
+                "median_s": 4.0,
+                "body_executions": [2, 2, 2]
+            },
+            "notes": {
+                "recovery": "The replacement worker starts with the same executor id, so DBOS recovers the workflow at startup. Without DBOS Conductor no other worker notices the death by itself."
+            },
+            "before": {
+                "cpu_busy_percent": 6.6,
+                "cpu_iowait_percent": 0.2,
+                "cpu_steal_percent": 0.0,
+                "load_average": [3.0, 9.54, 14.69],
+                "memory_available_gb": 58.2
+            },
+            "wall_s": 256
+        }
+    ],
+    "failures": [
+        {
+            "system": "dbos-postgres --dbos-poll-ms 50",
+            "error": "RuntimeError"
+        }
+    ]
+}
