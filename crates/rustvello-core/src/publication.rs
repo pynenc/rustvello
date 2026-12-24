@@ -6,11 +6,13 @@ use async_trait::async_trait;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::InvocationDTO;
+use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::error::{RustvelloError, RustvelloResult, TaskError};
 use crate::orchestrator::ParkedInvocation;
 use crate::state_backend::StoredRunnerContext;
+use crate::suspension::SignalOutcome;
 
 /// An identity shared only by ports backed by the same transaction manager.
 pub type PublicationDomain = Arc<str>;
@@ -32,6 +34,21 @@ pub struct SubmissionPublication {
     pub route: PublicationRoute,
 }
 
+/// End the attempt of a waiting workflow, in one transaction: the status becomes
+/// `Retry` (with its history entry) and the concurrency place is released as for
+/// a retry, but the retry counter stays as it is; `waiting` is stored under
+/// [`WAITING_KEY`](crate::suspension::WAITING_KEY); the queued entry is due after
+/// `delay`, or at once when `signal_key` already has a value. The check and
+/// [`RuntimePublication::send_signal`] must exclude each other (lock the status
+/// row first), or a signal sent meanwhile is missed.
+#[derive(Clone)]
+pub struct SuspendPublication {
+    pub route: PublicationRoute,
+    pub delay: std::time::Duration,
+    pub waiting: Payload,
+    pub signal_key: Option<String>,
+}
+
 #[derive(Clone)]
 pub enum PublicationChange {
     Status(InvocationStatus),
@@ -43,6 +60,10 @@ pub enum PublicationChange {
         route: PublicationRoute,
         delay: std::time::Duration,
     },
+    /// The attempt ends and the workflow waits ([`crate::suspension`]).
+    /// Only sent to publications that return `true` from
+    /// [`RuntimePublication::suspends_in_transaction`].
+    Suspend(SuspendPublication),
     Reroute(PublicationRoute),
     /// Refused by the concurrency limit with `on_concurrency_limit = wait`:
     /// set `ConcurrencyControlled`, drop the queued entry and park the run.
@@ -55,7 +76,7 @@ pub enum PublicationChange {
         route: PublicationRoute,
     },
     /// The sealed result (a reference when large).
-    Success(rustvello_proto::payload::Payload),
+    Success(Payload),
     Failure(TaskError),
 }
 
@@ -91,6 +112,28 @@ pub trait RuntimePublication: Send + Sync {
         Err(RustvelloError::NotSupported {
             backend: "publication".to_owned(),
             method: "wake_parked".to_owned(),
+        })
+    }
+
+    /// Whether [`PublicationChange::Suspend`] and [`Self::send_signal`] work.
+    /// When `false`, the orchestrator does the same in separate writes.
+    fn suspends_in_transaction(&self) -> bool {
+        false
+    }
+
+    /// Store the signal `name` of a workflow unless it has one, and make the
+    /// queued entry of a workflow that waits for it due now, in one
+    /// transaction. An unknown invocation is `InvocationNotFound`.
+    async fn send_signal(
+        &self,
+        workflow_id: &InvocationId,
+        name: &str,
+        value: &Payload,
+    ) -> RustvelloResult<SignalOutcome> {
+        let _ = (workflow_id, name, value);
+        Err(RustvelloError::NotSupported {
+            backend: "publication".to_owned(),
+            method: "send_signal".to_owned(),
         })
     }
 

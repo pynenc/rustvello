@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustvello_core::context::{
     AttemptSignal, InvocationContext, RunnerContext, ATTEMPT_SIGNAL, RUNNER_CTX,
@@ -19,8 +19,9 @@ use rustvello_core::observability::{
     WorkerTelemetryContext, WorkflowLifecycleEvent,
 };
 use rustvello_core::state_backend::StateBackend;
+use rustvello_core::steps::Suspended;
 use rustvello_proto::call::SerializedArguments;
-use rustvello_proto::config::AppConfig;
+use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::InvocationStatus;
 
@@ -113,16 +114,19 @@ async fn execute_invocation_scoped(
                 from_status,
                 to_status
             );
-            deps.lifecycle
-                .release_nontransactional_concurrency_slot(invocation_id)
-                .await?;
+            // The place belongs to the worker that has the run now, if any.
+            if !matches!(
+                from_status,
+                InvocationStatus::Pending | InvocationStatus::Running
+            ) {
+                deps.lifecycle
+                    .release_nontransactional_concurrency_slot(invocation_id)
+                    .await?;
+            }
             return Ok(());
         }
         Err(RustvelloError::OwnershipViolation { .. }) => {
             tracing::warn!("Already owned by another runner");
-            deps.lifecycle
-                .release_nontransactional_concurrency_slot(invocation_id)
-                .await?;
             return Ok(());
         }
         Err(e) => {
@@ -196,11 +200,9 @@ async fn execute_invocation_scoped(
     );
 
     // --- 4. Build invocation context ---
-    let retry_history = deps.state_backend.get_history(invocation_id).await?;
-    let num_retries = retry_history
-        .iter()
-        .filter(|h| h.status_record.status == InvocationStatus::Retry)
-        .count() as u32;
+    // The counter, not the history: a workflow that slept has `Retry` entries
+    // that used up no retry.
+    let num_retries = deps.lifecycle.retries_made(invocation_id).await?;
 
     let identity = deps
         .lifecycle
@@ -312,6 +314,7 @@ async fn execute_invocation_scoped(
         Err(error) => return Err(error),
     };
 
+    let steps = inv_ctx.steps.clone();
     let exec_start = Instant::now();
 
     for mw in &deps.middlewares {
@@ -368,6 +371,18 @@ async fn execute_invocation_scoped(
         )
         .await;
         return Ok(());
+    }
+    // A sleep or a signal ended the attempt, whatever the body returned.
+    if let Some(suspended) = steps.suspended() {
+        return finish_suspended(
+            deps,
+            worker_runner_id,
+            &resolved_task_config,
+            telemetry_context,
+            suspended,
+            exec_start.elapsed(),
+        )
+        .await;
     }
     match exec_result {
         Ok(result) => {
@@ -581,6 +596,60 @@ async fn execute_invocation_scoped(
         }
     }
 
+    Ok(())
+}
+
+/// Put a waiting workflow back in its queue and free the worker.
+async fn finish_suspended(
+    deps: &ExecutionDeps,
+    worker_runner_id: &RunnerId,
+    config: &TaskConfig,
+    context: TaskAttemptContext,
+    suspended: Suspended,
+    duration: Duration,
+) -> RustvelloResult<()> {
+    let (invocation_id, task_id) = (context.invocation_id.clone(), context.task_id.clone());
+    deps.lifecycle
+        .release_nontransactional_concurrency_slot(&invocation_id)
+        .await?;
+    let name = suspended.name.clone();
+    let written = deps
+        .lifecycle
+        .suspend_invocation(
+            &invocation_id,
+            worker_runner_id,
+            &task_id,
+            config,
+            suspended,
+            context.attempt,
+        )
+        .await;
+    if let Some(reason) = discarded_outcome(deps, &invocation_id, worker_runner_id, written).await?
+    {
+        finish_discarded(
+            deps,
+            &invocation_id,
+            worker_runner_id,
+            &task_id,
+            Some(context),
+            duration,
+            reason,
+        )
+        .await;
+        return Ok(());
+    }
+    tracing::info!(waiting = %name, "Workflow suspended");
+    deps.emitter
+        .on_task_lifecycle(&TaskLifecycleEvent::suspended(context, duration));
+    if let Some(ref ws) = deps.worker_states {
+        if let Ok(mut ws) = ws.lock() {
+            if let Some(state) = ws.get_mut(worker_runner_id) {
+                state.current_invocation = None;
+                state.current_task = None;
+                state.started_at = None;
+            }
+        }
+    }
     Ok(())
 }
 

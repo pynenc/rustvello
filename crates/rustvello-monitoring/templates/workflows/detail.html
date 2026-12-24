@@ -23,10 +23,11 @@
       <span class="small text-danger" data-workflow-error role="status"></span>
     </div>
     <div class="table-responsive workflow-run-list">
-      <table class="table table-hover pynmon-table mb-0" aria-labelledby="workflow-runs-title"><thead><tr><th>Run ID (Main Invocation ID)</th><th>Started</th><th>Root duration</th><th>Tasks</th><th>Actions</th></tr></thead><tbody>
+      <table class="table table-hover pynmon-table mb-0" aria-labelledby="workflow-runs-title"><thead><tr><th>Run ID (Main Invocation ID)</th><th>Status</th><th>Started</th><th>Root duration</th><th>Tasks</th><th>Actions</th></tr></thead><tbody>
       {% for run in runs %}
         <tr class="workflow-run-row{% if run.histogram_selected %} table-primary{% endif %}" tabindex="0" aria-selected="{{ run.histogram_selected }}" data-workflow-id="{{ run.workflow_id }}" data-selection-url="{{ run.selection_url }}">
           <td><a href="{{ run.root_invocation_url }}"><code>{{ run.workflow_id }}</code></a></td>
+          <td><span class="badge {{ run.status_class }}">{{ run.status }}</span>{% if let Some(waiting) = run.waiting %}<div class="small mt-1">{{ waiting }}</div>{% endif %}</td>
           <td class="text-nowrap">{{ run.started }}</td><td>{{ run.duration }}</td><td>{{ run.member_count }}</td>
           <td class="text-nowrap"><a href="{{ run.invocations_url }}" class="btn btn-sm btn-outline-secondary">Invocations</a> <a href="{{ run.timeline_url }}" class="btn btn-sm btn-outline-success" title="Workflow timeline" aria-label="Workflow timeline"><span class="material-icons">timeline</span></a></td>
         </tr>

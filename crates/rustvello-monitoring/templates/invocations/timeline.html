@@ -1201,7 +1201,7 @@
     var taskId = api.task_id || '—';
     var callId = api.call_id || '—';
     var parentId = api.parent_invocation_id || null;
-    var retries = history.filter(function(h) { return h.status === 'Retry'; }).length;
+    var retries = api.retries || 0;
 
     var html = '<div class="row">';
 
@@ -1209,7 +1209,7 @@
     html += '<div class="col-md-6">';
     html += '<table class="table table-sm" style="font-size: 12px"><tbody>';
     html += '<tr><td class="detail-label">Invocation ID</td><td class="detail-value"><code style="font-size:10px">' + invId + '</code></td></tr>';
-    html += '<tr><td class="detail-label">Status</td><td><span class="badge ' + statusClass + '">' + status + '</span></td></tr>';
+    html += '<tr><td class="detail-label">Status</td><td><span class="badge ' + statusClass + '">' + status + '</span>' + (api.waiting ? '<div data-waiting></div>' : '') + '</td></tr>';
     // Task — clickable link with language badge
     html += '<tr><td class="detail-label">Task</td><td>';
     if (api.task_language) {
@@ -1252,12 +1252,15 @@
     html += '<h6 style="font-size:12px;font-weight:600">Status History</h6>';
     html += '<div style="max-height:400px;overflow-y:auto">';
     html += '<div class="timeline compact-timeline">';
-    history.forEach(function(h) {
+    history.forEach(function(h, index) {
+      // A wait is stored as Retry but is not one (see util/waiting.rs).
+      var isWait = h.status === 'Retry' && (retries === 0 || (api.waiting && index === history.length - 1));
+      var label = isWait ? 'Waiting' : h.status;
       var sc = getStatusClass(h.status);
       html += '<div class="timeline-item compact-timeline-item">';
       html += '<div class="timeline-marker ' + sc + '"></div>';
       html += '<div class="timeline-content compact-timeline-content">';
-      html += '<div class="timeline-title compact-timeline-title"><span class="badge ' + sc + '" style="font-size:10px">' + h.status + '</span></div>';
+      html += '<div class="timeline-title compact-timeline-title"><span class="badge ' + sc + '" style="font-size:10px">' + label + '</span></div>';
       html += '<div class="timeline-date metadata-text" style="font-size:10px">' + formatUTCDate(h.timestamp) + '</div>';
       if (h.runner_id) {
         html += '<div style="margin-top:4px;background:#f8f9fa;padding:6px 8px;border-radius:4px;border-left:3px solid #6c757d">';
@@ -1274,6 +1277,15 @@
 
     html += '</div>';
     panelBody.innerHTML = html;
+
+    if (api.waiting) {
+      var w = api.waiting;
+      // The name is user text: set it as text, not HTML.
+      panelBody.querySelector('[data-waiting]').textContent =
+        (w.kind === 'sleep' ? 'Sleeping ("' + w.name + '")' : 'Waiting for signal "' + w.name + '"')
+        + (w.until ? ' until ' + formatUTCDate(w.until) : '')
+        + ', since ' + formatUTCDate(w.since);
+    }
 
     // Bind parent link click
     var parentLink = panelBody.querySelector('.parent-inv-link');

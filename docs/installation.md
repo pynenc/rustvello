@@ -10,7 +10,7 @@ Add the main library crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustvello = "0.15"
+rustvello = "0.16"
 ```
 
 Or via Cargo:
@@ -40,13 +40,13 @@ Examples:
 
 ```toml
 # SQLite for single-host persistence
-rustvello = { version = "0.15", features = ["sqlite"] }
+rustvello = { version = "0.16", features = ["sqlite"] }
 
 # Redis for distributed production
-rustvello = { version = "0.15", features = ["redis"] }
+rustvello = { version = "0.16", features = ["redis"] }
 
 # Everything
-rustvello = { version = "0.15", features = ["full"] }
+rustvello = { version = "0.16", features = ["full"] }
 ```
 
 ---

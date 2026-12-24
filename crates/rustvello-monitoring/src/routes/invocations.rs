@@ -17,6 +17,7 @@ use crate::routes::payloads::{payload_json, PayloadView};
 use crate::state::AppState;
 use crate::util::status_colors;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
+use crate::util::waiting::{count_retries, load_waiting, waiting_json, waiting_text};
 use crate::view::{FilterSummaryItem, InvocationRowView, PaginationView};
 
 use rustvello_proto::status::InvocationStatus;
@@ -85,6 +86,7 @@ struct InvocationDetailTemplate {
     call_id: String,
     status: String,
     status_class: String,
+    waiting: Option<String>,
     num_retries: usize,
     parent_invocation_id: Option<String>,
     workflow_type: Option<String>,
@@ -877,10 +879,8 @@ async fn detail(
     };
     let badge = status_colors::badge_class(&status);
 
-    let num_retries = history_records
-        .iter()
-        .filter(|h| h.status_record.status == InvocationStatus::Retry)
-        .count();
+    let waiting = load_waiting(&app, &inv_id_typed, status).await;
+    let num_retries = count_retries(&app, &inv_id_typed, &history_records).await;
 
     // Batch-fetch runner contexts for all unique runner IDs
     let mut runner_contexts = std::collections::HashMap::new();
@@ -896,11 +896,25 @@ async fn detail(
         }
     }
 
+    let last_entry = history_records.len().saturating_sub(1);
     let history: Vec<HistoryEntry> = history_records
         .iter()
-        .map(|h| {
-            let st = format!("{:?}", h.status_record.status);
-            let cls = status_colors::badge_class(&h.status_record.status).to_owned();
+        .enumerate()
+        .map(|(index, h)| {
+            let status = h.status_record.status;
+            let is_wait = status == InvocationStatus::Retry
+                && (num_retries == 0 || (waiting.is_some() && index == last_entry));
+            let (st, cls) = if is_wait {
+                (
+                    "Waiting".to_owned(),
+                    status_colors::badge_class(&InvocationStatus::Paused).to_owned(),
+                )
+            } else {
+                (
+                    format!("{status:?}"),
+                    status_colors::badge_class(&status).to_owned(),
+                )
+            };
             // Use history.runner_id first, fall back to status_record.runner_id
             let rid = h
                 .runner_id
@@ -991,6 +1005,9 @@ async fn detail(
         call_id,
         status: format!("{status:?}"),
         status_class: badge.to_owned(),
+        waiting: waiting
+            .as_ref()
+            .map(|waiting| waiting_text(waiting, chrono::Utc::now())),
         num_retries,
         parent_invocation_id,
         workflow_type: workflow_type.clone(),
@@ -1494,18 +1511,20 @@ async fn api_json(
                     .get_history(&inv_id_typed)
                     .await
                     .unwrap_or_default();
-                let status = if let Some(last) = history.last() {
-                    format!("{:?}", last.status_record.status)
-                } else {
-                    format!("{:?}", inv.status)
-                };
+                let status = history
+                    .last()
+                    .map_or(inv.status, |last| last.status_record.status);
+                let waiting = load_waiting(&app, &inv_id_typed, status).await;
+                let retries = count_retries(&app, &inv_id_typed, &history).await;
                 let task_language = inv.task_id.language().to_string();
                 axum::response::Json(serde_json::json!({
                     "invocation_id": inv.invocation_id.to_string(),
                     "task_id": inv.task_id.to_string(),
                     "task_language": task_language,
                     "call_id": inv.call_id.to_string(),
-                    "status": status,
+                    "status": format!("{status:?}"),
+                    "waiting": waiting.as_ref().map(waiting_json),
+                    "retries": retries,
                     "created_at": inv.created_at.to_rfc3339(),
                     "updated_at": inv.updated_at.to_rfc3339(),
                     "parent_invocation_id": inv.parent_invocation_id.as_ref().map(std::string::ToString::to_string),
@@ -1665,10 +1684,10 @@ async fn invocation_investigation_json(
         })
         .collect::<Vec<_>>();
     // Current status: the latest history row, as `/invocations/{id}/api` reports it.
-    let status = history_rows.last().map_or_else(
-        || format!("{:?}", invocation.status),
-        |last| format!("{:?}", last.status_record.status),
-    );
+    let status = history_rows
+        .last()
+        .map_or(invocation.status, |last| last.status_record.status);
+    let waiting = load_waiting(&app, &invocation_id, status).await;
     // Stored error of a failed attempt (bounded: the traceback keeps its last lines).
     let error = app
         .state_backend
@@ -1742,7 +1761,7 @@ async fn invocation_investigation_json(
             "id": invocation.invocation_id.to_string(),
             "task_id": invocation.task_id.to_string(),
             "call_id": invocation.call_id.to_string(),
-            "status": status,
+            "status": format!("{status:?}"),
             "parent_invocation_id": invocation.parent_invocation_id.as_ref().map(std::string::ToString::to_string),
             "workflow": invocation.workflow.as_ref().map(|workflow| serde_json::json!({
                 "workflow_id": workflow.workflow_id.to_string(),
@@ -1751,6 +1770,7 @@ async fn invocation_investigation_json(
             })),
             "member_of_joins": member_of_joins,
         },
+        "waiting": waiting.as_ref().map(waiting_json),
         "arguments": arguments,
         "result": result,
         "error": error,

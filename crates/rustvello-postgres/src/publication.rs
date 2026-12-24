@@ -5,19 +5,23 @@ use crate::{
     db::{parse_status, Database},
     failpoints::boundary,
     orchestrator::parking,
+    state_backend::decode_payload,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rustvello_core::orchestrator::MAX_WAKES_PER_KEY;
 use rustvello_core::{
     error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult},
+    execution::IDENTITY_KEY,
     publication::{
         PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
-        SubmissionPublication,
+        SubmissionPublication, SuspendPublication,
     },
+    suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY},
 };
 use rustvello_proto::{
     identifiers::{InvocationId, RunnerId, TaskId},
+    payload::Payload,
     status::{status_record_transition, InvocationStatus, InvocationStatusRecord},
 };
 use std::sync::Arc;
@@ -233,6 +237,69 @@ impl RuntimePublication for PostgresPublication {
         Ok(woken)
     }
 
+    fn suspends_in_transaction(&self) -> bool {
+        true
+    }
+
+    async fn send_signal(
+        &self,
+        workflow_id: &InvocationId,
+        name: &str,
+        value: &Payload,
+    ) -> RustvelloResult<SignalOutcome> {
+        let id = workflow_id.as_str();
+        boundary("signal.before_begin", id).await?;
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        // Locked in its own statement, as in `change`: a statement that waits
+        // for the lock reads the other tables as they were before the wait, so
+        // `waiting` must be read by the next one.
+        let status = current(&tx, workflow_id).await?.status;
+        if status.is_terminal() {
+            return Ok(SignalOutcome::Finished);
+        }
+        let row = tx
+            .query_one(
+                "WITH stored AS (\
+                   INSERT INTO workflow_data (workflow_id,data_key,data_value) VALUES ($1,$2,$3) \
+                   ON CONFLICT (workflow_id,data_key) DO NOTHING RETURNING data_key\
+                 ) SELECT EXISTS(SELECT 1 FROM stored), \
+                   (SELECT data_value FROM workflow_data WHERE workflow_id=$1 AND data_key=$4), \
+                   (SELECT data_value FROM workflow_data WHERE workflow_id=$1 AND data_key=$5)",
+                &[
+                    &id,
+                    &signal_key(name),
+                    &value.encode_text(),
+                    &IDENTITY_KEY,
+                    &WAITING_KEY,
+                ],
+            )
+            .await?;
+        if !row.get::<_, bool>(0) {
+            return Ok(SignalOutcome::AlreadySent);
+        }
+        boundary("signal.stored", id).await?;
+        let payload = |column: usize| {
+            row.get::<_, Option<&str>>(column)
+                .map(decode_payload)
+                .transpose()
+        };
+        let (identity, waiting) = (payload(1)?, payload(2)?);
+        if Waiting::current(status, identity.as_ref(), waiting.as_ref())?
+            .is_some_and(|waiting| waiting.is_for_signal(name))
+        {
+            tx.execute(
+                "UPDATE broker_queue SET reserved_until=NULL WHERE invocation_id=$1",
+                &[&id],
+            )
+            .await?;
+        }
+        boundary("signal.before_commit", id).await?;
+        tx.commit().await?;
+        boundary("signal.after_commit", id).await?;
+        Ok(SignalOutcome::Accepted)
+    }
+
     async fn begin_execution(
         &self,
         id: &InvocationId,
@@ -240,7 +307,7 @@ impl RuntimePublication for PostgresPublication {
         retries: u32,
         incoming: &rustvello_proto::invocation::TraceContextCarrier,
     ) -> RustvelloResult<rustvello_proto::invocation::ExecutionAttemptIdentity> {
-        use rustvello_core::execution::{next_execution_identity, IDENTITY_KEY};
+        use rustvello_core::execution::next_execution_identity;
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
         let old = current(&tx, id).await?;
@@ -306,6 +373,7 @@ impl RuntimePublication for PostgresPublication {
         let operation = match &change {
             PublicationChange::Recover { .. } => "recover".into(),
             PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => "retry".into(),
+            PublicationChange::Suspend(_) => "suspend".into(),
             PublicationChange::Reroute(_) => "reroute".into(),
             PublicationChange::Park(_) => "park".into(),
             PublicationChange::Success(_) | PublicationChange::Failure(_) => "complete".into(),
@@ -380,14 +448,15 @@ impl RuntimePublication for PostgresPublication {
             }
             PublicationChange::Retry(route)
             | PublicationChange::Reroute(route)
-            | PublicationChange::DelayedRetry { route, .. } => Some(route),
+            | PublicationChange::DelayedRetry { route, .. }
+            | PublicationChange::Suspend(SuspendPublication { route, .. }) => Some(route),
             _ => None,
         };
         let status = match &change {
             PublicationChange::Status(s) => *s,
-            PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => {
-                InvocationStatus::Retry
-            }
+            PublicationChange::Retry(_)
+            | PublicationChange::DelayedRetry { .. }
+            | PublicationChange::Suspend(_) => InvocationStatus::Retry,
             PublicationChange::Success(_) => InvocationStatus::Success,
             PublicationChange::Failure(_) => InvocationStatus::Failed,
             _ => InvocationStatus::Rerouted,
@@ -412,7 +481,35 @@ impl RuntimePublication for PostgresPublication {
         }
         let record = transition(&tx, id, runner, &old, status).await?;
         boundary(&format!("{operation}.status_history"), id.as_str()).await?;
+        let mut delay = match &change {
+            PublicationChange::DelayedRetry { delay, .. } => Some(*delay),
+            _ => None,
+        };
         match &change {
+            PublicationChange::Suspend(suspend) => {
+                // The status row is locked since `current`, in an earlier
+                // statement: this one sees every signal committed before, and
+                // a later `send_signal` waits and then sees this wait.
+                let signalled: bool = tx
+                    .query_one(
+                        "WITH waiting AS (\
+                           INSERT INTO workflow_data (workflow_id,data_key,data_value) VALUES ($1,$2,$3) \
+                           ON CONFLICT (workflow_id,data_key) DO UPDATE SET data_value=EXCLUDED.data_value\
+                         ) SELECT EXISTS(SELECT 1 FROM workflow_data WHERE workflow_id=$1 AND data_key=$4)",
+                        &[
+                            &id.as_str(),
+                            &WAITING_KEY,
+                            &suspend.waiting.encode_text(),
+                            &suspend.signal_key,
+                        ],
+                    )
+                    .await?
+                    .get(0);
+                if !signalled {
+                    delay = Some(suspend.delay);
+                }
+                boundary("suspend.waiting", id.as_str()).await?;
+            }
             PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => {
                 tx.execute("INSERT INTO retries (invocation_id,count) VALUES ($1,1) ON CONFLICT (invocation_id) DO UPDATE SET count=retries.count+1", &[&id.as_str()]).await?;
                 boundary("retry.counter", id.as_str()).await?;
@@ -448,8 +545,8 @@ impl RuntimePublication for PostgresPublication {
                 .await?
                 .get(0);
             publish(&tx, id.as_str(), Some(&task), route).await?;
-            if let PublicationChange::DelayedRetry { delay, .. } = &change {
-                delay_delivery(&tx, id.as_str(), *delay).await?;
+            if let Some(delay) = delay {
+                delay_delivery(&tx, id.as_str(), delay).await?;
             }
             released |= tx
                 .execute(

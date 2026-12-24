@@ -49,6 +49,13 @@ impl Orchestrator {
         })
     }
 
+    pub(crate) async fn retries_made(&self, invocation_id: &InvocationId) -> RustvelloResult<u32> {
+        self.backends
+            .invocation_control
+            .get_invocation_retries(invocation_id)
+            .await
+    }
+
     /// Set an invocation for retry that must not run before `delay` elapses.
     ///
     /// With a zero delay this is exactly [`Self::set_invocation_retry_with_context`].

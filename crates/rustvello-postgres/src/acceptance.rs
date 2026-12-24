@@ -21,6 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod suspension;
+
 fn options() -> PostgresOptions {
     PostgresOptions {
         operation_timeout_ms: 2_000,
@@ -134,7 +136,6 @@ impl Fixture {
             .await
             .unwrap();
     }
-    #[cfg(feature = "fault-injection")]
     async fn seed_running(&self) {
         self.publication()
             .submit(submission(&self.id))
@@ -689,6 +690,7 @@ impl Drop for Process {
 #[test]
 #[cfg(feature = "fault-injection")]
 fn publication_child() {
+    use rustvello_core::suspension::WaitKind;
     let Ok(role) = std::env::var("NETWORK_CHILD_ROLE") else {
         return;
     };
@@ -735,6 +737,16 @@ fn publication_child() {
                 .await
             }
             "retry" => f.change(PublicationChange::Retry(route())).await,
+            "suspend" => {
+                let wait = suspension::wait_for(WaitKind::Signal, "approval", 0);
+                f.change(PublicationChange::Suspend(wait)).await
+            }
+            "signal" => {
+                f.publication()
+                    .send_signal(&f.id, "approval", &"1".into())
+                    .await
+                    .unwrap();
+            }
             "recover" => {
                 f.change(PublicationChange::Recover {
                     status: Status::RunningRecovery,

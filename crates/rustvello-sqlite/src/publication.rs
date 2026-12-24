@@ -6,17 +6,21 @@ use async_trait::async_trait;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, Transaction};
 use rustvello_core::error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult};
+use rustvello_core::execution::IDENTITY_KEY;
 use rustvello_core::orchestrator::MAX_WAKES_PER_KEY;
 use rustvello_core::publication::{
     PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
-    SubmissionPublication,
+    SubmissionPublication, SuspendPublication,
 };
+use rustvello_core::suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
+use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{status_record_transition, InvocationStatus, InvocationStatusRecord};
 
 use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err, Database};
 use crate::failpoints::boundary;
 use crate::orchestrator::parking;
+use crate::state_backend::decode_payload;
 
 pub(crate) struct SqlitePublication {
     db: Arc<Database>,
@@ -72,6 +76,23 @@ fn delay_delivery(
     )
     .map_err(sql_err)?;
     Ok(())
+}
+
+/// The payload stored under `key` in the workflow's data.
+fn workflow_value(
+    tx: &Transaction<'_>,
+    id: &InvocationId,
+    key: &str,
+) -> RustvelloResult<Option<Payload>> {
+    let text: Option<String> = tx
+        .query_row(
+            "SELECT data_value FROM workflow_data WHERE workflow_id=?1 AND data_key=?2",
+            [id.as_str(), key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    text.as_deref().map(decode_payload).transpose()
 }
 
 fn history(
@@ -303,6 +324,62 @@ impl RuntimePublication for SqlitePublication {
         .await
     }
 
+    fn suspends_in_transaction(&self) -> bool {
+        true
+    }
+
+    async fn send_signal(
+        &self,
+        workflow_id: &InvocationId,
+        name: &str,
+        value: &Payload,
+    ) -> RustvelloResult<SignalOutcome> {
+        let db = Arc::clone(&self.db);
+        let id = workflow_id.clone();
+        let name = name.to_owned();
+        let value = value.encode_text();
+        blocking(move || {
+            let point = |stage: &str| boundary(&format!("signal.{stage}"), id.as_str());
+            point("before_begin")?;
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let status = current(&tx, &id)?.status;
+            if status.is_terminal() {
+                return Ok(SignalOutcome::Finished);
+            }
+            let stored = tx
+                .execute(
+                    "INSERT INTO workflow_data (workflow_id,data_key,data_value) VALUES (?1,?2,?3)
+                     ON CONFLICT(workflow_id,data_key) DO NOTHING",
+                    params![id.as_str(), signal_key(&name), value],
+                )
+                .map_err(sql_err)?;
+            if stored == 0 {
+                return Ok(SignalOutcome::AlreadySent);
+            }
+            point("stored")?;
+            let identity = workflow_value(&tx, &id, IDENTITY_KEY)?;
+            let waiting = workflow_value(&tx, &id, WAITING_KEY)?;
+            if Waiting::current(status, identity.as_ref(), waiting.as_ref())?
+                .is_some_and(|waiting| waiting.is_for_signal(&name))
+            {
+                // An entry without a reservation is due now.
+                tx.execute(
+                    "DELETE FROM broker_reservations WHERE queue_id IN
+                     (SELECT id FROM broker_queue WHERE invocation_id=?1)",
+                    [id.as_str()],
+                )
+                .map_err(sql_err)?;
+            }
+            point("before_commit")?;
+            tx.commit().map_err(sql_err)?;
+            point("after_commit")?;
+            Ok(SignalOutcome::Accepted)
+        })
+        .await
+    }
+
     async fn begin_execution(
         &self,
         id: &InvocationId,
@@ -313,7 +390,7 @@ impl RuntimePublication for SqlitePublication {
         let db = Arc::clone(&self.db);
         let (id, runner, incoming) = (id.clone(), runner.clone(), incoming.clone());
         blocking(move || {
-            use rustvello_core::execution::{next_execution_identity, IDENTITY_KEY};
+            use rustvello_core::execution::next_execution_identity;
             let conn = db.conn.lock().map_err(lock_err)?;
             let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(sql_err)?;
             let old = current(&tx, &id)?;
@@ -397,6 +474,7 @@ impl RuntimePublication for SqlitePublication {
             let operation = match &change {
                 PublicationChange::Recover { .. } => "recover",
                 PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => "retry",
+                PublicationChange::Suspend(_) => "suspend",
                 PublicationChange::Reroute(_) => "reroute",
                 PublicationChange::Park(_) => "park",
                 PublicationChange::Success(_) | PublicationChange::Failure(_) => "complete",
@@ -442,12 +520,14 @@ impl RuntimePublication for SqlitePublication {
                     Some(route)
                 }
                 PublicationChange::Retry(route) | PublicationChange::Reroute(route)
-                | PublicationChange::DelayedRetry { route, .. } => Some(route),
+                | PublicationChange::DelayedRetry { route, .. }
+                | PublicationChange::Suspend(SuspendPublication { route, .. }) => Some(route),
                 _ => None,
             };
             let status = match &change {
                 PublicationChange::Status(s) => *s,
-                PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => InvocationStatus::Retry,
+                PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. }
+                | PublicationChange::Suspend(_) => InvocationStatus::Retry,
                 PublicationChange::Success(_) => InvocationStatus::Success,
                 PublicationChange::Failure(_) => InvocationStatus::Failed,
                 _ => InvocationStatus::Rerouted,
@@ -463,7 +543,20 @@ impl RuntimePublication for SqlitePublication {
             // State-machine validation and ownership fencing precede every payload write.
             let record = transition(&tx, &id, &runner, &old, status)?;
             point("status_history")?;
+            let mut delay = match &change {
+                PublicationChange::DelayedRetry { delay, .. } => Some(*delay),
+                _ => None,
+            };
             match &change {
+                PublicationChange::Suspend(suspend) => {
+                    tx.execute("INSERT OR REPLACE INTO workflow_data (workflow_id,data_key,data_value) VALUES (?1,?2,?3)", params![id.as_str(),WAITING_KEY,suspend.waiting.encode_text()]).map_err(sql_err)?;
+                    // `send_signal` cannot run between this check and the commit.
+                    let signalled: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM workflow_data WHERE workflow_id=?1 AND data_key=?2)", params![id.as_str(),suspend.signal_key], |r| r.get(0)).map_err(sql_err)?;
+                    if !signalled {
+                        delay = Some(suspend.delay);
+                    }
+                    point("waiting")?;
+                }
                 PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => {
                     tx.execute("INSERT INTO retries (invocation_id,retry_count) VALUES (?1,1) ON CONFLICT(invocation_id) DO UPDATE SET retry_count=retry_count+1", [id.as_str()]).map_err(sql_err)?;
                     point("counter")?;
@@ -482,8 +575,8 @@ impl RuntimePublication for SqlitePublication {
             if let Some(route) = route {
                 let task: String = tx.query_row("SELECT task_id FROM invocations WHERE invocation_id=?1", [id.as_str()], |r| r.get(0)).map_err(sql_err)?;
                 publish(&tx, id.as_str(), &task, route)?;
-                if let PublicationChange::DelayedRetry { delay, .. } = &change {
-                    delay_delivery(&tx, id.as_str(), *delay)?;
+                if let Some(delay) = delay {
+                    delay_delivery(&tx, id.as_str(), delay)?;
                 }
                 released |= tx.execute("DELETE FROM cc_arg_pairs WHERE invocation_id=?1", [id.as_str()]).map_err(sql_err)? > 0;
                 point("queue")?;

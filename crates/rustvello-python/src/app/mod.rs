@@ -9,6 +9,7 @@ use crate::telemetry::TelemetryEmitter;
 use rustvello::app::RustvelloApp;
 use rustvello_core::error::RustvelloError;
 use rustvello_core::observability::EventLevel;
+use rustvello_core::suspension::SignalOutcome;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{TaskId, TaskLanguage};
 use rustvello_proto::invocation::TraceContextCarrier;
@@ -469,6 +470,30 @@ impl PyRustvello {
                     app.cancel(&inv_id).await
                 })
                 .map(rustvello::orchestration::CancelOutcome::was_cancelled)
+                .map_err(to_py_err)
+        })
+    }
+
+    /// Send a signal (its value is JSON) to a workflow.
+    ///
+    /// Returns ``False`` when nothing was stored: a signal with this name was
+    /// sent before, or the workflow has ended.
+    fn send_signal(
+        &self,
+        py: Python<'_>,
+        workflow_id: &PyInvocationId,
+        name: &str,
+        value_json: String,
+    ) -> PyResult<bool> {
+        let app = Arc::clone(&self.inner);
+        let workflow_id = workflow_id.inner.clone();
+        py.detach(|| {
+            shared_runtime()?
+                .block_on(async {
+                    let app = app.lock().await;
+                    app.send_signal_json(&workflow_id, name, value_json).await
+                })
+                .map(|outcome| outcome == SignalOutcome::Accepted)
                 .map_err(to_py_err)
         })
     }

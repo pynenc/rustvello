@@ -71,6 +71,12 @@ pub trait Broker: Send + Sync {
         false
     }
 
+    /// Whether a delayed entry can arrive much later than asked, because the
+    /// broker rounds delays up. A long wait is then cut into shorter ones.
+    fn rounds_delays_up(&self) -> bool {
+        false
+    }
+
     /// Queue an invocation that must not be delivered before `delay` has
     /// elapsed.
     ///

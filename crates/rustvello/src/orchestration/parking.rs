@@ -29,7 +29,9 @@ use super::Orchestrator;
 impl Orchestrator {
     /// Apply the task's `on_concurrency_limit` to a run the limit refused.
     ///
-    /// `Skip` ends it as `ConcurrencyControlledFinal`; `Wait` parks it.
+    /// `Skip` ends it as `ConcurrencyControlledFinal`; `Wait` parks it. A
+    /// workflow that comes back from a sleep or a signal is always parked:
+    /// `skip` is for new runs, not for one that is half done.
     pub(crate) async fn refuse_for_concurrency(
         &self,
         invocation_id: &InvocationId,
@@ -38,7 +40,9 @@ impl Orchestrator {
         cc_args: Option<&SerializedArguments>,
         runner_id: Option<&RunnerId>,
     ) -> RustvelloResult<()> {
-        if config.on_concurrency_limit == OnConcurrencyLimit::Wait {
+        if config.on_concurrency_limit == OnConcurrencyLimit::Wait
+            || self.is_waking(invocation_id).await?
+        {
             let runner = runner_id.cloned().unwrap_or_else(|| {
                 rustvello_core::context::get_or_create_runner_context().runner_id
             });

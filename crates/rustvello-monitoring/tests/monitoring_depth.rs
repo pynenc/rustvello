@@ -14,9 +14,13 @@ use common::{
     create_hierarchical_test_app, create_test_app, seed_hierarchical_invocations, seed_invocations,
     should_keep_alive, start_test_server, submit_with_parent, TestServer,
 };
+use rustvello_core::execution::begin_execution;
+use rustvello_core::suspension::{WaitKind, Waiting, WAITING_KEY};
 use rustvello_proto::call::SerializedArguments;
-use rustvello_proto::identifiers::{InvocationId, TaskId};
-use rustvello_proto::invocation::WorkflowIdentity;
+use rustvello_proto::config::TaskConfig;
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
+use rustvello_proto::invocation::{InvocationHistory, TraceContextCarrier, WorkflowIdentity};
+use rustvello_proto::status::InvocationStatus;
 
 const KEEP_ALIVE: bool = false;
 
@@ -828,6 +832,182 @@ async fn test_invocations_timeline_multi_runner() {
         body.contains("timeline-container"),
         "should have timeline container"
     );
+
+    handle_keep_alive(server).await;
+}
+
+// ===========================================================================
+// 7.7 Waiting workflows
+// ===========================================================================
+
+/// Submit a workflow and store what the runtime stores when it waits.
+async fn seed_waiting_workflow(
+    setup: &mut common::TestAppSetup,
+    kind: WaitKind,
+    name: &str,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) -> InvocationId {
+    let task_id = TaskId::new("test", "order_workflow");
+    let mut config = TaskConfig::default();
+    config.is_workflow_task = true;
+    setup
+        .app
+        .register_task(
+            task_id.clone(),
+            config,
+            std::sync::Arc::new(|_| Ok("null".to_owned())),
+        )
+        .unwrap();
+    let id = setup
+        .app
+        .submit(&task_id, SerializedArguments::new())
+        .await
+        .unwrap();
+    begin_execution(
+        setup.state_backend.as_ref(),
+        &id,
+        0,
+        &TraceContextCarrier::default(),
+    )
+    .await
+    .unwrap();
+    let waiting = Waiting {
+        kind,
+        name: name.to_owned(),
+        until,
+        since: "2026-01-01T10:00:00Z".parse().unwrap(),
+        attempt: 0,
+    };
+    setup
+        .state_backend
+        .set_workflow_data(&id, WAITING_KEY, &waiting.encode().unwrap())
+        .await
+        .unwrap();
+    for status in [
+        InvocationStatus::Pending,
+        InvocationStatus::Running,
+        InvocationStatus::Retry,
+    ] {
+        record_status(setup, &id, status).await;
+    }
+    id
+}
+
+async fn record_status(setup: &common::TestAppSetup, id: &InvocationId, status: InvocationStatus) {
+    // Keep history timestamps strictly ordered.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let runner = RunnerId::from_string("worker-1");
+    let record = setup
+        .orchestrator
+        .set_invocation_status(id, status, Some(&runner))
+        .await
+        .unwrap();
+    setup
+        .state_backend
+        .add_history(&InvocationHistory::new(id.clone(), record, None))
+        .await
+        .unwrap();
+}
+
+async fn get_text(server: &TestServer, path: &str) -> String {
+    let response = server
+        .client()
+        .get(format!("{}{path}", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{path}");
+    response.text().await.unwrap()
+}
+
+async fn get_json(server: &TestServer, path: &str) -> serde_json::Value {
+    serde_json::from_str(&get_text(server, path).await).unwrap()
+}
+
+#[tokio::test]
+async fn test_waiting_for_a_signal_api_and_pages() {
+    let mut setup = create_test_app("test-waiting-signal");
+    let id = seed_waiting_workflow(&mut setup, WaitKind::Signal, "<b>approval</b>", None).await;
+    let server = start_test_server(setup).await;
+
+    let expected = serde_json::json!({
+        "kind": "signal",
+        "name": "<b>approval</b>",
+        "until": null,
+        "since": "2026-01-01T10:00:00+00:00",
+    });
+    let record = get_json(&server, &format!("/invocations/{id}/api")).await;
+    assert_eq!(record["waiting"], expected);
+    assert_eq!(
+        record["status"], "Retry",
+        "existing fields stay as they are"
+    );
+    assert_eq!(record["retries"], 0, "a wait uses up no retry");
+    let report = get_json(&server, &format!("/invocations/{id}/investigation")).await;
+    assert_eq!(report["waiting"], expected);
+    assert_eq!(report["invocation"]["status"], "Retry");
+
+    for path in [
+        format!("/invocations/{id}"),
+        "/workflows/rust::test.order_workflow".to_owned(),
+    ] {
+        let body = get_text(&server, &path).await;
+        assert!(body.contains("Waiting for signal"), "{path}");
+        assert!(body.contains("since 2026-01-01 10:00:00 UTC"), "{path}");
+        assert!(!body.contains("<b>approval</b>"), "{path} escapes the name");
+    }
+    let detail = get_text(&server, &format!("/invocations/{id}")).await;
+    assert!(
+        regex::Regex::new(r">\s*Waiting\s*</span")
+            .unwrap()
+            .is_match(&detail),
+        "the history entry reads as a wait"
+    );
+    assert_eq!(
+        regex::Regex::new(r">\s*Retry\s*</span")
+            .unwrap()
+            .find_iter(&detail)
+            .count(),
+        1,
+        "only the stored status says Retry"
+    );
+
+    handle_keep_alive(server).await;
+}
+
+#[tokio::test]
+async fn test_sleeping_workflow_until_it_runs_again() {
+    let mut setup = create_test_app("test-waiting-sleep");
+    let until = "2100-01-01T14:00:00Z".parse().unwrap();
+    let id = seed_waiting_workflow(&mut setup, WaitKind::Sleep, "trial period", Some(until)).await;
+    let state_backend = std::sync::Arc::clone(&setup.state_backend);
+    let orchestrator = std::sync::Arc::clone(&setup.orchestrator);
+    let server = start_test_server(setup).await;
+
+    let record = get_json(&server, &format!("/invocations/{id}/api")).await;
+    assert_eq!(record["waiting"]["kind"], "sleep");
+    assert_eq!(record["waiting"]["until"], "2100-01-01T14:00:00+00:00");
+    let body = get_text(&server, &format!("/invocations/{id}")).await;
+    assert!(body.contains("Sleeping until 2100-01-01 14:00:00 UTC"));
+
+    // The next attempt fails and is retried: that is a retry, not the wait.
+    begin_execution(
+        state_backend.as_ref(),
+        &id,
+        0,
+        &TraceContextCarrier::default(),
+    )
+    .await
+    .unwrap();
+    orchestrator
+        .increment_invocation_retries(&id)
+        .await
+        .unwrap();
+    let record = get_json(&server, &format!("/invocations/{id}/api")).await;
+    assert!(record["waiting"].is_null());
+    assert_eq!(record["retries"], 1);
+    let body = get_text(&server, &format!("/invocations/{id}")).await;
+    assert!(!body.contains("Sleeping until"));
 
     handle_keep_alive(server).await;
 }

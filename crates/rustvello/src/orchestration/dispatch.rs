@@ -123,6 +123,16 @@ impl Orchestrator {
         if config.concurrency_control == ConcurrencyControlType::Unlimited {
             return Ok(true);
         }
+        // A second entry of a run that is already going (a wake-up by a signal
+        // leaves the delayed one behind) must not take or free its place.
+        let status = self
+            .backends
+            .invocation_control
+            .get_invocation_status(invocation_id)
+            .await?;
+        if !status.status.is_available_for_run() {
+            return Ok(false);
+        }
 
         let call = match self
             .backends

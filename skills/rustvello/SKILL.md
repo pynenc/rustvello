@@ -3,7 +3,7 @@ name: rustvello
 description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, concurrency limits, group/chord/chain joins, running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
 license: MIT
 metadata:
-  rustvello-version: "0.15"
+  rustvello-version: "0.16"
 ---
 
 # Rustvello
@@ -15,7 +15,7 @@ the calls shown here exist in the version below.
 
 ## Requirements
 
-- `rustvello` **0.15.x** (`pip install "rustvello>=0.15,<0.16"`), CPython 3.12+.
+- `rustvello` **0.16.x** (`pip install "rustvello>=0.16,<0.17"`), CPython 3.12+.
   Check with `python -c "import rustvello; print(rustvello.__version__)"`.
 - SQLite needs nothing else. Other backends need their server (PostgreSQL,
   Redis, MongoDB, RabbitMQ).
@@ -208,8 +208,47 @@ def place_order(order_id: str) -> str:
 
 In an `async def` workflow use `await root.step_async(...)`. Steps are matched
 by order and name: changing them under a running workflow fails it with
-`WorkflowStepMismatch`. No steps, `uuid()`, `random()` or `utc_now()` inside a
-step function.
+`WorkflowStepMismatch`. No steps, waits, `uuid()`, `random()` or `utc_now()`
+inside a step function.
+
+### Sleep, or wait for a person
+
+```python
+from datetime import timedelta
+from rustvello import SignalTimeout, workflow_root
+
+
+@app.workflow
+def expense(report_id: str) -> str:
+    root = workflow_root()
+    root.step("ask", send_approval_request, report_id)
+    try:
+        answer = root.wait_signal("approval", timeout=timedelta(days=7))
+    except SignalTimeout:
+        return "expired"
+    root.sleep("cooling-off period", timedelta(hours=1))
+    root.step("pay", pay, report_id)
+    return f"paid, approved by {answer['by']}"
+
+
+# From any process with the same backend; the first signal with a name counts:
+app.send_signal(workflow_id, "approval", {"by": "ana"})
+```
+
+A wait holds no worker, survives crashes and uses up no retry. The body is left
+with `WorkflowSuspended` and runs again from the top when the wait is over, so put
+every effect in a step and never catch `BaseException` around a wait. In an
+`async def` workflow use `await root.sleep_async(...)` and
+`await root.wait_signal_async(...)`. Do not run these workflows with
+`app.run(num_processes=...)`. The stored status of a waiting workflow is `RETRY`;
+`rustvello status <id>` and the dashboard say what it waits for.
+
+### Pydantic AI agents
+
+`pip install "rustvello[pydantic-ai]"`, then
+`Agent(model, name="support", capabilities=[RustvelloDurability()])` from
+`rustvello.pydantic_ai`. Run it in the body of an `@app.workflow`: finished model
+requests and tool calls are saved steps and are not repeated after a crash.
 
 ## 4. Cron and interval triggers
 

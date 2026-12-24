@@ -6,6 +6,7 @@ use rustvello::logging::{init_logging, LogConfig};
 use rustvello::prelude::*;
 use rustvello_core::runner::Runner;
 use rustvello_core::state_backend::{StateBackendCore, StateBackendRunner};
+use rustvello_core::suspension::{get_waiting, SignalOutcome, WaitKind, Waiting};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -49,6 +50,10 @@ enum Commands {
         /// Invocation ID to check
         invocation_id: String,
 
+        /// Application ID used to namespace the backend data
+        #[arg(short, long, default_value = "rustvello")]
+        app_id: String,
+
         /// SQLite database path
         #[arg(short, long)]
         db_path: Option<String>,
@@ -62,6 +67,31 @@ enum Commands {
     Cancel {
         /// Invocation ID to cancel
         invocation_id: String,
+
+        /// Application ID used to namespace the backend data
+        #[arg(short, long, default_value = "rustvello")]
+        app_id: String,
+
+        /// SQLite database path
+        #[arg(short, long)]
+        db_path: String,
+    },
+
+    /// Send a signal to a workflow, which receives it with `wait_signal`
+    ///
+    /// A signal sent before the workflow waits for it is kept. Of several
+    /// signals with one name, the first counts. The exit code is 0 unless
+    /// there is an error.
+    Signal {
+        /// Invocation ID of the workflow
+        invocation_id: String,
+
+        /// Name of the signal
+        name: String,
+
+        /// Value the workflow receives, as JSON
+        #[arg(default_value = "null", allow_negative_numbers = true)]
+        value: String,
 
         /// Application ID used to namespace the backend data
         #[arg(short, long, default_value = "rustvello")]
@@ -177,6 +207,30 @@ fn make_sqlite_backends_for(
     ))
 }
 
+/// What a workflow waits for, in words. `{:?}` keeps control characters of the
+/// name away from the terminal.
+fn describe_waiting(waiting: &Waiting) -> String {
+    let format = "%Y-%m-%d %H:%M:%S UTC";
+    let name = &waiting.name;
+    let what = match waiting.kind {
+        WaitKind::Sleep => format!("sleep {name:?}"),
+        WaitKind::Signal => format!("signal {name:?}"),
+        _ => format!("{name:?}"),
+    };
+    let since = waiting.since.format(format);
+    let Some(until) = waiting.until else {
+        return format!("for {what}, since {since}");
+    };
+    let end = until.format(format);
+    if std::time::SystemTime::from(until) <= std::time::SystemTime::now() {
+        format!("for a worker; {what} ended at {end}")
+    } else if waiting.kind == WaitKind::Sleep {
+        format!("sleeping until {end} ({name:?}), since {since}")
+    } else {
+        format!("for {what} until {end}, since {since}")
+    }
+}
+
 async fn print_investigation(
     invocation_id: &str,
     app_id: &str,
@@ -216,6 +270,14 @@ async fn print_investigation(
         }
     }
     let latest_status = orchestrator.get_invocation_status(&inv_id).await.ok();
+    let waiting = get_waiting(
+        &*state_backend,
+        &inv_id,
+        latest_status
+            .as_ref()
+            .map_or(invocation.status, |record| record.status),
+    )
+    .await?;
     let registration = history
         .iter()
         .find(|entry| entry.status_record.status == InvocationStatus::Registered);
@@ -277,6 +339,12 @@ async fn print_investigation(
                 "depth": workflow.depth,
             })),
         },
+        "waiting": waiting.as_ref().map(|waiting| serde_json::json!({
+            "kind": waiting.kind,
+            "name": waiting.name,
+            "until": waiting.until.map(|until| until.to_rfc3339()),
+            "since": waiting.since.to_rfc3339(),
+        })),
         "registration": {
             "timestamp": registration_time.map(|time| time.to_rfc3339()),
             "runner_id": registration_runner_id,
@@ -306,6 +374,9 @@ async fn print_investigation(
                 "Status:     {}",
                 report["invocation"]["status"].as_str().unwrap_or("")
             );
+            if let Some(waiting) = &waiting {
+                println!("Waiting:    {}", describe_waiting(waiting));
+            }
             if let Some(time) = report["registration"]["timestamp"].as_str() {
                 println!("Registered: {time}");
             }
@@ -387,10 +458,11 @@ async fn main() {
 
         Commands::Status {
             invocation_id,
+            app_id,
             db_path,
         } => {
-            let (_, orchestrator, state_backend, payloads) = make_sqlite_backends(&db_path)
-                .unwrap_or_else(|e| {
+            let (_, orchestrator, state_backend, payloads) =
+                make_sqlite_backends_for(&db_path, &app_id).unwrap_or_else(|e| {
                     eprintln!("Failed to open database: {}", e);
                     std::process::exit(1);
                 });
@@ -406,6 +478,13 @@ async fn main() {
                 Ok(record) => {
                     println!("Invocation: {}", inv_id);
                     println!("Status:     {}", record.status);
+                    match get_waiting(&*state_backend, &inv_id, record.status).await {
+                        Ok(Some(waiting)) => {
+                            println!("Waiting:    {}", describe_waiting(&waiting));
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("Warning: failed to read the wait: {}", e),
+                    }
                     println!("Timestamp:  {}", record.timestamp);
                     if let Some(runner) = &record.runner_id {
                         println!("Runner:     {}", runner);
@@ -533,6 +612,52 @@ async fn main() {
                     std::process::exit(3);
                 }
                 Ok(other) => println!("Invocation {inv_id}: {other:?}"),
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        Commands::Signal {
+            invocation_id,
+            name,
+            value,
+            app_id,
+            db_path,
+        } => {
+            let inv_id = match InvocationId::try_from_string(invocation_id) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("Invalid invocation ID: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = serde_json::from_str::<serde_json::Value>(&value) {
+                eprintln!("The signal value is not valid JSON: {e}");
+                eprintln!("Text needs its own quotes, for example '\"yes\"'. Nothing was sent.");
+                std::process::exit(1);
+            }
+            let app = Rustvello::builder()
+                .app_id(app_id.clone())
+                .sqlite(&db_path, &app_id)
+                .build()
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("Failed to open database: {}", e);
+                    std::process::exit(1);
+                });
+            match app.send_signal_json(&inv_id, &name, value).await {
+                Ok(SignalOutcome::Accepted) => {
+                    println!("Signal {name:?} stored for workflow {inv_id}");
+                }
+                Ok(SignalOutcome::AlreadySent) => println!(
+                    "Signal {name:?} was already sent to workflow {inv_id}; the first one counts"
+                ),
+                Ok(SignalOutcome::Finished) => {
+                    println!("Workflow {inv_id} has ended; signal {name:?} was not stored");
+                }
+                Ok(other) => println!("Signal {name:?} for workflow {inv_id}: {other:?}"),
                 Err(e) => {
                     eprintln!("Error: {}", e);
                     std::process::exit(1);

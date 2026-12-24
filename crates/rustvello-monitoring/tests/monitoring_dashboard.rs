@@ -1855,6 +1855,7 @@ async fn test_monitoring_capabilities_api() {
     assert!(body["timeline"]["filters"]
         .as_array()
         .is_some_and(|filters| filters.iter().any(|filter| filter == "runner_ids")));
+    assert!(body["investigation"]["waiting"].is_string());
     let guarantees = &body["guarantees"];
     assert_eq!(guarantees["schema_version"], 1);
     let matrix = guarantees["matrix"].as_array().expect("guarantee matrix");

@@ -231,11 +231,20 @@ pub fn compute_args_id(serialized_args: BTreeMap<String, String>) -> String {
 /// names for `retry_for`, and the request of a `rustvello.Retry`); the
 /// report is read by [`rustvello_core::error::task_error_from_report`], the
 /// same reader the worker-process executor uses. If the report cannot be
-/// built, the exception's type name and message are kept.
+/// built, the exception's type name and message are kept. `WorkflowSuspended`
+/// is no failure, so it gets no report.
 pub(crate) fn task_error_from_py(
     py: Python<'_>,
     py_err: &PyErr,
 ) -> rustvello_core::error::RustvelloError {
+    if py_err.is_instance_of::<crate::error::WorkflowSuspended>(py) {
+        let waiting = py_err
+            .value(py)
+            .getattr("waiting")
+            .and_then(|name| name.extract::<String>())
+            .unwrap_or_default();
+        return rustvello_core::error::RustvelloError::WorkflowSuspended { waiting };
+    }
     let report = py
         .import("rustvello.retry")
         .and_then(|module| module.getattr("task_error_report"))

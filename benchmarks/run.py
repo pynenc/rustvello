@@ -1,20 +1,29 @@
-"""Rustvello vs Celery under equal durability: latency, throughput, recovery, resources.
+"""One repetition of the benchmark: Rustvello, Celery and DBOS with the same durability.
 
-Usage (from the repository root, after ``make develop`` and ``make bench-up``)::
+``run_all.py`` is the command for a complete, unattended measurement; it installs
+the packages, starts the containers and calls this script once per system. To run
+this script by hand (from the repository root, after ``make develop`` and
+``make bench-up``)::
 
     uv run --no-sync --with-requirements benchmarks/requirements.txt \\
         python benchmarks/run.py --systems rustvello-sqlite celery-redis
 
-Every system runs the same three phases with 4 worker slots:
+Every system runs the same phases with 4 worker slots:
 
-1. **latency**: ``--latency-tasks`` tasks started on a ``--rate`` per second schedule,
-   one in flight at a time; end-to-end = submit call -> result returned by the
+1. **latency**: ``--latency-tasks`` tasks, one in flight at a time, at most
+   ``--rate`` per second; end-to-end = submit call -> result returned by the
    client's blocking wait (``--poll-ms`` where the client API polls). The task body
-   stamps its finish time, which gives the submit -> executed part.
-2. **throughput**: ``--burst-tasks`` submitted at once; completed tasks per second
-   from the first submit to the last task body finishing, then every result is
-   read back. Worker CPU/RSS and storage-container CPU are measured in this phase.
-3. **recovery**: a 2-second task starts, the worker process group is SIGKILLed,
+   stamps its finish time, which gives the submit -> executed part. Systems whose
+   workers poll get a random pause of up to one poll interval before each submit;
+   without it the submits line up with the polls and the result depends on luck.
+2. **throughput**: ``--burst-tasks`` submitted one call after another; completed
+   tasks per second from the first submit to the last task body finishing, then
+   every result is read back. Worker CPU/memory and storage-container CPU are
+   measured in this phase.
+3. **bulk throughput**: the same burst through the system's own call for many
+   tasks, where it has one (``Client.bulk_call``).
+4. **idle**: CPU used in 10 s without work.
+5. **recovery**: a 2-second task starts, the worker process group is SIGKILLed,
    a replacement worker starts at once; recovery = kill -> result observed.
 
 Results go to ``benchmarks/results/<timestamp>.json`` and ``.md``.
@@ -26,7 +35,7 @@ import argparse
 import datetime as dt
 import json
 import os
-import platform
+import random
 import shutil
 import signal
 import statistics
@@ -40,9 +49,23 @@ from typing import Any
 
 import psutil
 
+import bench_machine
+
 HERE = Path(__file__).resolve().parent
-SYSTEMS = ["rustvello-sqlite", "rustvello-postgres", "celery-redis", "celery-rabbitmq"]
+# Working files live next to the harness: /tmp is often kept in memory on Linux, and
+# a SQLite file there would never reach a disk.
+WORK = HERE / ".work"
+SYSTEMS = ["rustvello-sqlite", "rustvello-postgres", "celery-redis", "celery-rabbitmq", "dbos-postgres"]
 SLOTS = 4
+# What a reader must know about a number that does not mean quite the same for a system.
+NOTES = {
+    "dbos-postgres": {
+        "recovery": (
+            "The replacement worker starts with the same executor id, so DBOS recovers the workflow at "
+            "startup. Without DBOS Conductor no other worker notices the death by itself."
+        ),
+    },
+}
 
 
 def ports() -> dict[str, int]:
@@ -53,13 +76,16 @@ def ports() -> dict[str, int]:
     }
 
 
-def system_env(system: str, workdir: Path, recover_after: int, idle_sleep_ms: int) -> dict[str, str]:
+def system_env(system: str, workdir: Path, args: argparse.Namespace) -> dict[str, str]:
     p = ports()
     env = dict(os.environ)
     env.update(
         BENCH_SYSTEM=system,
-        BENCH_RECOVER_AFTER=str(recover_after),
-        BENCH_IDLE_SLEEP_MS=str(idle_sleep_ms),
+        BENCH_RECOVER_AFTER=str(args.recover_after),
+        BENCH_IDLE_SLEEP_MS=str(args.idle_sleep_ms),
+        BENCH_DBOS_POLL_MS=str(args.dbos_poll_ms),
+        BENCH_DBOS_SLOTS=str(args.dbos_slots),
+        BENCH_DBOS_URL=f"postgresql://bench:bench@127.0.0.1:{p['postgres']}/dbos",
         BENCH_SQLITE_PATH=str(workdir / "bench.sqlite"),
         BENCH_POSTGRES_URL=f"postgresql://bench:bench@127.0.0.1:{p['postgres']}/rustvello",
         BENCH_CELERY_DB_URL=f"postgresql+psycopg://bench:bench@127.0.0.1:{p['postgres']}/celery",
@@ -77,8 +103,8 @@ def system_env(system: str, workdir: Path, recover_after: int, idle_sleep_ms: in
 
 def reset_storage(system: str) -> None:
     """Start every system from empty storage."""
-    if system == "rustvello-postgres" or system == "celery-rabbitmq":
-        db = "rustvello" if system == "rustvello-postgres" else "celery"
+    databases = {"rustvello-postgres": "rustvello", "celery-rabbitmq": "celery", "dbos-postgres": "dbos"}
+    if db := databases.get(system):
         for sql in (f"DROP DATABASE IF EXISTS {db} WITH (FORCE)", f"CREATE DATABASE {db}"):
             subprocess.run(
                 ["docker", "exec", "rvbench-postgres", "psql", "-q", "-U", "bench", "-d", "bench", "-c", sql],
@@ -104,6 +130,8 @@ def worker_command(system: str) -> list[str]:
             sys.executable, "-m", "rustvello.worker", "bench_tasks:app", "--workers", str(SLOTS), "--no-triggers",
             "--idle-sleep-ms", os.environ.get("BENCH_IDLE_SLEEP_MS", "50"),
         ]  # fmt: skip
+    if system.startswith("dbos"):
+        return [sys.executable, "dbos_worker.py"]
     return [
         sys.executable, "-m", "celery", "-A", "bench_tasks", "worker",
         "--concurrency", str(SLOTS), "--pool", "prefork", "--loglevel", "WARNING", "--without-gossip",
@@ -128,6 +156,8 @@ def start_worker(system: str, env: dict[str, str], log: Path) -> subprocess.Pope
 
 
 def kill_worker(proc: subprocess.Popen[bytes]) -> None:
+    if proc.returncode is not None:  # already reaped: its id may belong to another process by now
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -138,32 +168,115 @@ def kill_worker(proc: subprocess.Popen[bytes]) -> None:
 class Client:
     """Submit and wait through each system's own client API."""
 
-    def __init__(self, system: str, env: dict[str, str], poll: float) -> None:
-        os.environ.update({k: v for k, v in env.items() if k.startswith("BENCH_")})
-        sys.path.insert(0, str(HERE))
-        import bench_tasks
+    # The system's own call for many tasks, as shown in the results; None when it has none.
+    bulk_call: str | None = None
+    # Longest time an idle worker waits before it looks for work again (0: work is pushed to it).
+    worker_poll_s = 0.0
 
-        self.system = system
-        self.tasks = bench_tasks
-        self.rustvello = system.startswith("rustvello")
-        self.poll = poll
+    def __init__(self, tasks: Any, args: argparse.Namespace) -> None:
+        self.tasks = tasks
+        self.poll = args.poll_ms / 1000
 
     def submit_stamp(self) -> tuple[float, Any]:
         sent = time.time()
-        return sent, self.tasks.stamp(sent) if self.rustvello else self.tasks.stamp.delay(sent)
+        return sent, self.submit("stamp", sent)
 
-    def submit_slow(self, seconds: float, marker: str) -> Any:
-        return self.tasks.slow(seconds, marker) if self.rustvello else self.tasks.slow.delay(seconds, marker)
+    def submit(self, name: str, *args: Any) -> Any:
+        raise NotImplementedError
+
+    def submit_bulk(self, count: int) -> list[Any]:
+        raise NotImplementedError
 
     def ready(self, handle: Any) -> bool:
-        return handle.status.is_terminal() if self.rustvello else handle.ready()
+        raise NotImplementedError
 
     def wait(self, handle: Any, timeout: float = 300) -> Any:
         """Block for the result the way an application would (``--poll-ms`` where the API polls)."""
-        if self.rustvello:
-            return handle.result(timeout=timeout, poll_interval=self.poll)
+        raise NotImplementedError
+
+
+class RustvelloClient(Client):
+    def __init__(self, tasks: Any, args: argparse.Namespace) -> None:
+        super().__init__(tasks, args)
+        self.worker_poll_s = args.idle_sleep_ms / 1000
+        if hasattr(tasks.stamp, "submit_many"):  # since 0.14.0
+            self.bulk_call = "submit_many (one transaction per 500 tasks)"
+
+    def submit(self, name: str, *args: Any) -> Any:
+        return getattr(self.tasks, name)(*args)
+
+    def submit_bulk(self, count: int) -> list[Any]:
+        return list(self.tasks.stamp.submit_many([{"sent": time.time()} for _ in range(count)]))
+
+    def ready(self, handle: Any) -> bool:
+        return bool(handle.status.is_terminal())
+
+    def wait(self, handle: Any, timeout: float = 300) -> Any:
+        return handle.result(timeout=timeout, poll_interval=self.poll)
+
+
+class CeleryClient(Client):
+    bulk_call = "group().apply_async() (one message per task)"
+
+    def submit(self, name: str, *args: Any) -> Any:
+        return getattr(self.tasks, name).delay(*args)
+
+    def submit_bulk(self, count: int) -> list[Any]:
+        from celery import group
+
+        return list(group(self.tasks.stamp.s(time.time()) for _ in range(count)).apply_async().results)
+
+    def ready(self, handle: Any) -> bool:
+        return bool(handle.ready())
+
+    def wait(self, handle: Any, timeout: float = 300) -> Any:
         # Redis: pushed through pub/sub; database backend: polled every ``interval``.
         return handle.get(timeout=timeout, interval=self.poll)
+
+
+class DbosClient(Client):
+    """``DBOSClient``, the way DBOS documents to enqueue from outside the worker's process."""
+
+    bulk_call = "enqueue_in_transaction (one transaction, one insert per task)"
+
+    def __init__(self, tasks: Any, args: argparse.Namespace) -> None:
+        super().__init__(tasks, args)
+        import sqlalchemy as sa
+        from dbos import DBOS, DBOSClient
+
+        self.worker_poll_s = args.dbos_poll_ms / 1000
+        url = os.environ["BENCH_DBOS_URL"]
+        DBOS.migrate(url)  # creates the tables, so the client can enqueue before the worker is up
+        self.client = DBOSClient(system_database_url=url, application_name=tasks.DBOS_APP)
+        self.engine = sa.create_engine(sa.make_url(url).set(drivername="postgresql+psycopg"))
+        with self.engine.connect() as connection:  # connected before the clock starts
+            connection.execute(sa.text("SELECT 1"))
+
+    def options(self, name: str) -> Any:
+        return {"queue_name": self.tasks.DBOS_QUEUE, "workflow_name": name}
+
+    def submit(self, name: str, *args: Any) -> Any:
+        return self.client.enqueue(self.options(name), *args)
+
+    def submit_bulk(self, count: int) -> list[Any]:
+        options = self.options("stamp")
+        with self.engine.begin() as transaction:
+            return [self.client.enqueue_in_transaction(transaction, options, time.time()) for _ in range(count)]
+
+    def ready(self, handle: Any) -> bool:
+        return handle.get_status().status not in ("ENQUEUED", "PENDING", "DELAYED", "SUSPENDED")
+
+    def wait(self, handle: Any, timeout: float = 300) -> Any:
+        # get_result has no timeout; run_all.py stops a system that hangs.
+        return handle.get_result(polling_interval_sec=self.poll)
+
+
+def make_client(system: str, env: dict[str, str], args: argparse.Namespace) -> Client:
+    os.environ.update({k: v for k, v in env.items() if k.startswith("BENCH_")})
+    import bench_tasks
+
+    kinds = {"rustvello": RustvelloClient, "celery": CeleryClient, "dbos": DbosClient}
+    return kinds[system.split("-")[0]](bench_tasks, args)
 
 
 def pct(values: list[float], q: float) -> float:
@@ -188,13 +301,14 @@ def warm_up(client: Client) -> None:
 
 
 def phase_latency(client: Client, rate: float, count: int) -> dict[str, Any]:
-    """One task in flight at a time, started on a fixed schedule (``rate`` per second)."""
+    """One task in flight at a time, at most ``rate`` per second, at moments unrelated to the workers' polls."""
     interval = 1.0 / rate
+    pause = random.Random(1)  # the same pauses in every run
     e2e: list[float] = []
     executed: list[float] = []
     start = time.time()
     for i in range(count):
-        delay = start + i * interval - time.time()
+        delay = max(0.0, start + i * interval - time.time()) + pause.uniform(0, client.worker_poll_s)
         if delay > 0:
             time.sleep(delay)
         sent, handle = client.submit_stamp()
@@ -203,7 +317,8 @@ def phase_latency(client: Client, rate: float, count: int) -> dict[str, Any]:
         executed.append(done - sent)
     return {
         "tasks": count,
-        "rate_per_s": rate,
+        "max_rate_per_s": rate,
+        "random_pause_up_to_ms": round(client.worker_poll_s * 1000),
         "end_to_end_ms": summary_ms(e2e),
         "submit_to_executed_ms": summary_ms(executed),
     }
@@ -238,10 +353,30 @@ def rss_mb(procs: list[psutil.Process]) -> float:
     return total / 1e6
 
 
+def pss_mb(procs: list[psutil.Process]) -> float | None:
+    """Memory with shared pages split between the processes that share them (Linux only).
+
+    RSS counts a page shared by a parent and its forked children once per process,
+    which overstates a pre-forking worker such as Celery's.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    total = 0
+    for p in procs:
+        try:
+            total += p.memory_full_info().pss
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return round(total / 1e6, 1)
+
+
 def phase_throughput(
-    client: Client, worker: subprocess.Popen[bytes], count: int, containers: list[str]
+    client: Client, worker: subprocess.Popen[bytes], count: int, containers: list[str], *, bulk: bool = False
 ) -> dict[str, Any]:
-    """Submit ``count`` tasks at once; completion rate from the tasks' own finish stamps."""
+    """Submit ``count`` tasks at once; completion rate from the tasks' own finish stamps.
+
+    One submit call per task, or with ``bulk`` the system's own call for many tasks.
+    """
     procs = tree(worker)
     cpu_before = cpu_seconds(procs)
     storage_before = {name: container_cpu_s(name) for name in containers}
@@ -258,13 +393,14 @@ def phase_throughput(
     sampler.start()
     client_before = cpu_seconds([psutil.Process()])
     start = time.time()
-    handles = [client.submit_stamp()[1] for _ in range(count)]
+    handles = client.submit_bulk(count) if bulk else [client.submit_stamp()[1] for _ in range(count)]
     submitted = time.time()
     finished = [float(client.wait(handle, timeout=600)) for handle in handles]
     read_back = time.time()
     sampling = False
     sampler.join()
     return {
+        "call": client.bulk_call if bulk else "one call per task",
         "tasks": count,
         "submit_per_s": round(count / (submitted - start), 1),
         "completed_per_s": round(count / (max(finished) - start), 1),
@@ -272,6 +408,7 @@ def phase_throughput(
         "worker_cpu_s": round(cpu_seconds(tree(worker)) - cpu_before, 2),
         "client_cpu_s": round(cpu_seconds([psutil.Process()]) - client_before, 2),
         "worker_peak_rss_mb": round(peak_rss, 1),
+        "worker_pss_mb": pss_mb(tree(worker)),
         "storage_cpu_s": {name: round(container_cpu_s(name) - storage_before[name], 2) for name in containers},
         "storage_memory": {name: container_memory(name) for name in containers},
     }
@@ -298,7 +435,7 @@ def phase_recovery(
     warm_up(client)
     for trial in range(trials):
         marker = workdir / f"slow-{trial}.log"
-        handle = client.submit_slow(2.0, str(marker))
+        handle = client.submit("slow", 2.0, str(marker))
         deadline = time.time() + 120
         while not marker.exists() or not marker.read_text().strip():
             if time.time() > deadline:
@@ -328,16 +465,22 @@ CONTAINERS = {
     "rustvello-postgres": ["rvbench-postgres"],
     "celery-redis": ["rvbench-redis"],
     "celery-rabbitmq": ["rvbench-rabbitmq", "rvbench-postgres"],
+    "dbos-postgres": ["rvbench-postgres"],
 }
 
 
 def container_cpu_s(name: str) -> float:
-    """CPU seconds the container used so far (cgroup v2 ``usage_usec``)."""
+    """CPU seconds the container used so far (cgroup v2 ``usage_usec``, or cgroup v1 nanoseconds)."""
+    script = "cat /sys/fs/cgroup/cpu.stat 2>/dev/null; cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null; true"
     out = subprocess.run(
-        ["docker", "exec", name, "cat", "/sys/fs/cgroup/cpu.stat"], capture_output=True, text=True, check=True
+        ["docker", "exec", name, "sh", "-c", script], capture_output=True, text=True, check=True
     ).stdout
-    usage = next(line for line in out.splitlines() if line.startswith("usage_usec"))
-    return int(usage.split()[1]) / 1e6
+    for line in out.splitlines():
+        if line.startswith("usage_usec"):
+            return int(line.split()[1]) / 1e6
+        if line.strip().isdigit():
+            return int(line) / 1e9
+    raise RuntimeError(f"no CPU accounting found in container {name}")
 
 
 def container_memory(name: str) -> str:
@@ -349,31 +492,52 @@ def container_memory(name: str) -> str:
     ).stdout.strip()
 
 
+def label(system: str, args: argparse.Namespace) -> str:
+    """The system with the settings that differ between its runs; summarize.py groups by it."""
+    if system.startswith("rustvello"):
+        return f"{system} (idle_sleep_ms={args.idle_sleep_ms})"
+    if system.startswith("dbos"):
+        return f"{system} (poll_ms={args.dbos_poll_ms}, slots={args.dbos_slots or 'no limit'})"
+    return system
+
+
 def run_system(system: str, args: argparse.Namespace) -> dict[str, Any]:
-    workdir = Path(tempfile.mkdtemp(prefix=f"rvbench-{system}-"))
+    base = Path(args.workdir) if args.workdir else WORK
+    base.mkdir(parents=True, exist_ok=True)
+    if (kind := bench_machine.file_system(base)) in bench_machine.RAM_FILE_SYSTEMS:
+        raise RuntimeError(f"{base} is on {kind}, which is memory: SQLite would never write to a disk")
+    workdir = Path(tempfile.mkdtemp(prefix=f"{system}-", dir=base))
+    log = workdir / "worker.log"
     try:
         reset_storage(system)
-        env = system_env(system, workdir, args.recover_after, args.idle_sleep_ms)
-        log = workdir / "worker.log"
-        client = Client(system, env, args.poll_ms / 1000)
+        env = system_env(system, workdir, args)
+        client = make_client(system, env, args)
         worker = start_worker(system, env, log)
         started = time.time()
         warm_up(client)
-        label = system
-        if system.startswith("rustvello"):
-            label += f" (idle_sleep_ms={args.idle_sleep_ms})"
-        result: dict[str, Any] = {"system": label, "worker_ready_s": round(time.time() - started, 2)}
+        result: dict[str, Any] = {"system": label(system, args), "worker_ready_s": round(time.time() - started, 2)}
         print(f"[{system}] latency ...", flush=True)
         result["latency"] = phase_latency(client, args.rate, args.latency_tasks)
         print(f"[{system}] throughput ...", flush=True)
         result["throughput"] = phase_throughput(client, worker, args.burst_tasks, CONTAINERS[system])
+        if client.bulk_call:
+            print(f"[{system}] bulk throughput ...", flush=True)
+            result["bulk"] = phase_throughput(client, worker, args.burst_tasks, CONTAINERS[system], bulk=True)
+        print(f"[{system}] idle ...", flush=True)
         result["idle"] = phase_idle(worker, CONTAINERS[system], seconds=10)
         kill_worker(worker)
         print(f"[{system}] recovery ...", flush=True)
         result["recovery"], worker = phase_recovery(client, system, env, log, workdir, args.recovery_trials)
         kill_worker(worker)
+        if system in NOTES:
+            result["notes"] = NOTES[system]
         print(json.dumps(result, indent=2), flush=True)
         return result
+    except BaseException:
+        if log.exists():
+            tail = log.read_text(errors="replace").splitlines()[-40:]
+            print(f"[{system}] end of the worker's log:", *tail, sep="\n", file=sys.stderr, flush=True)
+        raise
     finally:
         for proc in STARTED:  # never leave a worker behind, even after a failure
             kill_worker(proc)
@@ -381,30 +545,15 @@ def run_system(system: str, args: argparse.Namespace) -> dict[str, Any]:
             print(f"[{system}] kept {workdir}")
         else:
             shutil.rmtree(workdir, ignore_errors=True)
-
-
-def machine() -> dict[str, Any]:
-    load = os.getloadavg()
-    info: dict[str, Any] = {
-        "platform": platform.platform(),
-        "machine": platform.machine(),
-        "cpus": os.cpu_count(),
-        "memory_gb": round(psutil.virtual_memory().total / 1e9, 1),
-        "python": platform.python_version(),
-        "load_average_at_start": [round(x, 1) for x in load],
-    }
-    if sys.platform == "darwin":
-        info["cpu"] = subprocess.run(
-            ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, check=False
-        ).stdout.strip()
-    return info
+            if not args.workdir and not any(WORK.iterdir()):
+                WORK.rmdir()
 
 
 def versions() -> dict[str, str]:
     from importlib.metadata import PackageNotFoundError, version
 
     found = {}
-    for name in ("rustvello", "celery", "kombu", "redis", "SQLAlchemy", "psycopg", "psutil"):
+    for name in ("rustvello", "celery", "dbos", "kombu", "redis", "SQLAlchemy", "psycopg", "psutil"):
         try:
             found[name] = version(name)
         except PackageNotFoundError:
@@ -414,8 +563,8 @@ def versions() -> dict[str, str]:
 
 def markdown(report: dict[str, Any]) -> str:
     rows = [
-        "| System | e2e p50 / p95 / p99 (ms) | executed p50 / p99 (ms) | burst tasks/s | burst CPU s client + worker + storage | idle CPU s per 10 s worker + storage | worker peak RSS MB | recovery median (s) | body runs per recovered task |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| System | e2e p50 / p95 / p99 (ms) | executed p50 / p99 (ms) | burst tasks/s | bulk burst tasks/s | burst CPU s client + worker + storage | idle CPU s per 10 s worker + storage | worker peak RSS MB | recovery median (s) | body runs per recovered task |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in report["results"]:
         e2e = r["latency"]["end_to_end_ms"]
@@ -424,7 +573,8 @@ def markdown(report: dict[str, Any]) -> str:
         rec = r["recovery"]
         rows.append(
             f"| {r['system']} | {e2e['p50']} / {e2e['p95']} / {e2e['p99']} | {ex['p50']} / {ex['p99']} | "
-            f"{tp['completed_per_s']} | {tp['client_cpu_s']} + {tp['worker_cpu_s']} + "
+            f"{tp['completed_per_s']} | {r['bulk']['completed_per_s'] if 'bulk' in r else 'n/a'} | "
+            f"{tp['client_cpu_s']} + {tp['worker_cpu_s']} + "
             f"{sum(tp['storage_cpu_s'].values()):.2f} | "
             f"{r['idle']['worker_cpu_s']} + {sum(r['idle']['storage_cpu_s'].values()):.2f} | "
             f"{tp['worker_peak_rss_mb']} | "
@@ -433,51 +583,64 @@ def markdown(report: dict[str, Any]) -> str:
     return "\n".join(rows) + "\n"
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--systems", nargs="+", choices=SYSTEMS, default=SYSTEMS)
-    parser.add_argument("--rate", type=float, default=20.0, help="latency phase: tasks per second")
+def add_measurement_options(parser: argparse.ArgumentParser) -> None:
+    """Options that change what is measured; run_all.py has the same ones."""
+    parser.add_argument("--rate", type=float, default=20.0, help="latency phase: tasks per second at most")
     parser.add_argument("--latency-tasks", type=int, default=200)
     parser.add_argument("--burst-tasks", type=int, default=300)
     parser.add_argument("--recovery-trials", type=int, default=3)
     parser.add_argument("--recover-after", type=int, default=5, help="dead-worker / visibility timeout (s)")
     parser.add_argument("--poll-ms", type=float, default=5.0, help="client result polling interval")
+
+
+MEASUREMENT_OPTIONS = ["rate", "latency_tasks", "burst_tasks", "recovery_trials", "recover_after", "poll_ms"]
+
+
+def cell_command(python: str, system: str, target: Path, settings: dict[str, Any], *extra: str) -> list[str]:
+    """The command that measures one system in its own interpreter and writes ``target``."""
+    options = [part for key, value in settings.items() for part in (f"--{key.replace('_', '-')}", str(value))]
+    return [python, str(HERE / "run.py"), "--systems", system, "--one", str(target), *options, *extra]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--systems", nargs="+", choices=SYSTEMS, default=SYSTEMS)
+    add_measurement_options(parser)
     parser.add_argument("--idle-sleep-ms", type=int, default=50, help="Rustvello worker poll sleep (default 50)")
+    parser.add_argument("--dbos-poll-ms", type=int, default=1000, help="DBOS queue polling interval (default 1000)")
+    parser.add_argument("--dbos-slots", type=int, default=SLOTS, help="DBOS worker_concurrency, 0 = no limit")
     parser.add_argument("--keep-workdir", action="store_true")
+    parser.add_argument("--workdir", help=argparse.SUPPRESS)  # internal: where the working files go
     parser.add_argument("--one", help=argparse.SUPPRESS)  # internal: one system, JSON to this file
+    parser.add_argument("--versions", action="store_true", help=argparse.SUPPRESS)  # internal
     args = parser.parse_args()
 
+    if args.versions:
+        print(json.dumps(versions()))
+        return 0
     if args.one:
         # Each system runs in its own interpreter, so client libraries never mix.
         result = run_system(args.systems[0], args)
         Path(args.one).write_text(json.dumps(result))
         return 0
 
+    names = [*MEASUREMENT_OPTIONS, "idle_sleep_ms", "dbos_poll_ms", "dbos_slots"]
+    settings = {name: getattr(args, name) for name in names}
     report: dict[str, Any] = {
         "started": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "command": " ".join(sys.argv),
-        "settings": {k: v for k, v in vars(args).items() if k != "systems"},
-        "machine": machine(),
+        "command": " ".join(["benchmarks/run.py", *sys.argv[1:]]),
+        "settings": settings,
+        "machine": bench_machine.machine(),
         "versions": versions(),
         "results": [],
     }
-    forwarded = list(sys.argv[1:])
-    if "--systems" in forwarded:  # drop the list; each child gets one system
-        i = forwarded.index("--systems")
-        j = i + 1
-        while j < len(forwarded) and not forwarded[j].startswith("--"):
-            j += 1
-        del forwarded[i:j]
     for system in args.systems:
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as handle:
-            target = Path(handle.name)
-        subprocess.run(
-            [sys.executable, __file__, *forwarded, "--systems", system, "--one", str(target)],
-            check=True,
-        )
-        report["results"].append(json.loads(target.read_text()))
-        target.unlink()
-    report["machine"]["load_average_at_end"] = [round(x, 1) for x in os.getloadavg()]
+        with tempfile.TemporaryDirectory() as scratch:
+            target = Path(scratch) / "result.json"
+            extra = ["--keep-workdir"] if args.keep_workdir else []
+            subprocess.run(cell_command(sys.executable, system, target, settings, *extra), check=True)
+            report["results"].append(json.loads(target.read_text()))
+    report["machine"]["load_average_at_end"] = bench_machine.load_average()
 
     out = HERE / "results"
     out.mkdir(exist_ok=True)

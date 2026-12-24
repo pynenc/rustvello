@@ -60,6 +60,10 @@ rustvello list --status Running --db-path ./prod.sqlite
 - runner contexts for every runner referenced by history
 - registration timestamp and registration runner
 - atomic-service execution containing the registration timestamp, if any
+- `waiting`: what a workflow sleeps or waits for, with its name and end; `null` when
+  it does not wait. Such a workflow has the status `RETRY` and holds no worker: it is
+  not stuck. `rustvello signal <id> <name> [json] --db-path <db>` sends the signal it
+  waits for; ask before you do that on a real system
 
 The CLI currently targets SQLite because it can construct those backends
 locally with no app code. For Mongo/Postgres/Redis/RabbitMQ production stacks,

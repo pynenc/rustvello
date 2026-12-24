@@ -36,6 +36,7 @@ pub mod runner;
 pub mod serializer;
 pub mod state_backend;
 pub mod steps;
+pub mod suspension;
 pub mod task;
 pub mod trigger;
 pub mod workflow;

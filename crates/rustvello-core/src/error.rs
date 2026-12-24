@@ -200,7 +200,7 @@ pub enum RustvelloError {
 
     /// Steps and deterministic values are not available inside a step: they
     /// would be skipped once the step is saved.
-    #[error("workflow steps, random(), utc_now() and uuid() cannot be used inside step {step:?}")]
+    #[error("workflow steps, sleeps, signals, random(), utc_now() and uuid() cannot be used inside step {step:?}")]
     WorkflowStepNested { step: String },
 
     /// A newer attempt of the workflow is running, so this one cannot save.
@@ -208,6 +208,11 @@ pub enum RustvelloError {
         "a newer attempt of workflow {workflow_id} is running; this one can no longer save steps"
     )]
     WorkflowAttemptReplaced { workflow_id: InvocationId },
+
+    /// The workflow waits and this attempt ends here. Not a failure: return it
+    /// with `?`. The runner suspends the workflow whatever the body returns.
+    #[error("the workflow is suspended by {waiting:?}; this attempt ends here")]
+    WorkflowSuspended { waiting: String },
 
     // --- Internal (no pynenc equivalent — for Rust-only bugs) ---
     /// Generic internal error

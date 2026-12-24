@@ -19,6 +19,9 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::InvocationId;
@@ -29,6 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{RustvelloError, RustvelloResult};
 use crate::execution::IDENTITY_KEY;
+use crate::suspension::{signal_key, WaitKind};
 use crate::workflow::{current_runtime_handle, WorkflowRoot};
 
 /// Longest step name, in bytes.
@@ -43,8 +47,22 @@ pub struct StepCounter(Arc<Mutex<Places>>);
 #[derive(Debug, Default)]
 struct Places {
     last: u64,
+    /// Steps called and not finished yet.
+    running: usize,
+    /// A sleep or a wait for a signal is one of them.
+    waiting: bool,
+    /// Set once: the attempt is over and must wait for this.
+    suspended: Option<Suspended>,
     /// Places of steps that ended without being saved.
     free: Vec<FreePlace>,
+}
+
+/// Why an attempt ends before its body does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suspended {
+    pub kind: WaitKind,
+    pub name: String,
+    pub until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug)]
@@ -56,8 +74,23 @@ struct FreePlace {
 
 impl StepCounter {
     /// The place this same step had before, or the next new one.
-    fn take(&self, name: &str, input: Option<&str>) -> u64 {
-        let mut places = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    fn take(&self, name: &str, input: Option<&str>, wait: bool) -> RustvelloResult<u64> {
+        let mut places = self.lock();
+        if let Some(suspended) = &places.suspended {
+            return Err(RustvelloError::WorkflowSuspended {
+                waiting: suspended.name.clone(),
+            });
+        }
+        if places.waiting || (wait && places.running > 0) {
+            return Err(RustvelloError::Configuration {
+                message: format!(
+                    "{name:?} was called beside another step: a sleep or a wait for a signal \
+                     ends the attempt, so it cannot run at the same time as other steps"
+                ),
+            });
+        }
+        places.running += 1;
+        places.waiting = wait;
         let before = (0..places.free.len())
             .filter(|&i| {
                 let place = &places.free[i];
@@ -65,15 +98,29 @@ impl StepCounter {
             })
             .min_by_key(|&i| places.free[i].position);
         if let Some(i) = before {
-            return places.free.swap_remove(i).position;
+            return Ok(places.free.swap_remove(i).position);
         }
         places.last += 1;
-        places.last
+        Ok(places.last)
     }
 
-    fn give_back(&self, place: FreePlace) {
-        let mut places = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        places.free.push(place);
+    /// A step ended; one that was not saved leaves its place free.
+    fn finish(&self, wait: bool, free: Option<FreePlace>) {
+        let mut places = self.lock();
+        places.running -= 1;
+        if wait {
+            places.waiting = false;
+        }
+        places.free.extend(free);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Places> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What this attempt has to wait for, once a sleep or a signal ended it.
+    pub fn suspended(&self) -> Option<Suspended> {
+        self.lock().suspended.clone()
     }
 }
 
@@ -123,17 +170,18 @@ pub struct StepSlot {
     position: u64,
     counter: StepCounter,
     saved: bool,
+    /// A sleep or a wait for a signal.
+    wait: bool,
 }
 
 impl Drop for StepSlot {
     fn drop(&mut self) {
-        if !self.saved {
-            self.counter.give_back(FreePlace {
-                position: self.position,
-                name: Arc::clone(&self.name),
-                input: self.input.take(),
-            });
-        }
+        let free = (!self.saved).then(|| FreePlace {
+            position: self.position,
+            name: Arc::clone(&self.name),
+            input: self.input.take(),
+        });
+        self.counter.finish(self.wait, free);
     }
 }
 
@@ -186,6 +234,17 @@ struct StoredAttempt(Payload);
 enum StepKind {
     Function,
     Task,
+    Sleep,
+    Signal,
+}
+
+/// How a wait for a signal ended. Saved, so that a signal that arrives after
+/// the deadline does not change what the body saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SignalWait {
+    Received,
+    TimedOut,
 }
 
 /// First line of a stored step. The result follows on the next line as it was
@@ -201,13 +260,32 @@ struct StepHeader {
     invocation_id: Option<InvocationId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace_context: Option<TraceContextCarrier>,
+    /// End of a sleep, or the deadline of a signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal: Option<SignalWait>,
 }
 
 impl StepHeader {
+    fn new(slot: &StepSlot, kind: StepKind) -> Self {
+        Self {
+            name: slot.name.to_string(),
+            kind,
+            input: slot.input.clone(),
+            invocation_id: None,
+            trace_context: None,
+            until: None,
+            signal: None,
+        }
+    }
+
     fn describe(&self) -> String {
         match self.kind {
             StepKind::Function => format!("step {:?}", self.name),
             StepKind::Task => format!("task step {:?}", self.name),
+            StepKind::Sleep => format!("sleep {:?}", self.name),
+            StepKind::Signal => format!("signal {:?}", self.name),
         }
     }
 
@@ -234,7 +312,7 @@ impl StepHeader {
         let mut asked = self.describe();
         if same_step {
             asked.push_str(match self.kind {
-                StepKind::Function => " with other arguments",
+                StepKind::Function | StepKind::Sleep | StepKind::Signal => " with other arguments",
                 StepKind::Task => " with another task or other arguments",
             });
         }
@@ -391,33 +469,32 @@ impl WorkflowRoot {
     /// This and the methods below are the pieces of [`Self::step`], for
     /// language bindings and for the app's `submit_step`.
     pub fn step_slot(&self, name: &str, input: Option<&str>) -> RustvelloResult<StepSlot> {
+        self.take_slot(name, input, false)
+    }
+
+    /// [`Self::step_slot`] for [`Self::begin_sleep`] and [`Self::begin_signal`],
+    /// which refuse to run beside other steps.
+    pub fn wait_slot(&self, name: &str) -> RustvelloResult<StepSlot> {
+        self.take_slot(name, None, true)
+    }
+
+    fn take_slot(&self, name: &str, input: Option<&str>, wait: bool) -> RustvelloResult<StepSlot> {
         require_outside_step()?;
-        if name.is_empty() || name.len() > MAX_STEP_NAME || name.chars().any(char::is_control) {
-            return Err(RustvelloError::Configuration {
-                message: format!(
-                    "a step name needs 1 to {MAX_STEP_NAME} bytes and no control characters, got {name:?}"
-                ),
-            });
-        }
+        validate_name(name)?;
         let input = input.map(hash);
         Ok(StepSlot {
             name: Arc::from(name),
-            position: self.steps.take(name, input.as_deref()),
+            position: self.steps.take(name, input.as_deref(), wait)?,
             input,
             counter: self.steps.clone(),
             saved: false,
+            wait,
         })
     }
 
     /// Look the step up.
     pub async fn begin_step(&self, mut slot: StepSlot) -> RustvelloResult<StepStart> {
-        let header = StepHeader {
-            name: slot.name.to_string(),
-            kind: StepKind::Function,
-            input: slot.input.clone(),
-            invocation_id: None,
-            trace_context: None,
-        };
+        let header = StepHeader::new(&slot, StepKind::Function);
         if let Some(text) = self.saved_step(&slot).await? {
             let (saved, result) = StepHeader::decode(&text)?;
             header.check(&saved, &slot, self.workflow_id())?;
@@ -457,11 +534,10 @@ impl WorkflowRoot {
         trace_context: TraceContextCarrier,
     ) -> RustvelloResult<ChildStep> {
         let header = StepHeader {
-            name: slot.name.to_string(),
-            kind: StepKind::Task,
             input: Some(call_hash(call)?),
             invocation_id: Some(InvocationId::new()),
             trace_context: Some(trace_context),
+            ..StepHeader::new(&slot, StepKind::Task)
         };
         if let Some(text) = self.saved_step(&slot).await? {
             let (saved, _) = StepHeader::decode(&text)?;
@@ -476,10 +552,155 @@ impl WorkflowRoot {
         child(header, false)
     }
 
+    /// Sleep for `duration` without a worker. When it is not over yet, this
+    /// returns [`RustvelloError::WorkflowSuspended`]: pass it on with `?`. The
+    /// body runs again from the top once the time has come. The end is fixed by
+    /// the first call; for synchronous workflow functions.
+    pub fn sleep(&self, name: &str, duration: Duration) -> RustvelloResult<()> {
+        self.sleep_until(name, after(duration)?)
+    }
+
+    /// [`Self::sleep`] until a given time.
+    pub fn sleep_until(&self, name: &str, until: DateTime<Utc>) -> RustvelloResult<()> {
+        let slot = self.wait_slot(name)?;
+        current_runtime_handle()?.block_on(self.begin_sleep(slot, until))
+    }
+
+    /// Async variant of [`Self::sleep`]. Like [`Self::step_async`], it takes
+    /// its place when it is called.
+    pub fn sleep_async<'a>(
+        &'a self,
+        name: &str,
+        duration: Duration,
+    ) -> impl Future<Output = RustvelloResult<()>> + use<'a> {
+        let slot = self.wait_slot(name);
+        async move { self.begin_sleep(slot?, after(duration)?).await }
+    }
+
+    /// Async variant of [`Self::sleep_until`].
+    pub fn sleep_until_async<'a>(
+        &'a self,
+        name: &str,
+        until: DateTime<Utc>,
+    ) -> impl Future<Output = RustvelloResult<()>> + use<'a> {
+        let slot = self.wait_slot(name);
+        async move { self.begin_sleep(slot?, until).await }
+    }
+
+    /// Wait for the signal `name` without a worker, and return its value; `None`
+    /// when `timeout` passed first. Suspends like [`Self::sleep`]. A signal sent
+    /// before the wait is kept. For synchronous workflow functions.
+    pub fn wait_signal<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        timeout: Option<Duration>,
+    ) -> RustvelloResult<Option<T>> {
+        let slot = self.wait_slot(name)?;
+        let value = current_runtime_handle()?.block_on(self.begin_signal(slot, timeout))?;
+        signal_value(value)
+    }
+
+    /// Async variant of [`Self::wait_signal`].
+    pub fn wait_signal_async<'a, T: DeserializeOwned>(
+        &'a self,
+        name: &str,
+        timeout: Option<Duration>,
+    ) -> impl Future<Output = RustvelloResult<Option<T>>> + use<'a, T> {
+        let slot = self.wait_slot(name);
+        async move { signal_value(self.begin_signal(slot?, timeout).await?) }
+    }
+
+    /// The sleep of `slot` ([`Self::wait_slot`]): `Ok` when it is over.
+    pub async fn begin_sleep(
+        &self,
+        mut slot: StepSlot,
+        until: DateTime<Utc>,
+    ) -> RustvelloResult<()> {
+        let mut header = StepHeader::new(&slot, StepKind::Sleep);
+        header.until = Some(until);
+        header = self.saved_wait(&mut slot, header).await?;
+        let until = header.until.unwrap_or(until);
+        if until <= Utc::now() {
+            return Ok(());
+        }
+        Err(self.suspend(WaitKind::Sleep, &slot, Some(until)))
+    }
+
+    /// The wait for a signal of `slot` ([`Self::wait_slot`]): its value as
+    /// JSON, or `None` after the timeout.
+    pub async fn begin_signal(
+        &self,
+        mut slot: StepSlot,
+        timeout: Option<Duration>,
+    ) -> RustvelloResult<Option<String>> {
+        let mut header = StepHeader::new(&slot, StepKind::Signal);
+        header.until = timeout.map(after).transpose()?;
+        header = self.saved_wait(&mut slot, header).await?;
+        if header.signal == Some(SignalWait::TimedOut) {
+            return Ok(None);
+        }
+        let sent = self.stored_text(&signal_key(&slot.name)).await?;
+        if header.signal.is_none() {
+            let expired = header.until.is_some_and(|until| until <= Utc::now());
+            header.signal = match (&sent, expired) {
+                (Some(_), _) => Some(SignalWait::Received),
+                (None, true) => Some(SignalWait::TimedOut),
+                (None, false) => {
+                    return Err(self.suspend(WaitKind::Signal, &slot, header.until));
+                }
+            };
+            let attempt = self.stored_attempt().await?;
+            self.write_step(&slot, &header, &attempt, "").await?;
+            boundary(&slot.name, "signal_saved").await?;
+        }
+        Ok(sent)
+    }
+
+    /// The wait as saved by the first attempt that asked for it; saves it now
+    /// when there is none.
+    async fn saved_wait(
+        &self,
+        slot: &mut StepSlot,
+        header: StepHeader,
+    ) -> RustvelloResult<StepHeader> {
+        let header = if let Some(text) = self.saved_step(slot).await? {
+            let (saved, _) = StepHeader::decode(&text)?;
+            header.check(&saved, slot, self.workflow_id())?;
+            saved
+        } else {
+            let attempt = self.stored_attempt().await?;
+            self.write_step(slot, &header, &attempt, "").await?;
+            boundary(&slot.name, "wait_saved").await?;
+            header
+        };
+        slot.saved = true;
+        Ok(header)
+    }
+
+    fn suspend(
+        &self,
+        kind: WaitKind,
+        slot: &StepSlot,
+        until: Option<DateTime<Utc>>,
+    ) -> RustvelloError {
+        self.steps.lock().suspended = Some(Suspended {
+            kind,
+            name: slot.name.to_string(),
+            until,
+        });
+        RustvelloError::WorkflowSuspended {
+            waiting: slot.name.to_string(),
+        }
+    }
+
     async fn saved_step(&self, slot: &StepSlot) -> RustvelloResult<Option<String>> {
+        self.stored_text(&slot.storage_key()).await
+    }
+
+    async fn stored_text(&self, key: &str) -> RustvelloResult<Option<String>> {
         let stored = self
             .state_backend()
-            .get_workflow_data(self.workflow_id(), &slot.storage_key())
+            .get_workflow_data(self.workflow_id(), key)
             .await?;
         match stored {
             Some(value) => crate::payload::open_with(self.payloads(), &value)
@@ -542,6 +763,33 @@ impl WorkflowRoot {
             workflow_id: self.workflow_id().clone(),
         }
     }
+}
+
+/// Refuse a step or signal name that is empty, too long or has control characters.
+pub fn validate_name(name: &str) -> RustvelloResult<()> {
+    if name.is_empty() || name.len() > MAX_STEP_NAME || name.chars().any(char::is_control) {
+        return Err(RustvelloError::Configuration {
+            message: format!(
+                "a step or signal name needs 1 to {MAX_STEP_NAME} bytes and no control characters, got {name:?}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn after(duration: Duration) -> RustvelloResult<DateTime<Utc>> {
+    chrono::TimeDelta::from_std(duration)
+        .ok()
+        .and_then(|delta| Utc::now().checked_add_signed(delta))
+        .ok_or_else(|| RustvelloError::Configuration {
+            message: format!("a workflow cannot wait for {duration:?}: too long"),
+        })
+}
+
+fn signal_value<T: DeserializeOwned>(value: Option<String>) -> RustvelloResult<Option<T>> {
+    value
+        .map(|text| serde_json::from_str(&text).map_err(serialization))
+        .transpose()
 }
 
 fn child(header: StepHeader, saved: bool) -> RustvelloResult<ChildStep> {

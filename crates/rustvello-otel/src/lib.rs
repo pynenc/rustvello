@@ -660,6 +660,7 @@ fn emit_task_log(
         TaskLifecycleKind::Started => ("task.started", Severity::Info, "executor"),
         TaskLifecycleKind::Succeeded { .. } => ("task.succeeded", Severity::Info, "executor"),
         TaskLifecycleKind::Failed { .. } => ("task.failed", Severity::Error, "executor"),
+        TaskLifecycleKind::Suspended { .. } => ("task.suspended", Severity::Info, "executor"),
         TaskLifecycleKind::RetryScheduled { .. } => {
             ("task.retry_scheduled", Severity::Info, "executor")
         }
@@ -668,10 +669,12 @@ fn emit_task_log(
     let mut attributes = task_attribute_values(&event.context, role);
     attributes.push((Key::new("rustvello.event"), name.into()));
     match &event.kind {
-        TaskLifecycleKind::Succeeded { duration } => attributes.push((
-            Key::new("rustvello.duration.s"),
-            duration.as_secs_f64().into(),
-        )),
+        TaskLifecycleKind::Succeeded { duration } | TaskLifecycleKind::Suspended { duration } => {
+            attributes.push((
+                Key::new("rustvello.duration.s"),
+                duration.as_secs_f64().into(),
+            ))
+        }
         TaskLifecycleKind::Failed {
             error_type,
             duration,
@@ -760,6 +763,13 @@ fn completed_span(open: OpenAttempt, event: &TaskLifecycleEvent) -> Result<SpanD
             ]);
             Status::error(category)
         }
+        TaskLifecycleKind::Suspended { duration } => {
+            attributes.extend([
+                KeyValue::new("rustvello.duration.s", duration.as_secs_f64()),
+                KeyValue::new("outcome", "suspended"),
+            ]);
+            Status::Ok
+        }
         _ => return Err("only terminal lifecycle events can finish a span".to_owned()),
     };
     Ok(SpanData {
@@ -789,6 +799,7 @@ fn terminal_outcome(kind: &TaskLifecycleKind) -> Option<&'static str> {
     match kind {
         TaskLifecycleKind::Succeeded { .. } => Some("success"),
         TaskLifecycleKind::Failed { .. } => Some("failed"),
+        TaskLifecycleKind::Suspended { .. } => Some("suspended"),
         _ => None,
     }
 }

@@ -386,6 +386,12 @@ class Invocation:
             return False  # dev mode: already executed inline
         return bool(self._app._engine.cancel(self._invocation_id))
 
+    def send_signal(self, name: str, value: Any = None) -> bool:
+        """Send a signal to this workflow; see :meth:`App.send_signal`."""
+        if self._sync_status is not None:
+            return False  # dev mode: already executed inline
+        return self._app.send_signal(self._invocation_id, name, value)
+
     def result(self, timeout: float = 60.0, poll_interval: float = 0.05) -> Any:
         """Block until the result is available or *timeout* seconds have elapsed.
 
@@ -957,7 +963,8 @@ class App:
         Workflows are submitted like tasks, but their root invocation records a
         workflow run and child task submissions inherit its workflow identity.
         Use ``rustvello.workflow_root()`` inside the workflow body for
-        deterministic ``random()``, ``utc_now()``, and ``uuid()`` operations.
+        saved steps, sleeps, signals, and deterministic ``random()``,
+        ``utc_now()``, and ``uuid()`` operations.
         """
         return self.task(
             func,
@@ -1297,6 +1304,22 @@ class App:
         """Cancel an invocation that has not finished; see :meth:`Invocation.cancel`."""
         invocation_id = invocation.id if isinstance(invocation, Invocation) else invocation
         return bool(self._engine.cancel(invocation_id))
+
+    def send_signal(self, workflow: "Invocation | InvocationId | str", name: str, value: Any = None) -> bool:
+        """Send ``value`` to a workflow, which receives it with ``workflow_root().wait_signal(name)``.
+
+        Works from any process that uses the same backend. ``value`` must be
+        JSON serializable. A signal sent before the workflow waits is kept.
+
+        Returns ``True`` when the signal was stored, ``False`` when one with
+        this name was sent before (the first one counts) or the workflow has
+        ended. Raises when the id is unknown or is not a workflow.
+        """
+        if isinstance(workflow, Invocation):
+            workflow = workflow.id
+        elif isinstance(workflow, str):
+            workflow = InvocationId.from_string(workflow)
+        return self._engine.send_signal(workflow, name, json.dumps(value))
 
     def queue_depth(self, queue: str = "default") -> int:
         """Number of queued Python invocations waiting in one logical queue."""
