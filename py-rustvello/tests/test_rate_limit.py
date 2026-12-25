@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-import sqlite3
+import subprocess
 import sys
 import threading
 from collections.abc import Iterator
@@ -60,22 +60,31 @@ def app(db_path: Path) -> App:
     return App(app_id="rate-limit", backend="sqlite", db_path=str(db_path))
 
 
+LET_A_DAY_PASS = """
+import sqlite3, sys
+day = 24 * 60 * 60 * 1_000_000
+connection = sqlite3.connect(sys.argv[1], timeout=10)
+with connection:
+    connection.execute("UPDATE rate_limits SET next_at = next_at - ?", (day,))
+    connection.execute("UPDATE broker_queue SET rate_since = rate_since - ? WHERE rate_key IS NOT NULL", (day,))
+    # One millisecond more: these times are rounded up.
+    connection.execute(
+        "UPDATE broker_reservations SET expires_at_ms = expires_at_ms - ? "
+        "WHERE queue_id IN (SELECT id FROM broker_queue WHERE rate_key IS NOT NULL)",
+        (day // 1000 + 1,),
+    )
+connection.close()
+"""
+
+
 def let_a_day_pass(db_path: Path) -> None:
-    """Move every stored time of the rate limits into the past, instead of waiting."""
-    day = timedelta(days=1) // timedelta(microseconds=1)
-    connection = sqlite3.connect(db_path, timeout=10)
-    try:
-        with connection:
-            connection.execute("UPDATE rate_limits SET next_at = next_at - ?", (day,))
-            connection.execute("UPDATE broker_queue SET rate_since = rate_since - ? WHERE rate_key IS NOT NULL", (day,))
-            # One millisecond more: these times are rounded up.
-            connection.execute(
-                "UPDATE broker_reservations SET expires_at_ms = expires_at_ms - ? "
-                "WHERE queue_id IN (SELECT id FROM broker_queue WHERE rate_key IS NOT NULL)",
-                (day // 1000 + 1,),
-            )
-    finally:
-        connection.close()
+    """Move every stored time of the rate limits into the past, instead of waiting.
+
+    From another process: Python's ``sqlite3`` is a second copy of SQLite, and two
+    copies in one process undo each other's file locks, so writes can be lost.
+    """
+    [real_path] = db_path.parent.glob(f"{db_path.stem}_*.db")  # the app's name is in the file name
+    subprocess.run([sys.executable, "-c", LET_A_DAY_PASS, str(real_path)], check=True, timeout=30)
 
 
 def limited(app: App, **options: Any) -> TaskHandle:
@@ -206,8 +215,8 @@ def test_rate_limits_lists_the_longest_lines_first(app: App) -> None:
         ({"rate_limit": "10/m", "rate_limit_by": "customer"}, "expected task or keys"),
         ({"rate_limit": "10/m", "rate_limit_by": "keys"}, 'rate_limit_by="keys" needs key_arguments'),
         (
-            {"rate_limit": "10/m", "rate_limit_by": "keys", "key_arguments": ["customer"]},
-            "`customer` does not match any function parameter",
+            {"rate_limit": "10/m", "rate_limit_by": "keys", "key_arguments": ["buyer"]},
+            "`buyer` does not match any function parameter",
         ),
         (
             {"rate_limit": "10/m", "rate_limit_by": "keys", "key_arguments": ["customer"], "concurrency": "task"},

@@ -166,6 +166,12 @@ One file (`db_path`) holds everything, large values included (tables
 access to the file and its directory (SQLite creates `-wal` and `-shm` files
 next to it). Every process of the app must use the same path.
 
+Do not open this file with Python's `sqlite3` module (or an ORM that uses it) inside a
+process that also runs the app. That module is a second copy of SQLite, and two copies in
+one process [undo each other's file locks](https://www.sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application):
+a committed write can be lost. Read the file from another process, for example with the
+`sqlite3` command line tool.
+
 ## RabbitMQ (`broker="rabbitmq"`)
 
 RabbitMQ carries only the queue; state and results stay in the backend. It works with
