@@ -154,6 +154,8 @@ The [monitor](monitoring/index.md#rate-limits) has a page **Rate limits**, the l
 first: how many starts are used, how many runs wait, and when the next and the last of them
 start. The page of a run says that it waits for its rate limit, and when its turn comes.
 
+![The Rate limits page: one customer's runs wait in line and start one per second](_static/rate-limits.webp)
+
 The same numbers are at `/api/rate-limits` and in your code:
 
 ````{tab} Python

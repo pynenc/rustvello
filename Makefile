@@ -85,7 +85,7 @@ test-fault-postgres: ## Run the PostgreSQL suites and process kills (needs RUSTV
 # removes them, with their data, when they stop. The data is not in memory: it
 # would fill the 4 GB that Docker often has. A transaction that a killed client leaves open ends after 3 s
 # here, not after 60 s; the test that needs the default starts its own server.
-MONGO_TEST_RUN = docker run -d --rm -p 127.0.0.1::27017 mongo:7 --wiredTigerCacheSizeGB 0.5
+MONGO_TEST_RUN = docker run -d --rm -p 127.0.0.1::27017 mongo:7 --wiredTigerCacheSizeGB 0.5 --wiredTigerEngineConfigString "file_manager=(close_idle_time=15,close_scan_interval=5,close_handle_minimum=100)"
 
 .PHONY: test-fault-mongo
 test-fault-mongo: ## Run the MongoDB suites (replica set and standalone) and process kills (needs Docker, starts its own servers)
