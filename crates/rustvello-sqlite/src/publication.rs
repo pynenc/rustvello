@@ -7,7 +7,7 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension, Transaction};
 use rustvello_core::error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult};
 use rustvello_core::execution::IDENTITY_KEY;
-use rustvello_core::orchestrator::{require_not_started, MAX_WAKES_PER_KEY};
+use rustvello_core::orchestrator::{claim_refused, require_not_started, MAX_WAKES_PER_KEY};
 use rustvello_core::publication::{
     PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
     SubmissionPublication, SuspendPublication,
@@ -291,6 +291,38 @@ fn submit_in(tx: &Transaction<'_>, s: &SubmissionPublication) -> RustvelloResult
     Ok(true)
 }
 
+impl SqlitePublication {
+    /// Set `Pending` for a worker if `allowed`, which sees the current status.
+    async fn claim(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        allowed: impl Fn(&Transaction<'_>, &InvocationId, InvocationStatus) -> RustvelloResult<()>
+            + Send
+            + 'static,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        let db = Arc::clone(&self.db);
+        let id = id.clone();
+        let runner = runner.clone();
+        blocking(move || {
+            let point = |stage: &str| boundary(&format!("status.PENDING.{stage}"), id.as_str());
+            point("before_begin")?;
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let old = current(&tx, &id)?;
+            allowed(&tx, &id, old.status)?;
+            let record = transition(&tx, &id, &runner, &old, InvocationStatus::Pending)?;
+            point("status_history")?;
+            point("before_commit")?;
+            tx.commit().map_err(sql_err)?;
+            point("after_commit")?;
+            Ok(record)
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl RuntimePublication for SqlitePublication {
     fn domain(&self) -> PublicationDomain {
@@ -385,25 +417,31 @@ impl RuntimePublication for SqlitePublication {
         id: &InvocationId,
         runner: &RunnerId,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
-        let db = Arc::clone(&self.db);
-        let id = id.clone();
-        let runner = runner.clone();
-        blocking(move || {
-            let point = |stage: &str| boundary(&format!("status.PENDING.{stage}"), id.as_str());
-            point("before_begin")?;
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
-                .map_err(sql_err)?;
-            let old = current(&tx, &id)?;
-            require_not_started(&id, old.status)?;
-            let record = transition(&tx, &id, &runner, &old, InvocationStatus::Pending)?;
-            point("status_history")?;
-            point("before_commit")?;
-            tx.commit().map_err(sql_err)?;
-            point("after_commit")?;
-            Ok(Some(record))
-        })
-        .await
+        let not_started =
+            |_: &Transaction<'_>, id: &InvocationId, status| require_not_started(id, status);
+        self.claim(id, runner, not_started).await.map(Some)
+    }
+
+    async fn claim_delivered(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: i64,
+    ) -> RustvelloResult<Option<InvocationStatusRecord>> {
+        let still_queued = move |tx: &Transaction<'_>, id: &InvocationId, status| {
+            if status == InvocationStatus::Retry {
+                tx.query_row(
+                    "SELECT 1 FROM broker_queue WHERE id=?1",
+                    [entry],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(sql_err)?
+                .ok_or_else(|| claim_refused(id, status))?;
+            }
+            Ok(())
+        };
+        self.claim(id, runner, still_queued).await.map(Some)
     }
 
     async fn begin_execution(

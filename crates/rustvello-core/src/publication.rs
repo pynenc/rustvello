@@ -149,6 +149,21 @@ pub trait RuntimePublication: Send + Sync {
         Ok(None)
     }
 
+    /// Take an invocation that its queue handed out as `entry`, in one
+    /// transaction. A retry is only taken while that entry is still queued: if
+    /// another worker ran the invocation since, the new retry has an entry of its
+    /// own, and its delay counts. The error is `InvalidStatusTransition`, as for
+    /// any lost race. `None`: not supported, and nothing was done.
+    async fn claim_delivered(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+        entry: i64,
+    ) -> RustvelloResult<Option<InvocationStatusRecord>> {
+        let _ = (invocation_id, runner_id, entry);
+        Ok(None)
+    }
+
     async fn begin_execution(
         &self,
         invocation_id: &InvocationId,

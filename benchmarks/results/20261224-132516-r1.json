@@ -1,0 +1,300 @@
+{
+    "started": "2026-12-24T13:25:35+00:00",
+    "command": "benchmarks/run_all.py --rustvello-version 0.16.0 --systems rustvello-redis rustvello-mongo rustvello-rabbitmq",
+    "repetition": 1,
+    "settings": {
+        "rate": 20.0,
+        "latency_tasks": 200,
+        "burst_tasks": 300,
+        "recovery_trials": 3,
+        "recover_after": 5,
+        "poll_ms": 5.0
+    },
+    "machine": {
+        "platform": "Linux-6.18.65-x86_64-with-glibc2.36",
+        "kernel": "Linux 6.18.65",
+        "machine": "x86_64",
+        "cpu": "AMD Ryzen 7 5700G with Radeon Graphics",
+        "cpus": 16,
+        "physical_cores": 8,
+        "memory_gb": 66.7,
+        "python": "3.12.12",
+        "os": "Debian GNU/Linux 12 (bookworm)",
+        "cpu_governor": "powersave",
+        "load_average_at_start": [1.98, 4.23, 12.78],
+        "docker_engine": "29.9.3",
+        "other_running_containers": 3,
+        "sqlite_file_system": "ext4",
+        "sqlite_fsync_median_ms": 2.792,
+        "container_storage_driver": "overlay2",
+        "container_fsync_mean_ms": 2.799,
+        "load_average_at_end": [2.34, 3.26, 10.76]
+    },
+    "versions": {
+        "rustvello": "0.16.0",
+        "celery": "5.6.3",
+        "dbos": "3.9.0",
+        "kombu": "5.6.2",
+        "redis": "8.1.0",
+        "SQLAlchemy": "2.1.1",
+        "psycopg": "3.3.6",
+        "psutil": "7.2.2"
+    },
+    "images": {
+        "rvbench-mongo": "mongo:8.0.17 sha256:50587c28c321ff629cdd6f41e8a1ace919012eb8f3c3a8a2fdbb6db5810bd8c8",
+        "rvbench-postgres": "postgres:16 sha256:ed7ec702e8139f8857382358c4cdd18602c4f57bfc30e03d7f53ddc1ca3fe4e5",
+        "rvbench-rabbitmq": "rabbitmq:3.13.7-alpine sha256:5f3394787e6c8e30dbe74334e06fca9426943d21dbf1e5abd38b234c5ec1a5cd",
+        "rvbench-redis": "redis:7.4.1-alpine sha256:87b460005bd3a6621dabf2855ec42bf96b1b6d044b6109bd9736128ab178ddec"
+    },
+    "results": [
+        {
+            "system": "rustvello-redis (idle_sleep_ms=50)",
+            "worker_ready_s": 0.63,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 50,
+                "end_to_end_ms": {
+                    "p50": 31.8,
+                    "p95": 59.6,
+                    "p99": 66.5,
+                    "max": 83.4,
+                    "mean": 36.5
+                },
+                "submit_to_executed_ms": {
+                    "p50": 28.0,
+                    "p95": 56.1,
+                    "p99": 63.4,
+                    "max": 77.1,
+                    "mean": 32.1
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 124.1,
+                "completed_per_s": 47.1,
+                "all_results_read_s": 6.37,
+                "worker_cpu_s": 0.57,
+                "client_cpu_s": 0.5,
+                "worker_peak_rss_mb": 45.6,
+                "worker_pss_mb": 33.8,
+                "storage_cpu_s": {
+                    "rvbench-redis": 0.73
+                },
+                "storage_memory": {
+                    "rvbench-redis": "20.89MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "submit_many (one task after another)",
+                "tasks": 300,
+                "submit_per_s": 146.5,
+                "completed_per_s": 48.3,
+                "all_results_read_s": 6.22,
+                "worker_cpu_s": 0.62,
+                "client_cpu_s": 0.44,
+                "worker_peak_rss_mb": 46.1,
+                "worker_pss_mb": 34.2,
+                "storage_cpu_s": {
+                    "rvbench-redis": 0.84
+                },
+                "storage_memory": {
+                    "rvbench-redis": "22.86MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.77,
+                "storage_cpu_s": {
+                    "rvbench-redis": 1.1
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [6.72, 7.84, 7.81],
+                "median_s": 7.81,
+                "body_executions": [2, 2, 2]
+            },
+            "notes": {
+                "durability": "Best effort: these promises are not proven by process-kill tests."
+            },
+            "before": {
+                "cpu_busy_percent": 2.6,
+                "cpu_iowait_percent": 0.2,
+                "cpu_steal_percent": 0.0,
+                "load_average": [1.82, 4.16, 12.71],
+                "memory_available_gb": 58.0
+            },
+            "wall_s": 63
+        },
+        {
+            "system": "rustvello-mongo (idle_sleep_ms=50)",
+            "worker_ready_s": 1.12,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 50,
+                "end_to_end_ms": {
+                    "p50": 32.5,
+                    "p95": 56.7,
+                    "p99": 60.4,
+                    "max": 62.4,
+                    "mean": 35.0
+                },
+                "submit_to_executed_ms": {
+                    "p50": 27.2,
+                    "p95": 51.8,
+                    "p99": 56.7,
+                    "max": 58.8,
+                    "mean": 30.0
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 92.9,
+                "completed_per_s": 92.3,
+                "all_results_read_s": 3.35,
+                "worker_cpu_s": 0.75,
+                "client_cpu_s": 0.51,
+                "worker_peak_rss_mb": 52.7,
+                "worker_pss_mb": 38.1,
+                "storage_cpu_s": {
+                    "rvbench-mongo": 1.58
+                },
+                "storage_memory": {
+                    "rvbench-mongo": "320MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "submit_many (one task after another)",
+                "tasks": 300,
+                "submit_per_s": 95.6,
+                "completed_per_s": 95.2,
+                "all_results_read_s": 3.26,
+                "worker_cpu_s": 0.75,
+                "client_cpu_s": 0.43,
+                "worker_peak_rss_mb": 52.9,
+                "worker_pss_mb": 38.2,
+                "storage_cpu_s": {
+                    "rvbench-mongo": 1.6
+                },
+                "storage_memory": {
+                    "rvbench-mongo": "320.3MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.2,
+                "storage_cpu_s": {
+                    "rvbench-mongo": 0.63
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [6.52, 7.51, 7.5],
+                "median_s": 7.5,
+                "body_executions": [2, 2, 2]
+            },
+            "notes": {
+                "durability": "Best effort: a submit is several writes, not one transaction."
+            },
+            "before": {
+                "cpu_busy_percent": 3.3,
+                "cpu_iowait_percent": 0.3,
+                "cpu_steal_percent": 0.0,
+                "load_average": [1.68, 3.65, 11.95],
+                "memory_available_gb": 58.1
+            },
+            "wall_s": 56
+        },
+        {
+            "system": "rustvello-rabbitmq (idle_sleep_ms=50)",
+            "worker_ready_s": 1.31,
+            "latency": {
+                "tasks": 200,
+                "max_rate_per_s": 20.0,
+                "random_pause_up_to_ms": 50,
+                "end_to_end_ms": {
+                    "p50": 31.5,
+                    "p95": 57.8,
+                    "p99": 65.2,
+                    "max": 70.5,
+                    "mean": 35.0
+                },
+                "submit_to_executed_ms": {
+                    "p50": 26.2,
+                    "p95": 52.2,
+                    "p99": 59.6,
+                    "max": 61.7,
+                    "mean": 29.8
+                }
+            },
+            "throughput": {
+                "call": "one call per task",
+                "tasks": 300,
+                "submit_per_s": 75.9,
+                "completed_per_s": 75.7,
+                "all_results_read_s": 4.08,
+                "worker_cpu_s": 0.85,
+                "client_cpu_s": 0.58,
+                "worker_peak_rss_mb": 60.9,
+                "worker_pss_mb": 46.0,
+                "storage_cpu_s": {
+                    "rvbench-rabbitmq": 0.59,
+                    "rvbench-mongo": 1.51
+                },
+                "storage_memory": {
+                    "rvbench-rabbitmq": "171.8MiB / 62.16GiB",
+                    "rvbench-mongo": "332MiB / 62.16GiB"
+                }
+            },
+            "bulk": {
+                "call": "submit_many (one task after another)",
+                "tasks": 300,
+                "submit_per_s": 77.4,
+                "completed_per_s": 77.1,
+                "all_results_read_s": 4.0,
+                "worker_cpu_s": 0.84,
+                "client_cpu_s": 0.5,
+                "worker_peak_rss_mb": 61.3,
+                "worker_pss_mb": 46.4,
+                "storage_cpu_s": {
+                    "rvbench-rabbitmq": 0.57,
+                    "rvbench-mongo": 1.5
+                },
+                "storage_memory": {
+                    "rvbench-rabbitmq": "170.6MiB / 62.16GiB",
+                    "rvbench-mongo": "335.2MiB / 62.16GiB"
+                }
+            },
+            "idle": {
+                "seconds": 10,
+                "worker_cpu_s": 0.22,
+                "storage_cpu_s": {
+                    "rvbench-rabbitmq": 0.32,
+                    "rvbench-mongo": 0.29
+                }
+            },
+            "recovery": {
+                "trials": 3,
+                "kill_to_result_s": [6.51, 7.54, 7.49],
+                "median_s": 7.49,
+                "body_executions": [2, 2, 2]
+            },
+            "notes": {
+                "durability": "Best effort: a submit is several writes to MongoDB and one confirmed message, not one transaction."
+            },
+            "before": {
+                "cpu_busy_percent": 4.5,
+                "cpu_iowait_percent": 0.3,
+                "cpu_steal_percent": 0.0,
+                "load_average": [1.98, 3.4, 11.35],
+                "memory_available_gb": 58.1
+            },
+            "wall_s": 63
+        }
+    ],
+    "failures": []
+}

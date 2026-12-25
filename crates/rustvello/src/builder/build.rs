@@ -139,6 +139,7 @@ impl RustvelloBuilder {
 
         let mut app =
             RustvelloApp::with_backends(config, broker, orchestrator, state_backend, payloads);
+        app.check_backends()?;
         app.set_task_config_overrides(self.task_config_overrides, self.task_defaults_override);
 
         // Auto-discover tasks from inventory (compile-time registration)

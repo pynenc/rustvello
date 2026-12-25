@@ -66,8 +66,7 @@ trip = plan_trip([{"name": "park", "x": 9, "y": 2}])
 print(trip.result(timeout=30))
 ```
 
-It also works as a step of a workflow (`root.submit_step("plan", plan_trip, stops)`) and in
-`app.chain`, `app.chord` and groups.
+It also works as a step of a workflow: `root.submit_step("plan", plan_trip, stops)`.
 
 ## Call a Python task from Rust
 

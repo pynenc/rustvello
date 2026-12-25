@@ -590,6 +590,7 @@ impl PyRustvello {
 
         shared_runtime()?;
         let app = RustvelloApp::with_backends_and_triggers(app_config, br, orch, sb, payloads, tm);
+        app.check_backends().map_err(crate::error::to_py_err)?;
         Ok(Self {
             inner: Arc::new(tokio::sync::Mutex::new(app)),
             telemetry: None,

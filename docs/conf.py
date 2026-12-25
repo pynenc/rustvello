@@ -63,7 +63,7 @@ myst_enable_extensions = [
     "attrs_inline",
     "attrs_block",
 ]
-myst_heading_anchors = 2
+myst_heading_anchors = 3
 myst_footnote_transition = True
 myst_dmath_double_inline = True
 myst_enable_checkboxes = True

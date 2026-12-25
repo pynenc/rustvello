@@ -5,14 +5,14 @@ use crate::{
 };
 use rustvello_core::{
     broker::Broker,
-    error::TaskError,
+    error::{RustvelloError, TaskError},
     orchestrator::{OrchestratorConcurrency, OrchestratorRecovery, OrchestratorStatus},
     publication::{PublicationChange, PublicationRoute, RuntimePublication, SubmissionPublication},
     state_backend::StateBackendCore,
 };
 use rustvello_proto::{
     call::{CallDTO, SerializedArguments},
-    identifiers::{InvocationId, RunnerId, TaskId},
+    identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage},
     invocation::{InvocationDTO, TraceContextCarrier, WorkflowIdentity},
     status::InvocationStatus as Status,
 };
@@ -387,6 +387,51 @@ async fn leases_competing_recovery_completion_fencing_and_identity() {
     assert_eq!(f.count("auto_purge_schedule").await, 1);
     assert!(!p.submit(submission(&f.id)).await.unwrap());
     assert_eq!(f.status().await, Status::Success);
+}
+
+/// A worker got the task from the queue and is slow to take it. Meanwhile another
+/// one ran it past the queue and it failed: the slow one must not start the retry.
+#[tokio::test]
+#[ignore = "isolated network gate"]
+async fn a_late_claim_does_not_start_the_retry_before_its_delay() {
+    let f = Fixture::new().await;
+    let (broker, publication) = (f.broker(), f.publication());
+    publication.submit(submission(&f.id)).await.unwrap();
+    let deliver = || broker.deliver_for_language_from_queue(TaskLanguage::Rust, "critical");
+    let slow = RunnerId::new();
+
+    let late = deliver().await.unwrap().unwrap();
+    assert_eq!(late.invocation_id, f.id);
+    publication
+        .claim_not_started(&f.id, &runner())
+        .await
+        .unwrap();
+    f.change(PublicationChange::Status(Status::Running)).await;
+    let delay = Duration::from_millis(500);
+    f.change(PublicationChange::DelayedRetry {
+        route: route(),
+        delay,
+    })
+    .await;
+
+    let refused = publication
+        .claim_delivered(&f.id, &slow, late.entry.unwrap())
+        .await;
+    assert!(
+        matches!(refused, Err(RustvelloError::InvalidStatusTransition { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(f.status().await, Status::Retry);
+    assert!(deliver().await.unwrap().is_none(), "the retry is not due");
+
+    tokio::time::sleep(delay + Duration::from_millis(100)).await;
+    let due = deliver().await.unwrap().unwrap();
+    let record = publication
+        .claim_delivered(&f.id, &slow, due.entry.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, Status::Pending);
 }
 
 async fn limited(app: &str, max_queue_rows: u32) -> Fixture {

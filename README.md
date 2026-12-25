@@ -191,8 +191,8 @@ killed. The same data is available as JSON and through
   a time for each customer.
 - **Queues and priorities**, and idempotency keys for repeated submissions.
 - **Normal and `async` functions**, in Python and in Rust.
-- **Workflows when you need them**: saved steps, sleeps and signals, and groups,
-  chains and chords. None of them holds a worker while it waits
+- **Workflows when you need them**: saved steps, sleeps and signals. A workflow
+  holds no worker while it sleeps or waits for a signal
   ([guide](docs/workflows.md)).
 - **Large arguments and results**, up to 1 GiB by default, stored once in the
   same database ([guide](docs/payloads.md)).

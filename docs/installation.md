@@ -24,17 +24,17 @@ feature flags (see below).
 
 ### Feature Flags
 
-| Feature    | Description                                  | Default |
-| ---------- | -------------------------------------------- | ------- |
-| `mem`      | In-memory backend (dev/testing)              | **Yes** |
-| `sqlite`   | SQLite-backed persistent backend             | No      |
-| `redis`    | Redis-backed distributed backend             | No      |
-| `mongodb`  | MongoDB-backed backend (driver v3)           | No      |
-| `mongodb3` | MongoDB-backed backend (driver v2 — legacy)  | No      |
-| `rabbitmq` | RabbitMQ broker                              | No      |
-| `postgres` | PostgreSQL trigger store                     | No      |
-| `rayon`    | Rayon thread-pool runner for CPU-bound tasks | No      |
-| `full`     | All backends enabled                         | No      |
+| Feature    | Description                                                              | Default |
+| ---------- | ------------------------------------------------------------------------ | ------- |
+| `mem`      | In-memory backend (dev/testing)                                          | **Yes** |
+| `sqlite`   | SQLite-backed persistent backend                                         | No      |
+| `redis`    | Redis-backed distributed backend                                         | No      |
+| `mongodb`  | MongoDB-backed backend (driver v3)                                       | No      |
+| `mongodb3` | MongoDB-backed backend (driver v2 — legacy)                              | No      |
+| `rabbitmq` | RabbitMQ as the queue; needs `mongodb`, `mongodb3` or `mem` for the rest | No      |
+| `postgres` | PostgreSQL-backed distributed backend                                    | No      |
+| `rayon`    | Rayon thread-pool runner for CPU-bound tasks                             | No      |
+| `full`     | All backends enabled                                                     | No      |
 
 Examples:
 
@@ -66,7 +66,7 @@ For finer-grained control, depend on individual crates directly:
 | `rustvello-mongo`      | MongoDB backend implementations (driver v3)                       |
 | `rustvello-mongo3`     | MongoDB backend implementations (driver v2 — legacy)              |
 | `rustvello-rabbitmq`   | RabbitMQ broker implementation                                    |
-| `rustvello-postgres`   | PostgreSQL trigger store implementation                           |
+| `rustvello-postgres`   | PostgreSQL backend implementations                                |
 | `rustvello-otel`       | Bounded OTLP lifecycle exporter                                   |
 | `rustvello-monitoring` | Axum web dashboard (SVG timelines, log explorer)                  |
 | `rustvello-test-suite` | Macro-generated backend compliance test suite                     |

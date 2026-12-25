@@ -637,8 +637,9 @@ class App:
             ``RUSTVELLO__DEV_MODE_FORCE_SYNC=true`` switches a whole test suite to
             inline execution without touching any code.
         backend: Backend type — ``"memory"`` (default), ``"sqlite"``,
-            ``"redis"``, ``"postgres"``, ``"mongo"``, or ``"rabbitmq"``
-            (broker-only, requires another backend for state).
+            ``"redis"``, ``"postgres"``, ``"mongo"`` or ``"mongo3"``.
+            ``broker="rabbitmq"`` puts the queue in RabbitMQ and works with
+            ``"mongo"``, ``"mongo3"`` and ``"memory"`` only.
         db_path: SQLite database file path (for ``backend="sqlite"``).
         redis_url: Redis connection URL (for ``backend="redis"``).
         postgres_url: PostgreSQL connection string (for ``backend="postgres"``).

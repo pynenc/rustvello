@@ -13,6 +13,12 @@ use rustvello_proto::status::InvocationStatus;
 use super::RustvelloApp;
 
 impl RustvelloApp {
+    /// Fail when the broker cannot work with the other backends, for example
+    /// RabbitMQ next to PostgreSQL. The builder checks this too.
+    pub fn check_backends(&self) -> RustvelloResult<()> {
+        self.orchestrator.check_backends()
+    }
+
     /// Reject unsupported or mixed transaction domains before accepting durable work.
     pub fn require_crash_consistent_publication(&self) -> RustvelloResult<()> {
         self.orchestrator.require_crash_consistent_publication()

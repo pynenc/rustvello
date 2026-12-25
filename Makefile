@@ -102,7 +102,7 @@ migration-example: develop ## Run the Celery migration example: the Celery app (
 	@cd py-rustvello/examples/celery_migration && uv run --no-sync python rustvello_app.py
 
 .PHONY: bench-up
-bench-up: ## Start the benchmark's Redis, RabbitMQ and PostgreSQL containers (benchmarks/docker-compose.yml)
+bench-up: ## Start the benchmark's Redis, RabbitMQ, MongoDB and PostgreSQL containers (benchmarks/docker-compose.yml)
 	@docker compose -f benchmarks/docker-compose.yml up -d --wait
 
 .PHONY: bench
@@ -192,13 +192,13 @@ publish-rust: ## Publish Rust crates to crates.io (in dependency order)
 .PHONY: docs-install
 docs-install: ## Install rustvello documentation dependencies (uv docs group)
 	@echo "🚀 Installing documentation dependencies"
-	@uv sync --group docs
+	@uv sync --inexact --only-group docs
 
 .PHONY: docs-render
 docs-render: docs-install ## Render rustvello documentation to docs/_build/html
 	@echo "🚀 Building rustvello documentation"
 	@rm -rf docs/_build
-	@uv run --group docs python -m sphinx -b html docs/ docs/_build/html
+	@uv run --no-sync python -m sphinx -b html docs/ docs/_build/html
 	@echo "📖 Rustvello docs built — open docs/_build/html/index.html"
 
 .PHONY: docs
@@ -210,7 +210,7 @@ docs-build: docs-render ## Build rustvello documentation (compat alias)
 .PHONY: docs-serve
 docs-serve: docs-render ## Serve rustvello documentation locally
 	@echo "🚀 Serving rustvello documentation at http://localhost:8080"
-	@uv run --group docs python -m http.server 8080 --directory docs/_build/html
+	@uv run --no-sync python -m http.server 8080 --directory docs/_build/html
 
 .PHONY: help
 help:
