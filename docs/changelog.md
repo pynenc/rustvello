@@ -2,7 +2,7 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
-## 0.18.0 - Unreleased
+## 0.18.0 - 2026-12-25
 
 Say what runs next when you submit: `then` and `when_all` replace group, chord and chain.
 No stored data has to be migrated.
