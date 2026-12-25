@@ -4,10 +4,10 @@ mod rate;
 #[cfg(all(test, feature = "mem"))]
 mod rate_tests;
 mod submission;
+mod test_mode;
 
-pub use joins::{
-    Chain, Group, JoinBuilder, JoinHandle, JoinStepSpec, DEFAULT_RESULTS_ARG, DEFAULT_RESULT_ARG,
-};
+pub use joins::{JoinStepSpec, Steps, WhenAll};
+pub use test_mode::MockCalls;
 
 use std::sync::Arc;
 
@@ -58,6 +58,7 @@ pub struct RustvelloApp {
     pub config: AppConfig,
     task_catalog: TaskCatalog,
     pub(crate) orchestrator: Orchestrator,
+    test_mode: test_mode::TestMode,
 }
 
 impl std::fmt::Debug for RustvelloApp {
@@ -94,6 +95,7 @@ impl RustvelloApp {
             config,
             task_catalog: TaskCatalog::new(),
             orchestrator,
+            test_mode: test_mode::TestMode::default(),
         }
     }
 
@@ -136,6 +138,7 @@ impl RustvelloApp {
             config,
             task_catalog: TaskCatalog::new(),
             orchestrator,
+            test_mode: test_mode::TestMode::default(),
         }
     }
 

@@ -2,6 +2,68 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
+## 0.18.0 - 2026-12-25
+
+Say what runs next when you submit: `then` and `when_all` replace group, chord and chain.
+No stored data has to be migrated.
+
+**Update all workers of an app together, and let groups, chords and chains finish first.**
+Steps stored by an older version still run, but until they start they are reported as
+unknown, not as `PENDING`.
+
+### `then` and `when_all`
+
+- **[`price.then(add_tax)`](workflows.md#then-and-when_all-run-a-task-after-others)** runs a
+  task with the result of a run, and **`app.when_all(runs).then(add_up)`** runs one with the
+  results of several. The next step is stored in the database; no worker waits for it.
+- **The result goes to the first parameter without a value**, so the task needs no special
+  parameter name. `into="price"` names another one. In Rust this is known for tasks written
+  with `#[rustvello::task]`; for others use `.into_arg("price")`.
+- **What `then` returns is a normal run.** Before it starts it has the status `PENDING`, it
+  can be cancelled, waited for, passed to `when_all` or continued with `then`, also from
+  another process that only has its id.
+- **`result()` raises the first error**, with the task that failed, however many steps later.
+- Several steps in one call, `price.then(a, b)`, are stored in one write.
+- A wrong argument is an error when you call `then`, not later in a worker.
+- The monitor shows after which runs a run started, and what comes next.
+
+### Test code that calls tasks
+
+- **[`with app.mock(price, returns=42) as calls:`](testing.md)** replaces a task in a test,
+  also one written in another language. It can return a value, fail (`raises=...`) or call a
+  function, and `calls` lists the arguments of each call. In Rust:
+  `app.mock(&PriceTask::new(), |_| Ok(42))`, and `app.mock_foreign` for other languages.
+- A mocked task gives a normal run: `then`, `when_all`, waiting and errors work as with a
+  worker, and wrong arguments are still an error.
+- **Rust: in synchronous dev mode every way to submit runs the task at once**, not only
+  `app.call`. Before, `submit_call` and the others left it in a queue that nothing read.
+  `then` and `when_all` work there too.
+
+### Removed
+
+| Before                                                            | Now                                     |
+| ----------------------------------------------------------------- | --------------------------------------- |
+| `app.group(runs).then(task)`                                      | `app.when_all(runs).then(task)`         |
+| `app.chord(runs, task)`                                           | `app.when_all(runs).then(task)`         |
+| `app.chain(run, a, b)`                                            | `run.then(a, b)`                        |
+| `results_arg=`, `result_arg=`                                     | `into=`                                 |
+| `on_member_failure="call"`                                        | `app.when_all(runs, on_failure="call")` |
+| `is_member_error`, `JOIN_ERROR_KEY`                               | `is_run_error`                          |
+| `JoinHandle`                                                      | A normal `Invocation`                   |
+| `app.current_invocation().group_id`                               | Gone; it cost a query on every call     |
+| Rust: `Group`, `Chain`, `JoinHandle`, `JoinOutcome`, `WaitTarget` | `WhenAll`, `Steps`, `InvocationHandle`  |
+
+The error type of a step that never ran is now `EarlierRunFailed` (was `JoinMemberFailed`).
+
+### Fixed
+
+- **In synchronous dev mode, a call to a task of another language fails at once** and says
+  why. Before, it was submitted, and `result()` waited for a worker until its timeout.
+- **`task.submit(...)` fills in default arguments** and refuses wrong ones, like calling the
+  task. Before, a default was left out, so a run could get another concurrency or rate limit
+  key than the same call written as `task(...)`.
+- A Python task with `**kwargs` gets them as they were given, not inside a dict named `kwargs`.
+
 ## 0.17.0 - 2026-12-25
 
 Tasks can have a rate limit and can wait for other tasks without jamming the worker, and

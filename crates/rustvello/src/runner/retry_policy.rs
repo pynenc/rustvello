@@ -62,7 +62,8 @@ pub(crate) fn matches_retry_for(
         })
 }
 
-fn task_error(err: &RustvelloError) -> (TaskError, &[String]) {
+/// The error stored for a run that failed with `err`, and the names it matches in `retry_for`.
+pub(crate) fn task_error(err: &RustvelloError) -> (TaskError, &[String]) {
     match err {
         RustvelloError::TaskExecution {
             error_type,

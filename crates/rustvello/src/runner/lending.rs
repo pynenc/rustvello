@@ -26,7 +26,7 @@
 //!   its heartbeats stop, and recovery takes its run;
 //! - it panics or fails: it goes on as a new worker with a new id.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ use rustvello_core::context::RunnerContext;
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::observability::{EventEmitter, WorkerLifecycleEvent, WorkerTelemetryContext};
 use rustvello_core::state_backend::StoredRunnerContext;
-use rustvello_core::waiting::{WaitHandle, WaitTarget};
+use rustvello_core::waiting::WaitHandle;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
@@ -269,7 +269,7 @@ impl WaitingBody {
 
     /// What this body and all around it wait for. The slots of the outer bodies are
     /// taken by the inner ones, so only the innermost slot can start their runs.
-    fn chain_targets(&self) -> Vec<WaitTarget> {
+    fn chain_targets(&self) -> Vec<InvocationId> {
         let mut seen = HashSet::new();
         std::iter::successors(Some(self), |body| body.outer.as_deref())
             .flat_map(|body| body.waits.targets())
@@ -278,10 +278,7 @@ impl WaitingBody {
     }
 
     fn waits_for(&self, invocation_id: &InvocationId) -> bool {
-        self.waits
-            .targets()
-            .iter()
-            .any(|target| matches!(target, WaitTarget::Invocation(id) if id == invocation_id))
+        self.waits.targets().contains(invocation_id)
     }
 }
 
@@ -449,15 +446,34 @@ impl Slot {
     async fn claim(&self, look_further: bool) -> RustvelloResult<Option<Candidate>> {
         let control_plane = &self.lender.control_plane;
         let own = self.body.waits.targets();
-        let (targets, only_these) = if !look_further {
-            (own, true)
-        } else if self.is_about_to_wake(&own).await? {
-            return Ok(None);
-        } else {
+        let (targets, only_these) = if look_further {
+            let mut targets = self.body.chain_targets();
+            let statuses = self.statuses_of(&targets).await?;
+            // The body sees at its next poll that all it waits for has ended;
+            // work taken until then would only make the chain longer.
+            let ended = |id| {
+                statuses
+                    .get(id)
+                    .is_some_and(rustvello_core::prelude::InvocationStatus::is_terminal)
+            };
+            if !own.is_empty() && own.iter().all(ended) {
+                return Ok(None);
+            }
+            // Steps that do not exist as runs yet: start what they wait for.
+            let unstarted: Vec<InvocationId> = targets
+                .iter()
+                .filter(|id| !statuses.contains_key(*id))
+                .cloned()
+                .collect();
+            if !unstarted.is_empty() {
+                targets.extend(control_plane.lifecycle().runs_before(&unstarted).await?);
+            }
             (
-                self.body.chain_targets(),
+                targets,
                 control_plane.is_shutdown() || !self.lender.has_room(),
             )
+        } else {
+            (own, true)
         };
         control_plane
             .lifecycle()
@@ -471,21 +487,15 @@ impl Slot {
             .await
     }
 
-    /// Whether every run the body waits for has ended. It sees that at its next
-    /// poll; work taken until then would only make the chain longer.
-    async fn is_about_to_wake(&self, own: &[WaitTarget]) -> RustvelloResult<bool> {
-        let runs = runs_of(own);
-        if runs.is_empty() || runs.len() < own.len() {
-            return Ok(false);
-        }
+    async fn statuses_of(
+        &self,
+        runs: &[InvocationId],
+    ) -> RustvelloResult<HashMap<InvocationId, InvocationStatus>> {
+        let mut statuses = HashMap::with_capacity(runs.len());
         for block in runs.chunks(STATUS_BLOCK) {
-            let statuses = self.deps.lifecycle.get_invocation_statuses(block).await?;
-            let ended = statuses.iter().filter(|(_, status)| status.is_terminal());
-            if ended.count() < block.len() {
-                return Ok(false);
-            }
+            statuses.extend(self.deps.lifecycle.get_invocation_statuses(block).await?);
         }
-        Ok(true)
+        Ok(statuses)
     }
 
     async fn warn_about_own_limit(&self) {
@@ -507,7 +517,7 @@ impl Slot {
     /// The first parked run this body waits for, if the concurrency place it needs
     /// belongs to this body or to one that waits for it.
     async fn run_blocked_by_chain(&self) -> RustvelloResult<Option<BlockedRun>> {
-        let mut own = runs_of(&self.body.waits.targets());
+        let mut own = self.body.waits.targets();
         own.truncate(STATUS_BLOCK);
         let statuses = self.deps.lifecycle.get_invocation_statuses(&own).await?;
         let Some((run, _)) = statuses
@@ -584,17 +594,6 @@ struct BlockedRun {
     limit: u32,
 }
 
-/// The runs among `targets`, without the joins.
-fn runs_of(targets: &[WaitTarget]) -> Vec<InvocationId> {
-    targets
-        .iter()
-        .filter_map(|target| match target {
-            WaitTarget::Invocation(id) => Some(id.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,7 +613,7 @@ mod tests {
 
     #[test]
     fn a_chain_looks_for_the_runs_of_all_its_bodies() {
-        let run = |id: &str| WaitTarget::Invocation(InvocationId::from_string(id));
+        let run = |id: &str| InvocationId::from_string(id);
         let body = |id: &str, outer| {
             WaitingBody::new(InvocationId::from_string(id), WaitHandle::new(), outer)
         };
@@ -711,7 +710,7 @@ mod tests {
         };
         let body = |id: &InvocationId, waits_for: &InvocationId, outer| {
             let waits = WaitHandle::new();
-            let guard = waits.begin_wait([waits_for.clone().into()]);
+            let guard = waits.begin_wait([waits_for.clone()]);
             (WaitingBody::new(id.clone(), waits, outer), guard)
         };
 

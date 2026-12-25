@@ -13,7 +13,7 @@ mod backends;
 mod claim_tests;
 mod control;
 mod dispatch;
-mod joins;
+pub(crate) mod joins;
 mod maintenance;
 mod parking;
 mod rate;
@@ -27,7 +27,7 @@ pub(crate) mod workflow_events;
 
 pub use control::CancelOutcome;
 pub(crate) use dispatch::{queue_names_for_retrieval, Candidate};
-pub use joins::{JoinOutcome, JOIN_ERROR_KEY};
+pub use joins::{EARLIER_RUN_FAILED, JOIN_ERROR_KEY};
 pub use routing::RouteCallResult;
 
 use std::collections::BTreeMap;

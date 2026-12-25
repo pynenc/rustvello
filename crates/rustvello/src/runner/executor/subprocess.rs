@@ -12,8 +12,7 @@
 //!   "traceparent", "tracestate", "workflow": {...} | null,
 //!   "is_workflow_defining", "deadline_ms": <ms> | null}`;
 //! - while the body runs, any number of event lines: `{"event": "wait", "on":
-//!   ["<invocation id>", ...]}` when it waits for other runs, `{"event": "wait",
-//!   "join": "<join id>"}` when it waits for a stored join, and `{"event":
+//!   ["<invocation id>", ...]}` when it waits for other runs, and `{"event":
 //!   "resume"}` when it waits for nothing any more. A new `wait` replaces the one
 //!   before. The runner lends the body a slot meanwhile ([`crate::runner::lending`]);
 //! - response: `{"ok": true, "result": "<json>"}` or `{"ok": false, ...}`
@@ -42,10 +41,9 @@ use rustvello_core::context::{current_attempt_signal, InvocationContext, RunnerC
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::payload::expect_inline;
 use rustvello_core::task::DynTask;
-use rustvello_core::waiting::{WaitGuard, WaitTarget};
+use rustvello_core::waiting::WaitGuard;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{ExecutorKind, InvocationId};
-use rustvello_proto::join::JoinId;
 
 use super::TaskExecutor;
 
@@ -116,19 +114,15 @@ fn missing_tasks(expected: &[String], announcement: &serde_json::Value) -> Optio
 }
 
 /// What an event line says the body waits for; empty when it names nothing.
-fn wait_targets(event: &serde_json::Value) -> Vec<WaitTarget> {
-    let runs = event
+fn wait_targets(event: &serde_json::Value) -> Vec<InvocationId> {
+    event
         .get("on")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
-        .map(|id| WaitTarget::Invocation(InvocationId::from_string(id)));
-    let join = event
-        .get("join")
-        .and_then(serde_json::Value::as_str)
-        .map(|id| WaitTarget::Join(JoinId::from_string(id)));
-    runs.chain(join).collect()
+        .map(InvocationId::from_string)
+        .collect()
 }
 
 impl SubprocessExecutor {
@@ -603,8 +597,8 @@ mod tests {
              sys.stdin.readline()\n\
              say(event='wait', on=['a', 'b'])\n\
              seen('runs')\n\
-             say(event='wait', join='j')\n\
-             seen('join')\n\
+             say(event='wait', on=['b'])\n\
+             seen('one')\n\
              say(event='resume')\n\
              seen('resumed')\n\
              say(event='news')\n\
@@ -616,17 +610,17 @@ mod tests {
         };
         command.push(dir.path().to_str().unwrap().to_owned());
         let executor = SubprocessExecutor::new(spec(command), 1);
-        let run = |id: &str| WaitTarget::Invocation(InvocationId::from_string(id));
+        let run = |id: &str| InvocationId::from_string(id);
         let (result, signal) = execute_watched(&executor, async |waits| {
-            let targets = async |expected: Vec<WaitTarget>| {
+            let targets = async |expected: Vec<InvocationId>| {
                 while waits.targets() != expected {
                     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 }
             };
             targets(vec![run("a"), run("b")]).await;
             std::fs::write(dir.path().join("runs"), "").unwrap();
-            targets(vec![WaitTarget::Join(JoinId::from_string("j"))]).await;
-            std::fs::write(dir.path().join("join"), "").unwrap();
+            targets(vec![run("b")]).await;
+            std::fs::write(dir.path().join("one"), "").unwrap();
             waits.resumed().await;
             std::fs::write(dir.path().join("resumed"), "").unwrap();
         })

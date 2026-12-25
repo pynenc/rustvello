@@ -474,6 +474,12 @@ impl From<String> for InvocationId {
     }
 }
 
+impl From<&InvocationId> for InvocationId {
+    fn from(id: &InvocationId) -> Self {
+        id.clone()
+    }
+}
+
 impl From<&str> for InvocationId {
     fn from(s: &str) -> Self {
         Self(Arc::from(s))

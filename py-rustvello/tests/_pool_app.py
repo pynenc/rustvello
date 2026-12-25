@@ -116,12 +116,23 @@ async def by_thread(n: int) -> int:
 
 @app.task(queue="cpu")
 def by_join(n: int) -> int:
-    return app.group([double(n), double(n)]).then(add_up).result(timeout=WAIT_SECONDS)
+    return app.when_all([double(n), double(n)]).then(add_up).result(timeout=WAIT_SECONDS)
 
 
 @app.task(queue="cpu")
 async def by_join_async(n: int) -> int:
-    return await app.group([double(n), double(n)]).then(add_up).result_async(timeout=WAIT_SECONDS)
+    return await app.when_all([double(n), double(n)]).then(add_up).result_async(timeout=WAIT_SECONDS)
+
+
+@app.task(queue="cpu")
+def by_steps(n: int) -> int:
+    # Neither step exists as a run yet: the lent slot has to find what holds them up.
+    return double(n).then(double).then(same).result(timeout=WAIT_SECONDS)
+
+
+@app.task(queue="cpu")
+def same(value: int) -> int:
+    return value
 
 
 @app.workflow(queue="cpu")

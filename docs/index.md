@@ -17,6 +17,7 @@ architecture
 async_tasks
 workflows
 python_and_rust
+testing
 retries-timeouts-cancellation
 rate-limits
 idempotency

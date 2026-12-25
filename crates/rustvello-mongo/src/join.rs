@@ -1,6 +1,7 @@
 //! Stored joins on MongoDB: one document per join in `state_joins`.
 //!
-//! `record` holds the join as created (JSON); `members`, `finished`, `state`,
+//! `record` holds the join as created (JSON); `members` holds its index keys.
+//! `members`, `finished`, `cancelled_steps`, `state`,
 //! `claimed_at` (ms) and `failed_member` are fields, so every change is one
 //! conditional single-document update (atomic in MongoDB).
 
@@ -55,6 +56,12 @@ fn from_document(document: &Document) -> RustvelloResult<JoinRecord> {
         .get_i64("claimed_at")
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis);
+    for step in strings(document, "cancelled_steps") {
+        let step = InvocationId::from_string(step);
+        if !join.cancelled_steps.contains(&step) {
+            join.cancelled_steps.push(step);
+        }
+    }
     join.failed_member = document
         .get_str("failed_member")
         .ok()
@@ -110,11 +117,11 @@ impl MongoStateBackend {
 impl StateBackendJoin for MongoStateBackend {
     async fn create_join(&self, join: &JoinRecord) -> RustvelloResult<bool> {
         let record = serde_json::to_string(join).map_err(serialization)?;
-        let members: Vec<String> = join.members.iter().map(ToString::to_string).collect();
+        let index: Vec<String> = join.index_keys().iter().map(ToString::to_string).collect();
         let document = doc! {
             "_id": join.join_id.to_string(),
             "record": record,
-            "members": members,
+            "members": index,
             "finished": Vec::<String>::new(),
             "state": JoinState::Waiting.as_str(),
             "created_at": join.created_at.timestamp_millis(),
@@ -146,6 +153,23 @@ impl StateBackendJoin for MongoStateBackend {
     async fn get_member_joins(&self, member: &InvocationId) -> RustvelloResult<Vec<JoinId>> {
         self.find_join_ids(doc! { "members": member.to_string() }, None)
             .await
+    }
+
+    async fn cancel_join_step(
+        &self,
+        join_id: &JoinId,
+        step: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        let db = self.pool.db().await?;
+        let result = db
+            .collection::<Document>(JOIN_COL)
+            .update_one(
+                doc! { "_id": join_id.to_string(), "state": "waiting" },
+                doc! { "$addToSet": { "cancelled_steps": step.to_string() } },
+            )
+            .await
+            .map_err(mongo_err)?;
+        Ok(result.matched_count == 1)
     }
 
     async fn record_join_member_final(

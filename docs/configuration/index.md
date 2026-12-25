@@ -130,9 +130,9 @@ the workflow data it owns. Its call (the arguments) goes too when no other
 invocation shares it. A runner's stored context goes once no invocation refers
 to that runner. Its holds on large stored values are released; a value nobody
 holds any more is deleted by the payload sweep after `sweep_grace_secs` (see
-{doc}`../payloads`), so a value another run still uses is kept. Stored joins (group, chain,
-chord) it was a member of go too once they are finished (callback submitted,
-or failed), with their member index; a join still waiting keeps them.
+{doc}`../payloads`), so a value another run still uses is kept. What `then` and
+`when_all` stored about the steps after it goes too, once the next step has
+started or failed; while that step still waits, it is kept.
 
 **What it keeps.** An invocation that is not finished, one another invocation
 waits on, and one whose parent or workflow root is still running. These are

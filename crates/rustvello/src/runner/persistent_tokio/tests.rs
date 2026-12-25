@@ -2201,7 +2201,7 @@ fn lending_fixture(config: AppConfig) -> LendingFixture {
                 std::thread::sleep(Duration::from_millis(2));
             };
             let waits = rustvello_core::waiting::current_wait_handle().unwrap();
-            let _guard = waits.begin_wait([id.clone().into()]);
+            let _guard = waits.begin_wait([id.clone()]);
             let runtime = tokio::runtime::Handle::current();
             while !waits.is_stopped() {
                 let record = runtime.block_on(orchestrator.get_invocation_status(&id))?;

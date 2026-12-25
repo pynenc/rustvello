@@ -17,7 +17,6 @@ use rustvello_core::rate::{
 };
 use rustvello_core::runner::Runner;
 use rustvello_core::state_backend::StateBackend;
-use rustvello_core::waiting::WaitTarget;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::{AppConfig, PayloadConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
@@ -188,7 +187,7 @@ async fn claim_waited(app: &RustvelloApp, id: &InvocationId) -> Option<Candidate
             &app.config,
             &app.task_catalog,
             TaskLanguage::Rust,
-            &[WaitTarget::Invocation(id.clone())],
+            std::slice::from_ref(id),
             true,
         )
         .await

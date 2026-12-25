@@ -1,6 +1,6 @@
 use rustvello_core::call::{params_to_serialized_arguments, Call};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::invocation::{Invocation, InvocationHandle, SyncInvocation};
+use rustvello_core::invocation::{Invocation, InvocationHandle};
 use rustvello_core::steps::StepSlot;
 use rustvello_core::suspension::SignalOutcome;
 use rustvello_core::task::{ForeignTask, Task};
@@ -33,6 +33,9 @@ impl RustvelloApp {
         args: SerializedArguments,
         trace_context: Option<TraceContextCarrier>,
     ) -> RustvelloResult<InvocationId> {
+        if self.config.dev_mode_force_sync {
+            return self.run_inline(invocation_id, task_id, args).await;
+        }
         self.orchestrator
             .submit_with_id(
                 &self.config,
@@ -64,6 +67,9 @@ impl RustvelloApp {
         args: SerializedArguments,
         trace_context: Option<TraceContextCarrier>,
     ) -> RustvelloResult<InvocationId> {
+        if self.config.dev_mode_force_sync {
+            return self.run_inline(InvocationId::new(), task_id, args).await;
+        }
         self.orchestrator
             .submit_with_trace_context(
                 &self.config,
@@ -98,6 +104,13 @@ impl RustvelloApp {
         args: Vec<SerializedArguments>,
         trace_context: Option<TraceContextCarrier>,
     ) -> RustvelloResult<Vec<InvocationId>> {
+        if self.config.dev_mode_force_sync {
+            let mut ids = Vec::with_capacity(args.len());
+            for args in args {
+                ids.push(self.run_inline(InvocationId::new(), task_id, args).await?);
+            }
+            return Ok(ids);
+        }
         let calls = args
             .into_iter()
             .map(|args| CallDTO::new(task_id.clone(), args))
@@ -125,6 +138,9 @@ impl RustvelloApp {
         args: SerializedArguments,
         _key_args: Option<&SerializedArguments>,
     ) -> RustvelloResult<InvocationId> {
+        if self.config.dev_mode_force_sync {
+            return self.run_inline(InvocationId::new(), task_id, args).await;
+        }
         self.orchestrator
             .submit_with_registration_control(&self.config, &self.task_catalog, task_id, args)
             .await
@@ -152,17 +168,16 @@ impl RustvelloApp {
         (task_def.func)(args_json)
     }
 
-    /// Get the current status of an invocation.
+    /// Get the current status of an invocation. A step of `then` or `when_all`
+    /// is `Pending` until the runs before it have ended.
     pub async fn get_status(
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<InvocationStatus> {
-        let record = self
-            .orchestrator
-            .invocation_control()
-            .get_invocation_status(invocation_id)
-            .await?;
-        Ok(record.status)
+        if self.finished_run(invocation_id).is_some() {
+            return self.handle_of(invocation_id.clone()).status().await;
+        }
+        self.orchestrator.run_status(invocation_id).await
     }
 
     /// Cancel an invocation that has not finished yet.
@@ -170,12 +185,17 @@ impl RustvelloApp {
     /// Queued or backing-off invocations never run; a running attempt is
     /// abandoned by its worker within `cancellation_check_interval_seconds`
     /// and its late result is discarded. Finished invocations are left
-    /// untouched ([`CancelOutcome::AlreadyFinal`]). See the "Retries,
+    /// untouched ([`CancelOutcome::AlreadyFinal`]). A step of `then` or
+    /// `when_all` that has not started never runs; the runs before it go on. See the "Retries,
     /// timeouts and cancellation" guide for side-effect semantics.
     pub async fn cancel(
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<crate::orchestration::CancelOutcome> {
+        if self.finished_run(invocation_id).is_some() {
+            let status = self.get_status(invocation_id).await?;
+            return Ok(crate::orchestration::CancelOutcome::AlreadyFinal(status));
+        }
         let runner_id = rustvello_core::context::get_or_create_runner_context().runner_id;
         let outcome = self
             .orchestrator
@@ -222,6 +242,9 @@ impl RustvelloApp {
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<Option<String>> {
+        if let Some(run) = self.finished_run(invocation_id) {
+            return Ok(run.outcome.as_ref().as_ref().ok().cloned());
+        }
         let Some(payload) = self
             .orchestrator
             .state_backend()
@@ -251,21 +274,10 @@ impl RustvelloApp {
             });
         }
 
-        let invocation_id = self
-            .orchestrator
-            .submit(
-                &self.config,
-                &self.task_catalog,
-                Call::new(task, params).to_dto()?,
-            )
-            .await?;
+        let call = Call::new(task, params).to_dto()?;
+        let invocation_id = self.submit(task_id, call.serialized_arguments).await?;
 
-        Ok(InvocationHandle::new(
-            invocation_id,
-            self.orchestrator.invocation_control(),
-            self.orchestrator.state_backend(),
-            std::sync::Arc::clone(self.payloads()),
-        ))
+        Ok(self.handle(invocation_id))
     }
 
     /// Typed [`submit_many`](Self::submit_many): one handle per item, in order.
@@ -274,25 +286,12 @@ impl RustvelloApp {
         task: &T,
         params: Vec<T::Params>,
     ) -> RustvelloResult<Vec<InvocationHandle<T::Result>>> {
-        let calls = params
-            .into_iter()
-            .map(|params| Call::new(task, params).to_dto())
+        let args = params
+            .iter()
+            .map(params_to_serialized_arguments)
             .collect::<RustvelloResult<Vec<_>>>()?;
-        let ids = self
-            .orchestrator
-            .submit_many(&self.config, &self.task_catalog, calls, None)
-            .await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| {
-                InvocationHandle::new(
-                    id,
-                    self.orchestrator.invocation_control(),
-                    self.orchestrator.state_backend(),
-                    std::sync::Arc::clone(self.payloads()),
-                )
-            })
-            .collect())
+        let ids = self.submit_many(task.task_id(), args).await?;
+        Ok(ids.into_iter().map(|id| self.handle(id)).collect())
     }
 
     /// Typed, idempotent durable submission with an explicit original trace carrier.
@@ -312,12 +311,7 @@ impl RustvelloApp {
                 trace_context,
             )
             .await?;
-        Ok(InvocationHandle::new(
-            id,
-            self.orchestrator.invocation_control(),
-            self.orchestrator.state_backend(),
-            std::sync::Arc::clone(self.payloads()),
-        ))
+        Ok(self.handle(id))
     }
 
     /// Submit a child task as the saved step `name` of the running workflow.
@@ -347,12 +341,7 @@ impl RustvelloApp {
                     None,
                 )
                 .await?;
-            Ok(InvocationHandle::new(
-                id,
-                self.orchestrator.invocation_control(),
-                self.orchestrator.state_backend(),
-                std::sync::Arc::clone(self.payloads()),
-            ))
+            Ok(self.handle(id))
         }
     }
 
@@ -366,6 +355,9 @@ impl RustvelloApp {
         args: SerializedArguments,
         trace_context: Option<TraceContextCarrier>,
     ) -> RustvelloResult<InvocationId> {
+        if self.config.dev_mode_force_sync {
+            return self.run_inline(InvocationId::new(), task_id, args).await;
+        }
         self.orchestrator
             .submit_step(
                 &self.config,
@@ -402,7 +394,9 @@ impl RustvelloApp {
     /// Submit a typed foreign task for distributed execution.
     ///
     /// The task is registered and routed exactly like any other task, but only
-    /// a runner whose language matches the task ID can execute it.
+    /// a runner whose language matches the task ID can execute it. In synchronous
+    /// dev mode, where no runner exists, it is an error unless the task is
+    /// replaced with [`Self::mock_foreign`].
     pub async fn submit_foreign_call<F: ForeignTask>(
         &self,
         task: &F,
@@ -412,16 +406,10 @@ impl RustvelloApp {
         if !self.task_catalog.contains(&task_id) {
             return Err(RustvelloError::TaskNotRegistered { task_id });
         }
-
         let args = params_to_serialized_arguments(&params)?;
         let invocation_id = self.submit(&task_id, args).await?;
 
-        Ok(InvocationHandle::new(
-            invocation_id,
-            self.orchestrator.invocation_control(),
-            self.orchestrator.state_backend(),
-            std::sync::Arc::clone(self.payloads()),
-        ))
+        Ok(self.handle(invocation_id))
     }
 
     /// Execute a typed task synchronously (dev mode).
@@ -437,7 +425,8 @@ impl RustvelloApp {
     /// Unified call routing — automatically selects sync or distributed execution.
     ///
     /// Checks `config.dev_mode_force_sync`:
-    /// - `true` → executes immediately with retry loop, returns `Invocation::Sync`
+    /// - `true` → executes immediately with retry loop, returns `Invocation::Sync`;
+    ///   the `submit` methods run the task at once too
     /// - `false` → routes through broker, returns `Invocation::Distributed`
     ///
     /// This is the primary API for task submission. Matches pynenc's
@@ -460,56 +449,11 @@ impl RustvelloApp {
         }
 
         if self.config.dev_mode_force_sync {
-            Ok(Invocation::Sync(
-                Self::run_sync_with_retries(task, params).await,
-            ))
+            Ok(Invocation::Sync(self.call_inline(task, params).await?))
         } else {
             // Distributed path: delegate to submit_call
             let handle = self.submit_call(task, params).await?;
             Ok(Invocation::Distributed(handle))
         }
-    }
-
-    /// Execute a task synchronously with retry logic.
-    ///
-    /// Mirrors pynenc's `ConcurrentInvocation` retry behaviour. Async task
-    /// bodies are awaited in place; synchronous bodies run inline as before.
-    async fn run_sync_with_retries<T: Task>(
-        task: &T,
-        params: T::Params,
-    ) -> SyncInvocation<T::Result>
-    where
-        T::Params: Clone,
-    {
-        let invocation_id = InvocationId::new();
-        let max_retries = task.config().max_retries;
-
-        let mut last_err = None;
-        for attempt in 0..=max_retries {
-            match task.run_async(params.clone()).await {
-                Ok(result) => {
-                    return SyncInvocation::success(invocation_id, result);
-                }
-                Err(e) => {
-                    if attempt < max_retries {
-                        tracing::warn!(
-                            "Sync invocation:{} status:failed (attempt {}/{}): {}",
-                            invocation_id,
-                            attempt + 1,
-                            max_retries,
-                            e
-                        );
-                    }
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        SyncInvocation::failed(
-            invocation_id,
-            last_err.unwrap_or_else(|| RustvelloError::Internal {
-                message: "retry loop exited without result".into(),
-            }),
-        )
     }
 }

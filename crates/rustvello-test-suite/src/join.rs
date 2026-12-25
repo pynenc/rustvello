@@ -256,6 +256,71 @@ pub async fn test_remove_finished_joins_of(sb: &dyn StateBackend) {
     );
 }
 
+/// A join is found by the steps it will start, before any of them exists.
+pub async fn test_steps_are_indexed(sb: &dyn StateBackend) {
+    let member = InvocationId::new();
+    let record = join(vec![member.clone()]);
+    sb.create_join(&record).await.unwrap();
+    let steps = record.steps();
+    assert_eq!(steps.len(), 2);
+    for (step, _) in &steps {
+        assert_eq!(
+            sb.get_member_joins(&JoinRecord::step_key(step))
+                .await
+                .unwrap(),
+            vec![record.join_id.clone()]
+        );
+        assert!(
+            sb.get_member_joins(step).await.unwrap().is_empty(),
+            "a step is not a member"
+        );
+    }
+    let got = sb.get_join(&record.join_id).await.unwrap().unwrap();
+    assert_eq!(got.members, vec![member.clone()]);
+
+    sb.finish_join(&record.join_id, JoinState::Completed, None)
+        .await
+        .unwrap();
+    assert_eq!(sb.remove_finished_joins_of(&member).await.unwrap(), 1);
+    for (step, _) in &steps {
+        assert!(sb
+            .get_member_joins(&JoinRecord::step_key(step))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}
+
+/// A step can be cancelled until somebody claims the join, and the claim sees it.
+pub async fn test_cancel_step(sb: &dyn StateBackend) {
+    let mut record = join(vec![InvocationId::new()]);
+    let inherited = InvocationId::new();
+    record.cancelled_steps = vec![inherited.clone()];
+    sb.create_join(&record).await.unwrap();
+    let last = record.steps()[1].0.clone();
+
+    assert!(sb.cancel_join_step(&record.join_id, &last).await.unwrap());
+    assert!(
+        sb.cancel_join_step(&record.join_id, &last).await.unwrap(),
+        "a repeat changes nothing"
+    );
+    let claimed = sb.claim_join(&record.join_id, 3600).await.unwrap().unwrap();
+    assert_eq!(claimed.cancelled_steps, vec![inherited, last]);
+
+    let first = record.steps()[0].0.clone();
+    assert!(
+        !sb.cancel_join_step(&record.join_id, &first).await.unwrap(),
+        "claimed: its owner decides"
+    );
+    sb.finish_join(&record.join_id, JoinState::Completed, None)
+        .await
+        .unwrap();
+    assert!(!sb.cancel_join_step(&record.join_id, &first).await.unwrap());
+    let got = sb.get_join(&record.join_id).await.unwrap().unwrap();
+    assert_eq!(got.cancelled_steps.len(), 2);
+    assert!(!sb.cancel_join_step(&JoinId::new(), &first).await.unwrap());
+}
+
 /// Generate the join tests for a backend constructed synchronously.
 #[macro_export]
 macro_rules! join_suite {
@@ -294,6 +359,18 @@ macro_rules! join_suite {
         async fn suite_join_remove_finished_joins_of() {
             let sb = $setup;
             $crate::join::test_remove_finished_joins_of(&sb).await;
+        }
+
+        #[tokio::test]
+        async fn suite_join_steps_are_indexed() {
+            let sb = $setup;
+            $crate::join::test_steps_are_indexed(&sb).await;
+        }
+
+        #[tokio::test]
+        async fn suite_join_cancel_step() {
+            let sb = $setup;
+            $crate::join::test_cancel_step(&sb).await;
         }
     };
 }
@@ -344,6 +421,20 @@ macro_rules! async_join_suite {
         async fn suite_join_remove_finished_joins_of() {
             let (_c, sb) = $setup.await;
             $crate::join::test_remove_finished_joins_of(&sb).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_join_steps_are_indexed() {
+            let (_c, sb) = $setup.await;
+            $crate::join::test_steps_are_indexed(&sb).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_join_cancel_step() {
+            let (_c, sb) = $setup.await;
+            $crate::join::test_cancel_step(&sb).await;
         }
     };
 }

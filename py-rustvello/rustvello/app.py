@@ -70,6 +70,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from rustvello.backends import create_backends as _create_backends
+from rustvello.mock import _NOT_GIVEN, FinishedRun, TaskMock
 from rustvello.rustvello import (
     AppConfig,
     InvocationCancelledError,
@@ -93,7 +94,7 @@ from rustvello.rustvello import (
 )
 
 if TYPE_CHECKING:
-    from rustvello.canvas import Group, JoinHandle
+    from rustvello.then import Step, WhenAll
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -106,9 +107,6 @@ __all__ = [
     "TaskLanguage",
     "TaskTimeoutError",
 ]
-
-
-_SENTINEL = object()  # marks "no pre-computed result"
 
 
 def _current_trace_carrier() -> tuple[str | None, str | None]:
@@ -346,6 +344,18 @@ def _run_python_task(fn: Callable[..., Any], args_json: str) -> str:
             carried.var.reset(carried)
 
 
+def _bind(fn: Callable[..., Any], args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[str, str]:
+    """All arguments of a call by name, defaults included, each as JSON."""
+    signature = inspect.signature(fn)
+    bound = signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    values = dict(bound.arguments)
+    for parameter in signature.parameters.values():
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            values.update(values.pop(parameter.name))
+    return {name: json.dumps(value) for name, value in values.items()}
+
+
 def _check_key_arguments(fn: Callable[..., Any], key_arguments: list[str]) -> None:
     """Refuse a misspelled name: its runs would all share one key, without a word."""
     parameters = inspect.signature(fn).parameters
@@ -384,8 +394,6 @@ class CurrentInvocation:
     arguments: dict[str, Any]
     carry: Any = None
     """What the last :class:`rustvello.Retry` handed to this attempt (``None`` when never set)."""
-    group_id: str | None = None
-    """Id of the stored join (group, chord or chain) this invocation is a member of, if any."""
 
 
 class _OpenWait(Protocol):
@@ -402,7 +410,7 @@ class _OpenWait(Protocol):
 
 # How the body of this context tells the runner in another process that it waits;
 # set by ``rustvello.worker``.
-_report_wait: contextvars.ContextVar[Callable[[list[str], str | None], _OpenWait] | None] = contextvars.ContextVar(
+_report_wait: contextvars.ContextVar[Callable[[list[str]], _OpenWait] | None] = contextvars.ContextVar(
     "rustvello_report_wait", default=None
 )
 
@@ -411,21 +419,19 @@ def _poll_rounds(
     app: App,
     poll: Callable[[], tuple[bool, Any]],
     waited_for: Callable[[], list[str]],
-    join_id: str | None = None,
 ) -> Generator[None, None, Any]:
     """Call ``poll()`` until it is done and return its value; yields before each further round.
 
     Every wait for other runs goes through here. Inside a task body, the worker is
-    told about the runs of ``waited_for()`` and the join ``join_id``, and lends them a
-    slot while this lasts. Drive it with :func:`_wait` or :func:`_wait_async`.
+    told about the runs of ``waited_for()``, and lends them a slot while this lasts. Drive it with :func:`_wait` or :func:`_wait_async`.
     """
     done, value = poll()
     if done:
         return value
     runs = waited_for()
-    wait: _OpenWait | None = app._engine.begin_wait(runs, join_id)
+    wait: _OpenWait | None = app._engine.begin_wait(runs)
     if wait is None and (report := _report_wait.get()) is not None:
-        wait = report(runs, join_id)
+        wait = report(runs)
     try:
         while True:
             yield
@@ -481,13 +487,11 @@ class Invocation:
         app: "App",
         invocation_id: InvocationId,
         *,
-        sync_result: Any = _SENTINEL,
-        sync_status: InvocationStatus | None = None,
+        finished: FinishedRun | None = None,
     ) -> None:
         self._app = app
         self._invocation_id = invocation_id
-        self._sync_result = sync_result  # _SENTINEL → not pre-computed
-        self._sync_status = sync_status
+        self._finished = finished  # how it ended, in synchronous dev mode
 
     @property
     def id(self) -> InvocationId:
@@ -495,12 +499,34 @@ class Invocation:
 
     @property
     def status(self) -> InvocationStatus:
-        if self._sync_status is not None:
-            return self._sync_status
+        """The status now. A step of :meth:`then` is ``PENDING`` until the runs before it have ended."""
+        if self._finished is not None:
+            return self._finished.status
         return self._app._engine.get_status(self._invocation_id)
+
+    def then(self, *steps: "Step", into: str | None = None, **arguments: Any) -> "Invocation":
+        """Run a task with the result of this run, once it has succeeded. No worker waits.
+
+        ``price.then(add_tax, rate=0.2)`` gives the result to the first parameter of
+        ``add_tax`` that has no value here; ``into="price"`` names another one.
+        Returns the new run at once: wait for it, cancel it, or go on with ``then``.
+        If this run does not succeed, the next one never runs, and its
+        ``result()`` raises the first error.
+
+        Several steps in one call run one after the other and are stored in one
+        write, so a crash of this process leaves all of them or none:
+        ``price.then(add_tax, (send_receipt, {"email": "a@example.org"}))``.
+        Returns the last one.
+        """
+        from rustvello.then import start_after
+
+        return start_after(self._app, [self], steps, into, arguments, as_list=False)
 
     def cancel(self) -> bool:
         """Cancel this invocation if it has not finished.
+
+        A step of :meth:`then` that has not started never runs, and neither do the
+        steps after it; the runs before it go on.
 
         Returns ``True`` when this call cancelled it, ``False`` when it had
         already finished. Queued or backing-off invocations never run; a
@@ -508,13 +534,13 @@ class Invocation:
         cancelled at its next ``await``; a synchronous function keeps running in
         its thread but its result is discarded). Side effects already performed are not undone.
         """
-        if self._sync_status is not None:
+        if self._finished is not None:
             return False  # dev mode: already executed inline
         return bool(self._app._engine.cancel(self._invocation_id))
 
     def send_signal(self, name: str, value: Any = None) -> bool:
         """Send a signal to this workflow; see :meth:`App.send_signal`."""
-        if self._sync_status is not None:
+        if self._finished is not None:
             return False  # dev mode: already executed inline
         return self._app.send_signal(self._invocation_id, name, value)
 
@@ -535,8 +561,8 @@ class Invocation:
             TimeoutError: if the timeout is reached before a terminal state.
         """
         # Fast path: sync mode — result already computed
-        if self._sync_result is not _SENTINEL:
-            return self._sync_result
+        if self._finished is not None:
+            return self._finished.outcome()
         return _wait(self._rounds(timeout), poll_interval)
 
     async def result_async(self, timeout: float = 60.0, poll_interval: float = 0.05) -> Any:
@@ -544,8 +570,8 @@ class Invocation:
 
         Same contract as :meth:`result`; polls with ``asyncio.sleep``.
         """
-        if self._sync_result is not _SENTINEL:
-            return self._sync_result
+        if self._finished is not None:
+            return self._finished.outcome()
         return await _wait_async(self._rounds(timeout), poll_interval)
 
     def _rounds(self, timeout: float) -> Generator[None, None, Any]:
@@ -588,22 +614,18 @@ class TaskHandle:
         self._language = language
         self._module = module
         self._name = name
+        self._key = f"{self._language}::{module}.{name}"
         self.__name__ = func.__name__
         self.__doc__ = func.__doc__
         self.__wrapped__ = func
 
     def __call__(self, *args: Any, **kwargs: Any) -> Invocation:
         """Submit the task. Positional and keyword args are both accepted."""
-        sig = inspect.signature(self._func)
-        bound = sig.bind(*args, **kwargs)
-        bound.apply_defaults()
-        serialized = {k: json.dumps(v) for k, v in bound.arguments.items()}
-        return self._dispatch(serialized)
+        return self._dispatch(_bind(self._func, args, kwargs))
 
     def submit(self, **kwargs: Any) -> Invocation:
         """Explicit keyword-only submission (alternative to calling the handle)."""
-        serialized = {k: json.dumps(v) for k, v in kwargs.items()}
-        return self._dispatch(serialized)
+        return self(**kwargs)
 
     def submit_many(self, calls: Iterable[Mapping[str, Any]]) -> list[Invocation]:
         """Submit the task once per item of ``calls`` (its keyword arguments), in order.
@@ -614,12 +636,9 @@ class TaskHandle:
         longer list a failure can leave the earlier blocks submitted; the error
         then says how many, so submit only the others again. Other backends
         submit one task after another. Combine with
-        :meth:`App.wait_results` or :meth:`App.group`.
+        :meth:`App.wait_results` or :meth:`App.when_all`.
         """
-        bound = [inspect.signature(self._func).bind(**kwargs) for kwargs in calls]
-        for arguments in bound:
-            arguments.apply_defaults()
-        serialized = [{k: json.dumps(v) for k, v in b.arguments.items()} for b in bound]
+        serialized = [_bind(self._func, (), kwargs) for kwargs in calls]
         if self._app._dev_mode_force_sync:
             return [self._dispatch(arguments) for arguments in serialized]
         traceparent, tracestate = _current_trace_carrier()
@@ -634,9 +653,9 @@ class TaskHandle:
         Requires the co-located SQLite runtime; synchronous dev mode is not durable.
         Keep the same parent/workflow/W3C context when replaying a submission.
         """
-        if self._app._dev_mode_force_sync:
+        if self._app._dev_mode_force_sync and self._key not in self._app._mocks:
             raise ValueError("durable submission is unavailable in synchronous dev mode")
-        return self._dispatch({k: json.dumps(v) for k, v in kwargs.items()}, invocation_id)
+        return self._dispatch(_bind(self._func, (), kwargs), invocation_id)
 
     def submit_with_key(self, key: str, **kwargs: Any) -> Invocation:
         """Submit at most once per idempotency ``key`` (a request id, an order id).
@@ -647,14 +666,13 @@ class TaskHandle:
         raises. Needs SQLite or PostgreSQL. The key deduplicates submissions only;
         the task body still runs at least once, so keep its side effects idempotent.
         """
-        invocation_id = InvocationId.from_key(f"{self._language}::{self._module}.{self._name}", key)
+        invocation_id = InvocationId.from_key(self._key, key)
         return self.submit_with_id(invocation_id, **kwargs)
 
     @property
     def is_workflow_task(self) -> bool:
         """Whether this handle was registered as an explicit workflow root."""
-        key = f"{self._language}::{self._module}.{self._name}"
-        return bool(self._app._task_configs.get(key, {}).get("is_workflow_task", False))
+        return bool(self._app._task_configs.get(self._key, {}).get("is_workflow_task", False))
 
     def _make_rust_wrapper(self) -> Callable[[str], str]:
         """Return a fresh wrapper callable suitable for ``register_task``."""
@@ -667,6 +685,8 @@ class TaskHandle:
 
     def _dispatch(self, serialized: dict[str, str], invocation_id: InvocationId | None = None) -> Invocation:
         """Route to call_sync or submit depending on the app mode."""
+        if (mock := self._app._mocks.get(self._key)) is not None:
+            return mock.run(serialized, invocation_id)
         if self._app._dev_mode_force_sync:
             deserialized = {key: json.loads(value) for key, value in serialized.items()}
             result = _call_task_function(self._func, deserialized)
@@ -675,8 +695,7 @@ class TaskHandle:
             return Invocation(
                 self._app,
                 InvocationId(),  # synthetic — not stored in the broker
-                sync_result=value,
-                sync_status=InvocationStatus.success(),
+                finished=FinishedRun(f"{self._module}.{self._name}", result=value),
             )
         traceparent, tracestate = _current_trace_carrier()
         inv_id = self._app._engine.submit_task(
@@ -711,15 +730,20 @@ class ForeignTaskHandle:
         self._priority = priority
         self._module = module
         self._name = name
+        self._key = f"{self._language}::{module}.{name}"
         self.__name__ = func.__name__
         self.__doc__ = func.__doc__
         self.__wrapped__ = func
 
     def __call__(self, *args: Any, **kwargs: Any) -> Invocation:
-        sig = inspect.signature(self._func)
-        bound = sig.bind(*args, **kwargs)
-        bound.apply_defaults()
-        serialized = {k: json.dumps(v) for k, v in bound.arguments.items()}
+        serialized = _bind(self._func, args, kwargs)
+        if (mock := self._app._mocks.get(self._key)) is not None:
+            return mock.run(serialized)
+        if self._app._dev_mode_force_sync:
+            raise RuntimeError(
+                f"{self._module}.{self._name} is a {self._language} task: there is no code here to run it in "
+                "synchronous dev mode (dev_mode_force_sync). Replace it with app.mock(), or test with a worker"
+            )
         traceparent, tracestate = _current_trace_carrier()
         inv_id = self._app._engine.submit_task(
             self._language,
@@ -852,6 +876,7 @@ class App:
             dev_mode_force_sync = config.dev_mode_force_sync
         config.dev_mode_force_sync = dev_mode_force_sync
         self._dev_mode_force_sync = dev_mode_force_sync
+        self._mocks: dict[str, TaskMock] = {}
         self._config = config
 
         if mongo_url is None:
@@ -1584,12 +1609,16 @@ class App:
                     stacklevel=2,
                 )
             return handle.submit(**(kwargs or {}))
+        serialized = {key: json.dumps(value) for key, value in (kwargs or {}).items()}
+        if (mock := self._mocks.get(full)) is not None:
+            return mock.run(serialized)
         if self._dev_mode_force_sync:
-            raise ValueError(f"send_task({name!r}) cannot run a task by name in synchronous dev mode")
+            raise ValueError(
+                f"send_task({name!r}) cannot run a task by name in synchronous dev mode; replace it with app.mock()"
+            )
         if not self._engine.has_task(language_value, module, task_name):
             config = TaskConfig(queue=queue or "default", priority=priority if priority is not None else 0.0)
             self._engine.register_task_proxy(language_value, module, task_name, config)
-        serialized = {key: json.dumps(value) for key, value in (kwargs or {}).items()}
         traceparent, tracestate = _current_trace_carrier()
         inv_id = self._engine.submit_task(language_value, module, task_name, serialized, traceparent, tracestate, None)
         return Invocation(self, inv_id)
@@ -1624,12 +1653,7 @@ class App:
             arguments = {k: json.loads(v) for k, v in call.get("serialized_arguments", {}).items()}
         except Exception:  # noqa: BLE001 - metadata is best effort; the id and retries are authoritative
             pass
-        group_id = None
-        try:
-            group_id = self._engine.join_of_member(invocation_id)
-        except Exception:  # noqa: BLE001 - join membership is best effort, like the metadata above
-            pass
-        return CurrentInvocation(invocation_id, task_key, num_retries, arguments, carry, group_id)
+        return CurrentInvocation(invocation_id, task_key, num_retries, arguments, carry)
 
     def wait_results(
         self, invocations: Sequence["Invocation"], timeout: float = 60.0, poll_interval: float = 0.05
@@ -1640,8 +1664,9 @@ class App:
         deadline passes. Each poll reads the status of all open invocations together,
         with one statement per 500 of them.
         """
-        results: list[Any] = [invocation._sync_result for invocation in invocations]
-        pending = {index: inv for index, inv in enumerate(invocations) if results[index] is _SENTINEL}
+        results: list[Any] = [None if inv._finished is None else inv._finished.outcome() for inv in invocations]
+        pending = {index: inv for index, inv in enumerate(invocations) if inv._finished is None}
+        unstarted: set[int] = set()
         deadline = time.monotonic() + timeout
 
         def waited_for() -> list[str]:
@@ -1652,7 +1677,10 @@ class App:
             for index, invocation in list(pending.items()):
                 status = statuses.get(str(invocation.id))
                 if status is None:
-                    status = invocation.status  # raises: nobody knows this id
+                    if index in unstarted:
+                        continue
+                    status = invocation.status  # raises when nobody knows this id
+                    unstarted.add(index)  # a step of then(): not asked again one by one
                 if status.is_terminal():
                     results[index] = invocation._outcome(status)
                     del pending[index]
@@ -1662,43 +1690,41 @@ class App:
 
         return list(_wait(_poll_rounds(self, poll, waited_for), poll_interval))
 
-    def group(self, invocations: Sequence[Invocation]) -> Group:
-        """Group already-submitted invocations; ``.then(callback)`` runs the callback once all are final.
+    def when_all(self, runs: Iterable[Invocation], *, on_failure: str = "fail") -> WhenAll:
+        """Several submitted runs whose results go to one task: ``app.when_all(runs).then(add_up)``.
 
-        No worker waits: the join is stored and the callback is submitted when the
-        last member finishes. See :mod:`rustvello.canvas`.
+        The task gets the list of results in the order of ``runs``, once all have
+        succeeded. No worker waits. With ``on_failure="call"`` it is called once all
+        have ended, and gets a description of the error in the place of a missing
+        result; see :mod:`rustvello.then`.
         """
-        from rustvello.canvas import Group
+        from rustvello.then import WhenAll
 
-        return Group(self, invocations)
+        return WhenAll(self, runs, on_failure)
 
-    def chord(
+    def mock(
         self,
-        invocations: Sequence[Invocation],
-        callback: TaskHandle | ForeignTaskHandle,
+        task: "TaskHandle | ForeignTaskHandle | str",
+        function: Callable[..., Any] | None = None,
         *,
-        results_arg: str = "results",
-        on_member_failure: str = "fail",
-        **extra_kwargs: Any,
-    ) -> JoinHandle:
-        """``group(invocations).then(callback, ...)``: the callback receives the results in member order."""
-        return self.group(invocations).then(
-            callback, results_arg=results_arg, on_member_failure=on_member_failure, **extra_kwargs
-        )
+        returns: Any = _NOT_GIVEN,
+        raises: BaseException | type[BaseException] | None = None,
+    ) -> TaskMock:
+        """Replace a task, of any language, in a test: ``with app.mock(price, returns=42) as calls:``.
 
-    def chain(
-        self,
-        first: Invocation,
-        *steps: TaskHandle | ForeignTaskHandle | tuple[TaskHandle | ForeignTaskHandle, dict[str, Any]],
-        result_arg: str = "result",
-    ) -> JoinHandle:
-        """Run each step (a handle or ``(handle, extra_kwargs)``) with the previous result in ``result_arg``.
+        ``calls`` lists the arguments of each call, by name and with the defaults:
+        ``[{"sku": "sku-1"}]``. Give one of:
 
-        A step runs only when the previous one succeeded; a failure fails the chain.
+        - ``returns=42``: every run succeeds with this result;
+        - ``raises=ValueError("no price")``: every run fails, so ``result()`` raises
+          ``RuntimeError``, as when a worker ran it;
+        - a function, called with the arguments in place of the task.
+
+        Wrong arguments still raise ``TypeError``. ``task`` can be a name, as for
+        :meth:`send_task`. Needs synchronous dev mode
+        (``RUSTVELLO__DEV_MODE_FORCE_SYNC=true``), so a mock cannot reach production.
         """
-        from rustvello.canvas import chain
-
-        return chain(self, first, steps, result_arg=result_arg)
+        return TaskMock(self, task, function, returns, raises)
 
     @property
     def dev_mode_force_sync(self) -> bool:

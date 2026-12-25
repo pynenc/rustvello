@@ -7,7 +7,7 @@
 //! may set; workers still running the attempt notice it cooperatively.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::publication::{PublicationChange, PublicationRoute};
@@ -16,6 +16,10 @@ use rustvello_proto::payload::Payload;
 use rustvello_proto::status::InvocationStatus;
 
 use super::Orchestrator;
+
+/// How long a cancellation waits for the process that is starting the step.
+const STEP_START_PATIENCE: Duration = Duration::from_secs(5);
+const STEP_START_PAUSE: Duration = Duration::from_millis(20);
 
 /// Result of a cancellation request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +148,9 @@ impl Orchestrator {
     /// Semantics:
     /// - already terminal (Success, Failed, Cancelled, ...): nothing changes and
     ///   [`CancelOutcome::AlreadyFinal`] reports the status;
+    /// - a step of `then` or `when_all` that has not started: it becomes
+    ///   `Cancelled` and never runs, and neither do the steps after it; the runs
+    ///   before it are left alone;
     /// - queued, waiting for a retry, or concurrency-controlled: it becomes
     ///   `Cancelled` and will never run (its queued entry is dropped or
     ///   ignored when dequeued);
@@ -158,12 +165,28 @@ impl Orchestrator {
         invocation_id: &InvocationId,
         runner_id: &RunnerId,
     ) -> RustvelloResult<CancelOutcome> {
-        let current = self
-            .backends
-            .invocation_control
-            .get_invocation_status(invocation_id)
-            .await?
-            .status;
+        let deadline = Instant::now() + STEP_START_PATIENCE;
+        let current = loop {
+            let missing = match self
+                .backends
+                .invocation_control
+                .get_invocation_status(invocation_id)
+                .await
+            {
+                Ok(record) => break record.status,
+                Err(error @ RustvelloError::InvocationNotFound { .. }) => error,
+                Err(error) => return Err(error),
+            };
+            if self.cancel_unstarted_step(invocation_id).await? {
+                tracing::info!(%invocation_id, "step cancelled before it started");
+                return Ok(CancelOutcome::Cancelled);
+            }
+            // Another process is starting it right now.
+            if Instant::now() >= deadline {
+                return Err(missing);
+            }
+            tokio::time::sleep(STEP_START_PAUSE).await;
+        };
         if current.is_terminal() {
             return Ok(CancelOutcome::AlreadyFinal(current));
         }

@@ -7,8 +7,11 @@
 //! members' results in member order: never zero, never two.
 //!
 //! A second table kills the worker while it fails a join: the callback and
-//! the later chain steps must end FAILED (never run) and a join waiting on
-//! the chain must fail too.
+//! the steps after it must end FAILED (never run) and a join waiting on
+//! them must fail too.
+//!
+//! A third table kills the process that cancels a step before it started: the
+//! step must never run, and end CANCELLED once the runs before it have ended.
 //!
 //! SQLite runs with `--features sqlite-fault-injection` (`make test-fault`).
 #![cfg(feature = "sqlite-fault-injection")]
@@ -166,15 +169,16 @@ fn join_child() {
                         .await
                         .unwrap();
                     let handle = client
-                        .group([first, second])
+                        .when_all([first, second])
                         .then(&task("total"))
+                        .into_arg("results")
                         .submit()
                         .await
                         .unwrap();
-                    std::fs::write(dir.join("join_id"), handle.join_id().as_str()).unwrap();
+                    write_id(&dir, "step", handle.invocation_id());
                 }
-                // A chain of three whose first member fails, and a join
-                // that waits on the chain's final step.
+                // Two steps after a run that fails, and a join that waits on
+                // the second.
                 "fail_seed" => {
                     let client = app(&dir, &app_id).await;
                     let ok = client
@@ -188,20 +192,40 @@ fn join_child() {
                         .await
                         .unwrap();
                     let inner = client
-                        .chain(broken)
+                        .then(broken, &task("total"))
+                        .into_arg("result")
                         .then(&task("total"))
-                        .then(&task("total"))
+                        .into_arg("result")
                         .submit()
                         .await
                         .unwrap();
                     let outer = client
-                        .group([inner.invocation_id().clone(), ok])
+                        .when_all([inner.invocation_id().clone(), ok])
                         .then(&task("total"))
+                        .into_arg("results")
                         .submit()
                         .await
                         .unwrap();
-                    std::fs::write(dir.join("inner_join"), inner.join_id().as_str()).unwrap();
-                    std::fs::write(dir.join("outer_join"), outer.join_id().as_str()).unwrap();
+                    write_id(&dir, "inner", inner.invocation_id());
+                    write_id(&dir, "outer", outer.invocation_id());
+                }
+                "cancel_seed" => {
+                    let client = app(&dir, &app_id).await;
+                    let run = client
+                        .submit(&task("fetch_price"), price("1"))
+                        .await
+                        .unwrap();
+                    let step = client
+                        .then(run, &task("total"))
+                        .into_arg("result")
+                        .submit()
+                        .await
+                        .unwrap();
+                    write_id(&dir, "step", step.invocation_id());
+                }
+                "cancel" => {
+                    let step = read_id(&dir, "step");
+                    let _ = app(&dir, &app_id).await.cancel(&step).await.unwrap();
                 }
                 // Runs the last member and parks at the armed boundary.
                 "work" => {
@@ -214,6 +238,24 @@ fn join_child() {
                 other => panic!("unknown role {other}"),
             }
         });
+}
+
+fn write_id(dir: &Path, name: &str, id: &InvocationId) {
+    std::fs::write(dir.join(name), id.as_str()).unwrap();
+}
+
+fn read_id(dir: &Path, name: &str) -> InvocationId {
+    InvocationId::from_string(std::fs::read_to_string(dir.join(name)).unwrap())
+}
+
+/// The join that starts this step.
+async fn join_of(app: &RustvelloApp, step: &InvocationId) -> JoinRecord {
+    let state = app.state_backend();
+    let joins = state
+        .get_member_joins(&JoinRecord::step_key(step))
+        .await
+        .unwrap();
+    state.get_join(&joins[0]).await.unwrap().unwrap()
 }
 
 async fn wait_for_barrier(path: &Path, child: &mut Process, point: &str) {
@@ -230,8 +272,7 @@ async fn wait_for_barrier(path: &Path, child: &mut Process, point: &str) {
 
 async fn assert_exactly_one_callback(f: &Fixture, point: &str) {
     let application = app(f.path(), &f.app_id).await;
-    let join_id = JoinId::from_string(std::fs::read_to_string(f.path().join("join_id")).unwrap());
-    let callback = join_id.callback_invocation_id();
+    let callback = read_id(f.path(), "step");
 
     let callbacks = application
         .orchestrator()
@@ -274,18 +315,8 @@ async fn assert_exactly_one_callback(f: &Fixture, point: &str) {
         Some("[1,2]"),
         "{point}: results in member order"
     );
-    let join = application
-        .state_backend()
-        .get_join(&join_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let join = join_of(&application, &callback).await;
     assert_eq!(join.state, JoinState::Completed, "{point}: join completed");
-    assert_eq!(
-        application.join_outcome(&join_id).await.unwrap(),
-        JoinOutcome::Submitted(callback),
-        "{point}"
-    );
 }
 
 /// Boundaries in commit order: before the join update, before the claim,
@@ -330,15 +361,14 @@ async fn sqlite_join_without_faults_needs_no_sweep() {
 
 async fn assert_steps_failed_once(f: &Fixture, point: &str) {
     let application = app(f.path(), &f.app_id).await;
-    let read =
-        |name: &str| JoinId::from_string(std::fs::read_to_string(f.path().join(name)).unwrap());
-    let inner = read("inner_join");
-    let outer = read("outer_join");
-    let chain_end = inner.nth_in_chain(1).callback_invocation_id();
+    let second = read_id(f.path(), "inner");
+    let outer = read_id(f.path(), "outer");
+    let inner_join = join_of(&application, &second).await;
+    let outer_join = join_of(&application, &outer).await;
     let mut expected = vec![
-        inner.callback_invocation_id().to_string(),
-        chain_end.to_string(),
-        outer.callback_invocation_id().to_string(),
+        inner_join.steps()[0].0.to_string(),
+        second.to_string(),
+        outer.to_string(),
     ];
     expected.sort();
     let mut stored: Vec<String> = application
@@ -367,7 +397,7 @@ async fn assert_steps_failed_once(f: &Fixture, point: &str) {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(error.error_type, "JoinMemberFailed", "{point}");
+        assert_eq!(error.error_type, "EarlierRunFailed", "{point}");
         let history = application
             .state_backend()
             .get_history(&step)
@@ -387,35 +417,20 @@ async fn assert_steps_failed_once(f: &Fixture, point: &str) {
         assert_eq!(count(InvocationStatus::Running), 0, "{point}: never ran");
         assert_eq!(count(InvocationStatus::Failed), 1, "{point}: failed once");
     }
-    let inner_join = application
-        .state_backend()
-        .get_join(&inner)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(inner_join.state, JoinState::Failed, "{point}: chain failed");
-    let outer_join = application
-        .state_backend()
-        .get_join(&outer)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        outer_join.state,
-        JoinState::Failed,
-        "{point}: outer join failed"
-    );
-    assert_eq!(outer_join.failed_member, Some(chain_end), "{point}");
+    assert_eq!(inner_join.state, JoinState::Failed, "{point}");
+    assert_eq!(outer_join.state, JoinState::Failed, "{point}");
+    assert_eq!(outer_join.failed_member, Some(second), "{point}");
 }
 
 /// Boundaries while a join fails: before the join update, before and after
-/// the claim, inside the walk of the first step to FAILED (the status
-/// transactions of the SQLite publication), and after every step failed but
+/// the claim, after the first step was registered but before it is FAILED,
+/// inside that walk (the status transactions), and after every step failed but
 /// before the join was marked failed.
 const FAIL_KILL_POINTS: &[&str] = &[
     "join.member_final",
     "join.complete.before_claim",
     "join.complete.claimed",
+    "join.step.registered",
     "status.PENDING_RECOVERY.after_commit",
     "status.FAILED.before_commit",
     "join.complete.steps_failed",
@@ -445,4 +460,83 @@ async fn sqlite_failed_join_without_faults_needs_no_sweep() {
     f.spawn("fail_seed", "").finish();
     f.spawn("work", "").finish();
     assert_steps_failed_once(&f, "no fault").await;
+}
+
+/// Boundaries while a step is cancelled before it started: before and after
+/// the step is marked in its join, and after it was registered but before it is
+/// CANCELLED. Then the point at which the completion could still start it.
+const CANCEL_KILL_POINTS: &[&str] = &[
+    "join.step.cancelled",
+    "join.step.registered",
+    "status.CANCELLED.before_commit",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_cancelled_step_never_runs_when_the_canceller_dies() {
+    for point in CANCEL_KILL_POINTS {
+        let f = Fixture::new();
+        f.spawn("cancel_seed", "").finish();
+
+        let mut canceller = f.spawn("cancel", point);
+        wait_for_barrier(&f.path().join("barrier"), &mut canceller, point).await;
+        canceller.kill();
+        let _ = std::fs::remove_file(f.path().join("barrier"));
+
+        // The run before the step ends; its worker completes the join.
+        f.spawn("work", "").finish();
+        assert_step_cancelled(&f, point).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_cancelled_step_survives_the_death_of_the_completing_worker() {
+    for point in ["join.complete.claimed", "join.member_final"] {
+        let f = Fixture::new();
+        f.spawn("cancel_seed", "").finish();
+        let mut canceller = f.spawn("cancel", "join.step.cancelled");
+        let barrier = f.path().join("barrier");
+        wait_for_barrier(&barrier, &mut canceller, point).await;
+        canceller.kill();
+        let _ = std::fs::remove_file(&barrier);
+
+        let mut worker = f.spawn("work", point);
+        wait_for_barrier(&barrier, &mut worker, point).await;
+        worker.kill();
+        let _ = std::fs::remove_file(&barrier);
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        f.spawn("sweep", "").finish();
+        f.spawn("sweep", "").finish();
+        assert_step_cancelled(&f, point).await;
+    }
+}
+
+async fn assert_step_cancelled(f: &Fixture, point: &str) {
+    let application = app(f.path(), &f.app_id).await;
+    let step = read_id(f.path(), "step");
+    assert_eq!(
+        application.get_status(&step).await.unwrap(),
+        InvocationStatus::Cancelled,
+        "{point}"
+    );
+    let history: Vec<InvocationStatus> = application
+        .state_backend()
+        .get_history(&step)
+        .await
+        .unwrap()
+        .iter()
+        .map(|h| h.status_record.status)
+        .collect();
+    assert_eq!(
+        history,
+        [InvocationStatus::Registered, InvocationStatus::Cancelled],
+        "{point}: never ran"
+    );
+    let join = join_of(&application, &step).await;
+    assert!(!join.state.is_open(), "{point}: nothing left open");
+    let mut runner_app = app(f.path(), &f.app_id).await;
+    runner_app.config.runner_dead_after_seconds = 1;
+    assert!(
+        !runner_app.into_runner().run_one().await.unwrap(),
+        "{point}: nothing left to run"
+    );
 }

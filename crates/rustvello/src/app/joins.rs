@@ -1,374 +1,225 @@
-//! Group, chain and chord: callbacks that run when invocations finish,
-//! with no worker waiting for them.
+//! `then` and `when_all`: run a task when other runs have ended, with no worker
+//! waiting for them.
 //!
 //! ```rust,no_run
 //! # use rustvello::prelude::*;
 //! # async fn example(app: &RustvelloApp, a: InvocationId, b: InvocationId) -> RustvelloResult<()> {
-//! // chord: `shop.total(results=[a, b])` once a and b are final
+//! // shop.total(prices=[a, b]) once a and b have succeeded
 //! let total = app
-//!     .group([a.clone(), b])
+//!     .when_all([&a, &b])
 //!     .then(&TaskId::new("shop", "total"))
 //!     .submit()
 //!     .await?;
-//! let raw_json = total.result(app, std::time::Duration::from_secs(30)).await?;
+//! let sum = total.wait(std::time::Duration::from_millis(50)).await?;
 //!
-//! // chain: send_receipt(result=total(result=<a's result>))
+//! // shop.send_receipt(<result of shop.add_tax(<result of a>)>), stored in one write
 //! let receipt = app
-//!     .chain(a)
-//!     .then(&TaskId::new("shop", "total"))
+//!     .then(&a, &TaskId::new("shop", "add_tax"))
 //!     .then(&TaskId::new("shop", "send_receipt"))
 //!     .submit()
 //!     .await?;
-//! # let _ = (raw_json, receipt);
+//! # let _ = (sum, receipt);
 //! # Ok(())
 //! # }
 //! ```
 
-use std::time::Duration;
-
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::waiting::{current_wait_handle, WaitHandle};
+use rustvello_core::invocation::InvocationHandle;
 use rustvello_proto::call::SerializedArguments;
+use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinStep};
-use rustvello_proto::status::InvocationStatus;
-
-use crate::orchestration::JoinOutcome;
 
 use super::RustvelloApp;
 
-/// Default parameter that receives a group's results.
-pub const DEFAULT_RESULTS_ARG: &str = "results";
-/// Default parameter that receives the previous chain step's result.
-pub const DEFAULT_RESULT_ARG: &str = "result";
-
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-/// One callback or chain step, before its route is resolved.
+/// One step, before its route is resolved.
 #[derive(Debug, Clone)]
 pub struct JoinStepSpec {
     pub task_id: TaskId,
     /// Extra keyword arguments (JSON values).
     pub kwargs: SerializedArguments,
-    /// Parameter that receives the joined results.
-    pub arg_name: String,
-    /// Pass the previous step's result itself, not a one-item list (chains).
-    pub single_result: bool,
+    /// Parameter that receives the result; `None` is the first one of the task
+    /// that is not among `kwargs`.
+    pub arg_name: Option<String>,
 }
 
 impl JoinStepSpec {
-    pub fn new(task_id: TaskId, arg_name: impl Into<String>) -> Self {
+    pub fn new(task_id: TaskId) -> Self {
         Self {
             task_id,
             kwargs: SerializedArguments::new(),
-            arg_name: arg_name.into(),
-            single_result: false,
-        }
-    }
-
-    /// A chain step: receives the previous result itself.
-    pub fn chain_step(task_id: TaskId, arg_name: impl Into<String>) -> Self {
-        Self {
-            single_result: true,
-            ..Self::new(task_id, arg_name)
+            arg_name: None,
         }
     }
 }
 
-/// Already-submitted invocations whose results feed one callback.
-#[must_use = "call .then(callback) and .submit() to store the join"]
-pub struct Group<'a> {
+/// One step that can run: its task exists and the parameter for the result is known.
+pub(super) struct PlannedStep {
+    pub(super) task_id: TaskId,
+    pub(super) kwargs: SerializedArguments,
+    pub(super) arg_name: String,
+    config: TaskConfig,
+}
+
+/// Runs whose results go, as a list, to the task of [`Self::then`].
+#[must_use = "call .then(task) and .submit()"]
+pub struct WhenAll<'a> {
     app: &'a RustvelloApp,
-    members: Vec<InvocationId>,
+    runs: Vec<InvocationId>,
+    on_failure: JoinFailurePolicy,
 }
 
-impl<'a> Group<'a> {
-    /// The callback that receives the members' results (a chord).
-    pub fn then(self, callback: &TaskId) -> JoinBuilder<'a> {
-        JoinBuilder {
+impl<'a> WhenAll<'a> {
+    /// What to do when a run does not succeed (default [`JoinFailurePolicy::Fail`]:
+    /// nothing after it runs).
+    pub fn on_failure(mut self, policy: JoinFailurePolicy) -> Self {
+        self.on_failure = policy;
+        self
+    }
+
+    /// Run `task` with the list of results, in the order of the runs, once all
+    /// have ended.
+    pub fn then(self, task: &TaskId) -> Steps<'a> {
+        Steps {
             app: self.app,
-            members: self.members,
-            callback: JoinStepSpec::new(callback.clone(), DEFAULT_RESULTS_ARG),
-            policy: JoinFailurePolicy::Fail,
+            runs: self.runs,
+            as_list: true,
+            on_failure: self.on_failure,
+            steps: vec![JoinStepSpec::new(task.clone())],
         }
     }
 }
 
-/// A group with its callback; [`Self::submit`] stores it.
-#[must_use = "call .submit() to store the join"]
-pub struct JoinBuilder<'a> {
+/// Tasks that run one after the other, each with the result of the one before.
+/// [`Self::submit`] stores them all in one write.
+#[must_use = "call .submit() to store the steps"]
+pub struct Steps<'a> {
     app: &'a RustvelloApp,
-    members: Vec<InvocationId>,
-    callback: JoinStepSpec,
-    policy: JoinFailurePolicy,
-}
-
-impl JoinBuilder<'_> {
-    /// Parameter that receives the results (default `results`).
-    pub fn results_arg(mut self, name: impl Into<String>) -> Self {
-        self.callback.arg_name = name.into();
-        self
-    }
-
-    /// What to do when a member does not succeed (default [`JoinFailurePolicy::Fail`]).
-    pub fn on_member_failure(mut self, policy: JoinFailurePolicy) -> Self {
-        self.policy = policy;
-        self
-    }
-
-    /// Extra keyword arguments for the callback (JSON values).
-    pub fn args(mut self, kwargs: SerializedArguments) -> Self {
-        for (key, value) in kwargs.0 {
-            self.callback.kwargs.insert(key, value);
-        }
-        self
-    }
-
-    /// Store the join. The callback runs once every member is final.
-    pub async fn submit(self) -> RustvelloResult<JoinHandle> {
-        self.app
-            .create_join(self.members, vec![self.callback], self.policy)
-            .await
-    }
-}
-
-/// Steps that each receive the previous step's result.
-#[must_use = "call .submit() to store the chain"]
-pub struct Chain<'a> {
-    app: &'a RustvelloApp,
-    first: InvocationId,
+    runs: Vec<InvocationId>,
+    as_list: bool,
+    on_failure: JoinFailurePolicy,
+    /// Never empty.
     steps: Vec<JoinStepSpec>,
-    result_arg: String,
 }
 
-impl Chain<'_> {
-    /// Add a step that receives the previous result.
-    pub fn then(self, task_id: &TaskId) -> Self {
-        self.then_with(task_id, SerializedArguments::new())
-    }
-
-    /// Add a step with extra keyword arguments (JSON values).
-    pub fn then_with(mut self, task_id: &TaskId, kwargs: SerializedArguments) -> Self {
-        let mut step = JoinStepSpec::chain_step(task_id.clone(), self.result_arg.clone());
-        step.kwargs = kwargs;
-        self.steps.push(step);
+impl Steps<'_> {
+    /// Add a step that receives the result of the last one.
+    pub fn then(mut self, task: &TaskId) -> Self {
+        self.steps.push(JoinStepSpec::new(task.clone()));
         self
     }
 
-    /// Parameter that receives the previous result in every step (default `result`).
-    pub fn result_arg(mut self, name: impl Into<String>) -> Self {
-        self.result_arg = name.into();
-        for step in &mut self.steps {
-            step.arg_name.clone_from(&self.result_arg);
+    /// Extra keyword arguments for the last step added (JSON values).
+    pub fn args(mut self, kwargs: SerializedArguments) -> Self {
+        if let Some(step) = self.steps.last_mut() {
+            step.kwargs.0.extend(kwargs.0);
         }
         self
     }
 
-    /// Store the chain. Each step runs once the previous one succeeded.
-    pub async fn submit(self) -> RustvelloResult<JoinHandle> {
-        self.app
-            .create_join(vec![self.first], self.steps, JoinFailurePolicy::Fail)
-            .await
-    }
-}
-
-/// Handle to a stored join: the final callback may not exist yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JoinHandle {
-    join_id: JoinId,
-    invocation_id: InvocationId,
-}
-
-impl JoinHandle {
-    /// The first join (for a chain, the link that waits on the first invocation).
-    pub fn join_id(&self) -> &JoinId {
-        &self.join_id
-    }
-
-    /// Invocation id of the final callback, known before it is submitted.
-    pub fn invocation_id(&self) -> &InvocationId {
-        &self.invocation_id
-    }
-
-    /// Where the join stands.
-    pub async fn outcome(&self, app: &RustvelloApp) -> RustvelloResult<JoinOutcome> {
-        app.join_outcome(&self.join_id).await
-    }
-
-    /// The final callback's status; `Pending` while it is not submitted yet,
-    /// `Failed` when a member failed the join.
-    pub async fn status(&self, app: &RustvelloApp) -> RustvelloResult<InvocationStatus> {
-        match self.outcome(app).await? {
-            JoinOutcome::Failed { .. } => Ok(InvocationStatus::Failed),
-            JoinOutcome::Submitted(id) => match app.get_status(&id).await {
-                Ok(status) => Ok(status),
-                Err(RustvelloError::InvocationNotFound { .. }) => Ok(InvocationStatus::Pending),
-                Err(error) => Err(error),
-            },
-            _ => Ok(InvocationStatus::Pending),
+    /// Parameter of the last step added that receives the result. Without this it
+    /// is the first one that is not in [`Self::args`]; tasks not written with
+    /// `#[rustvello::task]`, and those of another language, need it.
+    pub fn into_arg(mut self, name: impl Into<String>) -> Self {
+        if let Some(step) = self.steps.last_mut() {
+            step.arg_name = Some(name.into());
         }
+        self
     }
 
-    /// Wait for the final callback's result (raw JSON).
-    ///
-    /// Fails with the failed member's error when the join failed, with the
-    /// callback's error when the callback failed, and after `timeout`.
-    pub async fn result(&self, app: &RustvelloApp, timeout: Duration) -> RustvelloResult<String> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        // Inside a task body, tell the runner what this body waits for, so that
-        // it can lend a slot to it.
-        let waits = current_wait_handle();
-        let _guard = waits
-            .as_ref()
-            .map(|waits| waits.begin_wait([self.join_id.clone().into()]));
-        loop {
-            if waits.as_ref().is_some_and(WaitHandle::is_stopped) {
-                return Err(RustvelloError::runner_err(format!(
-                    "stopped waiting for join {}: the attempt that waited was abandoned",
-                    self.join_id
-                )));
-            }
-            match self.outcome(app).await? {
-                JoinOutcome::Failed { member, status } => {
-                    let error = app.state_backend().get_error(&member).await?;
-                    return Err(match error {
-                        Some(error) => RustvelloError::TaskExecution {
-                            error_types: vec![error.error_type.clone()],
-                            error_type: error.error_type,
-                            message: error.message,
-                            traceback: error.traceback,
-                        },
-                        None => RustvelloError::TaskExecution {
-                            error_type: "JoinMemberFailed".into(),
-                            error_types: vec!["JoinMemberFailed".into()],
-                            message: format!(
-                                "member {member} ended {}",
-                                status.map_or_else(|| "without success".into(), |s| s.to_string())
-                            ),
-                            traceback: None,
-                        },
-                    });
-                }
-                JoinOutcome::Submitted(id) => {
-                    let status = match app.get_status(&id).await {
-                        Ok(status) => Some(status),
-                        Err(RustvelloError::InvocationNotFound { .. }) => None,
-                        Err(error) => return Err(error),
-                    };
-                    match status {
-                        Some(InvocationStatus::Success) => {
-                            return Ok(app.get_result(&id).await?.unwrap_or_else(|| "null".into()))
-                        }
-                        Some(InvocationStatus::Failed) => {
-                            let error = app.state_backend().get_error(&id).await?;
-                            return Err(error.map_or_else(
-                                || RustvelloError::runner_err("callback failed".to_string()),
-                                |e| RustvelloError::TaskExecution {
-                                    error_types: vec![e.error_type.clone()],
-                                    error_type: e.error_type,
-                                    message: e.message,
-                                    traceback: e.traceback,
-                                },
-                            ));
-                        }
-                        Some(InvocationStatus::Cancelled) => {
-                            return Err(RustvelloError::InvocationCancelled { invocation_id: id })
-                        }
-                        Some(other) if other.is_terminal() => {
-                            return Err(RustvelloError::runner_err(format!(
-                                "callback {id} ended {other}"
-                            )))
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(RustvelloError::runner_err(format!(
-                    "timeout waiting for join {}",
-                    self.join_id
-                )));
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
+    /// Store the steps. Returns the last one: its id is known and can be used at
+    /// once, although it starts only after the others.
+    pub async fn submit(self) -> RustvelloResult<InvocationHandle<serde_json::Value>> {
+        let id = self
+            .app
+            .create_join(self.runs, self.steps, self.as_list, self.on_failure)
+            .await?;
+        Ok(self.app.handle_of(id))
     }
 }
 
 impl RustvelloApp {
-    /// Start a group of already-submitted invocations; `.then(callback)`
-    /// makes it a chord.
-    pub fn group(&self, members: impl IntoIterator<Item = InvocationId>) -> Group<'_> {
-        Group {
+    /// Run `task` with the result of `run` once it succeeded. No worker waits.
+    pub fn then(&self, run: impl Into<InvocationId>, task: &TaskId) -> Steps<'_> {
+        Steps {
             app: self,
-            members: members.into_iter().collect(),
+            runs: vec![run.into()],
+            as_list: false,
+            on_failure: JoinFailurePolicy::Fail,
+            steps: vec![JoinStepSpec::new(task.clone())],
         }
     }
 
-    /// Start a chain from an already-submitted invocation.
-    pub fn chain(&self, first: InvocationId) -> Chain<'_> {
-        Chain {
+    /// Start with several submitted runs: `.then(task)` gets the list of their
+    /// results. No worker waits.
+    pub fn when_all<R: Into<InvocationId>>(
+        &self,
+        runs: impl IntoIterator<Item = R>,
+    ) -> WhenAll<'_> {
+        WhenAll {
             app: self,
-            first,
-            steps: Vec::new(),
-            result_arg: DEFAULT_RESULT_ARG.into(),
+            runs: runs.into_iter().map(Into::into).collect(),
+            on_failure: JoinFailurePolicy::Fail,
         }
     }
 
-    /// Store a join of `members` whose callback is `steps[0]`; later steps
-    /// form a chain. Each step's task must be registered (as a function, a
-    /// proxy or a foreign task) so its queue and priority are known.
+    /// A handle to the run `id`, which can be a step that has not started.
+    pub fn handle_of(&self, id: InvocationId) -> InvocationHandle<serde_json::Value> {
+        self.handle(id)
+    }
+
+    /// Store `steps` to run one after the other once `runs` have ended, and return
+    /// the id of the last one. The first step gets the result of the one run, or
+    /// the list of results with `as_list`. Each task must be registered (as a
+    /// function, a proxy or a foreign task) so its queue and priority are known.
     pub async fn create_join(
         &self,
-        members: Vec<InvocationId>,
+        runs: Vec<InvocationId>,
         steps: Vec<JoinStepSpec>,
-        on_member_failure: JoinFailurePolicy,
-    ) -> RustvelloResult<JoinHandle> {
-        if members.is_empty() {
-            return Err(RustvelloError::Configuration {
-                message: "a group needs at least one member invocation".into(),
-            });
+        as_list: bool,
+        on_failure: JoinFailurePolicy,
+    ) -> RustvelloResult<InvocationId> {
+        let configuration = |message: &str| RustvelloError::Configuration {
+            message: message.into(),
+        };
+        if runs.is_empty() {
+            return Err(configuration("when_all needs at least one run"));
         }
-        let mut resolved = Vec::with_capacity(steps.len());
-        for spec in steps {
-            resolved.push(self.resolve_join_step(spec).await?);
+        let planned = steps
+            .into_iter()
+            .map(|spec| self.plan_step(spec))
+            .collect::<RustvelloResult<Vec<_>>>()?;
+        if self.config.dev_mode_force_sync {
+            return self
+                .run_steps_inline(&runs, planned, as_list, on_failure)
+                .await;
+        }
+        let mut resolved = Vec::with_capacity(planned.len());
+        for (index, step) in planned.into_iter().enumerate() {
+            let single_result = index > 0 || !as_list;
+            resolved.push(self.resolve_join_step(step, single_result).await?);
         }
         let mut steps = resolved.into_iter();
-        let Some(callback) = steps.next() else {
-            return Err(RustvelloError::Configuration {
-                message: "a join needs a callback task".into(),
-            });
-        };
-        let remaining: Vec<JoinStep> = steps.collect();
-        let join_id = JoinId::new();
-        let invocation_id = join_id
-            .nth_in_chain(remaining.len())
-            .callback_invocation_id();
-        let join = JoinRecord::new(
-            join_id.clone(),
-            members,
-            callback,
-            on_member_failure,
-            remaining,
-        );
+        let callback = steps
+            .next()
+            .ok_or_else(|| configuration("then needs at least one task"))?;
+        let join = JoinRecord::new(JoinId::new(), runs, callback, on_failure, steps.collect());
         // Each step's stored arguments are held by the invocation id the step
         // will run as (known now), before the join record refers to them, so
         // they live until that run is purged.
-        let steps = std::iter::once(&join.callback).chain(&join.remaining_steps);
-        for (link, step) in steps.enumerate() {
-            let holder = join.join_id.nth_in_chain(link).callback_invocation_id();
+        let mut last = join.callback_invocation_id();
+        for (id, step) in join.steps() {
             self.payloads()
-                .hold(holder.as_str(), step.kwargs.values())
+                .hold(id.as_str(), step.kwargs.values())
                 .await?;
+            last = id;
         }
         self.orchestrator.register_join(&join).await?;
-        Ok(JoinHandle {
-            join_id,
-            invocation_id,
-        })
+        Ok(last)
     }
 
-    async fn resolve_join_step(&self, spec: JoinStepSpec) -> RustvelloResult<JoinStep> {
+    /// Check a step and find the parameter that gets the result.
+    fn plan_step(&self, spec: JoinStepSpec) -> RustvelloResult<PlannedStep> {
         let task = self.task_catalog.get(&spec.task_id).ok_or_else(|| {
             RustvelloError::TaskNotRegistered {
                 task_id: spec.task_id.clone(),
@@ -377,43 +228,49 @@ impl RustvelloApp {
         let config = self
             .task_catalog
             .resolve_config(&self.config, &spec.task_id, task.config());
-        if spec.kwargs.0.contains_key(&spec.arg_name) {
-            return Err(RustvelloError::Configuration {
-                message: format!(
-                    "argument {:?} receives the joined results; do not pass it as an extra argument",
-                    spec.arg_name
-                ),
-            });
-        }
-        // Extra arguments are sealed: a large one goes to the payload store
-        // and the join record keeps its reference.
-        let kwargs = self
-            .payloads()
-            .seal_arguments(&spec.task_id, spec.kwargs)
-            .await?
-            .0;
-        Ok(JoinStep {
+        let arg_name = match spec.arg_name {
+            Some(name) if spec.kwargs.0.contains_key(&name) => {
+                return Err(RustvelloError::Configuration {
+                    message: format!(
+                        "argument {name:?} of {} receives the result; do not give it a value too",
+                        spec.task_id
+                    ),
+                })
+            }
+            Some(name) => name,
+            None => first_free(task.parameters(), &spec)?,
+        };
+        Ok(PlannedStep {
             task_id: spec.task_id,
-            kwargs,
-            arg_name: spec.arg_name,
-            queue: config.queue,
-            priority: config.priority,
-            workflow_root: config.is_workflow_task,
-            single_result: spec.single_result,
+            kwargs: spec.kwargs,
+            arg_name,
+            config,
         })
     }
 
-    /// Where a join (or a whole chain, from its first link) stands.
-    pub async fn join_outcome(&self, join_id: &JoinId) -> RustvelloResult<JoinOutcome> {
-        self.orchestrator.join_outcome(join_id).await
-    }
-
-    /// The first stored join that waits on this invocation, if any.
-    pub async fn join_of_member(
+    async fn resolve_join_step(
         &self,
-        invocation_id: &InvocationId,
-    ) -> RustvelloResult<Option<JoinId>> {
-        self.orchestrator.join_of_member(invocation_id).await
+        step: PlannedStep,
+        single_result: bool,
+    ) -> RustvelloResult<JoinStep> {
+        let PlannedStep {
+            task_id,
+            kwargs,
+            arg_name,
+            config,
+        } = step;
+        // Extra arguments are sealed: a large one goes to the payload store
+        // and the join record keeps its reference.
+        let kwargs = self.payloads().seal_arguments(&task_id, kwargs).await?.0;
+        Ok(JoinStep {
+            task_id,
+            kwargs,
+            arg_name,
+            queue: config.queue,
+            priority: config.priority,
+            workflow_root: config.is_workflow_task,
+            single_result,
+        })
     }
 
     /// Complete open joins whose members are all final (runners do this in
@@ -421,4 +278,24 @@ impl RustvelloApp {
     pub async fn sweep_joins(&self) -> RustvelloResult<u32> {
         self.orchestrator.sweep_joins(&self.config).await
     }
+}
+
+/// The first parameter without a value.
+fn first_free(parameters: &[&str], spec: &JoinStepSpec) -> RustvelloResult<String> {
+    let free = parameters
+        .iter()
+        .find(|name| !spec.kwargs.0.contains_key(**name));
+    free.map(|name| (*name).to_owned()).ok_or_else(|| {
+        let why = if parameters.is_empty() {
+            "its parameters are not known here"
+        } else {
+            "all its parameters have a value"
+        };
+        RustvelloError::Configuration {
+            message: format!(
+                "which parameter of {} receives the result? {why}: name it with .into_arg(\"...\")",
+                spec.task_id
+            ),
+        }
+    })
 }

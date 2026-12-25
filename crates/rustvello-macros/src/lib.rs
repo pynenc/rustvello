@@ -8,6 +8,7 @@ use quote::{format_ident, quote};
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::rate::{RateLimit, RateLimitBy, RateLimitError, MAX_RATE_BURST};
 use rustvello_proto::status::ConcurrencyControlType;
+use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
@@ -589,8 +590,16 @@ fn expand_task(attrs: TaskAttrs, func: ItemFn) -> syn::Result<proc_macro2::Token
     } else {
         quote! { let #params_struct { #(#param_names),* } = params; }
     };
+    let parameter_names = params.iter().map(|(name, _)| name.unraw().to_string());
+    let parameters_method = quote! {
+        fn parameters(&self) -> &'static [&'static str] {
+            &[#(#parameter_names),*]
+        }
+    };
     let run_methods = if is_async {
         quote! {
+            #parameters_method
+
             fn is_async(&self) -> bool {
                 true
             }
@@ -614,6 +623,8 @@ fn expand_task(attrs: TaskAttrs, func: ItemFn) -> syn::Result<proc_macro2::Token
         }
     } else {
         quote! {
+            #parameters_method
+
             fn run(
                 &self,
                 params: #params_type,

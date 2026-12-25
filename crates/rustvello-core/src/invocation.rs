@@ -16,7 +16,7 @@ use rustvello_proto::identifiers::InvocationId;
 use rustvello_proto::status::InvocationStatus;
 
 use crate::context::get_invocation_context;
-use crate::error::{RustvelloError, RustvelloResult};
+use crate::error::{RustvelloError, RustvelloResult, TaskError};
 use crate::orchestrator::InvocationControlBackend;
 use crate::state_backend::StateBackend;
 use crate::waiting::current_wait_handle;
@@ -40,10 +40,23 @@ use crate::waiting::current_wait_handle;
 /// ```
 pub struct InvocationHandle<R: DeserializeOwned = String> {
     invocation_id: InvocationId,
+    source: Source,
+    _result_type: PhantomData<R>,
+}
+
+/// Where a handle finds the state of its run.
+#[derive(Clone)]
+enum Source {
+    Stored(Stored),
+    /// It ran in synchronous dev mode: the result as JSON, or the error.
+    Finished(Arc<Result<String, TaskError>>),
+}
+
+#[derive(Clone)]
+struct Stored {
     orchestrator: Arc<dyn InvocationControlBackend>,
     state_backend: Arc<dyn StateBackend>,
     payloads: Arc<crate::payload::PayloadManager>,
-    _result_type: PhantomData<R>,
 }
 
 impl<R: DeserializeOwned> InvocationHandle<R> {
@@ -56,9 +69,21 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
     ) -> Self {
         Self {
             invocation_id,
-            orchestrator,
-            state_backend,
-            payloads,
+            source: Source::Stored(Stored {
+                orchestrator,
+                state_backend,
+                payloads,
+            }),
+            _result_type: PhantomData,
+        }
+    }
+
+    /// A handle to a run that has ended and that no backend knows, as in
+    /// synchronous dev mode: its result as JSON, or its error.
+    pub fn finished(invocation_id: InvocationId, outcome: Arc<Result<String, TaskError>>) -> Self {
+        Self {
+            invocation_id,
+            source: Source::Finished(outcome),
             _result_type: PhantomData,
         }
     }
@@ -68,13 +93,38 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
         &self.invocation_id
     }
 
-    /// Get the current status of this invocation.
+    /// Get the current status of this invocation. A step of `then` or
+    /// `when_all` is `Pending` until the runs before it have ended.
     pub async fn status(&self) -> RustvelloResult<InvocationStatus> {
-        let record = self
+        let stored = match &self.source {
+            Source::Stored(stored) => stored,
+            Source::Finished(outcome) => {
+                return Ok(match **outcome {
+                    Ok(_) => InvocationStatus::Success,
+                    Err(_) => InvocationStatus::Failed,
+                })
+            }
+        };
+        match stored
             .orchestrator
             .get_invocation_status(&self.invocation_id)
-            .await?;
-        Ok(record.status)
+            .await
+        {
+            Ok(record) => Ok(record.status),
+            Err(error) => {
+                crate::join::status_before_start(&*stored.state_backend, &self.invocation_id, error)
+                    .await
+            }
+        }
+    }
+
+    /// The same invocation with its result read as `T`.
+    pub fn typed<T: DeserializeOwned>(self) -> InvocationHandle<T> {
+        InvocationHandle {
+            invocation_id: self.invocation_id,
+            source: self.source,
+            _result_type: PhantomData,
+        }
     }
 
     /// Check if the invocation has finished (success or failure).
@@ -86,10 +136,24 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
     ///
     /// Returns an error if the invocation is not yet complete or failed.
     pub async fn result(&self) -> RustvelloResult<R> {
+        let parse = |raw: &str| {
+            serde_json::from_str(raw).map_err(|e| RustvelloError::Serialization {
+                message: e.to_string(),
+            })
+        };
+        let stored = match &self.source {
+            Source::Stored(stored) => stored,
+            Source::Finished(outcome) => {
+                return match &**outcome {
+                    Ok(raw) => parse(raw),
+                    Err(error) => Err(RustvelloError::runner_err(error.to_string())),
+                }
+            }
+        };
         let status = self.status().await?;
         match status {
             InvocationStatus::Success => {
-                let raw = self
+                let raw = stored
                     .state_backend
                     .get_result(&self.invocation_id)
                     .await?
@@ -99,13 +163,10 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
                             self.invocation_id
                         ),
                     })?;
-                let raw = self.payloads.open_shared(&raw).await?;
-                serde_json::from_str(&raw).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })
+                parse(&stored.payloads.open_shared(&raw).await?)
             }
             InvocationStatus::Failed => {
-                let err = self.state_backend.get_error(&self.invocation_id).await?;
+                let err = stored.state_backend.get_error(&self.invocation_id).await?;
                 Err(RustvelloError::runner_err(err.map_or_else(
                     || "unknown error".to_string(),
                     |e| e.to_string(),
@@ -149,9 +210,10 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
         let waits = current_wait_handle();
         let _guard = waits
             .as_ref()
-            .map(|waits| waits.begin_wait([self.invocation_id.clone().into()]));
-        if let Some(waiter) = &waiter {
-            self.orchestrator
+            .map(|waits| waits.begin_wait([self.invocation_id.clone()]));
+        if let (Some(waiter), Source::Stored(stored)) = (&waiter, &self.source) {
+            stored
+                .orchestrator
                 .set_waiting_for(waiter, &self.invocation_id)
                 .await?;
         }
@@ -195,13 +257,19 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
 
     /// Erase the result type, returning a handle that yields raw JSON strings.
     pub fn into_untyped(self) -> InvocationHandle<String> {
-        InvocationHandle {
-            invocation_id: self.invocation_id,
-            orchestrator: self.orchestrator,
-            state_backend: self.state_backend,
-            payloads: self.payloads,
-            _result_type: PhantomData,
-        }
+        self.typed()
+    }
+}
+
+impl<R: DeserializeOwned> From<&InvocationHandle<R>> for InvocationId {
+    fn from(handle: &InvocationHandle<R>) -> Self {
+        handle.invocation_id.clone()
+    }
+}
+
+impl<R: DeserializeOwned> From<&Invocation<R>> for InvocationId {
+    fn from(invocation: &Invocation<R>) -> Self {
+        invocation.invocation_id().clone()
     }
 }
 

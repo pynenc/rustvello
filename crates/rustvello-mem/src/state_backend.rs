@@ -725,6 +725,14 @@ impl rustvello_core::join::StateBackendJoin for MemStateBackend {
         Ok(self.joins.lock().await.member_joins(member))
     }
 
+    async fn cancel_join_step(
+        &self,
+        join_id: &rustvello_proto::join::JoinId,
+        step: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        Ok(self.joins.lock().await.cancel_step(join_id, step))
+    }
+
     async fn record_join_member_final(
         &self,
         join_id: &rustvello_proto::join::JoinId,

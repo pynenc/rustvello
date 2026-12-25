@@ -50,10 +50,9 @@ _WAIT_LINE_SECONDS = 0.2
 class _ReportedWait:
     """One open wait of the running body; see ``rustvello.app._OpenWait``."""
 
-    def __init__(self, lines: WaitLines, invocation_ids: list[str], join_id: str | None) -> None:
+    def __init__(self, lines: WaitLines, invocation_ids: list[str]) -> None:
         self._lines = lines
         self.invocation_ids = invocation_ids
-        self.join_id = join_id
 
     def narrow(self, invocation_ids: list[str]) -> None:
         self.invocation_ids = invocation_ids
@@ -70,10 +69,9 @@ class _ReportedWait:
 class WaitLines:
     """Tells the runner what the body of one request waits for, so that it lends a slot.
 
-    ``{"event": "wait", "on": [invocation ids]}``, or ``{"event": "wait", "join": id}`` for a
-    stored join. Each line replaces the one before, because a body can have several waits
-    open (``asyncio.gather``, threads). ``{"event": "resume"}`` says that none is left.
-    Runs come first when a body waits for runs and for joins: a line has only one of them.
+    ``{"event": "wait", "on": [invocation ids]}``. Each line replaces the one before,
+    because a body can have several waits open (``asyncio.gather``, threads).
+    ``{"event": "resume"}`` says that none is left.
 
     The first wait and the resume are written at once, changes in between at most
     every 0.2 seconds, with the next poll of any open wait.
@@ -87,8 +85,8 @@ class WaitLines:
         self._told_at = 0.0
         self._closed = False
 
-    def begin(self, invocation_ids: list[str], join_id: str | None) -> _ReportedWait:
-        wait = _ReportedWait(self, invocation_ids, join_id)
+    def begin(self, invocation_ids: list[str]) -> _ReportedWait:
+        wait = _ReportedWait(self, invocation_ids)
         try:
             self.keep(wait)
         except BaseException:  # the timeout of the body can be raised here
@@ -126,9 +124,6 @@ class WaitLines:
         if not self._open:
             return _RESUME
         runs = list(dict.fromkeys(chain.from_iterable(wait.invocation_ids for wait in self._open)))
-        joins = [wait.join_id for wait in self._open if wait.join_id is not None]
-        if joins and not runs:
-            return {"event": "wait", "join": joins[0]}
         return {"event": "wait", "on": runs}
 
 

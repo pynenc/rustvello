@@ -384,12 +384,11 @@ for children.
 With RabbitMQ, a child that is retried needs a free normal slot, because RabbitMQ cannot
 hand out one chosen message.
 
-## Group, chain and chord
+## `then` and `when_all`: run a task after others
 
-A **join** is for a callback that only needs the results. Nobody waits: Rustvello
-stores the join next to the invocations, and when the last member reaches a final
-status (success, failure, cancellation) it submits the callback once, with the results
-in member order.
+A task that only needs the results of others does not have to be waited for. Say what comes
+next when you submit; Rustvello stores it in the database and starts it when the runs before
+it have succeeded. No worker waits in between, not even for hours.
 
 ```python
 from rustvello import App
@@ -402,64 +401,71 @@ def fetch_price(item: int) -> float: ...
 
 
 @app.task
-def total(results: list[float], currency: str) -> str:
-    return f"{sum(results)} {currency}"
+def add_tax(price: float, rate: float = 0.2) -> float: ...
 
 
 @app.task
-def send_receipt(result: str, email: str) -> None: ...
+def add_up(prices: list[float]) -> float:
+    return sum(prices)
 
 
-prices = [fetch_price(item) for item in (1, 2, 3)]
-handle = app.chord(
-    prices, total, currency="EUR"
-)  # = app.group(prices).then(total, currency="EUR")
-handle.result(timeout=60)  # "… EUR"
+@app.task
+def send_receipt(amount: float, email: str) -> None: ...
 
-app.chain(fetch_price(1), total, (send_receipt, {"email": "a@example.org"}))
+
+# One after the other: add_tax(<the price>), then send_receipt(<that result>, email=...)
+receipt = fetch_price(1).then(add_tax).then(send_receipt, email="a@example.org")
+receipt.result(timeout=60)
+
+# After several: add_up([price 1, price 2, price 3])
+total = app.when_all([fetch_price(item) for item in (1, 2, 3)]).then(add_up)
 ```
 
-- `app.group(invocations).then(callback, *, results_arg="results",
-on_member_failure="fail", **extra_kwargs)` and `app.chord(...)` pass the
-  member results as `results`.
-- `app.chain(first, *steps, result_arg="result")`: each step is a task handle
-  or `(handle, extra_kwargs)` and receives the previous result as `result`.
-- `on_member_failure="fail"` (the default, as in Celery): a member that does
-  not succeed fails the join, the callback never runs, and the handle's
-  `result()` raises that member's error. With `"call"` the callback runs and
-  receives `{"rustvello_error": {...}}` for that member (`is_member_error()`
-  tells them apart).
-- The handle has `join_id`, `invocation_id` (the final callback, known before
-  it exists), `status` (`PENDING` until the callback is submitted) and
-  `result(timeout=...)`.
-- Inside a member, `app.current_invocation().group_id` is its join id.
+- **The result goes to the first free parameter** of the next task: the first one you give
+  no value. `into="rate"` names another one. After `when_all` it is the list of results, in
+  the order of the runs.
+- **`then` returns a run like any other**, at once. Its `status` is `PENDING` until it
+  starts. You can wait for it, cancel it, give its id to another process, pass it to
+  `when_all`, or go on with `then`.
+- **Several steps in one call** are stored in one write:
+  `price.then(add_tax, (send_receipt, {"email": "a@example.org"}))`. Each separate `.then()`
+  is a write of its own, so if your process dies between two of them, the later one is lost.
+- **Two steps after the same run** both start: `price.then(add_tax)` and
+  `price.then(log_price)`.
 
-Rust has the same API on the app:
+**When a run fails**, or is cancelled, nothing after it runs. Those steps end as `FAILED`, and
+their `result()` raises the first error, with the name of the task that failed. To call the
+task anyway, use `app.when_all(runs, on_failure="call")`: in the place of a missing result it
+gets `{"rustvello_error": {...}}`, which `is_run_error(value)` recognises.
+
+**Cancelling a step** that has not started stops that step and what comes after it. The runs
+before it go on.
+
+In Rust:
 
 ```rust
-let handle = app
-    .group([a, b, c])
-    .then(&total_task_id)
-    .on_member_failure(JoinFailurePolicy::Call)
+let receipt = app
+    .then(&price, &add_tax_id)
+    .then(&send_receipt_id)
+    .args(email)
     .submit()
     .await?;
-let raw_json = handle.result(&app, Duration::from_secs(60)).await?;
-app.chain(first).then(&double_id).then(&send_receipt_id).submit().await?;
+let total = app.when_all(&prices).then(&add_up_id).submit().await?;
+let sum: f64 = total.typed::<f64>().wait(Duration::from_millis(50)).await?;
 ```
 
-**When to use which.** Start with [plain code](#tasks-that-wait-for-other-tasks). It
-can decide what to submit next, and in a workflow it can use
-[saved steps](#saved-steps), sleeps and signals. Use a join when the callback only needs
-the results and nothing should wait for them, for example when the members take hours.
+The first free parameter is known for tasks written with `#[rustvello::task]`. For others, and
+for tasks of another language, name it with `.into_arg("price")`.
 
-**Durability.** The join keeps the set of finished members, so a repeated
-report changes nothing, and the callback's invocation id is derived from the
-join id, so a repeated completion submits nothing twice. A member that finished
-before the join was stored is counted when the join is stored. If a worker
-dies between a member's final status and the callback submission, the
-maintenance sweep that runs with recovery (every
-`recovery_check_interval_seconds`) submits the callback once; a process kill
-test covers each of those boundaries (`make test-fault`).
+**Which one to use.** Start with [plain code](#tasks-that-wait-for-other-tasks). It can decide
+what to submit next, and in a workflow it can use [saved steps](#saved-steps), sleeps and
+signals. Use `then` and `when_all` when the next task is known from the start and nothing
+should wait for it.
+
+**After a crash.** The next step starts once, whatever dies. Its id is known from the start,
+so starting it twice changes nothing. If a worker dies between the end of a run and the start
+of the next step, the recovery that workers run every `recovery_check_interval_seconds`
+starts it. Tests kill a process at each of those points (`make test-fault`).
 
 **Telemetry.** With OpenTelemetry export on, each workflow run (the root task
 and everything it submits) sends two events, `rustvello.workflow.started` and

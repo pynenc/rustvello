@@ -503,9 +503,8 @@ id, trace carrier, workflow context) with `{"ok": true, "result": ...}` or
 (`task_error_from_report`), so `retry_for_errors` matching and `Retry` work
 exactly as for in-process execution; a child that dies mid-task is reported as
 `WorkerProcessCrashed` and replaced. Before its answer, a child whose task waits for
-other runs writes `{"event": "wait", "on": [ids]}`, or `{"event": "wait", "join": id}` for
-a stored join, and `{"event": "resume"}` when the wait is over; each `wait` replaces the
-one before. `py-rustvello` uses this executor for
+other runs writes `{"event": "wait", "on": [ids]}`, and `{"event": "resume"}` when the wait is
+over; each `wait` replaces the one before. `py-rustvello` uses this executor for
 `App.run(num_processes=N)` with `python -m rustvello.worker --child` as the
 child command, so N CPU-bound Python tasks run on N cores while claiming,
 heartbeats, recovery and trigger evaluation stay in the Rust control plane.
@@ -522,6 +521,8 @@ ends:
 - The lent slot takes the runs its own body waits for, else another run that somebody
   waits for, and never new work. A child that waits gets a lent slot too, so the chain
   goes on down to a run that waits for nothing.
+- A body can wait for a step of `then` or `when_all` that does not exist as a run yet. The
+  lent slot then takes the unfinished runs before it, found in the stored joins.
 - It takes a run through its queue entry (`Broker::deliver_waited`), so the queue, the
   language and the delay of a retry count as for any other run. RabbitMQ cannot hand out
   one chosen message: there a run that never started is taken by its id.

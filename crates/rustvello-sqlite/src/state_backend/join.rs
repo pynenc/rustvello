@@ -126,10 +126,10 @@ impl StateBackendJoin for SqliteStateBackend {
                 )
                 .map_err(sql_err)?;
             if inserted == 1 {
-                for member in &join.members {
+                for key in join.index_keys() {
                     tx.execute(
                         "INSERT OR IGNORE INTO join_members (member_id, join_id) VALUES (?1, ?2)",
-                        params![member.as_str(), join.join_id.as_str()],
+                        params![key.as_str(), join.join_id.as_str()],
                     )
                     .map_err(sql_err)?;
                 }
@@ -170,6 +170,18 @@ impl StateBackendJoin for SqliteStateBackend {
             ids
         })
         .await
+    }
+
+    async fn cancel_join_step(
+        &self,
+        join_id: &JoinId,
+        step: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        let step = step.clone();
+        let cancelled = self
+            .update_join(join_id, false, move |join| join.cancel_step(&step))
+            .await?;
+        Ok(cancelled.is_some())
     }
 
     async fn record_join_member_final(

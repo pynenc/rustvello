@@ -9,7 +9,7 @@ gibibyte, by default).
 
 Every value Rustvello keeps for a task goes through one place, the
 **payload layer**, before a backend sees it: arguments (including the extra
-arguments of a join step: a group, chain or chord callback), results, retry
+arguments of a step of `then` or `when_all`), results, retry
 carries and workflow data.
 
 | Size of the value (its JSON (JavaScript Object Notation) text) | What happens                                                         |
