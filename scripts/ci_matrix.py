@@ -1,7 +1,7 @@
 """Choose the systems and Python versions of a Main CI run.
 
-macOS runners are scarce. A push to main tests every Python version on macOS, a
-pull request the oldest and newest, and one that changes only text none.
+Linux tests every Python version. macOS runners are scarce, so they test the oldest
+and newest, and none for a pull request that changes only text.
 """
 
 from __future__ import annotations
@@ -25,15 +25,14 @@ def is_text_only(changed: list[str]) -> bool:
     return all(path.endswith(".md") or path.startswith("docs/") for path in changed)
 
 
-def outputs(
-    versions: list[str], *, pull_request: bool, changed: list[str]
-) -> dict[str, str]:
-    """Return ``systems`` (Rust tests) and ``matrix`` (Python tests) as JSON."""
-    macos = versions
-    if pull_request:
-        macos = list(dict.fromkeys([versions[0], versions[-1]]))
-        if is_text_only(changed):
-            macos = []
+def outputs(versions: list[str], *, changed: list[str]) -> dict[str, str]:
+    """Return ``systems`` (Rust tests) and ``matrix`` (Python tests) as JSON.
+
+    ``changed`` is the files of a pull request; empty on main, or when unknown.
+    """
+    macos = list(dict.fromkeys([versions[0], versions[-1]]))
+    if is_text_only(changed):
+        macos = []
     cells = [{"os": LINUX, "python-version": version} for version in versions]
     cells += [{"os": MACOS, "python-version": version} for version in macos]
     return {
@@ -45,15 +44,12 @@ def outputs(
 def main() -> None:
     """Print the job outputs, one ``name=value`` per line."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pull-request", action="store_true")
     parser.add_argument("--changed", type=Path, help="file with one path per line")
     args = parser.parse_args()
     changed: list[str] = []
     if args.changed and args.changed.exists():
         changed = args.changed.read_text().splitlines()
-    chosen = outputs(
-        supported_versions(), pull_request=args.pull_request, changed=changed
-    )
+    chosen = outputs(supported_versions(), changed=changed)
     for name, value in chosen.items():
         print(f"{name}={value}")
 
