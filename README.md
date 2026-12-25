@@ -202,6 +202,7 @@ killed. The same data is available as JSON and through
   same database ([guide](docs/payloads.md)).
 
 For tests, `App(dev_mode_force_sync=True)` runs tasks inline, without a worker.
+[Testing](docs/testing.md) shows how to replace a task.
 
 ## Samples
 

@@ -142,7 +142,8 @@ Task failed: TaskExecutionError: serialization error: invalid type: string "one"
   module and the name first.
 - **A crash is handled as always:** the task of a dead worker runs again from the start, in
   another worker of its language. See [the guarantees](guarantees.md).
-- **Inline mode does not run the other language.** With `dev_mode_force_sync=True` a foreign
-  task still goes to the queue. In a unit test replace it, or start its worker.
+- **Inline mode does not run the other language.** With `dev_mode_force_sync=True` a call
+  to a foreign task fails at once. In a unit test replace it with [`app.mock`](testing.md)
+  (`app.mock_foreign` in Rust), or start its worker.
 - **Use the same Rustvello version** on both sides: `rustvello==X` from PyPI and
   `rustvello = "=X"` from crates.io.
