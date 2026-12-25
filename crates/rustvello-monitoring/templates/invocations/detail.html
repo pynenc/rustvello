@@ -42,6 +42,7 @@ Rustvello Monitor{% endblock %} {% block content %}
               >
               View Task
             </a>
+            {% if !not_started %}
             <form
               method="post"
               action="/invocations/{{ invocation_id }}/rerun"
@@ -60,6 +61,7 @@ Rustvello Monitor{% endblock %} {% block content %}
                 Re-run
               </button>
             </form>
+            {% endif %}
           </div>
         </div>
         <div class="card-body pynmon-card-body">
@@ -118,7 +120,7 @@ Rustvello Monitor{% endblock %} {% block content %}
                       </tr>
                       {% if !around.before.is_empty() %}
                       <tr>
-                        <th>Started after:</th>
+                        <th>{% if not_started %}Starts{% else %}Started{% endif %} after:</th>
                         <td>
                           {% for run in around.before %}
                           <div>
@@ -141,7 +143,6 @@ Rustvello Monitor{% endblock %} {% block content %}
                         <td>
                           {% for step in around.next %}
                           <div>
-                            {% if step.status.is_some() %}
                             <a
                               href="/invocations/{{ step.invocation_id }}"
                               class="text-decoration-none"
@@ -149,9 +150,6 @@ Rustvello Monitor{% endblock %} {% block content %}
                                 >{{ step.task_id }}</code
                               ></a
                             >
-                            {% else %}
-                            <code style="font-size: 11px">{{ step.task_id }}</code>
-                            {% endif %}
                             <span class="small">{{ step.note() }}</span>
                           </div>
                           {% endfor %}

@@ -95,6 +95,8 @@ struct InvocationDetailTemplate {
     waits_for: Option<WaitsFor>,
     rate_wait: Option<RateWaitLine>,
     around: StepsAround,
+    /// A step whose runs before it have not ended.
+    not_started: bool,
     num_retries: usize,
     parent_invocation_id: Option<String>,
     workflow_type: Option<String>,
@@ -192,6 +194,8 @@ const MAX_AROUND: usize = 50;
 /// What `then` and `when_all` put before and after a run.
 #[derive(Default)]
 struct StepsAround {
+    /// The task of this run, when it is a step.
+    task_id: Option<String>,
     /// The runs whose results it got, in order.
     before: Vec<String>,
     more_before: usize,
@@ -247,12 +251,29 @@ async fn load_steps_around(app: &crate::AppInstance, invocation_id: &InvocationI
         let Ok(Some(join)) = state.get_join(&join_id).await else {
             continue;
         };
-        if join.callback_invocation_id() == *invocation_id {
-            around.more_before = join.members.len().saturating_sub(MAX_AROUND);
-            let shown = join.members.iter().take(MAX_AROUND);
-            around.before = shown.map(ToString::to_string).collect();
-            break;
+        let steps = join.steps();
+        let Some(place) = steps.iter().position(|(id, _)| id == invocation_id) else {
+            continue;
+        };
+        around.task_id = Some(steps[place].1.task_id.to_string());
+        around.next = steps
+            .get(place + 1)
+            .map(|(id, step)| NextStep {
+                invocation_id: id.to_string(),
+                task_id: step.task_id.to_string(),
+                status: None,
+                others_open: 0,
+            })
+            .into_iter()
+            .collect();
+        if place > 0 {
+            around.before = vec![steps[place - 1].0.to_string()];
+            continue;
         }
+        around.more_before = join.members.len().saturating_sub(MAX_AROUND);
+        let shown = join.members.iter().take(MAX_AROUND);
+        around.before = shown.map(ToString::to_string).collect();
+        break;
     }
     let joins = state
         .get_member_joins(invocation_id)
@@ -264,6 +285,9 @@ async fn load_steps_around(app: &crate::AppInstance, invocation_id: &InvocationI
             continue;
         };
         let step = join.callback_invocation_id();
+        around
+            .next
+            .retain(|next| next.invocation_id != step.as_str());
         let status = app.orchestrator.get_invocation_status(&step).await;
         let others = join
             .members
@@ -976,9 +1000,12 @@ async fn detail(
     let inv_id_typed = rustvello_proto::identifiers::InvocationId::from_string(inv_id.as_str());
 
     let inv = app.state_backend.get_invocation(&inv_id_typed).await.ok();
+    let around = load_steps_around(&app, &inv_id_typed).await;
+    let not_started = inv.is_none() && around.task_id.is_some();
     let task_id = inv
         .as_ref()
         .map(|i| i.task_id.to_string())
+        .or_else(|| around.task_id.clone())
         .unwrap_or_default();
     let call_id = inv
         .as_ref()
@@ -1050,16 +1077,20 @@ async fn detail(
     let status = if let Some(last) = history_records.last() {
         last.status_record.status
     } else {
+        let unknown = if not_started {
+            InvocationStatus::Pending
+        } else {
+            InvocationStatus::Registered
+        };
         app.orchestrator
             .get_invocation_status(&inv_id_typed)
             .await
-            .map_or(InvocationStatus::Registered, |r| r.status)
+            .map_or(unknown, |r| r.status)
     };
     let badge = status_colors::badge_class(&status);
 
     let waiting = load_waiting(&app, &inv_id_typed, status).await;
     let waits_for = load_waits_for(&app, &inv_id_typed, status).await;
-    let around = load_steps_around(&app, &inv_id_typed).await;
     let rate_wait = load_run_rate_wait(&app, &inv_id_typed, status).await;
     let num_retries = count_retries(&app, &inv_id_typed, &history_records).await;
 
@@ -1198,6 +1229,7 @@ async fn detail(
             url: wait.url(),
         }),
         around,
+        not_started,
         num_retries,
         parent_invocation_id,
         workflow_type: workflow_type.clone(),
@@ -1769,6 +1801,18 @@ async fn invocation_investigation_json(
     let invocation = match app.state_backend.get_invocation(&invocation_id).await {
         Ok(invocation) => invocation,
         Err(_) => {
+            let around = load_steps_around(&app, &invocation_id).await;
+            if let Some(task_id) = &around.task_id {
+                return Ok(axum::response::Json(serde_json::json!({
+                    "invocation": {
+                        "id": inv_id,
+                        "task_id": task_id,
+                        "status": format!("{:?}", InvocationStatus::Pending),
+                    },
+                    "steps": around.json(),
+                }))
+                .into_response());
+            }
             return Ok((
                 axum::http::StatusCode::NOT_FOUND,
                 axum::response::Json(serde_json::json!({"error": "Invocation not found"})),

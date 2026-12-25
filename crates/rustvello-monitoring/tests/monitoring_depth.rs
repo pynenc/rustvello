@@ -1144,8 +1144,16 @@ async fn test_run_page_shows_the_steps_around_it() {
     assert_eq!(steps["next"][0]["invocation_id"], first.as_str());
     assert!(steps["next"][0]["status"].is_null());
 
+    let url = format!("/invocations/{first}");
+    let page = get_text(&server, &url).await;
+    assert!(page.contains("Starts after:") && page.contains(">Pending</span"));
+    assert!(page.contains("process_order") && !page.contains("/rerun"));
+    let step = get_json(&server, &format!("{url}/investigation")).await;
+    assert_eq!(step["invocation"]["status"], "Pending");
+    assert_eq!(step["steps"]["before"][1], runs[1].as_str());
+
     finish(&runs[1]).await;
-    let page = get_text(&server, &format!("/invocations/{first}")).await;
+    let page = get_text(&server, &url).await;
     assert!(page.contains("Started after:"));
     for run in &runs {
         assert!(page.contains(&format!("href=\"/invocations/{run}\"")));
