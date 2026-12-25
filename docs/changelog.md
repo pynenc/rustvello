@@ -64,8 +64,10 @@ workers take under a `running_concurrency` limit, so the limit can be passed whi
 - **Still best effort:** a standalone server, MongoDB with RabbitMQ, a sharded cluster, and
   `mongo3`. See
   [Replica set or standalone server](storage-and-permissions.md#replica-set-or-standalone-server).
-- **Changed: a single submit on a replica set takes more round trips** than before. Use
-  `submit_many()` for many tasks: a block of 500 takes about as many as one.
+- **`submit_many()` is much faster on a replica set:** about 7,500 runs per second, before
+  about 175 (a laptop, one node, journal on). A block of 500 is saved at once.
+- **Changed: a single submit on a replica set takes more round trips** than before. In the
+  same measurement it was not slower; with a server far away it can be.
 - **Changed: the app fails when it is created if MongoDB is down**, not at the first task.
   This is for `backend="mongo"`; `mongo3` still connects at its first use.
 - `app.require_crash_consistent_publication()` in Python raises unless the backend saves

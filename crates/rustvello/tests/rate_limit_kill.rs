@@ -51,7 +51,7 @@ const FEW_RUNS: u32 = 30;
 
 /// Every tenth run asks for a second attempt, which has to wait for the rate again.
 fn is_retried(run: u32) -> bool {
-    run % 10 == 0
+    run.is_multiple_of(10)
 }
 
 // More recoveries than a run can get here: this test is not about giving up.
