@@ -48,10 +48,6 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@v7
 
-      - name: Choose the wheels to build (all of them)
-        id: wheels
-        run: python3 scripts/ci_wheels.py >> "$GITHUB_OUTPUT"
-
       - name: Check if version is published on PyPI
         id: check-version
         run: |
@@ -65,6 +61,17 @@ jobs:
             echo "Version $CURRENT not found on PyPI — will publish"
             echo "tag=v$CURRENT" >> "$GITHUB_OUTPUT"
             echo "is_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Choose the wheels to build (macOS only for a release or a manual run)
+        id: wheels
+        env:
+          PUBLISHES_NOTHING: ${{ github.event_name == 'push' && steps.check-version.outputs.is_release == 'false' }}
+        run: |
+          if [ "$PUBLISHES_NOTHING" = true ]; then
+            python3 scripts/ci_wheels.py --no-release >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_wheels.py >> "$GITHUB_OUTPUT"
           fi
 
       - name: Compute effective version
@@ -204,7 +211,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # scripts/ci_wheels.py: every platform on main, no macOS on pull requests.
+        # scripts/ci_wheels.py: every platform for a release or a manual run,
+        # otherwise no macOS.
         include: ${{ fromJSON(needs.check-version.outputs.wheels || needs.pr-version.outputs.wheels) }}
     steps: &wheel-steps
       - name: Check out the repository
@@ -217,8 +225,8 @@ jobs:
 
       # macOS and Windows take 13 minutes, about half of it before the last crate
       # and most of that for dependencies. Linux builds in a container and is not
-      # the slowest. Only main writes the cache; the workspace's own crates are
-      # never in it.
+      # the slowest. Only main writes the cache (for macOS: only a release); the
+      # workspace's own crates are never in it.
       - name: Reuse the compiled dependencies
         if: runner.os != 'Linux'
         uses: Swatinem/rust-cache@v2
