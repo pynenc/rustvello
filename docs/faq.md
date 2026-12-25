@@ -144,6 +144,8 @@ let app = Rustvello::builder()
 // Tasks run inline — no runner needed
 ```
 
+To replace a task in a test, also one of another language, see [Testing](testing.md).
+
 **Integration tests (full stack):** Use the in-memory backend and a runner:
 
 ```rust
@@ -187,9 +189,8 @@ Or declare it in CI:
 ```
 
 A task written in another language has no code in the test process, so calling it
-in this mode fails at once with an error that names the task. Replace that task in
-the test (in Python, `unittest.mock.patch` on the name your code calls), or test
-with a worker of its language.
+in this mode fails at once with an error that names the task. Replace that task with
+[`app.mock`](testing.md), or test with a worker of its language.
 
 Any `AppConfig` field can be controlled this way — the format is
 `RUSTVELLO__<FIELD_NAME>=<value>` (upper-snake-case, **double underscore** prefix). For example:

@@ -218,6 +218,22 @@ receipt.result(timeout=60)
 - `run.then(a, (b, {"rate": 0.2}))` stores several steps in one write.
 - Use an `@app.workflow` body instead when the next step depends on the results.
 
+### Test code that calls tasks
+
+With `RUSTVELLO__DEV_MODE_FORCE_SYNC=true` (or `App(dev_mode_force_sync=True)`) a
+task runs at once in the test, with no worker. Replace a task that must not run,
+or that is written in another language:
+
+```python
+with app.mock(fetch_price, returns=42) as calls:
+    assert checkout("sku-1") == 42
+assert calls == [{"sku": "sku-1"}]
+```
+
+`raises=ValueError("no price")` makes it fail; a function as second argument answers
+by the arguments. Do not use `unittest.mock` on a task: its return value is a run,
+not the result.
+
 ### Saved steps in a workflow
 
 ```python

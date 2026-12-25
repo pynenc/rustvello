@@ -164,6 +164,11 @@ pub trait DynTask: Send + Sync + 'static {
         &[]
     }
 
+    /// Whether another language implements the task, so it cannot run here.
+    fn is_foreign(&self) -> bool {
+        false
+    }
+
     /// Execute with [`SerializedArguments`], returns serialized JSON result.
     fn execute(&self, args: &SerializedArguments) -> RustvelloResult<String>;
 
@@ -449,6 +454,10 @@ impl DynTask for TaskProxy {
 
     fn config(&self) -> &TaskConfig {
         &self.config
+    }
+
+    fn is_foreign(&self) -> bool {
+        true
     }
 
     fn execute(&self, _args: &SerializedArguments) -> RustvelloResult<String> {

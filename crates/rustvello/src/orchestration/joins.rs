@@ -36,7 +36,7 @@ use rustvello_core::publication::{PublicationRoute, SubmissionPublication};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::AppConfig;
-use rustvello_proto::identifiers::{InvocationId, RunnerId};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
 use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinState, JoinStep};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
@@ -310,26 +310,7 @@ impl Orchestrator {
             .await
             .ok()
             .flatten();
-        let (error_type, message) = match (stored, status) {
-            (Some(error), _) => (error.error_type, error.message),
-            (None, InvocationStatus::Cancelled) => (
-                "InvocationCancelled".to_owned(),
-                "invocation was cancelled".to_owned(),
-            ),
-            (None, InvocationStatus::ConcurrencyControlledFinal) => (
-                "ConcurrencyControlled".to_owned(),
-                "invocation was not run because of concurrency control".to_owned(),
-            ),
-            (None, other) => (other.to_string(), format!("invocation ended {other}")),
-        };
-        serde_json::json!({
-            "rustvello_error": {
-                "invocation_id": member.as_str(),
-                "status": status.to_string(),
-                "error_type": error_type,
-                "message": message,
-            }
-        })
+        failed_run_value(member, status, stored)
     }
 
     /// Submit the callback under its derived id; a no-op when an earlier
@@ -482,34 +463,15 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Names the run that did not succeed and its error. A step that never ran
-    /// itself hands on the reason it has, so the first error reaches the end.
     async fn why_step_never_ran(&self, member: &InvocationId, status: InvocationStatus) -> String {
         let state = &self.backends.state_backend;
         let error = state.get_error(member).await.ok().flatten();
-        let ended = match (error, status) {
-            (Some(error), InvocationStatus::Failed) => {
-                if error.error_type == EARLIER_RUN_FAILED {
-                    return error.message;
-                }
-                if error.message.starts_with(&format!("{}:", error.error_type)) {
-                    format!("failed with {}", error.message)
-                } else {
-                    format!("failed with {}: {}", error.error_type, error.message)
-                }
-            }
-            (_, InvocationStatus::Cancelled) => "was cancelled".to_owned(),
-            (_, other) => format!("ended {other}"),
-        };
-        let task = match state.get_invocation(member).await {
-            Ok(invocation) => format!(
-                "{}.{}",
-                invocation.task_id.module(),
-                invocation.task_id.name()
-            ),
-            Err(_) => "an earlier run".to_owned(),
-        };
-        format!("this step never ran, because {task} (run {member}) {ended}")
+        let task_id = state
+            .get_invocation(member)
+            .await
+            .ok()
+            .map(|run| run.task_id);
+        why_step_never_ran(member, task_id.as_ref(), status, error)
     }
 
     async fn store_cancelled_step(
@@ -773,4 +735,61 @@ fn callback_invocation(
             call.call_id.clone(),
         )
     }
+}
+
+/// What a `call` step gets in the place of the result of a run that did not succeed.
+pub(crate) fn failed_run_value(
+    member: &InvocationId,
+    status: InvocationStatus,
+    stored: Option<TaskError>,
+) -> serde_json::Value {
+    let (error_type, message) = match (stored, status) {
+        (Some(error), _) => (error.error_type, error.message),
+        (None, InvocationStatus::Cancelled) => (
+            "InvocationCancelled".to_owned(),
+            "invocation was cancelled".to_owned(),
+        ),
+        (None, InvocationStatus::ConcurrencyControlledFinal) => (
+            "ConcurrencyControlled".to_owned(),
+            "invocation was not run because of concurrency control".to_owned(),
+        ),
+        (None, other) => (other.to_string(), format!("invocation ended {other}")),
+    };
+    serde_json::json!({
+        "rustvello_error": {
+            "invocation_id": member.as_str(),
+            "status": status.to_string(),
+            "error_type": error_type,
+            "message": message,
+        }
+    })
+}
+
+/// Names the run that did not succeed and its error. A step that never ran
+/// itself hands on the reason it has, so the first error reaches the end.
+pub(crate) fn why_step_never_ran(
+    member: &InvocationId,
+    task_id: Option<&TaskId>,
+    status: InvocationStatus,
+    error: Option<TaskError>,
+) -> String {
+    let ended = match (error, status) {
+        (Some(error), InvocationStatus::Failed) => {
+            if error.error_type == EARLIER_RUN_FAILED {
+                return error.message;
+            }
+            if error.message.starts_with(&format!("{}:", error.error_type)) {
+                format!("failed with {}", error.message)
+            } else {
+                format!("failed with {error}")
+            }
+        }
+        (_, InvocationStatus::Cancelled) => "was cancelled".to_owned(),
+        (_, other) => format!("ended {other}"),
+    };
+    let task = task_id.map_or_else(
+        || "an earlier run".to_owned(),
+        |id| format!("{}.{}", id.module(), id.name()),
+    );
+    format!("this step never ran, because {task} (run {member}) {ended}")
 }

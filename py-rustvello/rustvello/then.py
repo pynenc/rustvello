@@ -29,6 +29,9 @@ import json
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
+from rustvello.mock import FinishedRun
+from rustvello.rustvello import InvocationId
+
 if TYPE_CHECKING:
     from rustvello.app import App, ForeignTaskHandle, Invocation, TaskHandle
 
@@ -38,6 +41,7 @@ if TYPE_CHECKING:
 __all__ = ["WhenAll", "is_run_error"]
 
 _RUN_ERROR_KEY = "rustvello_error"
+_EARLIER_RUN_FAILED = "EarlierRunFailed"
 _POLICIES = ("fail", "call")
 _BY_NAME = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 _VARIABLE = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
@@ -85,16 +89,60 @@ def start_after(
     if not planned:
         raise TypeError("then() needs at least one task")
     if app._dev_mode_force_sync:
-        result: Any = [run.result() for run in runs] if as_list else runs[0].result()
-        for handle, name, others in planned:
-            last = handle(**{name: result}, **others)
-            result = last.result()
-        return last
+        return _run_inline(app, runs, planned, as_list=as_list, call_anyway=on_failure == "call")
     specs = [
         (handle._language, handle._module, handle._name, {k: json.dumps(v) for k, v in others.items()}, name)
         for handle, name, others in planned
     ]
     return Invocation(app, app._engine.create_join([str(run.id) for run in runs], specs, as_list, on_failure))
+
+
+def _run_inline(
+    app: App,
+    runs: list[Invocation],
+    planned: list[tuple[Handle, str, dict[str, Any]]],
+    *,
+    as_list: bool,
+    call_anyway: bool,
+) -> Invocation:
+    """The steps in synchronous dev mode: called now, one after the other."""
+
+    results: list[Any] = []
+    for run in runs:
+        ended = run._finished
+        if ended is None:
+            raise ValueError(f"run {run.id} was submitted before synchronous dev mode was on")
+        if ended.error is None:
+            results.append(ended.result)
+        elif call_anyway:
+            error_type, message = ended.error
+            error = {"invocation_id": str(run.id), "status": str(run.status), "error_type": error_type}
+            results.append({_RUN_ERROR_KEY: {**error, "message": message}})
+        else:
+            return _never_ran(app, run, planned[-1][0])
+    result: Any = results if as_list else results[0]
+    for index, (handle, name, others) in enumerate(planned, start=1):
+        last: Invocation = handle(**{name: result}, **others)
+        ended = last._finished
+        assert ended is not None  # every run of synchronous dev mode has ended
+        if ended.error is not None and index < len(planned):
+            return _never_ran(app, last, planned[-1][0])
+        result = ended.result
+    return last
+
+
+def _never_ran(app: App, failed: Invocation, step: Handle) -> Invocation:
+    """The last step after a run that failed, with the first error, as the engine stores it."""
+    from rustvello.app import Invocation
+
+    ended = failed._finished
+    assert ended is not None and ended.error is not None
+    error_type, message = ended.error
+    if error_type != _EARLIER_RUN_FAILED:
+        why = message if message.startswith(f"{error_type}:") else f"{error_type}: {message}"
+        message = f"this step never ran, because {ended.task} (run {failed.id}) failed with {why}"
+    finished = FinishedRun(f"{step._module}.{step._name}", error=(_EARLIER_RUN_FAILED, message))
+    return Invocation(app, InvocationId(), finished=finished)
 
 
 def _plan(

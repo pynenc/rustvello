@@ -30,6 +30,7 @@ Rules for agents:
 - [Installation](https://rustvello.readthedocs.io/en/latest/installation.html): wheels, crate features, CLI
 - [Async tasks](https://rustvello.readthedocs.io/en/latest/async_tasks.html): `async fn` / `async def` tasks, event loops, cancellation at `await`
 - [Workflows](https://rustvello.readthedocs.io/en/latest/workflows.html): workflow roots, child identity, deterministic replay helpers
+- [Testing](https://rustvello.readthedocs.io/en/latest/testing.html): run tasks inline without a worker, `app.mock(task, returns=...)` for tasks of any language
 - [Configuration](https://rustvello.readthedocs.io/en/latest/configuration/index.html): `RUSTVELLO__*` environment variables, TOML, per-task settings
 - [Storage layout and permissions](https://rustvello.readthedocs.io/en/latest/storage-and-permissions.html): what each backend creates, database names, minimal rights, what fails when one is missing
 - [Large arguments and results](https://rustvello.readthedocs.io/en/latest/payloads.html): what stays inline, compression, chunks, cleanup, the size limit and how to set it

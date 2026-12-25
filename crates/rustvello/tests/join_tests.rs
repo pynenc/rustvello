@@ -548,7 +548,7 @@ async fn sweep_starts_a_step_whose_report_was_lost_exactly_once() {
 
 #[tokio::test]
 async fn a_mistake_is_an_error_at_once() {
-    let mut app = app();
+    let app = app();
     let run = submit(&app, "fetch_price").await;
     let message = |error: RustvelloError| error.to_string();
 
@@ -575,8 +575,4 @@ async fn a_mistake_is_an_error_at_once() {
     assert!(message(full.submit().await.unwrap_err()).contains("all its parameters"));
     let names_unknown = app.then(&run, &task("untyped"));
     assert!(message(names_unknown.submit().await.unwrap_err()).contains(".into_arg("));
-
-    app.config.dev_mode_force_sync = true;
-    let dev = app.then(&run, &task("double")).submit().await;
-    assert!(message(dev.unwrap_err()).contains("dev_mode_force_sync"));
 }

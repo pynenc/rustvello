@@ -24,7 +24,7 @@ mod lending;
 mod persistent_tokio;
 #[cfg(feature = "rayon")]
 mod rayon_runner;
-mod retry_policy;
+pub(crate) mod retry_policy;
 
 pub use bounded::ShutdownOutcome;
 pub use executor::SubprocessSpec;

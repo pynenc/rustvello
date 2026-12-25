@@ -26,6 +26,7 @@
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::invocation::InvocationHandle;
 use rustvello_proto::call::SerializedArguments;
+use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinStep};
 
@@ -50,6 +51,14 @@ impl JoinStepSpec {
             arg_name: None,
         }
     }
+}
+
+/// One step that can run: its task exists and the parameter for the result is known.
+pub(super) struct PlannedStep {
+    pub(super) task_id: TaskId,
+    pub(super) kwargs: SerializedArguments,
+    pub(super) arg_name: String,
+    config: TaskConfig,
 }
 
 /// Runs whose results go, as a list, to the task of [`Self::then`].
@@ -156,12 +165,7 @@ impl RustvelloApp {
 
     /// A handle to the run `id`, which can be a step that has not started.
     pub fn handle_of(&self, id: InvocationId) -> InvocationHandle<serde_json::Value> {
-        InvocationHandle::new(
-            id,
-            self.orchestrator.invocation_control(),
-            self.state_backend(),
-            std::sync::Arc::clone(self.payloads()),
-        )
+        self.handle(id)
     }
 
     /// Store `steps` to run one after the other once `runs` have ended, and return
@@ -181,16 +185,19 @@ impl RustvelloApp {
         if runs.is_empty() {
             return Err(configuration("when_all needs at least one run"));
         }
+        let planned = steps
+            .into_iter()
+            .map(|spec| self.plan_step(spec))
+            .collect::<RustvelloResult<Vec<_>>>()?;
         if self.config.dev_mode_force_sync {
-            return Err(configuration(
-                "then and when_all need stored runs, and in synchronous dev mode (dev_mode_force_sync) \
-                 nothing is stored: call the next task with the result instead",
-            ));
+            return self
+                .run_steps_inline(&runs, planned, as_list, on_failure)
+                .await;
         }
-        let mut resolved = Vec::with_capacity(steps.len());
-        for (index, spec) in steps.into_iter().enumerate() {
+        let mut resolved = Vec::with_capacity(planned.len());
+        for (index, step) in planned.into_iter().enumerate() {
             let single_result = index > 0 || !as_list;
-            resolved.push(self.resolve_join_step(spec, single_result).await?);
+            resolved.push(self.resolve_join_step(step, single_result).await?);
         }
         let mut steps = resolved.into_iter();
         let callback = steps
@@ -211,11 +218,8 @@ impl RustvelloApp {
         Ok(last)
     }
 
-    async fn resolve_join_step(
-        &self,
-        spec: JoinStepSpec,
-        single_result: bool,
-    ) -> RustvelloResult<JoinStep> {
+    /// Check a step and find the parameter that gets the result.
+    fn plan_step(&self, spec: JoinStepSpec) -> RustvelloResult<PlannedStep> {
         let task = self.task_catalog.get(&spec.task_id).ok_or_else(|| {
             RustvelloError::TaskNotRegistered {
                 task_id: spec.task_id.clone(),
@@ -236,15 +240,30 @@ impl RustvelloApp {
             Some(name) => name,
             None => first_free(task.parameters(), &spec)?,
         };
+        Ok(PlannedStep {
+            task_id: spec.task_id,
+            kwargs: spec.kwargs,
+            arg_name,
+            config,
+        })
+    }
+
+    async fn resolve_join_step(
+        &self,
+        step: PlannedStep,
+        single_result: bool,
+    ) -> RustvelloResult<JoinStep> {
+        let PlannedStep {
+            task_id,
+            kwargs,
+            arg_name,
+            config,
+        } = step;
         // Extra arguments are sealed: a large one goes to the payload store
         // and the join record keeps its reference.
-        let kwargs = self
-            .payloads()
-            .seal_arguments(&spec.task_id, spec.kwargs)
-            .await?
-            .0;
+        let kwargs = self.payloads().seal_arguments(&task_id, kwargs).await?.0;
         Ok(JoinStep {
-            task_id: spec.task_id,
+            task_id,
             kwargs,
             arg_name,
             queue: config.queue,

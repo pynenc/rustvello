@@ -13,7 +13,7 @@ mod backends;
 mod claim_tests;
 mod control;
 mod dispatch;
-mod joins;
+pub(crate) mod joins;
 mod maintenance;
 mod parking;
 mod rate;

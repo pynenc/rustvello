@@ -27,6 +27,18 @@ unknown, not as `PENDING`.
 - A wrong argument is an error when you call `then`, not later in a worker.
 - The monitor shows after which runs a run started, and what comes next.
 
+### Test code that calls tasks
+
+- **[`with app.mock(price, returns=42) as calls:`](testing.md)** replaces a task in a test,
+  also one written in another language. It can return a value, fail (`raises=...`) or call a
+  function, and `calls` lists the arguments of each call. In Rust:
+  `app.mock(&PriceTask::new(), |_| Ok(42))`, and `app.mock_foreign` for other languages.
+- A mocked task gives a normal run: `then`, `when_all`, waiting and errors work as with a
+  worker, and wrong arguments are still an error.
+- **Rust: in synchronous dev mode every way to submit runs the task at once**, not only
+  `app.call`. Before, `submit_call` and the others left it in a queue that nothing read.
+  `then` and `when_all` work there too.
+
 ### Removed
 
 | Before                                                            | Now                                     |
@@ -47,6 +59,10 @@ The error type of a step that never ran is now `EarlierRunFailed` (was `JoinMemb
 
 - **In synchronous dev mode, a call to a task of another language fails at once** and says
   why. Before, it was submitted, and `result()` waited for a worker until its timeout.
+- **`task.submit(...)` fills in default arguments** and refuses wrong ones, like calling the
+  task. Before, a default was left out, so a run could get another concurrency or rate limit
+  key than the same call written as `task(...)`.
+- A Python task with `**kwargs` gets them as they were given, not inside a dict named `kwargs`.
 
 ## 0.17.0 - 2026-12-25
 
