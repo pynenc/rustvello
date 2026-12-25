@@ -10,16 +10,20 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::{
     create_hierarchical_test_app, create_test_app, seed_hierarchical_invocations, seed_invocations,
     should_keep_alive, start_test_server, submit_with_parent, TestServer,
 };
+use rustvello::prelude::*;
 use rustvello_core::execution::begin_execution;
 use rustvello_core::suspension::{WaitKind, Waiting, WAITING_KEY};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationHistory, TraceContextCarrier, WorkflowIdentity};
+use rustvello_proto::join::JoinRecord;
 use rustvello_proto::status::InvocationStatus;
 
 const KEEP_ALIVE: bool = false;
@@ -1082,6 +1086,76 @@ async fn test_run_page_shows_the_runs_it_waits_for() {
 
     let child = get_json(&server, &format!("/invocations/{}/api", waited[0])).await;
     assert!(child["waits_for"].is_null());
+
+    handle_keep_alive(server).await;
+}
+
+/// The run page names what `then` and `when_all` put before and after a run.
+#[tokio::test]
+async fn test_run_page_shows_the_steps_around_it() {
+    let setup = create_test_app("test-steps-around");
+    let task_id = TaskId::new("test", "process_order");
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let run = setup.app.submit(&task_id, SerializedArguments::new());
+        runs.push(run.await.unwrap());
+    }
+    let step = setup
+        .app
+        .when_all(&runs)
+        .then(&task_id)
+        .into_arg("orders")
+        .then(&task_id)
+        .into_arg("order")
+        .submit()
+        .await
+        .unwrap();
+    let key = JoinRecord::step_key(step.invocation_id());
+    let state = setup.app.state_backend();
+    let joins = state.get_member_joins(&key).await.unwrap();
+    let join = state.get_join(&joins[0]).await.unwrap().unwrap();
+    let first = join.callback_invocation_id();
+    let runner = RunnerId::new();
+    // The same stores: the server takes the setup.
+    let app = RustvelloApp::with_backends(
+        setup.config.clone(),
+        Arc::clone(&setup.broker),
+        Arc::clone(&setup.orchestrator),
+        Arc::clone(&setup.state_backend),
+        Arc::clone(&setup.payloads),
+    );
+    let finish = async |run: &InvocationId| {
+        for status in [InvocationStatus::Pending, InvocationStatus::Running] {
+            app.set_invocation_status(run, status, &runner)
+                .await
+                .unwrap();
+        }
+        app.set_invocation_result(run, "1", &runner).await.unwrap();
+    };
+    finish(&runs[0]).await;
+    let server = start_test_server(setup).await;
+
+    let page = get_text(&server, &format!("/invocations/{}", runs[0])).await;
+    assert!(page.contains("not started, waits for 1 other run too"));
+    assert!(!page.contains("Started after:"));
+    let steps = get_json(&server, &format!("/invocations/{}/investigation", runs[1])).await
+        ["steps"]
+        .clone();
+    assert_eq!(steps["next"][0]["invocation_id"], first.as_str());
+    assert!(steps["next"][0]["status"].is_null());
+
+    finish(&runs[1]).await;
+    let page = get_text(&server, &format!("/invocations/{first}")).await;
+    assert!(page.contains("Started after:"));
+    for run in &runs {
+        assert!(page.contains(&format!("href=\"/invocations/{run}\"")));
+    }
+    assert!(page.contains("not started</span>"), "the second step");
+    let page = get_text(&server, &format!("/invocations/{}", runs[0])).await;
+    assert!(
+        page.contains(&format!("href=\"/invocations/{first}\"")),
+        "started"
+    );
 
     handle_keep_alive(server).await;
 }

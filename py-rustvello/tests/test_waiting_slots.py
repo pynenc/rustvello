@@ -29,6 +29,7 @@ WAYS = [
     "by_thread",
     "by_join",
     "by_join_async",
+    "by_steps",
     "by_submit_step",
 ]
 
@@ -197,12 +198,9 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 def test_a_wait_and_its_end_are_written_at_once(clock: list[float]) -> None:
     lines: list[dict[str, Any]] = []
     waits = WaitLines(lambda line: lines.append(json.loads(line)))
-    waits.begin(["a", "b"], None).end()
-    waits.begin([], "j").end()
+    waits.begin(["a", "b"]).end()
     assert lines == [
         {"event": "wait", "on": ["a", "b"]},
-        {"event": "resume"},
-        {"event": "wait", "join": "j"},
         {"event": "resume"},
     ]
 
@@ -210,9 +208,8 @@ def test_a_wait_and_its_end_are_written_at_once(clock: list[float]) -> None:
 def test_open_waits_share_one_line(clock: list[float]) -> None:
     lines: list[dict[str, Any]] = []
     waits = WaitLines(lambda line: lines.append(json.loads(line)))
-    first = waits.begin(["a"], None)
-    others = [waits.begin([name], None) for name in "bcb"]
-    join = waits.begin([], "j")
+    first = waits.begin(["a"])
+    others = [waits.begin([name]) for name in "bcb"]
     assert lines == [{"event": "wait", "on": ["a"]}], "changes are collected"
 
     clock[0] += 1
@@ -224,12 +221,8 @@ def test_open_waits_share_one_line(clock: list[float]) -> None:
     first.end()
     for other in others:
         other.end()
-    clock[0] += 1
-    join.check()
-    join.end()
     assert lines[2:] == [
         {"event": "wait", "on": ["b", "c"]},
-        {"event": "wait", "join": "j"},
         {"event": "resume"},
     ]
 
@@ -237,7 +230,7 @@ def test_open_waits_share_one_line(clock: list[float]) -> None:
 def test_a_narrowed_wait_is_told_with_the_next_poll(clock: list[float]) -> None:
     lines: list[dict[str, Any]] = []
     waits = WaitLines(lambda line: lines.append(json.loads(line)))
-    wait = waits.begin(["a", "b"], None)
+    wait = waits.begin(["a", "b"])
     clock[0] += 1
     wait.check()
     assert len(lines) == 1, "nothing changed"
@@ -249,10 +242,10 @@ def test_a_narrowed_wait_is_told_with_the_next_poll(clock: list[float]) -> None:
 def test_nothing_is_written_after_the_answer() -> None:
     lines: list[str] = []
     waits = WaitLines(lines.append)
-    left_behind = waits.begin(["a"], None)
+    left_behind = waits.begin(["a"])
     waits.close()
     left_behind.end()
-    waits.begin(["b"], None)
+    waits.begin(["b"])
     assert len(lines) == 1
 
 
@@ -267,7 +260,7 @@ def test_a_timeout_during_a_line_is_raised_after_it(monkeypatch: pytest.MonkeyPa
 
     waits = WaitLines(interrupted_write)
     with pytest.raises(TaskTimeoutError):
-        waits.begin(["a"], None)
+        waits.begin(["a"])
     assert [json.loads(line)["event"] for line in lines] == ["wait", "resume"]
 
 

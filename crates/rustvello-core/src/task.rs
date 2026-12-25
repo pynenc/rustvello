@@ -77,6 +77,13 @@ pub trait Task: Send + Sync + 'static {
     /// Per-task configuration.
     fn config(&self) -> &TaskConfig;
 
+    /// Names of the parameters, in order. `then` and `when_all` give the result
+    /// to the first one that has no value yet. `#[rustvello::task]` fills this in;
+    /// empty means unknown.
+    fn parameters(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Execute the task with the given parameters.
     ///
     /// For asynchronous tasks this is the blocking entry point used by
@@ -152,6 +159,11 @@ pub trait DynTask: Send + Sync + 'static {
     /// The task's configuration.
     fn config(&self) -> &TaskConfig;
 
+    /// Names of the parameters, in order; empty when unknown.
+    fn parameters(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Execute with [`SerializedArguments`], returns serialized JSON result.
     fn execute(&self, args: &SerializedArguments) -> RustvelloResult<String>;
 
@@ -219,6 +231,10 @@ impl<T: Task> DynTask for T {
     #[inline]
     fn config(&self) -> &TaskConfig {
         Task::config(self)
+    }
+
+    fn parameters(&self) -> &'static [&'static str] {
+        Task::parameters(self)
     }
 
     fn execute(&self, args: &SerializedArguments) -> RustvelloResult<String> {

@@ -612,6 +612,13 @@ mod tests {
         ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
             Ok(Vec::new())
         }
+        async fn cancel_join_step(
+            &self,
+            _join_id: &rustvello_proto::join::JoinId,
+            _step: &InvocationId,
+        ) -> RustvelloResult<bool> {
+            Ok(false)
+        }
         async fn record_join_member_final(
             &self,
             _join_id: &rustvello_proto::join::JoinId,

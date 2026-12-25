@@ -1,9 +1,9 @@
 ---
 name: rustvello
-description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, concurrency limits, rate limits, group/chord/chain joins, running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
+description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, concurrency limits, rate limits, tasks that run after others (then, when_all), running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
 license: MIT
 metadata:
-  rustvello-version: "0.17"
+  rustvello-version: "0.18"
 ---
 
 # Rustvello
@@ -15,7 +15,7 @@ the calls shown here exist in the version below.
 
 ## Requirements
 
-- `rustvello` **0.17.x** (`pip install "rustvello>=0.17,<0.18"`), CPython 3.12+.
+- `rustvello` **0.18.x** (`pip install "rustvello>=0.18,<0.19"`), CPython 3.12+.
   Check with `python -c "import rustvello; print(rustvello.__version__)"`.
 - SQLite needs nothing else. Other backends need their server (PostgreSQL,
   Redis, MongoDB, RabbitMQ).
@@ -200,14 +200,23 @@ def sync_orders(customer_id: int) -> None: ...  # 10 per minute for each custome
   service answers 429, raise `Retry(delay=...)`; that delays only this run.
 - `rate_limit_by="keys"` cannot be combined with `concurrency="task"`.
 
-### Groups, chords and chains
+### Run a task after others: `then` and `when_all`
 
-`app.group(...).then(callback)`, `app.chord(...)` and `app.chain(...)` store
-the join in the backend: the last member to finish submits the callback, and
-no worker slot waits. `on_member_failure="fail"` (the callback does not run)
-or `"call"`. Members read `app.current_invocation().group_id`. Use an
-`@app.workflow` body instead when the next step depends on results in ways a
-fixed shape cannot express.
+```python
+receipt = fetch_price(1).then(add_tax).then(send_receipt, email="a@example.org")
+total = app.when_all([fetch_price(n) for n in range(10)]).then(add_up)
+receipt.result(timeout=60)
+```
+
+- The next step is stored in the backend; no worker slot waits for it.
+- The result goes to the first parameter of the next task without a value, or to
+  the one named with `into="price"`. After `when_all` it is a list, in order.
+- `then` returns a normal invocation: `result()`, `status`, `cancel()`, `then()`.
+- If a run fails, nothing after it runs, and `result()` raises the first error.
+  `app.when_all(runs, on_failure="call")` calls the task anyway;
+  `rustvello.is_run_error(value)` tells an error from a result.
+- `run.then(a, (b, {"rate": 0.2}))` stores several steps in one write.
+- Use an `@app.workflow` body instead when the next step depends on the results.
 
 ### Saved steps in a workflow
 

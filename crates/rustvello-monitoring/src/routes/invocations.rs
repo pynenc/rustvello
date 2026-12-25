@@ -24,6 +24,7 @@ use crate::util::waiting::{count_retries, load_waiting, waiting_json, waiting_te
 use crate::view::{FilterSummaryItem, InvocationRowView, PaginationView};
 
 use rustvello_proto::identifiers::InvocationId;
+use rustvello_proto::join::JoinRecord;
 use rustvello_proto::status::InvocationStatus;
 
 // ---------------------------------------------------------------------------
@@ -93,6 +94,7 @@ struct InvocationDetailTemplate {
     waiting: Option<String>,
     waits_for: Option<WaitsFor>,
     rate_wait: Option<RateWaitLine>,
+    around: StepsAround,
     num_retries: usize,
     parent_invocation_id: Option<String>,
     workflow_type: Option<String>,
@@ -182,6 +184,101 @@ async fn load_waits_for(
         runs,
         complete: open.len() <= MAX_CHECKED_CHILDREN,
     })
+}
+
+/// Runs or steps shown on one page on each side of a run.
+const MAX_AROUND: usize = 50;
+
+/// What `then` and `when_all` put before and after a run.
+#[derive(Default)]
+struct StepsAround {
+    /// The runs whose results it got, in order.
+    before: Vec<String>,
+    more_before: usize,
+    /// The steps that start after it.
+    next: Vec<NextStep>,
+    more_next: usize,
+}
+
+struct NextStep {
+    invocation_id: String,
+    task_id: String,
+    /// `None` until it starts.
+    status: Option<InvocationStatus>,
+    /// How many other runs it waits for too, and still.
+    others_open: usize,
+}
+
+impl NextStep {
+    fn note(&self) -> String {
+        match (self.status, self.others_open) {
+            (Some(status), _) => format!("{status:?}"),
+            (None, 0) => "not started".to_owned(),
+            (None, 1) => "not started, waits for 1 other run too".to_owned(),
+            (None, n) => format!("not started, waits for {n} other runs too"),
+        }
+    }
+}
+
+impl StepsAround {
+    fn json(&self) -> serde_json::Value {
+        let next = self.next.iter().map(|step| {
+            serde_json::json!({
+                "invocation_id": step.invocation_id,
+                "task_id": step.task_id,
+                "status": step.status.map(|status| format!("{status:?}")),
+            })
+        });
+        serde_json::json!({
+            "before": self.before,
+            "more_before": self.more_before,
+            "next": next.collect::<Vec<_>>(),
+            "more_next": self.more_next,
+        })
+    }
+}
+
+async fn load_steps_around(app: &crate::AppInstance, invocation_id: &InvocationId) -> StepsAround {
+    let state = &app.state_backend;
+    let mut around = StepsAround::default();
+    let key = JoinRecord::step_key(invocation_id);
+    // A later step is also in the index of the joins before its own.
+    for join_id in state.get_member_joins(&key).await.unwrap_or_default() {
+        let Ok(Some(join)) = state.get_join(&join_id).await else {
+            continue;
+        };
+        if join.callback_invocation_id() == *invocation_id {
+            around.more_before = join.members.len().saturating_sub(MAX_AROUND);
+            let shown = join.members.iter().take(MAX_AROUND);
+            around.before = shown.map(ToString::to_string).collect();
+            break;
+        }
+    }
+    let joins = state
+        .get_member_joins(invocation_id)
+        .await
+        .unwrap_or_default();
+    around.more_next = joins.len().saturating_sub(MAX_AROUND);
+    for join_id in joins.iter().take(MAX_AROUND) {
+        let Ok(Some(join)) = state.get_join(join_id).await else {
+            continue;
+        };
+        let step = join.callback_invocation_id();
+        let status = app.orchestrator.get_invocation_status(&step).await;
+        let others = join
+            .members
+            .iter()
+            .filter(|member| *member != invocation_id);
+        around.next.push(NextStep {
+            invocation_id: step.to_string(),
+            task_id: join.callback.task_id.to_string(),
+            status: status.ok().map(|record| record.status),
+            others_open: others
+                .filter(|member| !join.finished.contains(member))
+                .count(),
+        });
+    }
+    around
 }
 
 struct HistoryEntry {
@@ -962,6 +1059,7 @@ async fn detail(
 
     let waiting = load_waiting(&app, &inv_id_typed, status).await;
     let waits_for = load_waits_for(&app, &inv_id_typed, status).await;
+    let around = load_steps_around(&app, &inv_id_typed).await;
     let rate_wait = load_run_rate_wait(&app, &inv_id_typed, status).await;
     let num_retries = count_retries(&app, &inv_id_typed, &history_records).await;
 
@@ -1099,6 +1197,7 @@ async fn detail(
             text: wait.text(chrono::Utc::now()),
             url: wait.url(),
         }),
+        around,
         num_retries,
         parent_invocation_id,
         workflow_type: workflow_type.clone(),
@@ -1843,15 +1942,7 @@ async fn invocation_investigation_json(
                 .map(|(name, value)| (name.clone(), payload_json(value)))
                 .collect::<serde_json::Map<_, _>>()
         });
-    // Stored joins (group, chain, chord) that wait on this invocation.
-    let member_of_joins = app
-        .state_backend
-        .get_member_joins(&invocation_id)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .map(std::string::ToString::to_string)
-        .collect::<Vec<_>>();
+    let around = load_steps_around(&app, &invocation_id).await;
     let mut timeline_scope = MonitoringScope::default().with_invocation(inv_id.clone());
     if let Some(timestamp) = registration_time {
         timeline_scope = timeline_scope.with_time(TimeWindow::fit_default(timestamp, timestamp));
@@ -1873,8 +1964,8 @@ async fn invocation_investigation_json(
                 "workflow_type": workflow.workflow_type.to_string(),
                 "parent_id": workflow.parent_id.as_ref().map(std::string::ToString::to_string),
             })),
-            "member_of_joins": member_of_joins,
         },
+        "steps": around.json(),
         "waiting": waiting.as_ref().map(waiting_json),
         "waits_for": waits_for.as_ref().map(WaitsFor::json),
         "rate_wait": rate_wait.as_ref().map(RunRateWait::json),

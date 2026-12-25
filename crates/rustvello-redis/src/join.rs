@@ -3,11 +3,13 @@
 //! Keys (under the app prefix):
 //! - `state:join:{id}`: the join as created (JSON, never changed);
 //! - `state:join_fin:{id}`: set of finished members;
-//! - `state:join_state:{id}`: hash with `state`, `claimed_at` (ms), `failed_member`;
-//! - `state:join_member:{member}`: list of the joins that wait on the member;
+//! - `state:join_state:{id}`: hash with `state`, `claimed_at` (ms),
+//!   `failed_member`, `index` (the index keys, JSON), and one field
+//!   `cancelled:{step}` per cancelled step;
+//! - `state:join_member:{key}`: list of the joins with this index key;
 //! - `state:joins_open`: sorted set of open joins by creation time (ms).
 //!
-//! Creation, claim, finish and the removal of finished joins are Lua
+//! Creation, cancelling a step, claim, finish and the removal of finished joins are Lua
 //! scripts, so each is atomic.
 
 use std::collections::HashMap;
@@ -29,6 +31,7 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
 end
 redis.call('SET', KEYS[1], ARGV[1])
 redis.call('HSET', KEYS[2], 'state', 'waiting')
+redis.call('HSET', KEYS[2], 'index', ARGV[4])
 redis.call('ZADD', KEYS[3], ARGV[3], ARGV[2])
 for i = 4, #KEYS do
     redis.call('RPUSH', KEYS[i], ARGV[2])
@@ -50,6 +53,17 @@ redis.call('HSET', KEYS[1], 'state', 'claimed')
 redis.call('HSET', KEYS[1], 'claimed_at', ARGV[1])
 return 1
 ";
+
+const CANCEL_STEP_SCRIPT: &str = r"
+if redis.call('HGET', KEYS[1], 'state') ~= 'waiting' then
+    return 0
+end
+redis.call('HSET', KEYS[1], ARGV[1], '1')
+return 1
+";
+
+/// Prefix of the fields that name the cancelled steps.
+const CANCELLED_FIELD: &str = "cancelled:";
 
 const FINISH_SCRIPT: &str = r"
 local state = redis.call('HGET', KEYS[1], 'state')
@@ -75,10 +89,10 @@ for _, id in ipairs(redis.call('LRANGE', index, 0, -1)) do
         seen[id] = true
         local state = redis.call('HGET', p .. 'state:join_state:' .. id, 'state')
         if state == 'completed' or state == 'failed' then
-            local definition = redis.call('GET', p .. 'state:join:' .. id)
-            if definition then
-                for _, m in ipairs(cjson.decode(definition)['members']) do
-                    redis.call('LREM', p .. 'state:join_member:' .. m, 0, id)
+            local keys = redis.call('HGET', p .. 'state:join_state:' .. id, 'index')
+            if keys then
+                for _, key in ipairs(cjson.decode(keys)) do
+                    redis.call('LREM', p .. 'state:join_member:' .. key, 0, id)
                 end
             end
             redis.call('LREM', index, 0, id)
@@ -145,6 +159,15 @@ impl RedisStateBackend {
             .get("claimed_at")
             .and_then(|ms| ms.parse::<i64>().ok())
             .and_then(chrono::DateTime::from_timestamp_millis);
+        for step in progress
+            .keys()
+            .filter_map(|f| f.strip_prefix(CANCELLED_FIELD))
+        {
+            let step = InvocationId::from_string(step.to_owned());
+            if !join.cancelled_steps.contains(&step) {
+                join.cancelled_steps.push(step);
+            }
+        }
         join.failed_member = progress
             .get("failed_member")
             .map(|id| InvocationId::from_string(id.clone()));
@@ -168,13 +191,15 @@ impl StateBackendJoin for RedisStateBackend {
             .key(self.join_key("join", id))
             .key(self.join_key("join_state", id))
             .key(self.joins_open_key());
-        for member in &join.members {
-            invocation.key(self.join_key("join_member", member.as_str()));
+        let index = join.index_keys();
+        for key in &index {
+            invocation.key(self.join_key("join_member", key.as_str()));
         }
         invocation
             .arg(json)
             .arg(id)
-            .arg(join.created_at.timestamp_millis());
+            .arg(join.created_at.timestamp_millis())
+            .arg(serde_json::to_string(&index).map_err(serialization)?);
         let mut conn = self.pool.conn().await?;
         let created: i32 = invocation
             .invoke_async(&mut conn)
@@ -201,6 +226,21 @@ impl StateBackendJoin for RedisStateBackend {
             }
         }
         Ok(joins)
+    }
+
+    async fn cancel_join_step(
+        &self,
+        join_id: &JoinId,
+        step: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        let mut conn = self.pool.conn().await?;
+        let cancelled: i32 = redis::Script::new(CANCEL_STEP_SCRIPT)
+            .key(self.join_key("join_state", join_id.as_str()))
+            .arg(format!("{CANCELLED_FIELD}{step}"))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(cancelled == 1)
     }
 
     async fn record_join_member_final(

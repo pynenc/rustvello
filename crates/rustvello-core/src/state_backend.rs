@@ -132,7 +132,7 @@ const fn default_runner_language() -> TaskLanguage {
 /// - [`StateBackendCore`] — invocation/result/history storage, cleanup, introspection
 /// - [`StateBackendQuery`] — workflow queries, workflow discovery, workflow data
 /// - [`StateBackendRunner`] — runner context, runner analytics, time-range queries
-/// - [`StateBackendJoin`] — stored joins (group, chain, chord)
+/// - [`StateBackendJoin`] — stored joins (`then` and `when_all`)
 ///
 /// Implementations should implement the sub-traits directly.
 /// This supertrait is auto-implemented via a blanket impl.

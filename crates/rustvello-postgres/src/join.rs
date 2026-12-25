@@ -101,11 +101,11 @@ impl StateBackendJoin for PostgresStateBackend {
             )
             .await?;
         if inserted == 1 {
-            for member in &join.members {
+            for key in join.index_keys() {
                 tx.execute(
                     "INSERT INTO join_members (member_id, join_id) VALUES ($1, $2)
                      ON CONFLICT DO NOTHING",
-                    &[&member.as_str(), &join.join_id.as_str()],
+                    &[&key.as_str(), &join.join_id.as_str()],
                 )
                 .await?;
             }
@@ -139,6 +139,17 @@ impl StateBackendJoin for PostgresStateBackend {
             .iter()
             .map(|row| JoinId::from_string(row.get::<_, String>(0)))
             .collect())
+    }
+
+    async fn cancel_join_step(
+        &self,
+        join_id: &JoinId,
+        step: &InvocationId,
+    ) -> RustvelloResult<bool> {
+        let cancelled = self
+            .update_join(join_id, false, |join| join.cancel_step(step))
+            .await?;
+        Ok(cancelled.is_some())
     }
 
     async fn record_join_member_final(

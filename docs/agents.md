@@ -24,8 +24,8 @@ with `name` and `description`, then instructions), with small examples and
 helper scripts. It needs no MCP server: everything runs through Python, the
 `rustvello` wheel and HTTP. It covers setting up an app on SQLite, sync and
 async tasks with retries, backoff, timeouts and cancellation, concurrency
-limits (`running_concurrency`, `on_concurrency_limit`), group/chord/chain
-joins, running workers, submitting and waiting, idempotent (keyed) submission,
+limits (`running_concurrency`, `on_concurrency_limit`), `then` and
+`when_all`, running workers, submitting and waiting, idempotent (keyed) submission,
 cron triggers, choosing a backend from the guarantee matrix, and investigating
 a failed invocation.
 

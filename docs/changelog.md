@@ -2,6 +2,52 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
+## 0.18.0 - Unreleased
+
+Say what runs next when you submit: `then` and `when_all` replace group, chord and chain.
+No stored data has to be migrated.
+
+**Update all workers of an app together, and let groups, chords and chains finish first.**
+Steps stored by an older version still run, but until they start they are reported as
+unknown, not as `PENDING`.
+
+### `then` and `when_all`
+
+- **[`price.then(add_tax)`](workflows.md#then-and-when_all-run-a-task-after-others)** runs a
+  task with the result of a run, and **`app.when_all(runs).then(add_up)`** runs one with the
+  results of several. The next step is stored in the database; no worker waits for it.
+- **The result goes to the first parameter without a value**, so the task needs no special
+  parameter name. `into="price"` names another one. In Rust this is known for tasks written
+  with `#[rustvello::task]`; for others use `.into_arg("price")`.
+- **What `then` returns is a normal run.** Before it starts it has the status `PENDING`, it
+  can be cancelled, waited for, passed to `when_all` or continued with `then`, also from
+  another process that only has its id.
+- **`result()` raises the first error**, with the task that failed, however many steps later.
+- Several steps in one call, `price.then(a, b)`, are stored in one write.
+- A wrong argument is an error when you call `then`, not later in a worker.
+- The monitor shows after which runs a run started, and what comes next.
+
+### Removed
+
+| Before                                                            | Now                                     |
+| ----------------------------------------------------------------- | --------------------------------------- |
+| `app.group(runs).then(task)`                                      | `app.when_all(runs).then(task)`         |
+| `app.chord(runs, task)`                                           | `app.when_all(runs).then(task)`         |
+| `app.chain(run, a, b)`                                            | `run.then(a, b)`                        |
+| `results_arg=`, `result_arg=`                                     | `into=`                                 |
+| `on_member_failure="call"`                                        | `app.when_all(runs, on_failure="call")` |
+| `is_member_error`, `JOIN_ERROR_KEY`                               | `is_run_error`                          |
+| `JoinHandle`                                                      | A normal `Invocation`                   |
+| `app.current_invocation().group_id`                               | Gone; it cost a query on every call     |
+| Rust: `Group`, `Chain`, `JoinHandle`, `JoinOutcome`, `WaitTarget` | `WhenAll`, `Steps`, `InvocationHandle`  |
+
+The error type of a step that never ran is now `EarlierRunFailed` (was `JoinMemberFailed`).
+
+### Fixed
+
+- **In synchronous dev mode, a call to a task of another language fails at once** and says
+  why. Before, it was submitted, and `result()` waited for a worker until its timeout.
+
 ## 0.17.0 - 2026-12-25
 
 Tasks can have a rate limit and can wait for other tasks without jamming the worker, and

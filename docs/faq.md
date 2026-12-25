@@ -186,6 +186,11 @@ Or declare it in CI:
   run: cargo test
 ```
 
+A task written in another language has no code in the test process, so calling it
+in this mode fails at once with an error that names the task. Replace that task in
+the test (in Python, `unittest.mock.patch` on the name your code calls), or test
+with a worker of its language.
+
 Any `AppConfig` field can be controlled this way — the format is
 `RUSTVELLO__<FIELD_NAME>=<value>` (upper-snake-case, **double underscore** prefix). For example:
 

@@ -15,6 +15,9 @@
 //! invocation but not the signal (a Python thread from `asyncio.to_thread`) gets
 //! the handle with [`set_thread_wait_handle`].
 //!
+//! A body can wait for a step of `then` that does not exist as a run yet. Its id is
+//! enough: the worker finds the runs that hold it up in the stored joins.
+//!
 //! This is in memory only. The records in the backend, which let *other* workers
 //! prefer the runs, are written by
 //! [`set_waiting_for_many`](crate::orchestrator::OrchestratorBlocking::set_waiting_for_many)
@@ -26,30 +29,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustvello_proto::identifiers::InvocationId;
-use rustvello_proto::join::JoinId;
 use tokio::sync::Notify;
-
-/// One thing a body waits for.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum WaitTarget {
-    Invocation(InvocationId),
-    /// A stored join. The worker reads its members, which change as a chain
-    /// moves on.
-    Join(JoinId),
-}
-
-impl From<InvocationId> for WaitTarget {
-    fn from(id: InvocationId) -> Self {
-        Self::Invocation(id)
-    }
-}
-
-impl From<JoinId> for WaitTarget {
-    fn from(id: JoinId) -> Self {
-        Self::Join(id)
-    }
-}
 
 /// The open waits of one attempt. Clones share them.
 #[derive(Clone, Default)]
@@ -65,7 +45,7 @@ struct Shared {
 struct Waits {
     /// Open waits by the order they began; several are open at once when a body
     /// gathers coroutines or waits in several threads.
-    open: BTreeMap<u64, Vec<WaitTarget>>,
+    open: BTreeMap<u64, Vec<InvocationId>>,
     /// Waits begun so far.
     begun: u64,
     stopped: bool,
@@ -82,7 +62,7 @@ impl WaitHandle {
 
     /// Say that the body waits for `targets` until the guard is dropped. Never
     /// blocks. Waits are counted: the body waits while any guard lives.
-    pub fn begin_wait(&self, targets: impl IntoIterator<Item = WaitTarget>) -> WaitGuard {
+    pub fn begin_wait(&self, targets: impl IntoIterator<Item = InvocationId>) -> WaitGuard {
         let targets = targets.into_iter().collect();
         let id = {
             let mut waits = self.lock();
@@ -109,7 +89,7 @@ impl WaitHandle {
     }
 
     /// Everything the body waits for now, each once, the oldest wait first.
-    pub fn targets(&self) -> Vec<WaitTarget> {
+    pub fn targets(&self) -> Vec<InvocationId> {
         let waits = self.lock();
         let mut seen = HashSet::new();
         waits
@@ -182,7 +162,7 @@ pub struct WaitGuard {
 
 impl WaitGuard {
     /// Replace what this wait is for, for example with the runs still open.
-    pub fn set_targets(&self, targets: impl IntoIterator<Item = WaitTarget>) {
+    pub fn set_targets(&self, targets: impl IntoIterator<Item = InvocationId>) {
         let targets = targets.into_iter().collect();
         self.handle.lock().open.insert(self.id, targets);
         self.handle.0.changed.notify_waiters();
@@ -227,8 +207,8 @@ mod tests {
     use super::*;
     use crate::context::{AttemptSignal, ATTEMPT_SIGNAL};
 
-    fn run(id: &str) -> WaitTarget {
-        InvocationId::from_string(id).into()
+    fn run(id: &str) -> InvocationId {
+        InvocationId::from_string(id)
     }
 
     #[test]

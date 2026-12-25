@@ -1,5 +1,5 @@
-//! A Python task body that waits for other runs: `result()`, `wait_results()`
-//! and `JoinHandle.result()` of the Python layer.
+//! A Python task body that waits for other runs: `result()` and `wait_results()`
+//! of the Python layer.
 //!
 //! The Python layer polls. While it does, it holds a [`PyOpenWait`], which tells
 //! the worker of this body what it waits for (see [`rustvello_core::waiting`]), and
@@ -12,9 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use pyo3::prelude::*;
 use rustvello_core::context::get_invocation_context;
 use rustvello_core::error::RustvelloError;
-use rustvello_core::waiting::{current_wait_handle, WaitGuard, WaitHandle, WaitTarget};
+use rustvello_core::waiting::{current_wait_handle, WaitGuard, WaitHandle};
 use rustvello_proto::identifiers::InvocationId;
-use rustvello_proto::join::JoinId;
 
 use crate::app::PyRustvello;
 use crate::error::{to_py_err, InvocationCancelledError};
@@ -41,7 +40,7 @@ impl PyOpenWait {
     fn narrow(&self, invocation_ids: Vec<String>) -> PyResult<()> {
         let targets = parse_ids(&invocation_ids)?;
         if let Some(guard) = self.guard().as_ref() {
-            guard.set_targets(targets.into_iter().map(WaitTarget::Invocation));
+            guard.set_targets(targets);
         }
         Ok(())
     }
@@ -69,18 +68,16 @@ fn parse_ids(ids: &[String]) -> PyResult<Vec<InvocationId>> {
 
 #[pymethods]
 impl PyRustvello {
-    /// The running task body waits for these runs and for this stored join. Tells
-    /// its worker, which lends a slot to them, and records the runs in the backend.
+    /// The running task body waits for these runs. Tells its worker, which lends a
+    /// slot to them, and records them in the backend.
     ///
     /// Returns the open wait, or `None` outside a task body (nothing is recorded)
     /// and in a worker process. Raises `CycleDetectedError` when a run waits for
     /// itself.
-    #[pyo3(signature = (invocation_ids, join_id=None))]
     fn begin_wait(
         &self,
         py: Python<'_>,
         invocation_ids: Vec<String>,
-        join_id: Option<String>,
     ) -> PyResult<Option<PyOpenWait>> {
         let _running = crate::running::adopt(py);
         let Some(running) = get_invocation_context() else {
@@ -94,13 +91,9 @@ impl PyRustvello {
                 message: format!("run {waiter} waits for its own result"),
             }));
         }
-        let open = current_wait_handle().map(|handle| {
-            let runs = waited_on.iter().cloned().map(WaitTarget::Invocation);
-            let join = join_id.map(|id| WaitTarget::Join(JoinId::from_string(id)));
-            PyOpenWait {
-                guard: Mutex::new(Some(handle.begin_wait(runs.chain(join)))),
-                handle,
-            }
+        let open = current_wait_handle().map(|handle| PyOpenWait {
+            guard: Mutex::new(Some(handle.begin_wait(waited_on.iter().cloned()))),
+            handle,
         });
         if !waited_on.is_empty() {
             let app = Arc::clone(&self.inner);

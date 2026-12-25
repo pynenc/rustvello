@@ -152,17 +152,13 @@ impl RustvelloApp {
         (task_def.func)(args_json)
     }
 
-    /// Get the current status of an invocation.
+    /// Get the current status of an invocation. A step of `then` or `when_all`
+    /// is `Pending` until the runs before it have ended.
     pub async fn get_status(
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<InvocationStatus> {
-        let record = self
-            .orchestrator
-            .invocation_control()
-            .get_invocation_status(invocation_id)
-            .await?;
-        Ok(record.status)
+        self.orchestrator.run_status(invocation_id).await
     }
 
     /// Cancel an invocation that has not finished yet.
@@ -170,7 +166,8 @@ impl RustvelloApp {
     /// Queued or backing-off invocations never run; a running attempt is
     /// abandoned by its worker within `cancellation_check_interval_seconds`
     /// and its late result is discarded. Finished invocations are left
-    /// untouched ([`CancelOutcome::AlreadyFinal`]). See the "Retries,
+    /// untouched ([`CancelOutcome::AlreadyFinal`]). A step of `then` or
+    /// `when_all` that has not started never runs; the runs before it go on. See the "Retries,
     /// timeouts and cancellation" guide for side-effect semantics.
     pub async fn cancel(
         &self,
@@ -402,7 +399,8 @@ impl RustvelloApp {
     /// Submit a typed foreign task for distributed execution.
     ///
     /// The task is registered and routed exactly like any other task, but only
-    /// a runner whose language matches the task ID can execute it.
+    /// a runner whose language matches the task ID can execute it. An error in
+    /// synchronous dev mode, where no runner exists.
     pub async fn submit_foreign_call<F: ForeignTask>(
         &self,
         task: &F,
@@ -411,6 +409,15 @@ impl RustvelloApp {
         let task_id = task.task_id();
         if !self.task_catalog.contains(&task_id) {
             return Err(RustvelloError::TaskNotRegistered { task_id });
+        }
+        if self.config.dev_mode_force_sync {
+            return Err(RustvelloError::Configuration {
+                message: format!(
+                    "{task_id} is a {} task: there is no code here to run it in synchronous dev \
+                     mode (dev_mode_force_sync). Replace it in the test, or test with a worker",
+                    task_id.language()
+                ),
+            });
         }
 
         let args = params_to_serialized_arguments(&params)?;

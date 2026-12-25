@@ -93,7 +93,7 @@ from rustvello.rustvello import (
 )
 
 if TYPE_CHECKING:
-    from rustvello.canvas import Group, JoinHandle
+    from rustvello.then import Step, WhenAll
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -384,8 +384,6 @@ class CurrentInvocation:
     arguments: dict[str, Any]
     carry: Any = None
     """What the last :class:`rustvello.Retry` handed to this attempt (``None`` when never set)."""
-    group_id: str | None = None
-    """Id of the stored join (group, chord or chain) this invocation is a member of, if any."""
 
 
 class _OpenWait(Protocol):
@@ -402,7 +400,7 @@ class _OpenWait(Protocol):
 
 # How the body of this context tells the runner in another process that it waits;
 # set by ``rustvello.worker``.
-_report_wait: contextvars.ContextVar[Callable[[list[str], str | None], _OpenWait] | None] = contextvars.ContextVar(
+_report_wait: contextvars.ContextVar[Callable[[list[str]], _OpenWait] | None] = contextvars.ContextVar(
     "rustvello_report_wait", default=None
 )
 
@@ -411,21 +409,19 @@ def _poll_rounds(
     app: App,
     poll: Callable[[], tuple[bool, Any]],
     waited_for: Callable[[], list[str]],
-    join_id: str | None = None,
 ) -> Generator[None, None, Any]:
     """Call ``poll()`` until it is done and return its value; yields before each further round.
 
     Every wait for other runs goes through here. Inside a task body, the worker is
-    told about the runs of ``waited_for()`` and the join ``join_id``, and lends them a
-    slot while this lasts. Drive it with :func:`_wait` or :func:`_wait_async`.
+    told about the runs of ``waited_for()``, and lends them a slot while this lasts. Drive it with :func:`_wait` or :func:`_wait_async`.
     """
     done, value = poll()
     if done:
         return value
     runs = waited_for()
-    wait: _OpenWait | None = app._engine.begin_wait(runs, join_id)
+    wait: _OpenWait | None = app._engine.begin_wait(runs)
     if wait is None and (report := _report_wait.get()) is not None:
-        wait = report(runs, join_id)
+        wait = report(runs)
     try:
         while True:
             yield
@@ -495,12 +491,34 @@ class Invocation:
 
     @property
     def status(self) -> InvocationStatus:
+        """The status now. A step of :meth:`then` is ``PENDING`` until the runs before it have ended."""
         if self._sync_status is not None:
             return self._sync_status
         return self._app._engine.get_status(self._invocation_id)
 
+    def then(self, *steps: "Step", into: str | None = None, **arguments: Any) -> "Invocation":
+        """Run a task with the result of this run, once it has succeeded. No worker waits.
+
+        ``price.then(add_tax, rate=0.2)`` gives the result to the first parameter of
+        ``add_tax`` that has no value here; ``into="price"`` names another one.
+        Returns the new run at once: wait for it, cancel it, or go on with ``then``.
+        If this run does not succeed, the next one never runs, and its
+        ``result()`` raises the first error.
+
+        Several steps in one call run one after the other and are stored in one
+        write, so a crash of this process leaves all of them or none:
+        ``price.then(add_tax, (send_receipt, {"email": "a@example.org"}))``.
+        Returns the last one.
+        """
+        from rustvello.then import start_after
+
+        return start_after(self._app, [self], steps, into, arguments, as_list=False)
+
     def cancel(self) -> bool:
         """Cancel this invocation if it has not finished.
+
+        A step of :meth:`then` that has not started never runs, and neither do the
+        steps after it; the runs before it go on.
 
         Returns ``True`` when this call cancelled it, ``False`` when it had
         already finished. Queued or backing-off invocations never run; a
@@ -614,7 +632,7 @@ class TaskHandle:
         longer list a failure can leave the earlier blocks submitted; the error
         then says how many, so submit only the others again. Other backends
         submit one task after another. Combine with
-        :meth:`App.wait_results` or :meth:`App.group`.
+        :meth:`App.wait_results` or :meth:`App.when_all`.
         """
         bound = [inspect.signature(self._func).bind(**kwargs) for kwargs in calls]
         for arguments in bound:
@@ -716,6 +734,11 @@ class ForeignTaskHandle:
         self.__wrapped__ = func
 
     def __call__(self, *args: Any, **kwargs: Any) -> Invocation:
+        if self._app._dev_mode_force_sync:
+            raise RuntimeError(
+                f"{self._module}.{self._name} is a {self._language} task: there is no code here to run it in "
+                "synchronous dev mode (dev_mode_force_sync). Replace it in the test, or test with a worker"
+            )
         sig = inspect.signature(self._func)
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
@@ -1624,12 +1647,7 @@ class App:
             arguments = {k: json.loads(v) for k, v in call.get("serialized_arguments", {}).items()}
         except Exception:  # noqa: BLE001 - metadata is best effort; the id and retries are authoritative
             pass
-        group_id = None
-        try:
-            group_id = self._engine.join_of_member(invocation_id)
-        except Exception:  # noqa: BLE001 - join membership is best effort, like the metadata above
-            pass
-        return CurrentInvocation(invocation_id, task_key, num_retries, arguments, carry, group_id)
+        return CurrentInvocation(invocation_id, task_key, num_retries, arguments, carry)
 
     def wait_results(
         self, invocations: Sequence["Invocation"], timeout: float = 60.0, poll_interval: float = 0.05
@@ -1642,6 +1660,7 @@ class App:
         """
         results: list[Any] = [invocation._sync_result for invocation in invocations]
         pending = {index: inv for index, inv in enumerate(invocations) if results[index] is _SENTINEL}
+        unstarted: set[int] = set()
         deadline = time.monotonic() + timeout
 
         def waited_for() -> list[str]:
@@ -1652,7 +1671,10 @@ class App:
             for index, invocation in list(pending.items()):
                 status = statuses.get(str(invocation.id))
                 if status is None:
-                    status = invocation.status  # raises: nobody knows this id
+                    if index in unstarted:
+                        continue
+                    status = invocation.status  # raises when nobody knows this id
+                    unstarted.add(index)  # a step of then(): not asked again one by one
                 if status.is_terminal():
                     results[index] = invocation._outcome(status)
                     del pending[index]
@@ -1662,43 +1684,17 @@ class App:
 
         return list(_wait(_poll_rounds(self, poll, waited_for), poll_interval))
 
-    def group(self, invocations: Sequence[Invocation]) -> Group:
-        """Group already-submitted invocations; ``.then(callback)`` runs the callback once all are final.
+    def when_all(self, runs: Iterable[Invocation], *, on_failure: str = "fail") -> WhenAll:
+        """Several submitted runs whose results go to one task: ``app.when_all(runs).then(add_up)``.
 
-        No worker waits: the join is stored and the callback is submitted when the
-        last member finishes. See :mod:`rustvello.canvas`.
+        The task gets the list of results in the order of ``runs``, once all have
+        succeeded. No worker waits. With ``on_failure="call"`` it is called once all
+        have ended, and gets a description of the error in the place of a missing
+        result; see :mod:`rustvello.then`.
         """
-        from rustvello.canvas import Group
+        from rustvello.then import WhenAll
 
-        return Group(self, invocations)
-
-    def chord(
-        self,
-        invocations: Sequence[Invocation],
-        callback: TaskHandle | ForeignTaskHandle,
-        *,
-        results_arg: str = "results",
-        on_member_failure: str = "fail",
-        **extra_kwargs: Any,
-    ) -> JoinHandle:
-        """``group(invocations).then(callback, ...)``: the callback receives the results in member order."""
-        return self.group(invocations).then(
-            callback, results_arg=results_arg, on_member_failure=on_member_failure, **extra_kwargs
-        )
-
-    def chain(
-        self,
-        first: Invocation,
-        *steps: TaskHandle | ForeignTaskHandle | tuple[TaskHandle | ForeignTaskHandle, dict[str, Any]],
-        result_arg: str = "result",
-    ) -> JoinHandle:
-        """Run each step (a handle or ``(handle, extra_kwargs)``) with the previous result in ``result_arg``.
-
-        A step runs only when the previous one succeeded; a failure fails the chain.
-        """
-        from rustvello.canvas import chain
-
-        return chain(self, first, steps, result_arg=result_arg)
+        return WhenAll(self, runs, on_failure)
 
     @property
     def dev_mode_force_sync(self) -> bool:

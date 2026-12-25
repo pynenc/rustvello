@@ -15,7 +15,6 @@ use rustvello_core::broker::{Delivery, MAX_WAITED_IDS};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{claim_refused, require_not_started, PLACE_GRACE};
 use rustvello_core::rate::RateRequest;
-use rustvello_core::waiting::WaitTarget;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::{AppConfig, QueueSelectionStrategy, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
@@ -147,34 +146,17 @@ impl Orchestrator {
         config: &AppConfig,
         task_catalog: &TaskCatalog,
         runner_language: TaskLanguage,
-        own: &[WaitTarget],
+        own: &[InvocationId],
         own_only: bool,
     ) -> RustvelloResult<Option<Candidate>> {
-        let own = self.waited_runs(own).await?;
         let candidate = self
-            .claim_one_of(config, task_catalog, runner_language, &own)
+            .claim_one_of(config, task_catalog, runner_language, own)
             .await?;
         if candidate.is_some() || own_only {
             return Ok(candidate);
         }
         self.claim_waited_by_any(config, task_catalog, runner_language)
             .await
-    }
-
-    /// The runs behind `targets`, each once. A join stands for the members of the
-    /// link it has reached.
-    async fn waited_runs(&self, targets: &[WaitTarget]) -> RustvelloResult<Vec<InvocationId>> {
-        let mut seen = HashSet::new();
-        let mut runs = Vec::with_capacity(targets.len());
-        for target in targets {
-            let ids = match target {
-                WaitTarget::Invocation(id) => vec![id.clone()],
-                WaitTarget::Join(join_id) => self.open_join_runs(join_id).await?,
-                _ => continue,
-            };
-            runs.extend(ids.into_iter().filter(|id| seen.insert(id.clone())));
-        }
-        Ok(runs)
     }
 
     /// Claim a run that somebody in the app waits for, by the records in the

@@ -20,7 +20,6 @@ use rustvello_core::publication::{
     PublicationChange, PublicationDomain, RuntimePublication, SubmissionPublication,
 };
 use rustvello_core::state_backend::{StateBackend, StateBackendCore, StateBackendJoin};
-use rustvello_core::waiting::WaitTarget;
 use rustvello_mem::broker::MemBroker;
 use rustvello_mem::orchestrator::MemOrchestrator;
 use rustvello_mem::payload_store::MemPayloadStore;
@@ -278,7 +277,7 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn claim_waited(&self, own: &[WaitTarget], own_only: bool) -> Option<Candidate> {
+    async fn claim_waited(&self, own: &[InvocationId], own_only: bool) -> Option<Candidate> {
         self.orchestrator
             .claim_waited(
                 &self.config,
@@ -330,7 +329,7 @@ async fn a_waited_for_run_is_found_among_many_of_another_language() {
 async fn a_waited_for_run_of_another_queue_is_not_taken() {
     for mut f in both_brokers() {
         let child = f.submit_waited_for(&on_gpu()).await;
-        let own = [WaitTarget::Invocation(child.clone())];
+        let own = [child.clone()];
         assert!(f.claim_next().await.is_none());
         assert!(f.claim_waited(&own, false).await.is_none());
 
@@ -345,7 +344,7 @@ async fn a_lent_slot_takes_own_runs_first_and_never_new_work() {
         f.submit(&plain()).await;
         let of_others = f.submit_waited_for(&plain()).await;
         let child = f.submit(&plain()).await;
-        let own = [WaitTarget::Invocation(child.clone())];
+        let own = [child.clone()];
 
         let claimed = f.claim_waited(&own, false).await.unwrap();
         assert_eq!(claimed.invocation_id, child);
@@ -372,17 +371,20 @@ async fn an_own_run_in_retry_is_not_taken_without_its_entry() {
             &[InvocationStatus::Running, InvocationStatus::Retry],
         )
         .await;
-        assert!(f
-            .claim_waited(&[WaitTarget::Invocation(child)], false)
-            .await
-            .is_none());
+        assert!(f.claim_waited(&[child], false).await.is_none());
     }
 }
 
+/// A body that waits for a step lends its slot to what holds the step up, through
+/// steps that do not exist yet.
 #[tokio::test]
-async fn a_join_stands_for_what_holds_up_its_callback() {
+async fn the_runs_before_a_step_are_found_through_steps_that_do_not_exist() {
     let [f, _] = both_brokers();
-    let members = vec![f.submit(&plain()).await, f.submit(&plain()).await];
+    let runs = [
+        f.submit(&plain()).await,
+        f.submit(&plain()).await,
+        f.submit(&plain()).await,
+    ];
     let step = JoinStep {
         task_id: plain(),
         kwargs: Default::default(),
@@ -392,46 +394,33 @@ async fn a_join_stands_for_what_holds_up_its_callback() {
         workflow_root: false,
         single_result: false,
     };
-    let join = JoinRecord::new(
-        JoinId::new(),
-        members.clone(),
-        step.clone(),
-        JoinFailurePolicy::Fail,
-        vec![step.clone()],
-    );
-    f.state.create_join(&join).await.unwrap();
+    let join = |members: Vec<InvocationId>, more: Vec<JoinStep>| {
+        let policy = JoinFailurePolicy::Fail;
+        JoinRecord::new(JoinId::new(), members, step.clone(), policy, more)
+    };
+    let last_of = |join: &JoinRecord| join.steps().last().unwrap().0.clone();
+    let inner = join(runs[..2].to_vec(), vec![step.clone()]);
+    let outer = join(vec![last_of(&inner), runs[2].clone()], Vec::new());
+    f.state.create_join(&inner).await.unwrap();
+    f.state.create_join(&outer).await.unwrap();
     f.state
-        .record_join_member_final(&join.join_id, &members[0])
+        .record_join_member_final(&inner.join_id, &runs[0])
         .await
         .unwrap();
-    let own = [WaitTarget::Join(join.join_id.clone())];
-    let claimed = f.claim_waited(&own, true).await;
-    assert_eq!(id_of(claimed), Some(members[1].clone()));
 
-    // The first link is done: the second waits for the callback of the first.
-    let callback = join.callback_invocation_id();
-    let next = JoinRecord::new(
-        join.join_id.next_in_chain(),
-        vec![callback.clone()],
-        step,
-        JoinFailurePolicy::Fail,
-        Vec::new(),
-    );
-    f.state.create_join(&next).await.unwrap();
-    f.state
-        .finish_join(&join.join_id, JoinState::Completed, None)
-        .await
-        .unwrap();
-    let runs = f.orchestrator.open_join_runs(&join.join_id).await.unwrap();
-    assert_eq!(runs, [callback]);
+    let waited = [last_of(&outer)];
+    let before = f.orchestrator.runs_before(&waited).await.unwrap();
+    assert_eq!(before, [runs[2].clone(), runs[1].clone()]);
+    let claimed = f.claim_waited(&before[1..], true).await;
+    assert_eq!(id_of(claimed), Some(runs[1].clone()));
 
-    // All links are done: only the final callback is left.
+    // The outer join is done: only the step itself is left.
     f.state
-        .finish_join(&next.join_id, JoinState::Completed, None)
+        .finish_join(&outer.join_id, JoinState::Completed, None)
         .await
         .unwrap();
-    let runs = f.orchestrator.open_join_runs(&join.join_id).await.unwrap();
-    assert_eq!(runs, [next.callback_invocation_id()]);
+    let before = f.orchestrator.runs_before(&waited).await.unwrap();
+    assert_eq!(before, waited);
 }
 
 #[tokio::test]
@@ -671,10 +660,7 @@ async fn a_wait_is_announced_and_stops_with_its_attempt() {
         }),
     ));
     signal.waits().waiting().await;
-    assert_eq!(
-        signal.waits().targets(),
-        [WaitTarget::Invocation(child.clone())]
-    );
+    assert_eq!(signal.waits().targets(), std::slice::from_ref(&child));
 
     signal.abandon();
     let error = body.await.unwrap().unwrap_err();

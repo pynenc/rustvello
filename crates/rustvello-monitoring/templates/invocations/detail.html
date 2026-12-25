@@ -116,6 +116,51 @@ Rustvello Monitor{% endblock %} {% block content %}
                           {% endif %}
                         </td>
                       </tr>
+                      {% if !around.before.is_empty() %}
+                      <tr>
+                        <th>Started after:</th>
+                        <td>
+                          {% for run in around.before %}
+                          <div>
+                            <a
+                              href="/invocations/{{ run }}"
+                              class="text-decoration-none"
+                              ><code style="font-size: 11px">{{ run }}</code></a
+                            >
+                          </div>
+                          {% endfor %}
+                          {% if around.more_before > 0 %}
+                          <div class="small">and {{ around.more_before }} more</div>
+                          {% endif %}
+                        </td>
+                      </tr>
+                      {% endif %}
+                      {% if !around.next.is_empty() %}
+                      <tr>
+                        <th>Next:</th>
+                        <td>
+                          {% for step in around.next %}
+                          <div>
+                            {% if step.status.is_some() %}
+                            <a
+                              href="/invocations/{{ step.invocation_id }}"
+                              class="text-decoration-none"
+                              ><code style="font-size: 11px"
+                                >{{ step.task_id }}</code
+                              ></a
+                            >
+                            {% else %}
+                            <code style="font-size: 11px">{{ step.task_id }}</code>
+                            {% endif %}
+                            <span class="small">{{ step.note() }}</span>
+                          </div>
+                          {% endfor %}
+                          {% if around.more_next > 0 %}
+                          <div class="small">and {{ around.more_next }} more</div>
+                          {% endif %}
+                        </td>
+                      </tr>
+                      {% endif %}
                       <tr>
                         <th>Retries:</th>
                         <td>{{ num_retries }}</td>

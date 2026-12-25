@@ -212,7 +212,7 @@ Every runner may evaluate triggers; the atomic service lets one runner at a
 time do it, and each firing publishes one invocation even across crashes
 (trigger atomicity in the [guarantee matrix](guarantees.md)).
 
-## Canvas → plain code, or joins
+## Canvas → plain code, or `then`
 
 In Celery a task must not wait for another task, so the order of tasks is written as a
 canvas. In Rustvello a task may wait: submit, wait, submit the next one.
@@ -233,19 +233,20 @@ from the top and submits its children again. Submit them as [saved
 steps](workflows.md#saved-steps), or key each child's side effect with the workflow's
 invocation id ([Idempotency](idempotency.md)).
 
-Where nothing should wait, a stored join replaces the canvas one to one:
+Where nothing should wait, [`then` and `when_all`](workflows.md#then-and-when_all-run-a-task-after-others)
+replace the canvas:
 
-| Celery                       | Rustvello                                                                                             |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `group(...)`                 | `app.group(...)`; members see `app.current_invocation().group_id`                                     |
-| `chord(group, callback)`     | `app.group(...).then(callback)` or `app.chord(...)`: the last member to finish submits the callback   |
-| `chain(a, b, c)`             | `app.chain(...)`                                                                                      |
-| Chord error handling         | `on_member_failure="fail"` (the callback is not called) or `"call"` (the callback gets every outcome) |
-| `link` / `link_error`        | `app.chain(...)` for `link`; `on_member_failure="call"` for `link_error`. No per-call callbacks       |
-| `map` / `starmap` / `chunks` | Not supported: submit a list of calls in a loop or a workflow body                                    |
+| Celery                        | Rustvello                                                                                       |
+| ----------------------------- | ----------------------------------------------------------------------------------------------- |
+| `chain(a.s(1), b.s(), c.s())` | `a(1).then(b).then(c)`                                                                          |
+| `group(...)`                  | A list of calls: `[a(1), a(2)]`, or `a.submit_many([...])`                                      |
+| `chord(group(...), callback)` | `app.when_all([...]).then(callback)`                                                            |
+| Chord error handling          | The callback is not called; with `when_all(runs, on_failure="call")` it gets every outcome      |
+| `link` / `link_error`         | `run.then(task)` for `link`; `app.when_all([run], on_failure="call").then(task)` for both cases |
+| `map` / `starmap` / `chunks`  | `a.submit_many([...])`                                                                          |
 
-Native joins are stored in the backend: no worker slot waits for the members,
-and the callback is submitted also when a worker dies ([Durability](workflows.md#group-chain-and-chord)).
+What comes next is stored in the database: no worker waits, and it also starts when a
+worker dies.
 
 ```python
 # Celery
@@ -257,19 +258,15 @@ chain(
 ).apply_async()
 
 
-# Rustvello: members are submitted invocations; the callback gets their
-# results, in member order, in its `results` argument.
+# Rustvello: the result goes to the first parameter without a value.
 @app.task
-def total(results: list[int], order_id: str) -> int: ...
+def total(prices: list[int], order_id: str) -> int: ...
 
 
-job = app.chord([fetch_price(sku) for sku in skus], total, order_id=order_id)
-amount = job.result(timeout=60)
+amount = app.when_all([fetch_price(sku) for sku in skus]).then(total, order_id=order_id)
+amount.result(timeout=60)
 
-# Each step gets the previous result in its `result` argument.
-job = app.chain(
-    fetch_price(sku), apply_discount, (send_receipt, {"order_id": order_id})
-)
+fetch_price(sku).then(apply_discount).then(send_receipt, order_id=order_id)
 ```
 
 ## Checklist
@@ -281,7 +278,7 @@ job = app.chain(
    each `rate_limit` for all workers together.
 5. Declare queues in `AppConfig(broker_queues=...)`; set `queue=` per task.
 6. Replace `beat_schedule` entries with triggers.
-7. Rewrite canvas as a workflow body that waits for its tasks, or as a join.
+7. Rewrite canvas as a workflow body that waits for its tasks, or with `then` and `when_all`.
 8. Make side effects idempotent ([Idempotency](idempotency.md)).
 9. Run workers with `python -m rustvello.worker module:app`.
 10. Grant the backend rights from [Storage layout and permissions](storage-and-permissions.md)

@@ -68,13 +68,31 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
         &self.invocation_id
     }
 
-    /// Get the current status of this invocation.
+    /// Get the current status of this invocation. A step of `then` or
+    /// `when_all` is `Pending` until the runs before it have ended.
     pub async fn status(&self) -> RustvelloResult<InvocationStatus> {
-        let record = self
+        match self
             .orchestrator
             .get_invocation_status(&self.invocation_id)
-            .await?;
-        Ok(record.status)
+            .await
+        {
+            Ok(record) => Ok(record.status),
+            Err(error) => {
+                crate::join::status_before_start(&*self.state_backend, &self.invocation_id, error)
+                    .await
+            }
+        }
+    }
+
+    /// The same invocation with its result read as `T`.
+    pub fn typed<T: DeserializeOwned>(self) -> InvocationHandle<T> {
+        InvocationHandle {
+            invocation_id: self.invocation_id,
+            orchestrator: self.orchestrator,
+            state_backend: self.state_backend,
+            payloads: self.payloads,
+            _result_type: PhantomData,
+        }
     }
 
     /// Check if the invocation has finished (success or failure).
@@ -149,7 +167,7 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
         let waits = current_wait_handle();
         let _guard = waits
             .as_ref()
-            .map(|waits| waits.begin_wait([self.invocation_id.clone().into()]));
+            .map(|waits| waits.begin_wait([self.invocation_id.clone()]));
         if let Some(waiter) = &waiter {
             self.orchestrator
                 .set_waiting_for(waiter, &self.invocation_id)
@@ -195,13 +213,19 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
 
     /// Erase the result type, returning a handle that yields raw JSON strings.
     pub fn into_untyped(self) -> InvocationHandle<String> {
-        InvocationHandle {
-            invocation_id: self.invocation_id,
-            orchestrator: self.orchestrator,
-            state_backend: self.state_backend,
-            payloads: self.payloads,
-            _result_type: PhantomData,
-        }
+        self.typed()
+    }
+}
+
+impl<R: DeserializeOwned> From<&InvocationHandle<R>> for InvocationId {
+    fn from(handle: &InvocationHandle<R>) -> Self {
+        handle.invocation_id.clone()
+    }
+}
+
+impl<R: DeserializeOwned> From<&Invocation<R>> for InvocationId {
+    fn from(invocation: &Invocation<R>) -> Self {
+        invocation.invocation_id().clone()
     }
 }
 

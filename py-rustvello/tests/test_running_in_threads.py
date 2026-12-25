@@ -132,7 +132,7 @@ def test_no_steps_inside_steps_in_a_thread(app: App) -> None:
     assert run(app, nested()) == "refused"
 
 
-def test_a_group_started_in_a_thread(app: App) -> None:
+def test_steps_stored_in_a_thread(app: App) -> None:
     @app.task
     def child(n: int) -> int:
         return n
@@ -143,12 +143,12 @@ def test_a_group_started_in_a_thread(app: App) -> None:
 
     @app.workflow
     async def fan_out() -> str:
-        joined = await asyncio.to_thread(lambda: app.group([child(1), child(2)]).then(total))
-        return str(joined.invocation_id)
+        joined = await asyncio.to_thread(lambda: app.when_all([child(1), child(2)]).then(total))
+        return str(joined.id)
 
     callback_id = run(app, fan_out())
     runner = app._build_runner(num_workers=1, idle_sleep_ms=1)
-    while runner.run_one():  # the members, then the callback, which is stored only now
+    while runner.run_one():  # the two runs, then the step, which exists only now
         pass
     assert Invocation(app, InvocationId.from_string(callback_id)).result(timeout=5) == 3
 

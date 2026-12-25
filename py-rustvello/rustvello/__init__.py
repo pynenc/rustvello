@@ -102,9 +102,9 @@ from rustvello.app import (
     TaskHandle,
     TaskLanguage,
 )
-from rustvello.canvas import JOIN_ERROR_KEY, Group, JoinHandle, is_member_error
 from rustvello.retry import Retry
 from rustvello.steps import CurrentStep, SignalTimeout, WorkflowRoot, current_step, workflow_root
+from rustvello.then import WhenAll, is_run_error
 
 # A value is larger than ``max_payload_size``; raised before anything is written.
 PayloadTooLarge = PayloadTooLargeError
@@ -140,11 +140,9 @@ __all__ = [
     "Retry",
     "TaskHandle",
     "TaskLanguage",
-    # Group, chain and chord
-    "Group",
-    "JOIN_ERROR_KEY",
-    "JoinHandle",
-    "is_member_error",
+    # then and when_all
+    "WhenAll",
+    "is_run_error",
     # Public API — types and configuration
     "AppConfig",
     "ConcurrencyControlType",

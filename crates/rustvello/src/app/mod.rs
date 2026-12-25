@@ -5,9 +5,7 @@ mod rate;
 mod rate_tests;
 mod submission;
 
-pub use joins::{
-    Chain, Group, JoinBuilder, JoinHandle, JoinStepSpec, DEFAULT_RESULTS_ARG, DEFAULT_RESULT_ARG,
-};
+pub use joins::{JoinStepSpec, Steps, WhenAll};
 
 use std::sync::Arc;
 

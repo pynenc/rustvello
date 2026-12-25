@@ -1,13 +1,16 @@
-//! Stored joins: group, chain and chord without a waiting worker.
+//! Stored joins: what `then` and `when_all` save, with no worker waiting.
 //!
 //! A join waits for a fixed list of member invocations. When every member has
 //! reached a final status, the join submits its callback once, with the
-//! members' results in member order. A chain is a join of one member whose
-//! callback, when submitted, continues with the remaining steps.
+//! members' results in member order. With several steps, the callback is
+//! followed by a join of one member that runs the remaining steps.
 //!
 //! The join keeps the *set* of finished members, not a counter: reporting the
 //! same member twice changes nothing. The callback's invocation id is derived
 //! from the join id, so a repeated completion never submits a second callback.
+//! The ids of all steps are known when the join is stored, and they are in its
+//! index ([`JoinRecord::index_keys`]): an id alone tells that a run is a step
+//! that has not started, and what it waits for.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -53,12 +56,12 @@ impl JoinId {
         InvocationId::from_string(self.derive("callback"))
     }
 
-    /// Id of the join that continues a chain after this one.
+    /// Id of the join that runs the step after this one.
     pub fn next_in_chain(&self) -> JoinId {
         JoinId(Arc::from(self.derive("next")))
     }
 
-    /// Id of the join `steps` links further down a chain (`0` is this join).
+    /// Id of the join `steps` steps further on (`0` is this join).
     pub fn nth_in_chain(&self, steps: usize) -> JoinId {
         let mut id = self.clone();
         for _ in 0..steps {
@@ -90,7 +93,7 @@ impl AsRef<str> for JoinId {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JoinFailurePolicy {
-    /// The join fails and the callback never runs (Celery's default).
+    /// The callback and the steps after it never run.
     #[default]
     Fail,
     /// The callback runs and receives an error description for that member.
@@ -114,7 +117,7 @@ impl FromStr for JoinFailurePolicy {
             "fail" => Ok(Self::Fail),
             "call" => Ok(Self::Call),
             other => Err(format!(
-                "on_member_failure must be \"fail\" or \"call\", not {other:?}"
+                "on_failure must be \"fail\" or \"call\", not {other:?}"
             )),
         }
     }
@@ -135,8 +138,8 @@ pub struct JoinStep {
     /// Whether the callback task is a workflow root.
     #[serde(default)]
     pub workflow_root: bool,
-    /// Pass the only member's result itself instead of a one-item list
-    /// (chain steps).
+    /// Pass the only member's result itself instead of a one-item list: every
+    /// step of `then`.
     #[serde(default)]
     pub single_result: bool,
 }
@@ -153,7 +156,7 @@ pub enum JoinState {
     /// The callback was submitted.
     Completed,
     /// A member failed under [`JoinFailurePolicy::Fail`]. The callback and
-    /// any later chain steps are stored as FAILED and never run.
+    /// the steps after it are stored as FAILED and never run.
     Failed,
 }
 
@@ -199,9 +202,13 @@ pub struct JoinRecord {
     pub callback: JoinStep,
     #[serde(default)]
     pub on_member_failure: JoinFailurePolicy,
-    /// Chain steps that follow the callback, in order.
+    /// Steps that follow the callback, in order.
     #[serde(default)]
     pub remaining_steps: Vec<JoinStep>,
+    /// Steps cancelled before they started (invocation ids): each is stored as
+    /// CANCELLED and never runs.
+    #[serde(default)]
+    pub cancelled_steps: Vec<InvocationId>,
     pub state: JoinState,
     #[serde(default)]
     pub claimed_at: Option<DateTime<Utc>>,
@@ -227,6 +234,7 @@ impl JoinRecord {
             callback,
             on_member_failure,
             remaining_steps,
+            cancelled_steps: Vec::new(),
             state: JoinState::Waiting,
             claimed_at: None,
             failed_member: None,
@@ -237,6 +245,41 @@ impl JoinRecord {
     /// Invocation id of the callback this join submits.
     pub fn callback_invocation_id(&self) -> InvocationId {
         self.join_id.callback_invocation_id()
+    }
+
+    /// The steps of this join with the invocation ids they run as, in order.
+    pub fn steps(&self) -> Vec<(InvocationId, &JoinStep)> {
+        let mut link = self.join_id.clone();
+        let mut steps = Vec::with_capacity(1 + self.remaining_steps.len());
+        for step in std::iter::once(&self.callback).chain(&self.remaining_steps) {
+            steps.push((link.callback_invocation_id(), step));
+            link = link.next_in_chain();
+        }
+        steps
+    }
+
+    /// The key under which joins are indexed by a step they will start.
+    pub fn step_key(step: &InvocationId) -> InvocationId {
+        InvocationId::from_string(format!("step:{step}"))
+    }
+
+    /// Everything a backend finds this join by: its members, and
+    /// [`Self::step_key`] of each step.
+    pub fn index_keys(&self) -> Vec<InvocationId> {
+        let steps = self.steps().into_iter().map(|(id, _)| Self::step_key(&id));
+        self.members.iter().cloned().chain(steps).collect()
+    }
+
+    /// Cancel a step that no process has started to submit; returns whether
+    /// this join still was the one to decide.
+    pub fn cancel_step(&mut self, step: &InvocationId) -> bool {
+        if self.state != JoinState::Waiting {
+            return false;
+        }
+        if !self.cancelled_steps.contains(step) {
+            self.cancelled_steps.push(step.clone());
+        }
+        true
     }
 
     /// Whether every member has been seen in a final status.
@@ -369,6 +412,38 @@ mod tests {
         assert!(!join.finish(JoinState::Failed, None));
         assert_eq!(join.state, JoinState::Completed);
         assert!(!join.is_claimable(now + chrono::Duration::days(1), 0));
+    }
+
+    #[test]
+    fn a_join_is_indexed_by_its_members_and_its_steps() {
+        let member = InvocationId::new();
+        let mut join = JoinRecord::new(
+            JoinId::new(),
+            vec![member.clone()],
+            step(),
+            JoinFailurePolicy::Fail,
+            vec![step()],
+        );
+        let ids: Vec<InvocationId> = join.steps().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            ids,
+            [
+                join.join_id.callback_invocation_id(),
+                join.join_id.nth_in_chain(1).callback_invocation_id()
+            ]
+        );
+        let keys = [
+            member,
+            JoinRecord::step_key(&ids[0]),
+            JoinRecord::step_key(&ids[1]),
+        ];
+        assert_eq!(join.index_keys(), keys);
+
+        assert!(join.cancel_step(&ids[1]));
+        assert!(join.cancel_step(&ids[1]), "a repeat changes nothing");
+        assert_eq!(join.cancelled_steps, [ids[1].clone()]);
+        join.claim(Utc::now());
+        assert!(!join.cancel_step(&ids[0]), "being completed");
     }
 
     #[test]
