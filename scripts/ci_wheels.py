@@ -1,9 +1,10 @@
 """Choose the platforms a Release Python run builds wheels for.
 
-A push to main and a manual run build every wheel, so every published version
-has all of them. A pull request leaves macOS out: those machines are scarce, and
-Main CI already builds the extension and runs the tests there. The label
-``all-wheels`` brings them back; when the labels cannot be read, all are built.
+A release and a manual run build every wheel, so every published version has all
+of them. Any other push to main and a pull request leave macOS out: those machines
+are scarce, and Main CI already builds the extension and runs the tests there. On a
+pull request the label ``all-wheels`` brings them back; when the labels cannot be
+read, all are built.
 
 The wheel for Intel Macs is optional: it is tried every time, on its own, and a
 release does not wait for it. Without it, pip builds from source on those machines.
@@ -31,7 +32,7 @@ OPTIONAL_WHEELS = [
 def wheels(
     labels: list[str] | None, choices: list[dict[str, str]] = WHEELS
 ) -> list[dict[str, str]]:
-    """Return the wheels to build; ``None`` means not a pull request, or unknown."""
+    """Return the wheels to build; ``None`` means a release, a manual run or unknown."""
     if labels is None or LABEL in labels:
         return choices
     return [wheel for wheel in choices if not wheel["os"].startswith("macos")]
@@ -41,8 +42,13 @@ def main() -> None:
     """Print the job outputs ``wheels`` and ``optional_wheels`` as JSON."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--labels", type=Path, help="file with one label per line")
+    parser.add_argument(
+        "--no-release",
+        action="store_true",
+        help="a push to main that publishes nothing",
+    )
     args = parser.parse_args()
-    labels: list[str] | None = None
+    labels: list[str] | None = [] if args.no_release else None
     if args.labels and args.labels.exists():
         labels = args.labels.read_text(encoding="utf-8").splitlines()
     print(f"wheels={json.dumps(wheels(labels))}")

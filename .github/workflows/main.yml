@@ -29,9 +29,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Every supported Python on Ubuntu. macOS runners are scarce: every version on
-      # main, the oldest and newest on pull requests, none when only text changed
-      # (scripts/ci_matrix.py). If the changed files cannot be read, macOS runs.
+      # Every supported Python on Ubuntu. macOS runners are scarce: the oldest and
+      # newest, none on a pull request that changes only text (scripts/ci_matrix.py).
+      # If the changed files cannot be read, macOS runs.
       - name: Choose the systems and Python versions
         id: versions
         env:
@@ -43,7 +43,7 @@ jobs:
             gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
               --jq '.[] | .filename, (.previous_filename // empty)' > "$changed.part" \
               && mv "$changed.part" "$changed" || echo "::warning::could not list the changed files"
-            python scripts/ci_matrix.py --pull-request --changed "$changed" >> "$GITHUB_OUTPUT"
+            python scripts/ci_matrix.py --changed "$changed" >> "$GITHUB_OUTPUT"
           else
             python scripts/ci_matrix.py >> "$GITHUB_OUTPUT"
           fi
