@@ -84,9 +84,9 @@ minutes; set it with
 
 ## What is guaranteed
 
-On **SQLite** (one machine) and **PostgreSQL** (many machines), tests kill the
-process at each step of submitting, retrying and finishing a task. A release
-does not ship unless they pass. They check that:
+On **SQLite** (one machine), **PostgreSQL** (many machines) and **MongoDB** (as a
+replica set), tests kill the process at each step of submitting, retrying and
+finishing a task. A release does not ship unless they pass. They check that:
 
 - an accepted task is not lost;
 - a task has one final result, even if a stalled worker comes back later;
@@ -100,8 +100,8 @@ before it saved the result, and then the whole task runs again. The invocation
 id stays the same, so you can use it as an idempotency key:
 [how to make side effects safe](docs/idempotency.md).
 
-Redis and MongoDB work too, with weaker promises, and RabbitMQ can hold the queue of
-an app on MongoDB. The [guarantee matrix](docs/guarantees.md) lists each backend, and
+Redis and a single MongoDB server work too, with weaker promises, and RabbitMQ can hold
+the queue of an app on MongoDB. The [guarantee matrix](docs/guarantees.md) lists each backend, and
 the test behind each guarantee.
 
 ## Work that takes days
@@ -189,6 +189,10 @@ killed. The same data is available as JSON and through
   separate scheduler process.
 - **Concurrency limits** per task, per argument or per key, such as one call at
   a time for each customer.
+- **Rate limits**, such as 60 starts a minute, counted over all workers together
+  ([guide](docs/rate-limits.md)).
+- **Tasks that wait for other tasks**, in plain code. Waiting tasks do not block a
+  worker.
 - **Queues and priorities**, and idempotency keys for repeated submissions.
 - **Normal and `async` functions**, in Python and in Rust.
 - **Workflows when you need them**: saved steps, sleeps and signals. A workflow
