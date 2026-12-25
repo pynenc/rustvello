@@ -108,8 +108,8 @@ The burst fills up again while fewer runs start than the limit allows.
 - **Waiting for the result:** `result(timeout=...)` counts the waiting time too, so give it
   enough. The `timeout` of the task does not: it begins when the run starts.
 - **Cancelling** a waiting run takes it out of the line and uses up no start.
-- **A very long line on PostgreSQL:** the queue of an app holds at most 100,000 runs, waiting
-  ones included. When it is full, submitting fails for every task of the app.
+- **A very long line on PostgreSQL or Redis:** the queue of an app holds at most 100,000
+  runs, waiting ones included. When it is full, submitting fails for every task of the app.
 
 **What counts as a start:** each time a worker takes a run. A retry, a run taken over from a
 dead worker, and a workflow that goes on after a sleep or a signal count again, because each

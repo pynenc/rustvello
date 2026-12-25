@@ -2,7 +2,7 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
-## Unreleased
+## 0.17.0 - 2026-12-25
 
 Tasks can have a rate limit and can wait for other tasks without jamming the worker, and
 MongoDB uses transactions when it runs as a replica set. No stored data has to be migrated.
@@ -29,6 +29,8 @@ workers take under a `running_concurrency` limit, so the limit can be passed whi
   backend promises is in [After a crash](rate-limits.md#after-a-crash).
 - The monitor has a page for the limits and shows why a run waits. The numbers are also at
   `/api/rate-limits`, in `app.rate_limits()`, and in two OpenTelemetry metrics.
+- **Changed: the queue of an app on Redis holds up to 100,000 runs**, as on PostgreSQL. It
+  was 10,000, which a long line would fill; a full queue refuses new runs of every task.
 - Before you go back to an older version, remove the limits and let the waiting runs return
   to their queue: [how](rate-limits.md#upgrading-and-going-back).
 
