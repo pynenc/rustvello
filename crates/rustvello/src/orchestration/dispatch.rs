@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use rustvello_core::broker::{Delivery, MAX_WAITED_IDS};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{claim_refused, require_not_started, PLACE_GRACE};
+use rustvello_core::rate::RateRequest;
 use rustvello_core::waiting::WaitTarget;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::{AppConfig, QueueSelectionStrategy, TaskConfig};
@@ -21,7 +22,7 @@ use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage}
 use rustvello_proto::invocation::InvocationDTO;
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
-use super::Orchestrator;
+use super::{rate, Orchestrator};
 use crate::task_catalog::TaskCatalog;
 
 /// Waited-for runs a claim asks for first. While the answer is full and this
@@ -51,6 +52,8 @@ pub(crate) struct Candidate {
     pub not_started: bool,
     /// The place it got under a concurrency limit.
     pub place: Option<Box<HeldPlace>>,
+    /// The rate limit of its task, which decides when the worker takes it.
+    pub rate: Option<Box<RateRequest>>,
 }
 
 /// A concurrency place, with what is needed to ask for it again.
@@ -62,10 +65,16 @@ pub(crate) struct HeldPlace {
     cc_arguments: Option<SerializedArguments>,
 }
 
+/// What a run got from the limits of its task, for its [`Candidate`].
+#[derive(Default)]
+struct Admitted {
+    place: Option<Box<HeldPlace>>,
+    rate: Option<Box<RateRequest>>,
+}
+
 /// Whether the concurrency limit of its task lets a run start.
 enum Admission {
-    /// With its place, if the task has a limit.
-    Admitted(Option<Box<HeldPlace>>),
+    Admitted(Admitted),
     /// Not now. The run is dropped, parked, or somebody else has it.
     Refused,
 }
@@ -271,6 +280,8 @@ impl Orchestrator {
             .invocation_control
             .get_invocation_statuses(ids)
             .await?;
+        // Read with the first run that has a rate limit.
+        let mut not_due: Option<HashSet<InvocationId>> = None;
         for (invocation_id, status) in statuses {
             if require_not_started(&invocation_id, status).is_err() {
                 continue;
@@ -283,14 +294,30 @@ impl Orchestrator {
             else {
                 continue;
             };
-            let runs_here = invocation.task_id.language() == runner_language
-                && task_catalog
-                    .routing_for(config, &invocation.task_id)
-                    .is_some_and(|(queue, _)| queues.contains(&queue));
-            if !runs_here {
+            if invocation.task_id.language() != runner_language {
                 continue;
             }
-            if let Admission::Admitted(place) = self
+            let Some(task) = task_catalog.get(&invocation.task_id) else {
+                continue;
+            };
+            let task_config =
+                task_catalog.resolve_config(config, &invocation.task_id, task.config());
+            if !queues.contains(&task_config.queue) {
+                continue;
+            }
+            if task_config.rate_limit.is_some() {
+                // Offered at every poll, it would only take a concurrency place.
+                if not_due.is_none() {
+                    not_due = Some(self.waiting_for_rate(ids).await?);
+                }
+                if not_due
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&invocation_id))
+                {
+                    continue;
+                }
+            }
+            if let Admission::Admitted(admitted) = self
                 .admit_invocation(config, task_catalog, &invocation)
                 .await?
             {
@@ -300,7 +327,8 @@ impl Orchestrator {
                     skips_queue: true,
                     entry: None,
                     not_started: true,
-                    place,
+                    place: admitted.place,
+                    rate: admitted.rate,
                 }));
             }
         }
@@ -318,7 +346,7 @@ impl Orchestrator {
         let (invocation_id, entry) = (delivery.invocation_id, delivery.entry);
         // With its entry the claim itself refuses a retry that is not due.
         let not_started = entry.is_none() && self.is_not_started(&invocation_id).await?;
-        let Admission::Admitted(place) = self
+        let Admission::Admitted(admitted) = self
             .admit_candidate(config, task_catalog, &invocation_id)
             .await?
         else {
@@ -329,7 +357,8 @@ impl Orchestrator {
             skips_queue: false,
             entry,
             not_started,
-            place,
+            place: admitted.place,
+            rate: admitted.rate,
         }))
     }
 
@@ -363,7 +392,7 @@ impl Orchestrator {
                 self.admit_invocation(app_config, task_catalog, &invocation)
                     .await
             }
-            Err(_) => Ok(Admission::Admitted(None)),
+            Err(_) => Ok(Admission::Admitted(Admitted::default())),
         }
     }
 
@@ -376,37 +405,51 @@ impl Orchestrator {
         let invocation_id = &invocation.invocation_id;
         let task = match task_catalog.get(&invocation.task_id) {
             Some(task) => task,
-            None => return Ok(Admission::Admitted(None)),
+            None => return Ok(Admission::Admitted(Admitted::default())),
         };
         // Resolved: TOML and environment overrides apply to admission too.
         let config = task_catalog.resolve_config(app_config, &invocation.task_id, task.config());
-        if config.concurrency_control == ConcurrencyControlType::Unlimited {
-            return Ok(Admission::Admitted(None));
+        let needs_place = config.concurrency_control != ConcurrencyControlType::Unlimited;
+        if !needs_place && config.rate_limit.is_none() {
+            return Ok(Admission::Admitted(Admitted::default()));
         }
-        // A second entry of a run that is already going (a wake-up by a signal
-        // leaves the delayed one behind) must not take or free its place.
-        let status = self
-            .backends
-            .invocation_control
-            .get_invocation_status(invocation_id)
-            .await?;
-        if !status.status.is_available_for_run() {
-            return Ok(Admission::Refused);
+        if needs_place {
+            // A second entry of a run that is already going (a wake-up by a signal
+            // leaves the delayed one behind) must not take or free its place.
+            let status = self
+                .backends
+                .invocation_control
+                .get_invocation_status(invocation_id)
+                .await?;
+            if !status.status.is_available_for_run() {
+                return Ok(Admission::Refused);
+            }
         }
 
-        let call = match self
-            .backends
-            .state_backend
-            .get_call(&invocation.call_id)
-            .await
-        {
-            Ok(call) => call,
-            Err(_) => return Ok(Admission::Admitted(None)),
+        let arguments = if needs_place || rate::needs_arguments(&config) {
+            match self
+                .backends
+                .state_backend
+                .get_call(&invocation.call_id)
+                .await
+            {
+                Ok(call) => call.serialized_arguments,
+                Err(error) if config.rate_limit.is_some() => return Err(error),
+                Err(_) => return Ok(Admission::Admitted(Admitted::default())),
+            }
+        } else {
+            SerializedArguments::new()
         };
+        let rate = self
+            .rate_request(&invocation.task_id, &config, app_config.into(), &arguments)?
+            .map(Box::new);
+        if !needs_place {
+            return Ok(Admission::Admitted(Admitted { place: None, rate }));
+        }
         let cc_arguments = crate::task_config::concurrency_arguments(
             config.concurrency_control,
             &config.key_arguments,
-            &call.serialized_arguments,
+            &arguments,
         );
         let asked_at = Instant::now();
         if self
@@ -420,12 +463,16 @@ impl Orchestrator {
             )
             .await?
         {
-            return Ok(Admission::Admitted(Some(Box::new(HeldPlace {
+            let place = HeldPlace {
                 asked_at,
                 task_id: invocation.task_id.clone(),
                 config,
                 cc_arguments,
-            }))));
+            };
+            return Ok(Admission::Admitted(Admitted {
+                place: Some(Box::new(place)),
+                rate,
+            }));
         }
 
         self.refuse_for_concurrency(

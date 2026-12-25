@@ -50,17 +50,32 @@ impl Orchestrator {
                 .park_refused(invocation_id, task_id, config, cc_args, &runner)
                 .await;
         }
-        match self
-            .backends
-            .invocation_control
-            .set_invocation_status(
-                invocation_id,
-                InvocationStatus::ConcurrencyControlledFinal,
-                runner_id,
-            )
-            .await
-        {
-            Ok(_) => {
+        let dropped = InvocationStatus::ConcurrencyControlledFinal;
+        let is_rated = config.rate_limit.is_some();
+        let publication = self.publication()?.filter(|_| is_rated);
+        let written = if let Some(publication) = publication {
+            // Its queue entry holds a place in the line and has to go with it.
+            let runner = runner_id.cloned().unwrap_or_else(|| {
+                rustvello_core::context::get_or_create_runner_context().runner_id
+            });
+            let change = PublicationChange::Status(dropped);
+            let auto_purge = self.auto_purge_delay_secs > 0;
+            publication
+                .change(invocation_id, &runner, change, auto_purge)
+                .await
+                .map(drop)
+        } else {
+            self.backends
+                .invocation_control
+                .set_invocation_status(invocation_id, dropped, runner_id)
+                .await
+                .map(drop)
+        };
+        match written {
+            Ok(()) => {
+                if is_rated {
+                    self.leave_line(invocation_id).await;
+                }
                 // A dropped run is final: the joins it belongs to count it.
                 self.report_join_member_final(invocation_id).await;
                 Ok(())
@@ -129,6 +144,9 @@ impl Orchestrator {
                 .invocation_control
                 .park_invocation(&parked)
                 .await?;
+            if config.rate_limit.is_some() {
+                self.leave_line(invocation_id).await;
+            }
         }
         // A place freed between the refusal and the park woke nobody.
         if let Err(error) = self.wake_parked(task_id, runner_id).await {
@@ -424,7 +442,7 @@ impl Orchestrator {
     }
 
     /// Trigger notification for a status written through a publication.
-    async fn report_status_with_lookup(
+    pub(super) async fn report_status_with_lookup(
         &self,
         invocation_id: &InvocationId,
         runner_id: &RunnerId,

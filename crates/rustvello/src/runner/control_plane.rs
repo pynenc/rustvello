@@ -192,12 +192,17 @@ impl RunnerControlPlane {
     /// "not authorized on <db>") makes the runner exit with the backend name,
     /// the refused action and the backend's own error, instead of starting
     /// and silently failing every heartbeat. It also refuses to start when
-    /// the backends cannot store a retry delay durably.
+    /// the backends cannot store a retry delay durably, or a rate limit is
+    /// misspelt or cannot be applied: the task would run without it.
     pub(crate) async fn startup_check(
         &self,
         runner_id: &RunnerId,
         runner_ctx: &rustvello_core::state_backend::StoredRunnerContext,
     ) -> RustvelloResult<()> {
+        // Before anything is written.
+        if let Some((task_id, _)) = self.task_catalog.rate_limits(&self.config)?.first() {
+            self.lifecycle.require_rate_limits(task_id)?;
+        }
         let refused = |component: &str, name: &str, action: &str, error: &dyn std::fmt::Display| {
             rustvello_core::error::RustvelloError::Configuration {
                 message: format!(
@@ -314,16 +319,21 @@ impl RunnerControlPlane {
     }
 
     /// Recover stale invocations. A recovery that fails a workflow's root
-    /// ends that run, reported to `emitter`.
+    /// ends that run, reported to `emitter`. Then keep the lines of rate limits,
+    /// also when the recovery failed.
     pub(crate) async fn recover_stale_invocations(
         &self,
         runner_id: &RunnerId,
         emitter: &Arc<dyn rustvello_core::observability::EventEmitter>,
     ) -> RustvelloResult<u32> {
-        self.lifecycle()
-            .with_workflow_emitter(Arc::clone(emitter))
+        let lifecycle = self.lifecycle().with_workflow_emitter(Arc::clone(emitter));
+        let recovered = lifecycle
             .recover_stale_invocations(&self.config, &self.task_catalog, runner_id)
-            .await
+            .await;
+        lifecycle
+            .maintain_rate_limits(&self.config, &self.task_catalog, self.runner_language)
+            .await;
+        recovered
     }
 
     /// Remove finished invocations past the retention; see

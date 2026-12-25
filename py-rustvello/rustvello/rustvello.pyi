@@ -185,7 +185,32 @@ class TaskConfig:
     @property
     def timeout_grace(self) -> float:
         """Seconds a body may keep running after the timeout was raised inside it."""
+
+    @property
     def on_concurrency_limit(self) -> str: ...
+    def with_rate_limit(
+        self,
+        *,
+        rate_limit: str | None = None,
+        rate_limit_by: str = "task",
+        rate_limit_burst: int | None = None,
+        key_arguments: list[str] | None = None,
+        concurrency_control: str | None = None,
+    ) -> TaskConfig:
+        """A copy with a rate limit, checked with ``key_arguments`` and ``concurrency_control``."""
+
+    @property
+    def rate_limit(self) -> str | None:
+        """Most starts per period over all workers, for example ``"10/m"``."""
+
+    @property
+    def rate_limit_by(self) -> str:
+        """What shares one limit: ``"task"`` or ``"keys"``."""
+
+    @property
+    def rate_limit_burst(self) -> int | None:
+        """Starts allowed at once after a quiet time; ``None``: one second's worth, at least 1."""
+
     def __repr__(self) -> str: ...
 
 class WorkflowStepSlot: ...
@@ -404,6 +429,9 @@ class Rustvello:
         """The running task body waits for these runs or this join (``None`` outside one)."""
 
     def require_crash_consistent_publication(self) -> None: ...
+    def rate_limits(self, task: tuple[str, str, str] | None, limit: int, offset: int) -> str:
+        """The rate limits in use as a JSON list, the longest lines first; of one task or all."""
+
     def call_sync(
         self,
         module: str,
@@ -488,6 +516,9 @@ class RustTaskRunnerBuilder:
         timeout_grace: float = 10.0,
         max_recoveries: int | None = None,
         on_concurrency_limit: str = "skip",
+        rate_limit: str | None = None,
+        rate_limit_by: str = "task",
+        rate_limit_burst: int | None = None,
     ) -> None: ...
     def register_foreign_task(
         self,

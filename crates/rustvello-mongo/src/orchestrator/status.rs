@@ -8,10 +8,12 @@ use mongodb::{ClientSession, Database};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{OrchestratorConcurrency, OrchestratorStatus};
 use rustvello_core::publication::RuntimePublication;
+use rustvello_core::rate::RateLimitStore;
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
+use super::rate::{self, Leaving, MongoRateLimits, Runs, RATED};
 use super::{deserialize_record, serialize_record, MongoOrchestrator, AUTO_PURGE_COL, STATUS_COL};
 use crate::connection::{is_duplicate_key, mongo_err};
 use crate::publication::{remove_entries, status_fields, MongoPublication};
@@ -19,7 +21,7 @@ use crate::submission::{forget_submissions, SUBMISSIONS_COL};
 use crate::transaction::{self, TxError};
 
 /// PURGE RECORDS (control, MongoDB): collections holding one invocation's
-/// control records under its `_id`.
+/// control records under its `_id`; the status first.
 const CONTROL_RECORDS: &[&str] = &[
     STATUS_COL,
     super::WAITERS_COL,
@@ -39,15 +41,22 @@ async fn remove_records(
     db: &Database,
     session: &mut ClientSession,
     id: &InvocationId,
-) -> Result<(), TxError> {
+) -> Result<Leaving, TxError> {
+    let status = db
+        .collection::<Document>(STATUS_COL)
+        .find_one_and_delete(doc! { "_id": id.as_str() })
+        .session(&mut *session)
+        .await?;
     let more = [super::PARKED_COL, SUBMISSIONS_COL, AUTO_PURGE_COL];
-    for &collection in CONTROL_RECORDS.iter().chain(&more) {
+    for &collection in CONTROL_RECORDS[1..].iter().chain(&more) {
         db.collection::<Document>(collection)
             .delete_one(doc! { "_id": id.as_str() })
             .session(&mut *session)
             .await?;
     }
-    remove_entries(db, session, id).await
+    let mut leaving = Leaving::new(status.as_ref().is_some_and(rate::is_rated));
+    remove_entries(db, session, id, &mut leaving).await?;
+    Ok(leaving)
 }
 
 #[async_trait]
@@ -63,6 +72,12 @@ impl OrchestratorStatus for MongoOrchestrator {
     fn runtime_publication(&self) -> Option<Arc<dyn RuntimePublication>> {
         let publication = MongoPublication::new(&self.pool)?;
         Some(Arc::new(publication))
+    }
+
+    fn rate_limits(&self) -> Option<Arc<dyn RateLimitStore>> {
+        Some(Arc::new(MongoRateLimits {
+            pool: Arc::clone(&self.pool),
+        }))
     }
 
     async fn register_invocation(&self, call: &CallDTO) -> RustvelloResult<InvocationId> {
@@ -133,7 +148,10 @@ impl OrchestratorStatus for MongoOrchestrator {
             "_id": invocation_id.to_string(),
             "status_name": current_record.status.to_string(),
         };
-        let update = doc! { "$set": status_fields(&new_record)? };
+        let update = doc! {
+            "$set": status_fields(&new_record)?,
+            "$unset": { RATED: "" },
+        };
         let result = col.update_one(filter, update).await.map_err(mongo_err)?;
         if result.matched_count == 0 {
             return Err(RustvelloError::state_backend(
@@ -214,10 +232,12 @@ impl OrchestratorStatus for MongoOrchestrator {
         self.remove_from_concurrency_index(invocation_id).await?;
         if self.pool.transactions() {
             let id = invocation_id.clone();
-            return transaction::run(&self.pool, async move |session| {
+            let leaving = transaction::run(&self.pool, async move |session| {
                 remove_records(&db, session, &id).await
             })
-            .await;
+            .await?;
+            leaving.settle(&self.pool, Runs::Queue).await;
+            return Ok(());
         }
         self.remove_parked_invocation(invocation_id).await?;
         for col_name in CONTROL_RECORDS {
@@ -247,7 +267,10 @@ impl OrchestratorStatus for MongoOrchestrator {
             Self::RETRIES_COL,
             AUTO_PURGE_COL,
             super::PARKED_COL,
-        ] {
+        ]
+        .into_iter()
+        .chain(rate::PURGED)
+        {
             db.collection::<mongodb::bson::Document>(col_name)
                 .delete_many(doc! {})
                 .await

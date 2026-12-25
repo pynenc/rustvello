@@ -1,0 +1,235 @@
+/* ===== RATE LIMITS ===== */
+
+:root {
+  --rate-start: #16809a;
+  --rate-track: #dcebef;
+  /* The same as RATE_WAIT_COLOR in util/status_colors.rs. */
+  --rate-wait: #3d4db7;
+  --rate-wait-track: #e3e5f5;
+}
+
+/* Runs that wait for a rate limit: always this colour with these dots. */
+.rate-swatch,
+.rate-line-fill {
+  background-color: var(--rate-wait);
+  background-image: radial-gradient(
+    circle,
+    rgba(255, 255, 255, 0.8) 1.1px,
+    transparent 1.3px
+  );
+  background-size: 6px 6px;
+}
+.rate-swatch {
+  border-radius: 2px;
+  display: inline-block;
+  height: 12px;
+  vertical-align: -1px;
+  width: 12px;
+}
+
+.rate-number {
+  font-variant-numeric: tabular-nums;
+}
+.rate-figure {
+  color: var(--text-primary);
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.rate-figure small {
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+/* State: an icon and words, so the colour only helps. */
+.rate-state {
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  display: inline-flex;
+  font-size: 12px;
+  font-weight: 600;
+  gap: 0.3rem;
+  padding: 0.15rem 0.45rem;
+  white-space: nowrap;
+}
+.rate-state .material-icons {
+  font-size: 15px;
+}
+.rate-state-holds {
+  background: var(--rate-wait);
+  color: #fff;
+}
+.rate-state-ready {
+  background: var(--rate-wait-track);
+  border-color: var(--rate-wait);
+  color: #26317a;
+}
+.rate-state-limit {
+  background: #fff3cd;
+  border-color: #ffecb5;
+  color: #664d03;
+}
+.rate-state-free {
+  color: #0f5132;
+  padding-left: 0;
+}
+
+/* Starts used of the quota. */
+.rate-meter {
+  background: var(--rate-track);
+  border-radius: 4px;
+  height: 8px;
+  overflow: hidden;
+}
+.rate-meter-fill {
+  background: var(--rate-start);
+  height: 100%;
+}
+.rate-meter-full {
+  background-image: repeating-linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.45) 0 3px,
+    transparent 3px 7px
+  );
+}
+.rate-meter-cell {
+  min-width: 150px;
+}
+
+/* Runs in line, compared with the longest one. */
+.rate-line-track {
+  background: var(--rate-wait-track);
+  border-radius: 3px;
+  display: block;
+  height: 8px;
+  overflow: hidden;
+}
+.rate-line-fill {
+  display: block;
+  height: 100%;
+}
+.rate-line-cell {
+  min-width: 130px;
+}
+
+.rate-summary {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 2.5rem;
+  height: auto;
+}
+.rate-tasks {
+  flex: 1 1 420px;
+  max-width: 900px;
+}
+.rate-task {
+  align-items: center;
+  color: inherit;
+  display: grid;
+  font-size: 12px;
+  gap: 0.75rem;
+  grid-template-columns: minmax(120px, 2fr) 3fr minmax(60px, auto);
+  padding: 0.15rem 0;
+  text-decoration: none;
+}
+.rate-task:hover .rate-task-name,
+.rate-task:focus .rate-task-name {
+  text-decoration: underline;
+}
+.rate-task-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rate-task .rate-number {
+  text-align: right;
+}
+
+.rate-tiles {
+  display: grid;
+  gap: 1rem 1.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+}
+
+.rate-words {
+  display: grid;
+  font-size: 12px;
+  gap: 0.5rem 1.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  margin: 0;
+}
+.rate-words dt {
+  color: var(--text-primary);
+}
+.rate-words dd {
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+/* Charts of one limit. */
+.rate-chart-box {
+  overflow-x: auto;
+}
+.rate-chart {
+  display: block;
+  height: auto;
+  max-width: 1200px;
+  min-width: 640px;
+  width: 100%;
+}
+.rate-chart text {
+  fill: var(--text-secondary);
+  font-size: 11px;
+}
+.rate-grid {
+  stroke: var(--border-color);
+  stroke-width: 1;
+}
+.rate-column {
+  fill: var(--rate-start);
+}
+.rate-column-current {
+  fill: var(--rate-track);
+  stroke: var(--rate-start);
+  stroke-width: 1.5;
+}
+.rate-window:hover .rate-column {
+  filter: brightness(0.85);
+}
+.rate-quota-line {
+  stroke: var(--text-primary);
+  stroke-dasharray: 6 4;
+  stroke-width: 1.5;
+}
+.rate-line {
+  fill: none;
+  stroke: var(--rate-wait);
+  stroke-linejoin: round;
+  stroke-width: 2;
+}
+.rate-line-wash {
+  fill: var(--rate-wait);
+  fill-opacity: 0.35;
+}
+.rate-windows-table {
+  max-height: 320px;
+  max-width: 360px;
+  overflow-y: auto;
+}
+
+@media (forced-colors: active) {
+  .rate-meter,
+  .rate-line-track,
+  .rate-state {
+    border: 1px solid CanvasText;
+  }
+  .rate-meter-fill,
+  .rate-line-fill,
+  .rate-swatch {
+    background-color: Highlight;
+    forced-color-adjust: none;
+  }
+}

@@ -231,11 +231,11 @@ Mermaid source: [`_static/invocation-status-fsm.mmd`](_static/invocation-status-
 
 ### Configuration
 
-| Struct          | Key Fields                                                                                                                                                            |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AppConfig`     | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`                  |
-| `TaskConfig`    | `max_retries`, `concurrency_control`, `running_concurrency`, `registration_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `on_concurrency_limit` |
-| `PayloadConfig` | `inline_threshold`, `max_payload_size`, `cache_bytes`, `compression_level`, `sweep_grace_secs` (see {doc}`payloads`)                                                  |
+| Struct          | Key Fields                                                                                                                                                                          |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AppConfig`     | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`                                |
+| `TaskConfig`    | `max_retries`, `concurrency_control`, `running_concurrency`, `registration_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `on_concurrency_limit`, `rate_limit` |
+| `PayloadConfig` | `inline_threshold`, `max_payload_size`, `cache_bytes`, `compression_level`, `sweep_grace_secs` (see {doc}`payloads`)                                                                |
 
 ---
 
@@ -454,6 +454,9 @@ Supported attributes:
 | `is_workflow_task`         | `bool`   | Workflow marker set by the workflow macro or adapters                |
 | `blocking`                 | `bool`   | Move potentially blocking synchronous work off Tokio runtime threads |
 | `on_concurrency_limit`     | `&str`   | `"skip"` (default) or `"wait"`; see {doc}`configuration/index`       |
+| `rate_limit`               | `&str`   | Most starts per period, for example `"10/m"`; see {doc}`rate-limits` |
+| `rate_limit_by`            | `&str`   | `"task"` (default) or `"keys"`                                       |
+| `rate_limit_burst`         | `u32`    | Starts allowed at once after a quiet time                            |
 
 ### Runner Control Plane and Executors
 
@@ -524,6 +527,25 @@ ends:
   one chosen message: there a run that never started is taken by its id.
 - It is a worker of its own, with an id, a heartbeat and the class `LentWorker`, so
   recovery works as for the others. `max_lent_slots` limits how many a runner has.
+
+#### Rate limits
+
+{doc}`rate-limits` is the guide for users. Inside (`rustvello_core::rate`):
+
+- **One time per key.** The algorithm is GCRA (generic cell rate algorithm), a token bucket
+  stored as the time of the next free start. Checking and using up a start is one atomic
+  update of the key's record, when a worker takes a run.
+- **A line per key.** A submitted run of a limited task joins the line of its key. Only the
+  first runs of the line, as many as the burst, are in their queue, with a not-before time.
+  Workers are never offered the others, so a long line does not slow their polls. Every start
+  and every cancelled run calls the next one.
+- **Repair.** The maintenance pass (`recovery_check_interval_seconds`, 60 seconds by default)
+  counts the lines again. This makes up for a worker that died, or an older one that took a
+  run without calling the next.
+- **Two ways to take a start.** `RuntimePublication::claim_rated` does it together with the
+  status, where a backend can (`limits_rates()`). Elsewhere the engine takes the start from
+  the `RateLimitStore` first and sets the status after it, so a crash in between wastes a
+  start but never adds one.
 
 At most `num_workers` times the depth of the waits are open, and about `num_workers` of
 them compute.

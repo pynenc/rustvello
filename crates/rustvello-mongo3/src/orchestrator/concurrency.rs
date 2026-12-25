@@ -1,8 +1,5 @@
 use async_trait::async_trait;
-use mongodb::{
-    bson::doc,
-    error::{ErrorKind, WriteFailure},
-};
+use mongodb::bson::doc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::{sleep, Duration};
 
@@ -14,19 +11,12 @@ use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::status::ConcurrencyControlType;
 
 use super::{cc_pair_mongo_key, Mongo3Orchestrator, CC_COL, PARKED_COL, STATUS_COL};
-use crate::connection::mongo_err;
+use crate::connection::{is_duplicate_key, mongo_err};
 
 const CC_LOCK_ID: &str = "__rustvello_concurrency_lock__";
 const CC_LOCK_TIMEOUT_MS: i64 = 5_000;
 const CC_LOCK_ATTEMPTS: usize = 500;
 static CC_LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
-    matches!(
-        error.kind.as_ref(),
-        ErrorKind::Write(WriteFailure::WriteError(write_error)) if write_error.code == 11_000
-    )
-}
 
 impl Mongo3Orchestrator {
     async fn acquire_concurrency_lock(

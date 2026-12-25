@@ -31,3 +31,31 @@
   </table>
 </div>
 {% endif %}
+{% if let Some(waiting) = rate_waiting %}{% if waiting.total > 0 %}
+<h6 class="section-title mt-3">
+  <span class="rate-swatch" aria-hidden="true"></span>
+  Waiting for a rate limit
+</h6>
+<div class="small text-muted mb-2">
+  {{ waiting.text() }} {{ waiting.verb() }}. No worker is offered them before
+  their time. The next to start are already called, and count in their queue too.
+</div>
+<div class="table-responsive">
+  <table class="table table-hover table-sm mb-0">
+    <thead>
+      <tr>
+        <th>Task</th>
+        <th>Runs in line</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for task in waiting.tasks %}
+      <tr>
+        <td><a href="{{ task.url }}" class="text-decoration-none"><code>{{ task.task_id }}</code></a></td>
+        <td class="rate-number">{{ task.count() }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}{% endif %}

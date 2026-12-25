@@ -6,7 +6,8 @@ use mongodb::bson::oid::ObjectId;
 use mongodb::bson::{doc, Document};
 use mongodb::error::{ErrorKind, WriteFailure};
 use mongodb::options::{
-    Acknowledgment, ClientOptions, DatabaseOptions, ReadPreference, SelectionCriteria, WriteConcern,
+    Acknowledgment, ClientOptions, DatabaseOptions, IndexOptions, ReadPreference,
+    SelectionCriteria, WriteConcern,
 };
 use mongodb::{Client, Database, IndexModel};
 use tokio::sync::OnceCell;
@@ -14,6 +15,9 @@ use tokio::sync::OnceCell;
 use rustvello_core::error::{InfraErrorKind, RustvelloError, RustvelloResult};
 use rustvello_core::guarantees::{MONGODB, MONGODB_STANDALONE};
 use rustvello_core::publication::PublicationDomain;
+
+use crate::broker::QUEUE_COL;
+use crate::orchestrator::rate::{self, Runs, LIMITS_COL, LINE, RUNS_COL, STARTS_COL};
 
 /// MongoDB refuses a longer application name.
 const MAX_APP_NAME_BYTES: usize = 128;
@@ -363,6 +367,9 @@ const COLLECTIONS: &[&str] = &[
     "payload_chunks",
     "payload_holders",
     "payloads",
+    "rate_limits",
+    "rate_runs",
+    "rate_starts",
     "state_app_infos",
     "state_calls",
     "state_errors",
@@ -511,6 +518,34 @@ fn indexes() -> Vec<(&'static str, Vec<Document>)> {
             crate::join::JOIN_COL,
             vec![doc! { "members": 1 }, doc! { "state": 1, "created_at": 1 }],
         ),
+        // Rate limits: pages of the monitor, keys to forget, runs in a line.
+        (
+            LIMITS_COL,
+            vec![
+                rate::page_index(false),
+                rate::page_index(true),
+                rate::idle_index(),
+            ],
+        ),
+        (STARTS_COL, vec![doc! { "expires_at": 1 }]),
+        (RUNS_COL, vec![Runs::Own.index()]),
+    ]
+}
+
+/// Indexes with only the documents that match a filter: a run without a rate limit
+/// and a key without a line cost them nothing.
+fn partial_indexes() -> Vec<(&'static str, Document, Document)> {
+    vec![
+        (
+            QUEUE_COL,
+            Runs::Queue.index(),
+            doc! { LINE: { "$exists": true } },
+        ),
+        (
+            LIMITS_COL,
+            rate::open_lines_index(),
+            doc! { "line": { "$gt": 0 } },
+        ),
     ]
 }
 
@@ -521,6 +556,14 @@ async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             .map(|keys| IndexModel::builder().keys(keys).build());
         db.collection::<Document>(collection)
             .create_indexes(models)
+            .await?;
+    }
+    for (collection, keys, filter) in partial_indexes() {
+        let options = IndexOptions::builder()
+            .partial_filter_expression(filter)
+            .build();
+        db.collection::<Document>(collection)
+            .create_index(IndexModel::builder().keys(keys).options(options).build())
             .await?;
     }
     Ok(())
@@ -643,7 +686,9 @@ mod tests {
 
     #[test]
     fn every_indexed_collection_is_created_first() {
-        for (collection, _) in indexes() {
+        let partial = partial_indexes().into_iter().map(|(name, _, _)| name);
+        let all = indexes().into_iter().map(|(name, _)| name).chain(partial);
+        for collection in all {
             assert!(COLLECTIONS.contains(&collection), "{collection} is missing");
         }
     }

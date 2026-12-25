@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::telemetry::TelemetryEmitter;
 use rustvello::app::RustvelloApp;
 use rustvello_core::error::RustvelloError;
-use rustvello_core::observability::EventLevel;
+use rustvello_core::rate::RateLimitQuery;
 use rustvello_core::suspension::SignalOutcome;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{TaskId, TaskLanguage};
@@ -77,7 +77,7 @@ impl PyRustvello {
             shared_runtime()?.block_on(async {
                 app.lock()
                     .await
-                    .add_shared_event_emitter(EventLevel::TaskLifecycle, shared);
+                    .add_shared_event_emitter(crate::telemetry::LEVEL, shared);
                 Ok::<(), PyErr>(())
             })
         })?;
@@ -433,6 +433,38 @@ impl PyRustvello {
                     .await
                     .require_crash_consistent_publication()
                     .map_err(to_py_err)
+            })
+        })
+    }
+
+    /// The rate limits in use as a JSON list of `RateLimitView`, the longest lines
+    /// first; those of one task `(language, module, name)`, or all.
+    fn rate_limits(
+        &self,
+        py: Python<'_>,
+        task: Option<(String, String, String)>,
+        limit: usize,
+        offset: usize,
+    ) -> PyResult<String> {
+        let query = RateLimitQuery {
+            task_id: task
+                .map(|(language, module, name)| parse_task_id(&language, &module, &name))
+                .transpose()?,
+            limit,
+            offset,
+        };
+        let app = Arc::clone(&self.inner);
+        let page = py.detach(|| {
+            shared_runtime()?
+                .block_on(async {
+                    let app = app.lock().await;
+                    app.rate_limits(&query).await
+                })
+                .map_err(to_py_err)
+        })?;
+        serde_json::to_string(&page.rate_limits).map_err(|error| {
+            to_py_err(RustvelloError::Serialization {
+                message: error.to_string(),
             })
         })
     }

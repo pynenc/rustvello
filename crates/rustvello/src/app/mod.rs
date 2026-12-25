@@ -1,5 +1,8 @@
 mod delegation;
 mod joins;
+mod rate;
+#[cfg(all(test, feature = "mem"))]
+mod rate_tests;
 mod submission;
 
 pub use joins::{

@@ -109,7 +109,7 @@ The original `add` function is preserved unchanged for direct calls.
 Apply at the macro level:
 
 ```rust
-#[rustvello::task(concurrency = "keys", key_arguments = ["user_id"])]
+#[rustvello::task(concurrency = "argument", key_arguments = ["user_id"])]
 fn update_user_profile(user_id: u64, data: String) -> String { ... }
 ```
 

@@ -272,6 +272,8 @@ impl Fixture {
         let change = match role {
             "submit" => return publication.submit(self.submission()).await.map(drop),
             "block" => return publication.submit_block(self.block()).await.map(drop),
+            "submit_rated" => return self.submit_rated().await.map(drop),
+            "claim_rated" => return self.claim_rated(&self.id, None).await.map(drop),
             "claim" => {
                 let delivery = self.deliver().await.unwrap();
                 assert!(self.take(&self.id).await);
@@ -301,6 +303,7 @@ impl Fixture {
                     .await
                     .map(drop)
             }
+            "cancel_rated" => PublicationChange::Status(Status::Cancelled),
             "running" => PublicationChange::Status(Status::Running),
             "success" => PublicationChange::Success("\"exact result\"".into()),
             "failure" => PublicationChange::Failure(failure()),

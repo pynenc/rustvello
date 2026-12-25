@@ -1,6 +1,7 @@
 mod blocking;
 mod concurrency;
 mod query;
+mod rate;
 mod recovery;
 mod status;
 
@@ -60,6 +61,8 @@ pub struct OrchestratorState {
     pub(crate) parked_by_id: HashMap<Arc<str>, (TaskId, String)>,
     /// The same schedule ordered by time, so a purge pass reads only due entries.
     pub(crate) auto_purge_by_time: BTreeSet<(DateTime<Utc>, Arc<str>)>,
+    /// Rate limits and the runs in their lines.
+    pub(crate) rates: rate::RateLines,
 }
 
 /// Remove `member` from the set of `key`, and the set with its last member.
@@ -126,13 +129,14 @@ impl OrchestratorState {
 
 pub struct MemOrchestrator {
     /// Internal state. Use query/mutation methods instead of direct access.
-    pub(crate) state: Mutex<OrchestratorState>,
+    /// Shared with the rate limit store.
+    pub(crate) state: Arc<Mutex<OrchestratorState>>,
 }
 
 impl MemOrchestrator {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(OrchestratorState {
+            state: Arc::new(Mutex::new(OrchestratorState {
                 invocations: HashMap::with_capacity(64),
                 status_records: HashMap::with_capacity(64),
                 task_invocations: HashMap::with_capacity(8),
@@ -152,7 +156,8 @@ impl MemOrchestrator {
                 parked: HashMap::new(),
                 parked_by_id: HashMap::new(),
                 auto_purge_by_time: BTreeSet::new(),
-            }),
+                rates: rate::RateLines::default(),
+            })),
         }
     }
 }

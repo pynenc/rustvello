@@ -15,9 +15,10 @@ use rustvello_core::context::{
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::middleware::TaskMiddleware;
 use rustvello_core::observability::{
-    EventEmitter, LastResult, TaskAttemptContext, TaskLifecycleEvent, WorkerTelemetryContext,
-    WorkflowLifecycleEvent,
+    EventEmitter, LastResult, RateLimitEvent, TaskAttemptContext, TaskLifecycleEvent,
+    WorkerTelemetryContext, WorkflowLifecycleEvent,
 };
+use rustvello_core::rate::RatedClaim;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::steps::Suspended;
 use rustvello_core::waiting::WaitHandle;
@@ -155,7 +156,14 @@ async fn execute_invocation_scoped(
     // --- 1. Claim ownership ---
     let invocation_id = &candidate.invocation_id;
     match deps.lifecycle.take(candidate, worker_runner_id).await {
-        Ok(_) => {}
+        Ok(claim) => {
+            report_rate_limit(deps, candidate, worker_ctx, &claim);
+            if matches!(claim, RatedClaim::Waiting { .. }) {
+                tracing::debug!("over its rate limit; it waits for its turn");
+                // Nothing to release: it keeps its concurrency place.
+                return Ok(());
+            }
+        }
         Err(RustvelloError::InvalidStatusTransition {
             from_status,
             to_status,
@@ -677,6 +685,30 @@ async fn execute_invocation_scoped(
     }
 
     Ok(())
+}
+
+/// Report a run that its rate limit held back, or that starts after it was.
+fn report_rate_limit(
+    deps: &ExecutionDeps,
+    candidate: &Candidate,
+    worker_ctx: &RunnerContext,
+    claim: &RatedClaim,
+) {
+    let Some(rate) = &candidate.rate else {
+        return;
+    };
+    let task_id = rate.key.task_id.clone();
+    let worker = WorkerTelemetryContext::from(worker_ctx);
+    let event = match claim {
+        // Called runs start when they are due, so this is one that just joined.
+        RatedClaim::Waiting { .. } => RateLimitEvent::delayed(worker, task_id),
+        RatedClaim::Started {
+            waited: Some(waited),
+            ..
+        } => RateLimitEvent::started(worker, task_id, *waited),
+        _ => return,
+    };
+    deps.emitter.on_rate_limit(&event);
 }
 
 /// Put a waiting workflow back in its queue and free the worker.

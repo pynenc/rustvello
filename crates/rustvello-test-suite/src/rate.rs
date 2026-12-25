@@ -997,7 +997,12 @@ pub async fn test_a_refusal_writes_no_status(line: Arc<Line>) {
         let (line, config) = (Arc::clone(&line), one_place.clone());
         async move {
             line.orchestrator()
-                .try_acquire_concurrency_slot(&id, &test_task_id("refusal"), &config, None)
+                .try_acquire_concurrency_slot(
+                    &id,
+                    &test_task_id("refusal"),
+                    &config,
+                    Some(&SerializedArguments::new()),
+                )
                 .await
                 .unwrap()
         }
@@ -1174,7 +1179,12 @@ pub async fn test_dropped_and_parked_runs_leave_the_line(line: Arc<Line>) {
     one_place.running_concurrency = Some(1);
     assert!(line
         .orchestrator()
-        .try_acquire_concurrency_slot(&ids[0], &task, &one_place, None)
+        .try_acquire_concurrency_slot(
+            &ids[0],
+            &task,
+            &one_place,
+            Some(&SerializedArguments::new())
+        )
         .await
         .unwrap());
 

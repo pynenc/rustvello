@@ -11,12 +11,17 @@
 //! share: MongoDB keeps the transaction of a killed worker open for a while, and
 //! what it wrote stays blocked. The place under a concurrency limit is shared, so
 //! it is given back after the commit.
+//!
+//! The line of a rate limit is shared too. A claim spends the start before it takes
+//! the run ([`rate::decide`]), and whatever leaves a line is counted, and the next
+//! runs called, after it is saved ([`Leaving`]).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::future::join;
 use futures_util::TryStreamExt;
 use mongodb::bson::oid::ObjectId;
 use mongodb::bson::{doc, Bson, Document};
@@ -30,6 +35,7 @@ use rustvello_core::publication::{
     PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
     SubmissionPublication, SuspendPublication,
 };
+use rustvello_core::rate::{waited_message, RateRequest, RatedClaim};
 use rustvello_core::suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY};
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::{
@@ -42,8 +48,9 @@ use crate::broker::{due_at_once, DELIVERY_FIELD, QUEUE_COL};
 use crate::connection::{is_duplicate_key, mongo_err, MongoPool};
 use crate::failpoints::boundary;
 use crate::orchestrator::{
-    concurrency, deserialize_record, parking, serialize_record, MongoOrchestrator, AUTO_PURGE_COL,
-    STATUS_COL,
+    concurrency, deserialize_record, parking,
+    rate::{self, Leaving, Runs, LINE, RATED},
+    serialize_record, MongoOrchestrator, AUTO_PURGE_COL, STATUS_COL,
 };
 use crate::state_backend::{
     error_fields, history_document, payload_field, result_fields, workflow_data_fields,
@@ -155,6 +162,8 @@ pub(crate) struct Locked {
     at: DateTime<Utc>,
     task: String,
     pending_history: Option<ObjectId>,
+    /// The run may be in the line of a rate limit.
+    rated: bool,
 }
 
 impl Locked {
@@ -191,6 +200,7 @@ pub(crate) async fn lock(
             .map_err(|e| RustvelloError::state_backend(e.to_string()))?
             .to_owned(),
         pending_history: document.get_object_id(PENDING_HISTORY).ok(),
+        rated: rate::is_rated(&document),
     })
 }
 
@@ -244,12 +254,12 @@ async fn transition(
     db.collection::<Document>(STATUS_COL)
         .update_one(
             doc! { "_id": id.as_str() },
-            doc! { "$set": status_fields(&record)? },
+            doc! { "$set": status_fields(&record)?, "$unset": { RATED: "" } },
         )
         .session(&mut *session)
         .await?;
     db.collection::<Document>(HISTORY_COL)
-        .insert_one(history_entry(id, &record, runner)?)
+        .insert_one(history_entry(id, &record, runner, None)?)
         .session(&mut *session)
         .await?;
     Ok(record)
@@ -259,9 +269,10 @@ fn history_entry(
     id: &InvocationId,
     record: &InvocationStatusRecord,
     runner: &RunnerId,
+    message: Option<String>,
 ) -> RustvelloResult<Document> {
     history_document(
-        &InvocationHistory::new(id.clone(), record.clone(), None).with_runner(runner.clone()),
+        &InvocationHistory::new(id.clone(), record.clone(), message).with_runner(runner.clone()),
     )
 }
 
@@ -270,12 +281,13 @@ fn pending_entry(
     entry: ObjectId,
     id: &InvocationId,
     record: &InvocationStatusRecord,
+    message: Option<String>,
 ) -> RustvelloResult<Document> {
     let owner = record
         .runner_id
         .as_ref()
         .ok_or_else(|| RustvelloError::state_backend("a PENDING status has no runner"))?;
-    let mut document = history_entry(id, record, owner)?;
+    let mut document = history_entry(id, record, owner, message)?;
     document.insert("_id", entry);
     Ok(document)
 }
@@ -286,8 +298,9 @@ async fn publish(
     session: &mut ClientSession,
     id: &InvocationId,
     entry: Document,
+    leaving: &mut Leaving,
 ) -> Result<(), TxError> {
-    remove_entries(db, session, id).await?;
+    remove_entries(db, session, id, leaving).await?;
     db.collection::<Document>(QUEUE_COL)
         .insert_one(entry)
         .session(&mut *session)
@@ -295,15 +308,27 @@ async fn publish(
     Ok(())
 }
 
+/// Remove the queue entries of the run. If it may be in a line, `leaving` learns in
+/// which one; any other run costs one statement.
 pub(crate) async fn remove_entries(
     db: &Database,
     session: &mut ClientSession,
     id: &InvocationId,
+    leaving: &mut Leaving,
 ) -> Result<(), TxError> {
-    db.collection::<Document>(QUEUE_COL)
-        .delete_many(doc! { "invocation_id": id.as_str() })
+    let queue = db.collection::<Document>(QUEUE_COL);
+    let entries = doc! { "invocation_id": id.as_str() };
+    if !leaving.rated {
+        queue.delete_many(entries).session(&mut *session).await?;
+        return Ok(());
+    }
+    while let Some(entry) = queue
+        .find_one_and_delete(entries.clone())
         .session(&mut *session)
-        .await?;
+        .await?
+    {
+        leaving.add(&entry);
+    }
     Ok(())
 }
 
@@ -322,8 +347,28 @@ enum Offer {
     Entry(i64),
 }
 
+async fn read_status(db: &Database, id: &InvocationId) -> RustvelloResult<Document> {
+    db.collection::<Document>(STATUS_COL)
+        .find_one(doc! { "_id": id.as_str() })
+        .await
+        .map_err(mongo_err)?
+        .ok_or_else(|| RustvelloError::InvocationNotFound {
+            invocation_id: id.clone(),
+        })
+}
+
 fn delivered_entry(id: &InvocationId, entry: i64) -> Document {
     doc! { "invocation_id": id.as_str(), DELIVERY_FIELD: entry }
+}
+
+/// The record of a run that `runner` takes.
+fn pending_record(
+    id: &InvocationId,
+    runner: &RunnerId,
+    old: &InvocationStatusRecord,
+) -> RustvelloResult<InvocationStatusRecord> {
+    status_record_transition(Some(old), InvocationStatus::Pending, Some(runner))
+        .map_err(|e| status_machine_error_to_rustvello(e, id, old.status))
 }
 
 /// The update that takes a run, on the server's clock. The record is stored as
@@ -334,8 +379,7 @@ fn pending_update(
     old: &InvocationStatusRecord,
     history: ObjectId,
 ) -> RustvelloResult<Document> {
-    let record = status_record_transition(Some(old), InvocationStatus::Pending, Some(runner))
-        .map_err(|e| status_machine_error_to_rustvello(e, id, old.status))?;
+    let record = pending_record(id, runner, old)?;
     let text = serialize_record(&record)?;
     let time = serde_json::to_string(&record.timestamp)
         .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
@@ -374,37 +418,44 @@ impl MongoPublication {
     ) -> RustvelloResult<InvocationStatusRecord> {
         boundary("status.PENDING.before_begin", id.as_str()).await?;
         let db = self.pool.db().await?;
-        let queue = db.collection::<Document>(QUEUE_COL);
         // Remove only an entry from before the claim. If this worker stalls after
         // it, recovery may have queued the run again.
         let used = if let Offer::Entry(entry) = offer {
-            delivered_entry(id, entry)
+            vec![delivered_entry(id, entry)]
         } else {
-            let entries: Vec<Document> = queue
+            db.collection::<Document>(QUEUE_COL)
                 .find(doc! { "invocation_id": id.as_str() })
                 .projection(doc! { "_id": 1 })
                 .await
                 .map_err(mongo_err)?
                 .try_collect()
                 .await
-                .map_err(mongo_err)?;
-            let ids: Vec<Bson> = entries
-                .iter()
-                .filter_map(|entry| entry.get("_id").cloned())
-                .collect();
-            doc! { "_id": { "$in": ids } }
+                .map_err(mongo_err)?
         };
+        let (record, leaving) = self.take(&db, id, runner, offer, used, None).await?;
+        // Only if the task had a rate limit until now.
+        leaving.settle(&self.pool, Runs::Queue).await;
+        Ok(record)
+    }
+
+    /// `used`: a filter for each queue entry to remove. `message` is for the history.
+    async fn take(
+        &self,
+        db: &Database,
+        id: &InvocationId,
+        runner: &RunnerId,
+        offer: Offer,
+        used: Vec<Document>,
+        message: Option<String>,
+    ) -> RustvelloResult<(InvocationStatusRecord, Leaving)> {
         let history = ObjectId::new();
-        let record = self.set_pending(&db, id, runner, offer, history).await?;
+        let record = self.set_pending(db, id, runner, offer, history).await?;
         boundary("status.PENDING.status", id.as_str()).await?;
-        if let Err(error) = queue.delete_many(used).await {
-            // The status refuses it, and the end of the attempt removes it.
-            tracing::warn!(invocation = %id, "a used queue entry was not removed: {error}");
-        }
+        let leaving = self.remove_used(id, used).await;
         boundary("status.PENDING.queue", id.as_str()).await?;
         match db
             .collection::<Document>(HISTORY_COL)
-            .insert_one(pending_entry(history, id, &record)?)
+            .insert_one(pending_entry(history, id, &record, message)?)
             .await
         {
             // This worker was slow, and recovery has written it.
@@ -414,7 +465,97 @@ impl MongoPublication {
             }
         }
         boundary("status.PENDING.after_commit", id.as_str()).await?;
-        Ok(record)
+        Ok((record, leaving))
+    }
+
+    async fn remove_used(&self, id: &InvocationId, used: Vec<Document>) -> Leaving {
+        let mut leaving = Leaving::default();
+        for entry in used {
+            match rate::remove_one(&self.pool, Runs::Queue, entry).await {
+                Ok(entry) => entry.iter().for_each(|entry| leaving.add(entry)),
+                // The status refuses it, and the end of the attempt removes it.
+                Err(error) => tracing::warn!(
+                    invocation = %id,
+                    "a used queue entry was not removed: {error}"
+                ),
+            }
+        }
+        leaving
+    }
+
+    /// Spend a start, then take the run as [`Self::claim`] does; or put it in the
+    /// line.
+    async fn claim_with_rate(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        offer: Offer,
+        request: &RateRequest,
+    ) -> RustvelloResult<RatedClaim> {
+        boundary("claim_rated.before_begin", id.as_str()).await?;
+        let db = self.pool.db().await?;
+        let status = read_status(&db, id).await?;
+        let old = stored_record(&status)?;
+        // Read after the status, as in `set_pending`.
+        let mut entries = rate::entries(&self.pool, Runs::Queue, id).await?;
+        match offer {
+            Offer::NotStarted => require_not_started(id, old.status)?,
+            Offer::Entry(entry)
+                if old.status == InvocationStatus::Retry
+                    && entries.iter().all(|own| own.delivery != Some(entry)) =>
+            {
+                return Err(claim_refused(id, old.status));
+            }
+            Offer::Any | Offer::Entry(_) => {}
+        }
+        pending_record(id, runner, &old)?;
+        // A run has one entry, unless something queued it twice.
+        let more = entries.split_off(entries.len().min(1));
+        let more: Vec<Document> = more.into_iter().map(|entry| entry.named).collect();
+        let own = entries.pop();
+        if own.as_ref().is_some_and(|own| own.waits) {
+            let leaving = self.remove_used(id, more).await;
+            leaving.settle(&self.pool, Runs::Queue).await;
+            return Ok(RatedClaim::waiting(None));
+        }
+
+        let line = rate::line_of(&request.key);
+        let called = own.as_ref().is_some_and(|own| own.is_in(&line));
+        let key = rate::decide(&self.pool, request, called).await?;
+        boundary("claim_rated.spent", id.as_str()).await?;
+        if !key.started {
+            let record = Some(record_text(&status)?);
+            let refused = rate::refuse(
+                &self.pool,
+                Runs::Queue,
+                id,
+                own.as_ref(),
+                request,
+                &key,
+                record,
+            )
+            .await?;
+            if !refused.in_line {
+                return Err(claim_refused(id, old.status));
+            }
+            let leaving = self.remove_used(id, more).await;
+            leaving.settle(&self.pool, Runs::Queue).await;
+            return Ok(RatedClaim::waiting(refused.due.map(rate::time)));
+        }
+
+        let since = own.as_ref().and_then(|own| own.since(&line));
+        let message = since.map(|since| waited_message(rate::time(since)));
+        let used = own.into_iter().map(|own| own.named).chain(more).collect();
+        let (record, leaving) = self.take(&db, id, runner, offer, used, message).await?;
+        join(
+            rate::count_start(&self.pool, &request.key, &key),
+            leaving.settle(&self.pool, Runs::Queue),
+        )
+        .await;
+        Ok(RatedClaim::started(
+            record,
+            since.map(|since| key.waited(since)),
+        ))
     }
 
     /// The step that decides who gets the run.
@@ -454,13 +595,7 @@ impl MongoPublication {
             if let Some(document) = taken {
                 return stored_record(&document);
             }
-            let document = statuses
-                .find_one(doc! { "_id": id.as_str() })
-                .await
-                .map_err(mongo_err)?
-                .ok_or_else(|| RustvelloError::InvocationNotFound {
-                    invocation_id: id.clone(),
-                })?;
+            let document = read_status(db, id).await?;
             old = stored_record(&document)?;
             match offer {
                 Offer::NotStarted => require_not_started(id, old.status)?,
@@ -501,6 +636,7 @@ struct Change {
 struct Changed {
     record: InvocationStatusRecord,
     was: InvocationStatus,
+    leaving: Leaving,
 }
 
 fn operation(change: &PublicationChange) -> String {
@@ -555,6 +691,7 @@ impl Change {
         let (db, id, runner) = (&self.db, &self.id, &self.runner);
         let mut locked = lock(db, session, id).await?;
         let was = locked.record.status;
+        let mut leaving = Leaving::new(locked.rated);
         let status = new_status(&self.change);
         if let PublicationChange::Recover {
             status: recovery,
@@ -601,22 +738,26 @@ impl Change {
         let record = transition(db, session, id, runner, &locked.record, status, locked.at).await?;
         self.boundary("status_history").await?;
 
-        let delay = self.store_details(session).await?;
+        let delay = self.store_details(session, &mut leaving).await?;
         if let Some(route) = new_route(&self.change) {
             validate_route(route)?;
             let not_before = delay.map(|delay| due_after(locked.at, delay));
             let entry = queue_entry(id, &locked.task, route, not_before);
-            publish(db, session, id, entry).await?;
+            publish(db, session, id, entry, &mut leaving).await?;
             self.boundary("queue").await?;
         }
         if was == InvocationStatus::ConcurrencyControlled {
             parking::unpark(&self.pool, session, id).await?;
         }
         if status.is_terminal() {
-            self.finish(session, &record).await?;
+            self.finish(session, &record, &mut leaving).await?;
         }
         self.boundary("before_commit").await?;
-        Ok(Some(Changed { record, was }))
+        Ok(Some(Changed {
+            record,
+            was,
+            leaving,
+        }))
     }
 
     async fn is_stale(
@@ -671,7 +812,7 @@ impl Change {
             .is_some();
         if !written {
             history
-                .insert_one(pending_entry(entry, &self.id, &locked.record)?)
+                .insert_one(pending_entry(entry, &self.id, &locked.record, None)?)
                 .session(&mut *session)
                 .await?;
         }
@@ -683,6 +824,7 @@ impl Change {
     async fn store_details(
         &self,
         session: &mut ClientSession,
+        leaving: &mut Leaving,
     ) -> Result<Option<Duration>, TxError> {
         let (db, id) = (&self.db, self.id.as_str());
         match &self.change {
@@ -718,7 +860,7 @@ impl Change {
                 })
             }
             PublicationChange::Park(parked) => {
-                remove_entries(db, session, &self.id).await?;
+                remove_entries(db, session, &self.id, leaving).await?;
                 parking::park(&self.pool, session, parked).await?;
                 self.boundary("parked").await?;
                 Ok(None)
@@ -743,9 +885,10 @@ impl Change {
         &self,
         session: &mut ClientSession,
         record: &InvocationStatusRecord,
+        leaving: &mut Leaving,
     ) -> Result<(), TxError> {
         let (db, id) = (&self.db, self.id.as_str());
-        remove_entries(db, session, &self.id).await?;
+        remove_entries(db, session, &self.id, leaving).await?;
         db.collection::<Document>(MongoOrchestrator::WAITERS_COL)
             .delete_one(doc! { "_id": id })
             .session(&mut *session)
@@ -826,7 +969,8 @@ async fn store_signal(
     {
         db.collection::<Document>(QUEUE_COL)
             .update_many(
-                doc! { "invocation_id": workflow.as_str() },
+                // One in the line of a rate limit comes when it is called.
+                doc! { "invocation_id": workflow.as_str(), LINE: Bson::Null },
                 doc! { "$set": { "not_before": due_at_once() } },
             )
             .session(&mut *session)
@@ -926,6 +1070,23 @@ impl RuntimePublication for MongoPublication {
         self.claim(id, runner, Offer::Entry(entry)).await.map(Some)
     }
 
+    fn limits_rates(&self) -> bool {
+        true
+    }
+
+    async fn claim_rated(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: Option<i64>,
+        rate: &RateRequest,
+    ) -> RustvelloResult<Option<RatedClaim>> {
+        let offer = entry.map_or(Offer::NotStarted, Offer::Entry);
+        self.claim_with_rate(id, runner, offer, rate)
+            .await
+            .map(Some)
+    }
+
     async fn begin_execution(
         &self,
         id: &InvocationId,
@@ -988,7 +1149,12 @@ impl RuntimePublication for MongoPublication {
         };
         let changed =
             transaction::run(&self.pool, async move |session| job.apply(session).await).await?;
-        let Some(Changed { record, was }) = changed else {
+        let Some(Changed {
+            record,
+            was,
+            leaving,
+        }) = changed
+        else {
             return Ok(None);
         };
         boundary(&format!("{operation}.after_commit"), id.as_str()).await?;
@@ -1000,6 +1166,7 @@ impl RuntimePublication for MongoPublication {
                 tracing::warn!(invocation = %id, "a concurrency place was not freed: {error}");
             }
         }
+        leaving.settle(&self.pool, Runs::Queue).await;
         boundary(&format!("{operation}.wake"), id.as_str()).await?;
         Ok(Some(record))
     }

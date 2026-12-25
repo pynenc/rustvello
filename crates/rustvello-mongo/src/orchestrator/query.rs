@@ -9,6 +9,7 @@ use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
 use rustvello_proto::status::InvocationStatus;
 
+use super::rate::RATED;
 use super::{concurrency, status_names, MongoOrchestrator, STATUS_COL, WAITERS_COL};
 use crate::connection::mongo_err;
 
@@ -38,7 +39,8 @@ fn of_task(task_id: Option<&TaskId>, statuses: Option<&[InvocationStatus]>) -> D
 
 /// Runs in one of `statuses` that somebody waits for and that wait for nobody, by
 /// id. The status comes before the second lookup: a run that waits itself is
-/// nearly always running, and may wait for thousands.
+/// nearly always running, and may wait for thousands. A run in the line of a rate
+/// limit is left out.
 fn waited_for(statuses: &[InvocationStatus], limit: usize) -> Vec<Document> {
     vec![
         doc! { "$match": { "waiters": { "$type": "string" } } },
@@ -50,7 +52,10 @@ fn waited_for(statuses: &[InvocationStatus], limit: usize) -> Vec<Document> {
             "foreignField": "_id",
             "as": "run",
         } },
-        doc! { "$match": { "run.status_name": { "$in": status_names(statuses) } } },
+        doc! { "$match": {
+            "run.status_name": { "$in": status_names(statuses) },
+            format!("run.{RATED}"): { "$ne": true },
+        } },
         doc! { "$project": { "_id": 1 } },
         doc! { "$lookup": {
             "from": WAITERS_COL,

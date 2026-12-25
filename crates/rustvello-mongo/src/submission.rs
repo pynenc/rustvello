@@ -4,6 +4,9 @@
 //! only write documents of its own runs: the arguments, the runner, and the entries
 //! for `registration_concurrency`. If the transaction then fails, they are left
 //! over: other runs use the same ones, or a later cleanup removes them.
+//!
+//! A run with a rate limit is counted in its line before the transaction, saved as
+//! waiting in it, and the next runs of the line are called after it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -23,6 +26,7 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 use crate::broker::QUEUE_COL;
 use crate::connection::{is_duplicate_key, mongo_err, MongoPool};
 use crate::failpoints::boundary;
+use crate::orchestrator::rate::{waiting_entry, Joining, Runs, RATED};
 use crate::orchestrator::{MongoOrchestrator, STATUS_COL};
 use crate::payload_store::only_duplicates;
 use crate::publication::{
@@ -64,6 +68,9 @@ fn identity(submission: &SubmissionPublication) -> RustvelloResult<String> {
         return Err(invalid("invocation and call identities differ"));
     }
     validate_route(&submission.route)?;
+    if let Some(rate) = &submission.rate {
+        validate_route(&rate.route)?;
+    }
     serde_json::to_string(&serde_json::json!({
         "call": submission.call.call_id.to_string(),
         "parent": invocation.parent_invocation_id,
@@ -114,14 +121,25 @@ pub(crate) async fn submit_block(
             .await?;
     }
     boundary("submit.call", first.as_str()).await?;
+    let limits: Vec<_> = items.iter().map(|item| item.rate.as_ref()).collect();
+    let joining = Joining::raise(pool, &limits).await?;
+    boundary("submit.line", first.as_str()).await?;
 
     let block = Block {
         db,
         items,
         identities,
     };
-    let created = transaction::run(pool, async move |session| block.publish(session).await).await?;
+    let published = transaction::run(pool, async move |session| block.publish(session).await).await;
+    let created = match published {
+        Ok(created) => created,
+        Err(error) => {
+            joining.give_up(pool, &error).await;
+            return Err(error);
+        }
+    };
     boundary("submit.after_commit", first.as_str()).await?;
+    joining.settle(pool, &created).await;
     Ok(created)
 }
 
@@ -236,11 +254,11 @@ impl Block {
             };
             let id = run.invocation_id.as_str();
             let task = run.task_id.to_string();
-            statuses.push(with_id(
-                id,
-                doc! { "task_id": &task, "call_id": run.call_id.to_string(), "n": 1 },
-                status_fields(&record)?,
-            ));
+            let mut about = doc! { "task_id": &task, "call_id": run.call_id.to_string(), "n": 1 };
+            if item.rate.is_some() {
+                about.insert(RATED, true);
+            }
+            statuses.push(with_id(id, about, status_fields(&record)?));
             runs.push(with_id(
                 id,
                 Document::new(),
@@ -260,7 +278,13 @@ impl Block {
             ))?);
             // Their ids are made here, in the order of the block: first submitted,
             // first served.
-            entries.push(queue_entry(&run.invocation_id, &task, &item.route, None));
+            entries.push(match &item.rate {
+                Some(rate) => {
+                    let since = at.timestamp_micros();
+                    waiting_entry(Runs::Queue, &run.invocation_id, rate, since)
+                }
+                None => queue_entry(&run.invocation_id, &task, &item.route, None),
+            });
         }
         self.insert(session, STATUS_COL, statuses).await?;
         self.insert(session, INV_COL, runs).await?;

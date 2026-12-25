@@ -96,7 +96,7 @@ one extra slot, in which only waited-for tasks run (see
 
 | Value            | Meaning                                                                                                                                 |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `None` (default) | 256 with threads; 4 times `num_processes` with processes                                                                                |
+| `None` (default) | 256 with threads, fewer if `num_workers` is above 192; 4 times `num_processes` with processes                                           |
 | A number         | That many. Lower it when memory is short: with processes each lent slot is one more Python interpreter                                  |
 | `0`              | None. Waiting tasks then keep the slots their children need: start more workers than tasks that wait, or they end only at their timeout |
 
@@ -203,6 +203,9 @@ in a TOML file, or via env vars.
 | `timeout_grace_ms`           | `u64`                    | `10000`            | Time a body may run after its deadline before it is abandoned or killed     |
 | `max_recoveries`             | `Option<u32>`            | `None` (app value) | Recoveries after a dead worker; `0` runs the body at most once              |
 | `on_concurrency_limit`       | `OnConcurrencyLimit`     | `skip`             | A run refused by the limit: `skip` drops it, `wait` parks it                |
+| `rate_limit`                 | `Option<RateLimit>`      | `None`             | Most starts per period over all workers, for example `"10/m"`               |
+| `rate_limit_by`              | `RateLimitBy`            | `task`             | `task`: one limit; `keys`: one per value of `key_arguments`                 |
+| `rate_limit_burst`           | `Option<u32>`            | `None`             | Starts at once after a quiet time, 1 to 1000; `None`: one second's worth    |
 
 Retry delays are stored in the backend, not slept in a worker; see
 {doc}`../retries-timeouts-cancellation` for the backoff formula, per-backend
@@ -330,6 +333,24 @@ def nightly_report() -> str: ...
 
 TOML `on_concurrency_limit = "wait"`, environment
 `RUSTVELLO__TASK__<TASK_NAME>__ON_CONCURRENCY_LIMIT=wait`.
+
+### Limit how often a task starts: `rate_limit`
+
+`running_concurrency` caps how many runs are open at once. `rate_limit` caps how many start
+per period, counted over all workers; a run over the limit waits in the database. See
+{doc}`../rate-limits`.
+
+```python
+@app.task(rate_limit="10/m", rate_limit_by="keys", key_arguments=["customer_id"])
+def sync_orders(customer_id: int) -> None: ...
+```
+
+```bash
+RUSTVELLO__TASK__SYNC_ORDERS__RATE_LIMIT=20/m   # empty: no limit
+RUSTVELLO__TASK__SYNC_ORDERS__RATE_LIMIT_BURST=5
+```
+
+A bad value here stops the worker when it starts, with a message that names the task.
 
 ### Skip a trigger firing while the task runs: `skip_if_running`
 

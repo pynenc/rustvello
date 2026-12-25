@@ -4,12 +4,33 @@ For detailed information on each version, please visit the [GitHub Releases page
 
 ## Unreleased
 
-Tasks can wait for other tasks without jamming the worker, and MongoDB uses transactions
-when it runs as a replica set. No migration.
+Tasks can have a rate limit and can wait for other tasks without jamming the worker, and
+MongoDB uses transactions when it runs as a replica set. No stored data has to be migrated.
+
+**PostgreSQL: the first start adds tables and columns**, so it needs a role that owns the
+app's tables. See
+[Upgrading to a new version](storage-and-permissions.md#upgrading-to-a-new-version).
 
 **Update all workers of an app together.** Older workers still jam, still take waited-for
-runs of any queue, and on MongoDB they do not see the places that new workers take under a
-`running_concurrency` limit, so the limit can be passed while both run.
+runs of any queue, and ignore rate limits. On MongoDB they do not see the places that new
+workers take under a `running_concurrency` limit, so the limit can be passed while both run.
+
+### Rate limits
+
+- **[Rate limits](rate-limits.md): `@app.task(rate_limit="10/m")`** starts at most 10 runs
+  per minute, counted over all workers together. Celery's option has the same format but
+  counts per worker. In Rust: `#[rustvello::task(rate_limit = "10/m")]`.
+- **One limit per customer** or other argument: `rate_limit_by="keys"` with
+  `key_arguments=["customer_id"]`. `rate_limit_burst` sets how many runs may start at once
+  after a quiet time.
+- **A run over the limit waits in the database**, in order, and holds no worker. Retries and
+  recovered runs count as starts too.
+- **After a crash the limit still holds.** A crash can cost a start, never add one. What each
+  backend promises is in [After a crash](rate-limits.md#after-a-crash).
+- The monitor has a page for the limits and shows why a run waits. The numbers are also at
+  `/api/rate-limits`, in `app.rate_limits()`, and in two OpenTelemetry metrics.
+- Before you go back to an older version, remove the limits and let the waiting runs return
+  to their queue: [how](rate-limits.md#upgrading-and-going-back).
 
 ### Tasks that wait
 
@@ -21,7 +42,8 @@ runs of any queue, and on MongoDB they do not see the places that new workers ta
   [Tasks that wait for other tasks](workflows.md#tasks-that-wait-for-other-tasks).
 - **More tasks can be open than `num_workers`.** The setting now counts tasks that run;
   waiting ones come on top. The new `max_lent_slots` is the most a worker adds: 256 with
-  threads, 4 times `num_processes` with processes, `0` to turn it off.
+  threads (fewer if `num_workers` is above 192), 4 times `num_processes` with processes,
+  `0` to turn it off.
 - **Changed: a waited-for child runs only on workers of its queue.** Before, a worker of
   any queue could take it. If you relied on that, start a worker for the child's queue.
 - **`wait_results()` reads all states with one query per 500 tasks**, not one per task at
@@ -45,7 +67,8 @@ runs of any queue, and on MongoDB they do not see the places that new workers ta
 - **Changed: the app fails when it is created if MongoDB is down**, not at the first task.
   This is for `backend="mongo"`; `mongo3` still connects at its first use.
 - `app.require_crash_consistent_publication()` in Python raises unless the backend saves
-  such changes together, for example on a standalone MongoDB server.
+  such changes together. SQLite, PostgreSQL, Redis and a MongoDB replica set do; a
+  standalone MongoDB server, RabbitMQ and memory do not.
 - Before you go back to an older version, let the workers finish what is queued.
 
 ## 0.16.3 - 2026-12-24

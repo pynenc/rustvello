@@ -13,7 +13,7 @@ use super::MemOrchestrator;
 
 impl MemOrchestrator {
     /// Runs somebody waits for with one of `statuses`, ordered by id, without
-    /// those that wait themselves.
+    /// those that wait themselves or are in the line of a rate limit.
     async fn waited_for(&self, statuses: &[InvocationStatus], limit: usize) -> Vec<InvocationId> {
         let state = self.state.lock().await;
         let mut ids: Vec<&Arc<str>> = state
@@ -21,6 +21,7 @@ impl MemOrchestrator {
             .keys()
             .filter(|id| {
                 !state.waiting_for.contains_key(*id)
+                    && !state.rates.has(id)
                     && state
                         .status_records
                         .get(*id)

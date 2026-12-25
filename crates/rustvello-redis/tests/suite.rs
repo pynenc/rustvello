@@ -11,15 +11,19 @@ use std::sync::Arc;
 use std::{path::Path, process::Command};
 
 use rustvello_core::broker::Broker;
-use rustvello_core::error::RustvelloResult;
+use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::OrchestratorStatus;
 use rustvello_core::payload::{PayloadStore, StoredPayload};
-use rustvello_core::publication::{PublicationChange, PublicationRoute, SubmissionPublication};
+use rustvello_core::publication::{
+    PublicationChange, PublicationRoute, RuntimePublication, SubmissionPublication,
+};
+use rustvello_core::rate::{RateKey, RateLimitStore, RateRequest, RatedClaim};
 use rustvello_core::state_backend::{StateBackendCore, StoredRunnerContext};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, TraceContextCarrier};
 use rustvello_proto::payload::PayloadRef;
+use rustvello_proto::rate::RatePolicy;
 use rustvello_proto::status::InvocationStatus;
 use rustvello_redis::prelude::*;
 use rustvello_test_suite::lifecycle::BackendTriple;
@@ -275,6 +279,11 @@ mod broker_suite {
 mod orchestrator_suite {
     use super::*;
     rustvello_test_suite::async_orchestrator_suite!(make_orchestrator());
+}
+
+mod rate_suite {
+    use super::*;
+    rustvello_test_suite::rate_publication_suite!(ignored: make_triple().await);
 }
 
 mod waited_delivery_suite {
@@ -911,4 +920,199 @@ async fn publication_delayed_retry_commits_status_counter_and_delayed_entry() {
         )
         .await
         .unwrap();
+}
+
+/// What the shared rate suite does not see, with one start per hour.
+struct Limited {
+    _container: testcontainers::ContainerAsync<Redis>,
+    broker: RedisBroker,
+    orchestrator: RedisOrchestrator,
+    publication: Arc<dyn RuntimePublication>,
+    store: Arc<dyn RateLimitStore>,
+    worker: RunnerId,
+}
+
+impl Limited {
+    async fn start(max_queue_rows: u32) -> Self {
+        let (container, uri) = redis_uri().await;
+        let pool = delayed_pool(&uri, max_queue_rows);
+        let orchestrator = RedisOrchestrator::new(Arc::clone(&pool));
+        Self {
+            _container: container,
+            broker: RedisBroker::new(pool),
+            publication: orchestrator.runtime_publication().unwrap(),
+            store: orchestrator.rate_limits().unwrap(),
+            orchestrator,
+            worker: RunnerId::from_string("worker-a"),
+        }
+    }
+
+    async fn submit(&self, request: &RateRequest, in_line: bool) -> RustvelloResult<InvocationId> {
+        let call = CallDTO::new(request.key.task_id.clone(), SerializedArguments::new());
+        let id = InvocationId::new();
+        let submission = SubmissionPublication {
+            invocation: InvocationDTO::new(id.clone(), call.task_id.clone(), call.call_id.clone()),
+            call,
+            runner_id: RunnerId::from_string("submitter"),
+            runner_context: None,
+            workflow_root: false,
+            cc_arguments: None,
+            rate: in_line.then(|| request.clone()),
+            route: request.route.clone(),
+        };
+        assert!(self.publication.submit(submission).await?);
+        Ok(id)
+    }
+
+    /// Whether the run started.
+    async fn claim(&self, id: &InvocationId, request: &RateRequest) -> RustvelloResult<bool> {
+        let claim = self
+            .publication
+            .claim_rated(id, &self.worker, None, request)
+            .await?;
+        Ok(matches!(claim, Some(RatedClaim::Started { .. })))
+    }
+
+    async fn change(&self, id: &InvocationId, change: PublicationChange) {
+        self.publication
+            .change(id, &self.worker, change, false)
+            .await
+            .unwrap()
+            .expect("the change was made");
+    }
+
+    /// Runs in the line of a known key.
+    async fn waiting(&self, request: &RateRequest) -> u64 {
+        let view = self.store.get_rate_limit(&request.key).await.unwrap();
+        view.expect("the key is known").waiting
+    }
+}
+
+fn hourly(key: &str) -> RateRequest {
+    RateRequest::new(
+        RateKey::new(TaskId::new("test", "limited"), key),
+        key,
+        RatePolicy::new("1/h".parse().unwrap(), Some(1)).unwrap(),
+        PublicationRoute {
+            queue: "default".into(),
+            priority: 0.0,
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn a_run_with_a_changed_rate_key_moves_to_the_other_line() {
+    let limited = Limited::start(100).await;
+    let (before, after) = (hourly("before"), hourly("after"));
+    let called = limited.submit(&before, true).await.unwrap();
+    let waiting = limited.submit(&before, true).await.unwrap();
+    assert_eq!(limited.waiting(&before).await, 2);
+
+    assert!(limited.claim(&waiting, &after).await.unwrap());
+    assert_eq!(limited.waiting(&before).await, 1);
+    assert!(!limited.claim(&called, &after).await.unwrap());
+    assert_eq!(limited.waiting(&before).await, 0);
+    assert_eq!(limited.store.lines(None, 10).await.unwrap(), [after.key]);
+    let waits = limited.store.rate_waits(&[called]).await.unwrap();
+    assert!(waits[0].due.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn a_delayed_retry_takes_no_start_before_its_time() {
+    let limited = Limited::start(100).await;
+    let limit = hourly("");
+    let id = limited.submit(&limit, false).await.unwrap();
+    assert!(limited.claim(&id, &limit).await.unwrap());
+    limited
+        .change(&id, PublicationChange::Status(InvocationStatus::Running))
+        .await;
+    let retry = PublicationChange::DelayedRetry {
+        route: limit.route.clone(),
+        delay: std::time::Duration::from_secs(60),
+    };
+    limited.change(&id, retry).await;
+    let two_hours = std::time::Duration::from_secs(7_200);
+    limited
+        .store
+        .age_for_testing(&limit.key, two_hours)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        limited.claim(&id, &limit).await,
+        Err(RustvelloError::InvalidStatusTransition { .. })
+    ));
+    assert_eq!(limited.waiting(&limit).await, 0);
+    assert_eq!(limited.broker.count_invocations(None).await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn waiting_runs_count_for_admission_and_are_purged() {
+    let limited = Limited::start(2).await;
+    let limit = hourly("");
+    let first = limited.submit(&limit, true).await.unwrap();
+    let second = limited.submit(&limit, true).await.unwrap();
+    assert!(limited.submit(&limit, true).await.is_err());
+    assert!(limited.claim(&first, &limit).await.unwrap());
+    let third = limited.submit(&limit, true).await.unwrap();
+
+    let task = &limit.key.task_id;
+    limited.broker.purge(Some(task)).await.unwrap();
+    assert_eq!(limited.waiting(&limit).await, 0);
+    let waits = limited.store.rate_waits(&[second, third]).await.unwrap();
+    assert_eq!(waits, []);
+    // Both places are free again, and the purge allows no extra start.
+    for _ in 0..2 {
+        let id = limited.submit(&limit, true).await.unwrap();
+        assert!(!limited.claim(&id, &limit).await.unwrap());
+    }
+    assert!(limited.submit(&limit, true).await.is_err());
+
+    limited.orchestrator.purge().await.unwrap();
+    assert_eq!(limited.store.lines(None, 10).await.unwrap(), []);
+    let view = limited.store.get_rate_limit(&limit.key).await.unwrap();
+    assert!(view.is_none());
+    let again = limited.submit(&limit, true).await.unwrap();
+    assert!(limited.claim(&again, &limit).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn ended_and_removed_runs_leave_the_line() {
+    let limited = Limited::start(100).await;
+    let limit = hourly("");
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(limited.submit(&limit, true).await.unwrap());
+    }
+    // Written without the publication: only the repair can notice it.
+    for id in &ids[..2] {
+        limited
+            .orchestrator
+            .set_invocation_status(id, InvocationStatus::Cancelled, Some(&limited.worker))
+            .await
+            .unwrap();
+    }
+    assert_eq!(limited.waiting(&limit).await, 4);
+    limited
+        .store
+        .repair_line(&limit.key, Some(limit.policy))
+        .await
+        .unwrap();
+    assert_eq!(limited.waiting(&limit).await, 2);
+
+    limited
+        .orchestrator
+        .remove_invocation(&ids[2])
+        .await
+        .unwrap();
+    assert_eq!(limited.waiting(&limit).await, 1);
+    assert_eq!(
+        limited.broker.retrieve_invocation(None).await.unwrap(),
+        Some(ids[3].clone())
+    );
+    assert!(limited.claim(&ids[3], &limit).await.unwrap());
 }

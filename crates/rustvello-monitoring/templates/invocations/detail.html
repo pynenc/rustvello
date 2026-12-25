@@ -93,6 +93,13 @@ Rustvello Monitor{% endblock %} {% block content %}
                           {% if let Some(w) = waiting %}
                           <div class="small mt-1">{{ w }}</div>
                           {% endif %}
+                          {% if let Some(w) = rate_wait %}
+                          <div class="small mt-1">
+                            <span class="rate-swatch" aria-hidden="true"></span>
+                            {{ w.text }}
+                            <a href="{{ w.url }}">See the limit</a>
+                          </div>
+                          {% endif %}
                           {% if let Some(w) = waits_for %}
                           <details class="small mt-1">
                             <summary>{{ w.text() }}</summary>

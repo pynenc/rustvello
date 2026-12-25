@@ -54,7 +54,7 @@ app = App(app_id="shop", backend="postgres", postgres_url="postgresql://...")
 | `task_always_eager=True` in tests                                  | `App(dev_mode_force_sync=True)` or `RUSTVELLO__DEV_MODE_FORCE_SYNC=true`                                                                                                         |
 | `app.send_task("shop.send_receipt", kwargs={...}, queue="emails")` | `app.send_task("shop.send_receipt", {...}, queue="emails")`: submit by name from a process that never imports the task (a cron or CLI image); pass the queue the worker consumes |
 | `Task.run()` (call the function) vs `Task.apply()`                 | Call the plain function (`send_receipt.__wrapped__(...)`) vs `App(dev_mode_force_sync=True)` for an inline invocation                                                            |
-| `rate_limit="10/m"`                                                | Not supported: `running_concurrency` caps simultaneous runs, not runs per minute                                                                                                 |
+| `rate_limit="10/m"`                                                | `rate_limit="10/m"`, counted over all workers together, not per worker as in Celery ([Rate limits](rate-limits.md#coming-from-celery))                                           |
 | Signals (`task_prerun`, `task_failure`, ...)                       | Not supported: use the invocation history in the monitor or the OpenTelemetry export                                                                                             |
 
 ## Retries
@@ -139,6 +139,23 @@ own PENDING and RUNNING invocations in the backend. A hung run frees its
 place at `timeout`; a run whose worker died frees it when recovery takes it
 over, after `runner_dead_after_seconds`. With `"wait"`, the run that frees the
 place wakes the next waiting one, in arrival order.
+
+## Rate limits
+
+```python
+# Celery: 10 per minute for each worker, so 50 with 5 workers
+@app.task(rate_limit="10/m")
+def call_partner(order_id): ...
+
+
+# Rustvello: 10 per minute for all workers together
+@app.task(rate_limit="10/m")
+def call_partner(order_id: str) -> None: ...
+```
+
+If you divided a limit by the number of workers, write the whole limit now. A bare number
+(`"10"`, per second in Celery) is an error; write `"10/s"`. Rustvello adds a limit per
+customer or other argument, and bursts: see [Rate limits](rate-limits.md).
 
 ## Routing and queues
 
@@ -260,7 +277,8 @@ job = app.chain(
 1. Choose SQLite (one host) or PostgreSQL, and create the `App`.
 2. Port task decorators; replace `.delay()`/`.get()` with calls and `.result()`.
 3. Port retry options, `self.retry(...)` calls and time limits.
-4. Replace singleton locks with `running_concurrency` and `on_concurrency_limit`.
+4. Replace singleton locks with `running_concurrency` and `on_concurrency_limit`, and write
+   each `rate_limit` for all workers together.
 5. Declare queues in `AppConfig(broker_queues=...)`; set `queue=` per task.
 6. Replace `beat_schedule` entries with triggers.
 7. Rewrite canvas as a workflow body that waits for its tasks, or as a join.

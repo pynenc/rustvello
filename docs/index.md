@@ -18,6 +18,7 @@ async_tasks
 workflows
 python_and_rust
 retries-timeouts-cancellation
+rate-limits
 idempotency
 configuration/index
 storage-and-permissions

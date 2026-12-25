@@ -198,6 +198,13 @@ mod concurrency_suite {
     rustvello_test_suite::async_concurrency_suite!(make_orchestrator());
 }
 
+/// The store beside another queue. The publication of a replica set runs its suite
+/// in `src/acceptance/rate.rs`.
+mod rate_suite {
+    use super::*;
+    rustvello_test_suite::rate_store_suite!(ignored: make_triple().await);
+}
+
 mod lifecycle_suite {
     use super::*;
     rustvello_test_suite::async_lifecycle_suite!(make_triple());

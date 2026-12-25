@@ -38,6 +38,7 @@ use crate::prelude::*;
 mod abandoned;
 mod kills;
 mod races;
+mod rate;
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -592,8 +593,8 @@ async fn runs_of_an_old_version_go_on() {
     }
 }
 
-/// Statements of `operation`, counted by the server's profiler.
-async fn statements(f: &Fixture, operation: impl AsyncFnOnce()) -> u64 {
+/// The statements of `operation`, as the server's profiler describes them.
+async fn profile(f: &Fixture, operation: impl AsyncFnOnce()) -> Vec<Document> {
     let client = mongodb::Client::with_uri_str(&f.uri).await.unwrap();
     let db = client.database(&f.db);
     db.run_command(doc! { "profile": 2 }).await.unwrap();
@@ -601,12 +602,19 @@ async fn statements(f: &Fixture, operation: impl AsyncFnOnce()) -> u64 {
     db.run_command(doc! { "profile": 0 }).await.unwrap();
     let log = db.collection::<Document>("system.profile");
     // A write is logged a second time as a command of the whole database.
-    let counted = log
-        .count_documents(doc! { "ns": { "$not": { "$regex": "\\.(\\$cmd|system\\.profile)$" } } })
+    let statements = log
+        .find(doc! { "ns": { "$not": { "$regex": "\\.(\\$cmd|system\\.profile)$" } } })
+        .await
+        .unwrap()
+        .try_collect()
         .await
         .unwrap();
     log.drop().await.unwrap();
-    counted
+    statements
+}
+
+async fn statements(f: &Fixture, operation: impl AsyncFnOnce()) -> u64 {
+    profile(f, operation).await.len() as u64
 }
 
 /// Catches a statement per run in a block, and one added to the common steps.

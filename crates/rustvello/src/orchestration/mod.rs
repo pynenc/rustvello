@@ -16,6 +16,7 @@ mod dispatch;
 mod joins;
 mod maintenance;
 mod parking;
+mod rate;
 mod retention;
 mod retrieval;
 mod routing;
@@ -38,6 +39,7 @@ use rustvello_core::observability::{EventEmitter, NoopEmitter};
 use rustvello_core::orchestrator::{require_not_started, InvocationControlBackend};
 use rustvello_core::payload::PayloadManager;
 use rustvello_core::publication::{PublicationChange, PublicationRoute, RuntimePublication};
+use rustvello_core::rate::RatedClaim;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::trigger::TriggerManager;
 use rustvello_proto::call::CallDTO;
@@ -59,8 +61,11 @@ pub struct Orchestrator {
     backends: backends::RuntimeBackends,
     stored_runner_cache: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     waited_look: Arc<dispatch::WaitedLook>,
+    rate_upkeep: Arc<rate::Upkeep>,
     auto_purge_delay_secs: u64,
     event_emitter: Arc<dyn EventEmitter>,
+    /// Whether `event_emitter` was set, so that an event is worth a read.
+    is_observed: bool,
     /// Receives workflow run events only. The app sets it with `event_emitter`;
     /// a runner sets it alone, so its orchestrator sends no task events.
     workflow_emitter: Arc<dyn EventEmitter>,
@@ -189,8 +194,10 @@ impl Orchestrator {
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
             ),
             waited_look: Arc::default(),
+            rate_upkeep: Arc::default(),
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
+            is_observed: false,
             workflow_emitter: Arc::new(NoopEmitter),
         }
     }
@@ -215,8 +222,10 @@ impl Orchestrator {
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
             ),
             waited_look: Arc::default(),
+            rate_upkeep: Arc::default(),
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
+            is_observed: false,
             workflow_emitter: Arc::new(NoopEmitter),
         }
     }
@@ -253,6 +262,7 @@ impl Orchestrator {
     pub(crate) fn set_event_emitter(&mut self, emitter: Arc<dyn EventEmitter>) {
         self.workflow_emitter = Arc::clone(&emitter);
         self.event_emitter = emitter;
+        self.is_observed = true;
     }
 
     pub(crate) async fn purge(&self) -> RustvelloResult<()> {
@@ -448,7 +458,7 @@ impl Orchestrator {
             }
         }
 
-        self.record_status_change(invocation_id, &record, runner_id, task_id, arguments)
+        self.record_status_change(invocation_id, &record, runner_id, task_id, arguments, None)
             .await?;
         Ok(record)
     }
@@ -456,16 +466,26 @@ impl Orchestrator {
     /// Take an admitted invocation for a worker: set `Pending`, if asked only
     /// while no worker has started it. The error is `InvalidStatusTransition`,
     /// as for any lost race.
+    ///
+    /// The answer is `Waiting` when its rate limit does not let it start yet. The
+    /// worker then has nothing to do or to release: the run stands in the line and
+    /// keeps its concurrency place.
     pub(crate) async fn take(
         &self,
         candidate: &Candidate,
         runner_id: &RunnerId,
-    ) -> RustvelloResult<InvocationStatusRecord> {
-        let record = self.set_pending(candidate, runner_id).await?;
-        self.confirm_place(candidate, runner_id).await?;
-        Ok(record)
+    ) -> RustvelloResult<RatedClaim> {
+        let claim = match candidate.rate.as_deref() {
+            Some(rate) => self.start_rated(candidate, runner_id, rate).await?,
+            None => RatedClaim::started(self.set_pending(candidate, runner_id).await?, None),
+        };
+        if matches!(claim, RatedClaim::Started { .. }) {
+            self.confirm_place(candidate, runner_id).await?;
+        }
+        Ok(claim)
     }
 
+    /// [`Self::take`] for a task without a rate limit.
     async fn set_pending(
         &self,
         candidate: &Candidate,
@@ -506,7 +526,7 @@ impl Orchestrator {
                 .await;
         }
         let record = control.claim_not_started(id, runner_id).await?;
-        self.record_status_change(id, &record, runner_id, &task_id, arguments)
+        self.record_status_change(id, &record, runner_id, &task_id, arguments, None)
             .await?;
         if candidate.skips_queue {
             self.forget_queue_entry(id).await;
@@ -530,10 +550,11 @@ impl Orchestrator {
         runner_id: &RunnerId,
         task_id: &TaskId,
         arguments: BTreeMap<String, Payload>,
+        message: Option<String>,
     ) -> RustvelloResult<()> {
         let status = record.status;
         // 3. Record history
-        let history = InvocationHistory::new(invocation_id.clone(), record.clone(), None)
+        let history = InvocationHistory::new(invocation_id.clone(), record.clone(), message)
             .with_runner(runner_id.clone());
         self.backends.state_backend.add_history(&history).await?;
 
@@ -604,6 +625,7 @@ impl Orchestrator {
                             .as_ref()
                             .is_some_and(|w| w.workflow_id == invocation.invocation_id),
                         cc_arguments: None,
+                        // The task's options are not known here: it joins later.
                         rate: None,
                         route: PublicationRoute {
                             queue: queue.clone(),

@@ -58,7 +58,9 @@ return waiters
 "#;
 
 /// ARGV: prefix, limit, the statuses. Runs waited for, in one of the statuses and
-/// not waiting themselves, by id. Reads the index in steps, up to the limit.
+/// not waiting themselves, by id. Reads the index in steps, up to the limit. A run
+/// in the line of a rate limit ([`super::rate`]) leaves the index until it leaves
+/// the line, so that the next polls do not read it again.
 const WAITED_FOR: &str = r#"
 local p, limit = ARGV[1], tonumber(ARGV[2])
 local index = p .. 'orch:waited_for'
@@ -81,12 +83,15 @@ while #found < limit do
     start = start + #ids
     for _, id in ipairs(ids) do
         if #found >= limit then break end
+        local record = redis.call('GET', p .. 'orch:status:' .. id)
         if redis.call('EXISTS', p .. 'orch:waiters:' .. id) == 0 then
             redis.call('ZREM', index, id)
             start = start - 1
-        else
-            local record = redis.call('GET', p .. 'orch:status:' .. id)
-            if record and wanted[cjson.decode(record).status] and not waits(id) then
+        elseif record and wanted[cjson.decode(record).status] and not waits(id) then
+            if redis.call('HEXISTS', p .. 'rate:runs', id) == 1 then
+                redis.call('ZREM', index, id)
+                start = start - 1
+            else
                 table.insert(found, id)
             end
         end
@@ -96,7 +101,8 @@ return found
 "#;
 
 impl RedisOrchestrator {
-    /// Runs in one of `statuses` that somebody waits for and that wait for nobody.
+    /// Runs in one of `statuses` that somebody waits for, that wait for nobody and
+    /// stand in no line of a rate limit.
     pub(super) async fn waited_for(
         &self,
         statuses: &[InvocationStatus],

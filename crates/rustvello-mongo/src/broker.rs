@@ -11,6 +11,7 @@ use rustvello_core::publication::PublicationDomain;
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
 use crate::connection::{mongo_err, MongoPool};
+use crate::orchestrator::rate;
 use crate::transaction;
 
 pub(crate) const QUEUE_COL: &str = "broker_queue";
@@ -21,7 +22,7 @@ pub(crate) const QUEUE_COL: &str = "broker_queue";
 pub(crate) const DELIVERY_FIELD: &str = "delivery";
 
 /// How long a delivered entry stays hidden, waiting for its run to be claimed.
-const DELIVERY_LEASE_MS: i64 = 60_000;
+pub(crate) const DELIVERY_LEASE_MS: i64 = 60_000;
 
 /// Not-before time of an entry that is due at once: the Unix epoch, so a
 /// worker whose clock runs behind the producer's never hides ready work.
@@ -347,6 +348,10 @@ impl Broker for MongoBroker {
             .delete_many(filter)
             .await
             .map_err(mongo_err)?;
+        if self.pool.keeps_delivered_entries() {
+            // The lines of rate limits are entries of this queue too.
+            rate::forget_lines(&self.pool, task_id).await?;
+        }
         Ok(())
     }
 }

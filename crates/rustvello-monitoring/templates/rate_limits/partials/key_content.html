@@ -1,0 +1,95 @@
+{% let row = content.row %}
+<div class="metric-card mb-3">
+  <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
+    <div>
+      <a href="/tasks/{{ row.task_id }}" class="text-decoration-none"><strong>{{ row.task_id }}</strong></a>
+      <div class="metadata-text">
+        {% if row.partition_key.is_empty() %}One limit for the whole task{% else %}Partition key {{ row.label }} <code>{{ row.partition_key }}</code>{% endif %}
+      </div>
+    </div>
+    <div class="text-end">
+      {% include "rate_limits/partials/state.html" %}
+      <div class="metadata-text mt-1">Read at {{ content.read_at }}</div>
+    </div>
+  </div>
+  <div class="rate-tiles mt-3">
+    <div>
+      <div class="metric-label">Used in this window</div>
+      <div class="rate-figure">{{ row.used }} <small>of {{ row.quota }}</small></div>
+      {% include "rate_limits/partials/meter.html" %}
+    </div>
+    <div>
+      <div class="metric-label">Remaining</div>
+      <div class="rate-figure">{{ row.remaining }} <small>of a burst of {{ row.burst }}</small></div>
+      <div class="metadata-text" title="{{ row.reset.utc }}">reset {{ row.reset.relative }}</div>
+    </div>
+    <div>
+      <div class="metric-label">Runs in line</div>
+      <div class="rate-figure">{{ row.line }}</div>
+    </div>
+    <div>
+      <div class="metric-label">Next start</div>
+      {% if let Some(time) = row.next_start %}
+      <div class="rate-figure">{{ time.relative }}</div>
+      <div class="metadata-text">{{ time.utc }}</div>
+      {% else %}
+      <div class="rate-figure">—</div>
+      {% endif %}
+    </div>
+    <div>
+      <div class="metric-label">Last start</div>
+      {% if let Some(time) = row.last_start %}
+      <div class="rate-figure">{{ time.relative }}</div>
+      <div class="metadata-text">{{ time.utc }}</div>
+      {% else %}
+      <div class="rate-figure">—</div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="metric-card mb-3">
+  <h6 class="section-title">Starts per window</h6>
+  <div class="rate-chart-box">{{ content.starts_chart|safe }}</div>
+  <div class="metadata-text">
+    Times are UTC. The hollow column is the current window, which is not over.
+  </div>
+  <details id="rate-windows" class="mt-2">
+    <summary class="small">Show as a table</summary>
+    <div class="rate-windows-table">
+      <table class="table table-sm mb-0">
+        <thead>
+          <tr>
+            <th>Window (UTC)</th>
+            <th>Starts</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for window in content.windows %}
+          <tr>
+            <td>{{ window.start }}</td>
+            <td class="rate-number">{{ window.starts }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</div>
+
+<div class="metric-card">
+  <h6 class="section-title">
+    <span class="rate-swatch" aria-hidden="true"></span>
+    Runs in line, from now to the last start
+  </h6>
+  {% if let Some(chart) = content.line_chart %}
+  <div class="rate-chart-box">{{ chart|safe }}</div>
+  <div class="metadata-text">
+    A projection: the runs in line now, if no other run joins them. Times are UTC.
+  </div>
+  {% else if row.waiting > 0 %}
+  <p class="mb-0">The limit lets every run in line start now: they wait for a worker.</p>
+  {% else %}
+  <p class="text-muted mb-0">No run waits for this limit.</p>
+  {% endif %}
+</div>

@@ -2,6 +2,7 @@ mod blocking;
 pub(crate) mod concurrency;
 pub(crate) mod parking;
 mod query;
+pub(crate) mod rate;
 mod recovery;
 mod status;
 #[cfg(test)]

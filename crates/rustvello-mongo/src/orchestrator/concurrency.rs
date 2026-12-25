@@ -34,6 +34,7 @@ use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
+use super::rate::RATED;
 use super::{
     cc_pair_mongo_key, parking, status_names, MongoOrchestrator, ADMISSION_COL, CC_COL, STATUS_COL,
 };
@@ -373,7 +374,9 @@ fn stale_places(held_for: Duration, limit: usize) -> Vec<Document> {
             { "run": { "$size": 0 } },
             { "run.status_name": { "$in": useless } },
         ] } },
-        // A run in the line of a rate limit keeps its place in any status.
+        // A run in the line of a rate limit keeps its place in any status. It is
+        // marked, and beside another broker the mark is all there is to see here.
+        doc! { "$match": { format!("run.{RATED}"): { "$ne": true } } },
         doc! { "$lookup": {
             "from": crate::broker::QUEUE_COL,
             "localField": "places.i",

@@ -121,7 +121,7 @@ pub fn render_time_axis(buf: &mut String, config: &TimelineConfig, bounds: &Time
     }
 }
 
-/// Render the status color legend at the bottom.
+/// Render the legend at the bottom: the status colors and the rate wait.
 pub fn render_legend(buf: &mut String, config: &TimelineConfig, total_height: f64) {
     let statuses = [
         InvocationStatus::Registered,
@@ -139,13 +139,20 @@ pub fn render_legend(buf: &mut String, config: &TimelineConfig, total_height: f6
         InvocationStatus::Retry,
     ];
 
+    let entries = statuses
+        .iter()
+        .map(|status| (format!("{status:?}"), status_colors::hex_color(status)))
+        .chain([(
+            status_colors::RATE_WAIT_LABEL.to_owned(),
+            status_colors::RATE_WAIT_COLOR,
+        )]);
+
     let mut y = total_height - config.bottom_margin + 15.0;
     let mut x = config.left_margin;
 
     let label_fill = "#333";
-    for status in &statuses {
-        let color = status_colors::hex_color(status);
-        let status_name = crate::util::escape::xml_escape(&format!("{status:?}"));
+    for (name, color) in entries {
+        let status_name = crate::util::escape::xml_escape(&name);
         let label_width = status_name.len() as f64 * 7.0 + 30.0;
         // Wrap to next line if we'd exceed the available width
         if x + label_width > config.width - 100.0 {
@@ -157,6 +164,12 @@ pub fn render_legend(buf: &mut String, config: &TimelineConfig, total_height: f6
             buf,
             "<rect x=\"{x:.1}\" y=\"{ry}\" width=\"10\" height=\"10\" fill=\"{color}\" rx=\"2\"/>",
         );
+        if color == status_colors::RATE_WAIT_COLOR {
+            let _ = write!(
+                buf,
+                "<rect x=\"{x:.1}\" y=\"{ry}\" width=\"10\" height=\"10\" fill=\"url(#rate-wait-dots)\" rx=\"2\"/>",
+            );
+        }
         let tx = x + 14.0;
         let _ = write!(
             buf,
@@ -239,6 +252,9 @@ mod tests {
         assert!(buf.contains("Success"));
         assert!(buf.contains("Failed"));
         assert!(buf.contains("Retry"));
+        // Not a status, but a bar of the timeline: its colour and its dots.
+        assert!(buf.contains("Rate wait"));
+        assert!(buf.contains("url(#rate-wait-dots)"));
     }
 
     #[test]

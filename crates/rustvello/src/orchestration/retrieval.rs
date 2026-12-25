@@ -5,13 +5,23 @@
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::require_not_started;
+use rustvello_core::rate::{RateRequest, RatedClaim};
+use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::InvocationHistory;
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
-use super::dispatch::WAITED_FIRST;
+use super::dispatch::{Candidate, WAITED_FIRST};
+use super::rate::{needs_arguments, LabelStyle};
 use super::Orchestrator;
+
+/// Whether the concurrency limit of its task lets a candidate start.
+enum Check {
+    /// With the rate limit of its task, which has the last word.
+    Open(Option<Box<RateRequest>>),
+    Refused,
+}
 
 impl Orchestrator {
     // -----------------------------------------------------------------------
@@ -28,6 +38,10 @@ impl Orchestrator {
     ///
     /// `config_for_task` resolves the effective task config for CC decisions.
     /// Returns `None` when the task is unknown (CC is skipped).
+    ///
+    /// Rate limits hold here too: a run over its limit is not returned but waits in
+    /// the line. A retry of a task with a rate limit is left to a runner when the
+    /// backend has a publication, which starts it only by its queue entry.
     pub async fn get_invocations_to_run(
         &self,
         max_num_invocations: usize,
@@ -59,14 +73,11 @@ impl Orchestrator {
                 {
                     continue;
                 }
-                if !self
-                    .check_cc_for_invocation(inv_id, config_for_task)
-                    .await?
-                {
+                let Check::Open(rate) = self.check_limits(inv_id, config_for_task).await? else {
                     continue;
-                }
+                };
                 if self
-                    .try_transition_to_pending(inv_id, runner_id, true, &mut result)
+                    .try_transition_to_pending(inv_id, runner_id, true, rate, &mut result)
                     .await?
                 {
                     self.forget_queue_entry(inv_id).await;
@@ -113,18 +124,15 @@ impl Orchestrator {
             }
 
             // CC check
-            let cc_ok = self
-                .check_cc_for_invocation(&inv_id, config_for_task)
-                .await?;
-            if !cc_ok {
+            let Check::Open(rate) = self.check_limits(&inv_id, config_for_task).await? else {
                 self.refuse_candidate(&inv_id, runner_id, config_for_task)
                     .await?;
                 continue;
-            }
+            };
 
             // An entry seen before the first start may not start a retry.
             let not_started = require_not_started(&inv_id, status_rec.status).is_ok();
-            self.try_transition_to_pending(&inv_id, runner_id, not_started, &mut result)
+            self.try_transition_to_pending(&inv_id, runner_id, not_started, rate, &mut result)
                 .await?;
         }
 
@@ -194,14 +202,34 @@ impl Orchestrator {
 
     /// Transition an invocation to PENDING, record history + trigger, push to result.
     ///
-    /// Returns `true` on success, `false` on InvalidStatusTransition (race).
+    /// Returns `true` on success, `false` on InvalidStatusTransition (race) and for a
+    /// run that has to wait for its rate limit.
     async fn try_transition_to_pending(
         &self,
         inv_id: &InvocationId,
         runner_id: &RunnerId,
         not_started: bool,
+        rate: Option<Box<RateRequest>>,
         result: &mut Vec<InvocationId>,
     ) -> RustvelloResult<bool> {
+        if rate.is_some() {
+            let candidate = Candidate {
+                invocation_id: inv_id.clone(),
+                skips_queue: false,
+                entry: None,
+                not_started,
+                place: None,
+                rate,
+            };
+            return match self.take(&candidate, runner_id).await {
+                Ok(RatedClaim::Started { .. }) => {
+                    result.push(inv_id.clone());
+                    Ok(true)
+                }
+                Ok(_) | Err(RustvelloError::InvalidStatusTransition { .. }) => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
         let control = &self.backends.invocation_control;
         let taken = if not_started {
             control.claim_not_started(inv_id, runner_id).await
@@ -240,49 +268,51 @@ impl Orchestrator {
         }
     }
 
-    /// Check concurrency control for a single candidate invocation.
-    ///
-    /// Returns `true` if the invocation is cleared to proceed.
-    async fn check_cc_for_invocation(
+    /// Check concurrency control for a single candidate invocation, and look up the
+    /// rate limit of its task.
+    async fn check_limits(
         &self,
         invocation_id: &InvocationId,
         config_for_task: &dyn Fn(&TaskId) -> Option<TaskConfig>,
-    ) -> RustvelloResult<bool> {
-        use rustvello_proto::status::ConcurrencyControlType;
-
-        let inv_dto = match self
-            .backends
-            .state_backend
-            .get_invocation(invocation_id)
-            .await
-        {
-            Ok(dto) => dto,
-            Err(_) => return Ok(true),
+    ) -> RustvelloResult<Check> {
+        let state = &self.backends.state_backend;
+        let Ok(invocation) = state.get_invocation(invocation_id).await else {
+            return Ok(Check::Open(None));
         };
-
-        let config = match config_for_task(&inv_dto.task_id) {
-            Some(c) => c,
-            None => return Ok(true), // unknown task → skip CC
+        let task_id = &invocation.task_id;
+        let Some(config) = config_for_task(task_id) else {
+            return Ok(Check::Open(None)); // unknown task → skip CC
         };
-
-        if config.concurrency_control == ConcurrencyControlType::Unlimited {
-            return Ok(true);
+        let is_limited = config.concurrency_control != ConcurrencyControlType::Unlimited;
+        if !is_limited && config.rate_limit.is_none() {
+            return Ok(Check::Open(None));
         }
 
-        let call_dto = match self.backends.state_backend.get_call(&inv_dto.call_id).await {
-            Ok(c) => c,
-            Err(_) => return Ok(true),
+        let arguments = if is_limited || needs_arguments(&config) {
+            match state.get_call(&invocation.call_id).await {
+                Ok(call) => call.serialized_arguments,
+                Err(error) if config.rate_limit.is_some() => return Err(error),
+                Err(_) => return Ok(Check::Open(None)),
+            }
+        } else {
+            SerializedArguments::new()
         };
-
-        let cc_args = crate::task_config::concurrency_arguments(
-            config.concurrency_control,
-            &config.key_arguments,
-            &call_dto.serialized_arguments,
-        );
-
-        self.backends
-            .invocation_control
-            .check_running_concurrency(&inv_dto.task_id, &config, cc_args.as_ref())
-            .await
+        let rate = self.rate_request(task_id, &config, LabelStyle::HIDDEN, &arguments)?;
+        if is_limited {
+            let cc_args = crate::task_config::concurrency_arguments(
+                config.concurrency_control,
+                &config.key_arguments,
+                &arguments,
+            );
+            let is_open = self
+                .backends
+                .invocation_control
+                .check_running_concurrency(task_id, &config, cc_args.as_ref())
+                .await?;
+            if !is_open {
+                return Ok(Check::Refused);
+            }
+        }
+        Ok(Check::Open(rate.map(Box::new)))
     }
 }

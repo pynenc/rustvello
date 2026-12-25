@@ -27,6 +27,13 @@ Every process checks its backends at start-up:
 exits non-zero on a refused read or when no runner is alive
 ([CLI](cli/index.md)).
 
+## Rate limits
+
+A [rate limit](rate-limits.md) keeps one small record per task and key, and the number of
+starts per period for the monitor. They are in the same database as the status of the runs and need no
+other rights, but on PostgreSQL the first start of 0.17.0 creates their tables ([below](#upgrading-to-a-new-version)).
+The record of a key that is not used any more is deleted after an hour or two.
+
 ## Large values
 
 Values of 64 KiB (kibibytes) or more (arguments, results, retry carries,
@@ -135,6 +142,14 @@ queued.
 | Tables       | `broker_queue`, `invocations`, `calls`, `results`, `errors`, `history`, the orchestrator, trigger and runner tables, and `payloads`, `payload_chunks`, `payload_holders` (large values), created at first start |
 | Minimal role | `CREATE` on the database at first start (the schema and its tables); afterwards `USAGE` on the schema and `SELECT`, `INSERT`, `UPDATE`, `DELETE` on its tables                                                  |
 | `purge()`    | `DELETE` on the app's rows; no `DROP` needed                                                                                                                                                                    |
+
+### Upgrading to a new version
+
+A new version can add tables, columns and indexes; it does so when its first process starts.
+That process needs a role that owns the app's tables and has `CREATE` on the schema. If your
+workers run with a smaller role, start one process of the new version with the owner's role
+first. 0.17.0 adds the tables `rate_limits` and `rate_starts`, and three columns to
+`broker_queue`.
 
 ## Redis (`backend="redis"`)
 

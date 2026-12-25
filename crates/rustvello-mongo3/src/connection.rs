@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use mongodb::{Client, Database};
 use tokio::sync::OnceCell;
 
@@ -16,6 +18,8 @@ pub struct MongoPool {
     uri: String,
     db_name: String,
     client: OnceCell<Client>,
+    /// Whether every index exists, so that a query may name one.
+    indexed: AtomicBool,
 }
 
 impl MongoPool {
@@ -60,6 +64,7 @@ impl MongoPool {
             uri: uri_string,
             db_name,
             client: OnceCell::new(),
+            indexed: AtomicBool::new(false),
         }
     }
 
@@ -83,13 +88,18 @@ impl MongoPool {
                     RustvelloError::state_backend(format!("MongoDB connect: {}", e))
                 })?;
                 // Best-effort index creation on first connect
-                if let Err(e) = ensure_indexes(&c.database(&self.db_name)).await {
-                    tracing::warn!("MongoDB index creation failed (non-fatal): {e}");
+                match ensure_indexes(&c.database(&self.db_name)).await {
+                    Ok(()) => self.indexed.store(true, Ordering::Relaxed),
+                    Err(e) => tracing::warn!("MongoDB index creation failed (non-fatal): {e}"),
                 }
                 Ok::<_, RustvelloError>(c)
             })
             .await?;
         Ok(client.database(&self.db_name))
+    }
+
+    pub(crate) fn indexed(&self) -> bool {
+        self.indexed.load(Ordering::Relaxed)
     }
 
     /// Get (or lazily create) a reference to the underlying [`Client`].
@@ -417,7 +427,24 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
             None,
         )
         .await?;
+
+    for (collection, keys, filter) in crate::orchestrator::rate::indexes() {
+        let options = mongodb::options::IndexOptions::builder()
+            .partial_filter_expression(filter)
+            .build();
+        db.collection::<mongodb::bson::Document>(collection)
+            .create_index(
+                IndexModel::builder().keys(keys).options(options).build(),
+                None,
+            )
+            .await?;
+    }
     Ok(())
+}
+
+/// Whether a document with this `_id` exists already.
+pub(crate) fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
+    error.to_string().contains("E11000")
 }
 
 pub(crate) fn mongo_err(e: mongodb::error::Error) -> RustvelloError {

@@ -59,6 +59,11 @@ pub const OUTCOME_STATUSES: &[InvocationStatus] = &[
     InvocationStatus::Rerouted,
 ];
 
+/// A run that waits for its rate limit. That is not a status: the run stays
+/// `Registered` or `Retry`. Drawn with dots over it, so the colour is not alone.
+pub const RATE_WAIT_COLOR: &str = "#3d4db7";
+pub const RATE_WAIT_LABEL: &str = "Rate wait";
+
 /// Default color for unknown statuses.
 pub const DEFAULT_COLOR: &str = "#7f8c8d";
 
@@ -88,6 +93,14 @@ mod tests {
         assert_eq!(hex_color(&InvocationStatus::RunningRecovery), "#e67e22");
         assert_eq!(hex_color(&InvocationStatus::Paused), "#1abc9c");
         assert_eq!(hex_color(&InvocationStatus::Killed), "#c0392b");
+    }
+
+    #[test]
+    fn a_rate_wait_has_a_color_of_its_own() {
+        assert_ne!(RATE_WAIT_COLOR, DEFAULT_COLOR);
+        for status in rustvello_proto::status::ALL_STATUSES {
+            assert_ne!(hex_color(status), RATE_WAIT_COLOR, "{status:?}");
+        }
     }
 
     #[test]

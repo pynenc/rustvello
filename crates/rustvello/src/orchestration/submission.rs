@@ -209,7 +209,7 @@ impl Orchestrator {
             true
         };
         if created {
-            self.report_submitted(app_config, submission);
+            self.report_submitted(app_config, vec![submission]).await;
         }
         Ok(invocation_id)
     }
@@ -299,14 +299,12 @@ impl Orchestrator {
             .submit_block(submissions.iter().map(|s| s.records.clone()).collect())
             .await
             .map_err(|error| (0, error))?;
-        Ok(submissions
-            .into_iter()
-            .map(|submission| {
-                let id = submission.records.invocation.invocation_id.clone();
-                self.report_submitted(app_config, submission);
-                id
-            })
-            .collect())
+        let ids = submissions
+            .iter()
+            .map(|s| s.records.invocation.invocation_id.clone())
+            .collect();
+        self.report_submitted(app_config, submissions).await;
+        Ok(ids)
     }
 
     /// Everything one submission writes, resolved from the caller's context.
@@ -333,6 +331,12 @@ impl Orchestrator {
             .payloads
             .seal_call_for(invocation_id.as_str(), call)
             .await?;
+        let rate = self.rate_request(
+            &call.task_id,
+            &task_config,
+            app_config.into(),
+            &call.serialized_arguments,
+        )?;
         let (parent_id, workflow) =
             Self::resolve_workflow(&invocation_id, &call.task_id, task_config.is_workflow_task);
         let invocation = Self::invocation_dto(
@@ -355,7 +359,7 @@ impl Orchestrator {
             runner_context: Some(StoredRunnerContext::from_runtime(&caller)),
             workflow_root: task_config.is_workflow_task,
             cc_arguments: None,
-            rate: None,
+            rate,
             route: PublicationRoute {
                 queue: task_config.queue,
                 priority: task_config.priority,
@@ -372,6 +376,7 @@ impl Orchestrator {
             call,
             runner_id,
             workflow_root,
+            rate,
             route,
             ..
         } = &prepared.records;
@@ -405,33 +410,40 @@ impl Orchestrator {
                 .with_runner(runner_id.clone()),
             )
             .await?;
-        self.backends
-            .broker
-            .route_invocation_with_options(
-                invocation_id,
-                Some(&call.task_id),
-                &route.queue,
-                route.priority,
-            )
+        self.queue_new(invocation_id, &call.task_id, route, rate.as_ref())
             .await
     }
 
-    fn report_submitted(&self, app_config: &AppConfig, prepared: PreparedSubmission) {
-        let SubmissionPublication {
-            invocation, route, ..
-        } = prepared.records;
-        self.event_emitter
-            .on_task_lifecycle(&TaskLifecycleEvent::submitted(TaskAttemptContext::new(
-                app_config.app_id.clone(),
-                invocation.task_id,
-                invocation.invocation_id,
-                0,
-                route.queue,
-                invocation.parent_invocation_id,
-                invocation.workflow,
-                WorkerTelemetryContext::from(&prepared.caller),
-                invocation.trace_context,
-            )));
+    /// Report submissions that one caller made together.
+    async fn report_submitted(&self, app_config: &AppConfig, submissions: Vec<PreparedSubmission>) {
+        let Some(caller) = submissions.first().map(|first| first.caller.clone()) else {
+            return;
+        };
+        let mut rated = Vec::new();
+        for prepared in submissions {
+            let SubmissionPublication {
+                invocation,
+                rate,
+                route,
+                ..
+            } = prepared.records;
+            if rate.is_some() {
+                rated.push((invocation.invocation_id.clone(), invocation.task_id.clone()));
+            }
+            self.event_emitter
+                .on_task_lifecycle(&TaskLifecycleEvent::submitted(TaskAttemptContext::new(
+                    app_config.app_id.clone(),
+                    invocation.task_id,
+                    invocation.invocation_id,
+                    0,
+                    route.queue,
+                    invocation.parent_invocation_id,
+                    invocation.workflow,
+                    WorkerTelemetryContext::from(&prepared.caller),
+                    invocation.trace_context,
+                )));
+        }
+        self.report_delayed(&caller, &rated).await;
     }
 
     fn resolve_trace_context(

@@ -343,7 +343,13 @@ than two minutes, for example while no worker ran, is skipped).
 )
 def process_user(user_id: str, data: str) -> str:
     return data.upper()
+
+
+@app.task(rate_limit="10/m")  # all workers together start at most 10 per minute
+def call_partner(order_id: str) -> None: ...
 ```
+
+See {doc}`rate-limits` for limits per customer and bursts.
 
 ---
 
@@ -398,6 +404,7 @@ See {doc}`monitoring/index` for the full monitoring guide.
 
 - {doc}`architecture` — Crate dependency graph, data model, and core trait signatures
 - {doc}`configuration/index` — AppConfig, TaskConfig, env vars, TOML config file format
+- {doc}`rate-limits` — At most N starts per second, minute, hour or day, per task or per key
 - {doc}`cli/index` — All CLI commands with options
 - {doc}`monitoring/index` — Web dashboard features and setup
 - {doc}`api/index` — API reference on docs.rs

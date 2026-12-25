@@ -23,6 +23,7 @@
     <link href="/static/css/arguments.css" rel="stylesheet" />
     <link href="/static/css/invocations.css" rel="stylesheet" />
     <link href="/static/css/histogram.css" rel="stylesheet" />
+    <link href="/static/css/rate_limits.css" rel="stylesheet" />
     {% block extra_css %}{% endblock %}
 
     <!-- HTMX for dynamic updates -->
@@ -57,6 +58,12 @@
               <a class="nav-link{% if nav_path == "broker" %} active{% endif %}" href="/broker">
                 <span class="material-icons">queue</span>
                 Broker
+              </a>
+            </li>
+            <li class="nav-item">
+              <a class="nav-link{% if nav_path == "rate_limits" %} active{% endif %}" href="/rate-limits">
+                <span class="material-icons">speed</span>
+                Rate limits
               </a>
             </li>
             <li class="nav-item">

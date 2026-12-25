@@ -1,6 +1,6 @@
 ---
 name: rustvello
-description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, concurrency limits, group/chord/chain joins, running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
+description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, concurrency limits, rate limits, group/chord/chain joins, running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
 license: MIT
 metadata:
   rustvello-version: "0.16"
@@ -90,8 +90,8 @@ if __name__ == "__main__":
 ```
 
 Many tasks at once: `add.submit_many([{"x": 1, "y": 2}, {"x": 3, "y": 4}])`
-returns the invocations in order. On SQLite and PostgreSQL 500 tasks or fewer are
-all submitted or none (Rust: `submit_many`, `submit_many_calls`).
+returns the invocations in order. On SQLite, PostgreSQL and a MongoDB replica set 500 tasks or
+fewer are all submitted or none (Rust: `submit_many`, `submit_many_calls`).
 
 Other ways to wait: `await invocation.result_async(timeout=...)` inside async
 code; `invocation.status` for a non-blocking check. For unit tests without a
@@ -108,7 +108,8 @@ again = add.submit_with_key("request-42", x=1, y=2)  # same key, same arguments:
 assert str(again.id) == str(invocation.id)  # compare ids as strings
 ```
 
-- Needs SQLite or PostgreSQL (other backends refuse keyed submission). The same
+- Needs SQLite, PostgreSQL, a MongoDB replica set or Redis (others refuse keyed
+  submission). The same
   key with other arguments raises.
 - Use it from the top-level client (a web handler, a retry loop around the
   submit call). Inside a task, key the side effects with
@@ -177,6 +178,27 @@ def rebuild_index() -> None: ...
 - The limit counts the task's own PENDING and RUNNING invocations; no lock
   expiry is needed (a hung run frees its place at `timeout`, a dead worker's
   at recovery).
+
+### Rate limits
+
+```python
+@app.task(rate_limit="10/m")  # at most 10 starts per minute, all workers together
+def call_partner(order_id: str) -> None: ...
+
+
+@app.task(rate_limit="10/m", rate_limit_by="keys", key_arguments=["customer_id"])
+def sync_orders(customer_id: int) -> None: ...  # 10 per minute for each customer
+```
+
+- The format is `"<whole number>/<s, m, h or d>"`. A run over the limit waits in the
+  database, in order, and holds no worker; it is not dropped.
+- `rate_limit_burst` (default: one second's worth, at least 1) is how many may start at once
+  after a quiet time. `10/m` with burst 1 starts one run every 6 seconds.
+- Every start counts: also a retry, and a run recovered after a crash.
+- `result(timeout=...)` includes the wait for the limit: give it enough time.
+- `running_concurrency` limits how many run at once, not how often they start. When a
+  service answers 429, raise `Retry(delay=...)`; that delays only this run.
+- `rate_limit_by="keys"` cannot be combined with `concurrency="task"`.
 
 ### Groups, chords and chains
 
@@ -287,14 +309,15 @@ keep running but their result is discarded). `result()` then raises
 
 ## 6. Choose a backend
 
-| Need                                        | Use                                                                             |
-| ------------------------------------------- | ------------------------------------------------------------------------------- |
-| One machine, durable, no server             | `backend="sqlite"` (a file on local disk, WAL)                                  |
-| Several machines, durable                   | `backend="postgres"`                                                            |
-| Tests, throwaway scripts                    | `backend="memory"` (nothing survives the process)                               |
-| Redis / MongoDB / RabbitMQ already in place | allowed; delayed retries work there too, but several guarantees are best effort |
+| Need                              | Use                                                                             |
+| --------------------------------- | ------------------------------------------------------------------------------- |
+| One machine, durable, no server   | `backend="sqlite"` (a file on local disk, WAL)                                  |
+| Several machines, durable         | `backend="postgres"`                                                            |
+| Tests, throwaway scripts          | `backend="memory"` (nothing survives the process)                               |
+| MongoDB already in place          | `backend="mongo"`; as a replica set it has every guarantee                      |
+| Redis / RabbitMQ already in place | allowed; delayed retries work there too, but several guarantees are best effort |
 
-Only SQLite and PostgreSQL carry every guarantee (atomic publication, trigger
+Only SQLite, PostgreSQL and MongoDB as a replica set carry every guarantee (atomic publication, trigger
 atomicity, stale-owner recovery, ordering, durability), each proven by
 process-kill tests. Finished invocations are purged after 7 days by default
 (`auto_final_invocation_purge_hours`; `0` keeps them). Print the matrix of the installed version, or
@@ -339,6 +362,7 @@ has recipes for timelines, workflows and triggers.
 | `ValueError` from `register()` / `on_cron()`         | Invalid cron expression or a foreign task                           | Fix the expression (5 or 6 fields)                                                                                                       |
 | `PayloadTooLargeError`                               | An argument or result is over `max_payload_size` (1 GiB by default) | Pass a reference (a file path, an object key) instead of the data, or raise the limit                                                    |
 | Status stays `RETRY`                                 | Waiting for its backoff                                             | Expected; the not-before time is in the backend                                                                                          |
+| Status stays `REGISTERED` although workers are idle  | The task may have a `rate_limit` and others are before it           | Look at `app.rate_limits()` or `/api/rate-limits`: `waiting` and `last_start`                                                            |
 
 ## Safe to run without asking
 
