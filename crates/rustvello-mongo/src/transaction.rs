@@ -9,8 +9,10 @@
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
-use mongodb::bson::{doc, Document};
-use mongodb::error::{Error, TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT};
+use mongodb::bson::{doc, Document, RawBsonRef, RawDocument};
+use mongodb::error::{
+    Error, ErrorKind, WriteFailure, TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT,
+};
 use mongodb::options::{ReadConcern, TransactionOptions};
 use mongodb::ClientSession;
 use rustvello_core::error::{InfraErrorKind, RustvelloError, RustvelloResult};
@@ -156,15 +158,18 @@ async fn commit(session: &mut ClientSession, deadline: Instant) -> RustvelloResu
     }
 }
 
-/// Run one write outside a transaction, on a document that a transaction may also
-/// write: the server makes such a write wait until the transaction ends.
+/// Run one `findAndModify` outside a transaction, on a document that a transaction
+/// may also write: the server makes such a write wait until the transaction ends.
 ///
 /// `write` sets the time it gets as the operation's `max_time`; without
-/// transactions it gets none. When the time is up nothing was written, abandoned
-/// transactions are ended, and it runs again with twice the time.
-pub(crate) async fn single<T, F>(pool: &MongoPool, mut write: F) -> RustvelloResult<T>
+/// transactions it gets none. When the time is up before the write, abandoned
+/// transactions are ended, and it runs again with twice the time. When it is up
+/// after the write, while the server waits for its disk or the other nodes, the
+/// write counts: the start of a run is committed later, and that commit waits for
+/// everything before it.
+pub(crate) async fn single<F>(pool: &MongoPool, mut write: F) -> RustvelloResult<Option<Document>>
 where
-    F: AsyncFnMut(Option<Duration>) -> mongodb::error::Result<T>,
+    F: AsyncFnMut(Option<Duration>) -> mongodb::error::Result<Option<Document>>,
 {
     pool.client().await?;
     if !pool.transactions() {
@@ -177,15 +182,36 @@ where
                 end_abandoned(pool).await;
                 time *= 2;
             }
-            result => return result.map_err(mongo_err),
+            Err(error) => return applied_late(&error).ok_or_else(|| mongo_err(error)),
+            Ok(document) => return Ok(document),
         }
     }
 }
 
-/// Only an error of the command itself: with an error of the write concern, the
-/// write was applied and only waits for the other nodes.
+/// Only an error of the command itself: nothing was written. See [`applied_late`].
 fn out_of_time(error: &Error) -> bool {
     command_code(error) == Some(MAX_TIME_EXPIRED)
+}
+
+/// The answer to a `findAndModify` that was applied before its time was up: then
+/// only the write concern failed, and the server's response has the document.
+fn applied_late(error: &Error) -> Option<Option<Document>> {
+    let ErrorKind::Write(WriteFailure::WriteConcernError(concern)) = error.kind.as_ref() else {
+        return None;
+    };
+    if concern.code != MAX_TIME_EXPIRED {
+        return None;
+    }
+    answer(error.server_response()?)
+}
+
+/// The document of a `findAndModify` response; `None` if it is no such response.
+fn answer(response: &RawDocument) -> Option<Option<Document>> {
+    match response.get("value").ok()?? {
+        RawBsonRef::Null => Some(None),
+        RawBsonRef::Document(document) => document.try_into().ok().map(Some),
+        _ => None,
+    }
 }
 
 fn timed_out(message: &str) -> RustvelloError {
@@ -312,6 +338,8 @@ fn abandoned_sessions(app_name: &str) -> Vec<Document> {
 
 #[cfg(test)]
 mod tests {
+    use mongodb::bson::RawDocumentBuf;
+
     use super::*;
 
     #[test]
@@ -342,6 +370,17 @@ mod tests {
         assert_eq!(failure, Failure::Permanent);
         assert!(Retries::default().after(failure, Instant::now()).is_none());
         assert!(!out_of_time(&Error::custom("no command")));
+    }
+
+    #[test]
+    fn the_answer_of_a_write_that_was_applied_late_is_read_from_the_response() {
+        let response = |document: Document| RawDocumentBuf::try_from(&document).unwrap();
+        let changed = response(doc! { "ok": 1.0, "value": { "_id": "run" } });
+        assert_eq!(answer(&changed), Some(Some(doc! { "_id": "run" })));
+        let nothing = response(doc! { "ok": 1.0, "value": null });
+        assert_eq!(answer(&nothing), Some(None));
+        assert_eq!(answer(&response(doc! { "ok": 1.0 })), None);
+        assert_eq!(applied_late(&Error::custom("no write")), None);
     }
 
     #[test]

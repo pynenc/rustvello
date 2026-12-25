@@ -56,6 +56,9 @@ const SEPARATOR: char = '\x1f';
 /// Of all that change a key at once, one succeeds each time.
 const MAX_ATTEMPTS: u64 = 500;
 
+/// The field that marks a key with a hole in its line, see `settle`.
+const HOLE: &str = "hole";
+
 /// How often [`MongoRateLimits::settle`] looks again when others changed the key
 /// meanwhile.
 const MAX_SEARCHES: usize = 20;
@@ -119,6 +122,10 @@ fn read_policy(key: &Document) -> RustvelloResult<RatePolicy> {
     let limit: RateLimit = text(key, "rate_limit")?.parse().map_err(damaged)?;
     let burst = u32::try_from(int(key, "burst")).ok();
     RatePolicy::new(limit, burst).map_err(damaged)
+}
+
+fn has_hole(key: &Document) -> bool {
+    key.get_bool(HOLE).unwrap_or(false)
 }
 
 fn read_state(key: &Document) -> RateState {
@@ -289,6 +296,8 @@ struct Updated<T> {
     policy: RatePolicy,
     now: i64,
     n: i64,
+    /// Somebody gave back a place that was not the last: see `settle`.
+    hole: bool,
 }
 
 impl MongoRateLimits {
@@ -368,6 +377,7 @@ impl MongoRateLimits {
             let now = now_us();
             let answer = change(&mut state, policy, now);
             let n = stored.as_ref().map_or(0, |key| int(key, "n")) + 1;
+            let hole = stored.as_ref().is_some_and(has_hole);
             let mut fields = request.map_or_else(Document::new, |request| {
                 known_fields(&request.key, &request.label, policy, stored.as_ref())
             });
@@ -379,6 +389,7 @@ impl MongoRateLimits {
                     policy,
                     now,
                     n,
+                    hole,
                 }));
             }
             // Partly by chance, so that two workers do not meet again.
@@ -404,6 +415,7 @@ impl MongoRateLimits {
     /// who puts a run in the line does this afterwards, so the last one calls it.
     async fn settle(&self, line: &str, mut left: Left) -> RustvelloResult<Vec<RateCall>> {
         let mut calls = Vec::new();
+        let mut hole = None;
         for _ in 0..MAX_SEARCHES {
             // Called ones are counted first, and taken off the waiting ones last.
             let reserve = move |state: &mut RateState, policy, now| {
@@ -434,6 +446,23 @@ impl MongoRateLimits {
                 state.waiting = state.waiting.saturating_sub(moved as u64);
             };
             let after = self.update_key(line, None, count).await?;
+            // Another worker reserved a later place at the same time, so the start of the
+            // place that was given back would pass unused. This one, and whoever finishes
+            // later and sees the mark, moves the called runs forward.
+            if let Some(after) = &after {
+                let filled = reserved.state.called.saturating_sub(missing as u32);
+                let gave_back_between = missing > 0 && after.state.called > filled;
+                if gave_back_between {
+                    self.collection(LIMITS_COL)
+                        .await?
+                        .update_one(doc! { "_id": line }, doc! { "$set": { HOLE: true } }, None)
+                        .await
+                        .map_err(mongo_err)?;
+                }
+                if gave_back_between || after.hole {
+                    hole = Some(reserved.policy);
+                }
+            }
             // Runs that were counted have no record yet. Whoever writes it calls the
             // run afterwards, but may have found no room while we held it: look
             // again if anybody was there.
@@ -441,6 +470,9 @@ impl MongoRateLimits {
                 break;
             }
             left = Left::default();
+        }
+        if let Some(policy) = hole {
+            calls.extend(self.bring_forward(line, policy).await?);
         }
         Ok(calls)
     }
@@ -672,9 +704,6 @@ impl MongoRateLimits {
         let mut called = self
             .front(doc! { "rate_line": line, "waits": false })
             .await?;
-        if called.is_empty() {
-            return Ok(Vec::new());
-        }
         let stored = self
             .collection(LIMITS_COL)
             .await?
@@ -691,6 +720,20 @@ impl MongoRateLimits {
             let lost = old.saturating_add(micros(RATE_CALL_LOST_AFTER)) <= now;
             if (old > due || lost) && self.set_time(run, due).await? {
                 calls.push(call(run, now, due)?);
+            }
+        }
+        // Everybody who has a place has a run: nobody comes back with a later time.
+        if let Some(key) = stored.filter(has_hole) {
+            if called.len() == state.called as usize {
+                self.collection(LIMITS_COL)
+                    .await?
+                    .update_one(
+                        doc! { "_id": line, "n": int(&key, "n") },
+                        doc! { "$unset": { HOLE: "" } },
+                        None,
+                    )
+                    .await
+                    .map_err(mongo_err)?;
             }
         }
         Ok(calls)

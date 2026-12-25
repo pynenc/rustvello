@@ -229,6 +229,8 @@ pub(crate) struct Key {
     pub(crate) started: bool,
     /// After [`reserve_update`]: how many runs are to be called.
     reserved: u32,
+    /// See [`note_hole`].
+    hole: bool,
     n: i64,
 }
 
@@ -247,6 +249,7 @@ impl Key {
             now: int(document, "now"),
             started: document.get_bool("started").unwrap_or(false),
             reserved: count("reserved"),
+            hole: document.get_bool(HOLE).unwrap_or(false),
             n: int(document, "n"),
         })
     }
@@ -704,6 +707,7 @@ async fn settle(
     mut left: Left,
 ) -> RustvelloResult<Vec<Call>> {
     let mut calls = Vec::new();
+    let mut hole = None;
     for _ in 0..MAX_SEARCHES {
         let Some(key) = update_key(pool, line, reserve_update(left), false).await? else {
             break;
@@ -718,6 +722,16 @@ async fn settle(
         let missing = i64::from(key.reserved) - moved;
         calls.extend(called);
         let after = update_key(pool, line, moved_update(moved, missing), false).await?;
+        if let Some(after) = &after {
+            let filled = i64::from(key.state.called) - missing;
+            let gave_back_between = missing > 0 && i64::from(after.state.called) > filled;
+            if gave_back_between {
+                note_hole(pool, line).await?;
+            }
+            if gave_back_between || after.hole {
+                hole = Some(key.policy);
+            }
+        }
         // Runs that were counted have no entry yet. Whoever puts it there calls it
         // afterwards, but may have found no room while we held it: look again if
         // anybody was there.
@@ -726,7 +740,27 @@ async fn settle(
         }
         left = Left::default();
     }
+    if let Some(policy) = hole {
+        calls.extend(bring_forward(pool, runs, line, policy).await?);
+    }
     Ok(calls)
+}
+
+/// The key has a hole: see [`note_hole`].
+const HOLE: &str = "hole";
+
+/// Two workers reserve places in the line at the same time. One of them finds no run
+/// for its place and gives it back; others have places after it, so the earlier start
+/// would pass unused. This one, and whoever finishes later and sees the mark, moves
+/// the called runs forward. [`bring_forward`] removes the mark once nobody is between
+/// a place and its run.
+async fn note_hole(pool: &MongoPool, line: &str) -> RustvelloResult<()> {
+    collection(pool, LIMITS_COL)
+        .await?
+        .update_one(doc! { "_id": line }, doc! { "$set": { HOLE: true } })
+        .await
+        .map_err(mongo_err)?;
+    Ok(())
 }
 
 /// Call the first `key.reserved` waiting runs; fewer if there are not so many.
@@ -1039,6 +1073,106 @@ fn count_of(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
+async fn aggregate(
+    pool: &MongoPool,
+    name: &str,
+    index: Document,
+    pipeline: Vec<Document>,
+) -> RustvelloResult<Vec<Document>> {
+    let documents = collection(pool, name).await?;
+    let hint = pool.indexed().then_some(Hint::Keys(index));
+    documents
+        .aggregate(pipeline)
+        .with_options(AggregateOptions::builder().hint(hint).build())
+        .await
+        .map_err(mongo_err)?
+        .try_collect()
+        .await
+        .map_err(mongo_err)
+}
+
+/// Entries of a line, in its order.
+async fn front(
+    pool: &MongoPool,
+    runs: Runs,
+    filter: Document,
+    limit: usize,
+) -> RustvelloResult<Vec<Document>> {
+    let options = FindOptions::builder()
+        .sort(runs.sort())
+        .hint(line_hint(pool, runs))
+        .limit(count_of(limit))
+        .build();
+    collection(pool, runs.collection())
+        .await?
+        .find(filter)
+        .with_options(options)
+        .await
+        .map_err(mongo_err)?
+        .try_collect()
+        .await
+        .map_err(mongo_err)
+}
+
+/// Give an earlier time to called runs that are due later than their place in
+/// the line, after the limit was raised or the clock went back. Beside another
+/// queue also call those again whose queue entry seems to be lost.
+async fn bring_forward(
+    pool: &MongoPool,
+    runs: Runs,
+    line: &str,
+    policy: RatePolicy,
+) -> RustvelloResult<Vec<Call>> {
+    let filter = doc! { LINE: line, "queue_name": { "$ne": RATE_QUEUE } };
+    let mut called = front(pool, runs, filter, RATE_MAINTENANCE_BATCH).await?;
+    let pipeline = vec![
+        doc! { "$match": { "_id": line } },
+        doc! { "$set": { "now": now_us() } },
+    ];
+    let stored = aggregate(pool, LIMITS_COL, doc! { "_id": 1 }, pipeline).await?;
+    let Some(key) = stored.first().map(Key::read).transpose()? else {
+        return Ok(Vec::new());
+    };
+    let now = key.now;
+    called.sort_by_key(|entry| entry.get_datetime("not_before").ok().copied());
+    let mut calls = Vec::new();
+    for (ahead, entry) in (0_u64..).zip(&called) {
+        let Ok(old) = entry.get_datetime("not_before") else {
+            continue;
+        };
+        let due = key.state.due(policy, now, ahead);
+        let at = old.timestamp_millis();
+        let late = at > millis(due);
+        let again = match runs {
+            // Due and hidden for no longer than a delivery: a worker has it.
+            Runs::Queue => late && (due > now || at > millis(now) + DELIVERY_LEASE_MS),
+            Runs::Own => late || at.saturating_mul(1000) + micros(RATE_CALL_LOST_AFTER) <= now,
+        };
+        if !again {
+            continue;
+        }
+        let mut unchanged = named(runs, entry);
+        unchanged.insert("not_before", *old);
+        let update = vec![doc! { "$set": { "not_before": runs.not_before(now, due) } }];
+        let changed = change_one(pool, runs.collection(), unchanged, update).await?;
+        if changed.is_some() {
+            calls.push(Call::read(entry, now, due)?);
+        }
+    }
+    // Everybody who has a place has a run: nobody comes back with a later time.
+    if key.hole && called.len() == key.state.called as usize {
+        collection(pool, LIMITS_COL)
+            .await?
+            .update_one(
+                doc! { "_id": line, "n": key.n },
+                doc! { "$unset": { HOLE: "" } },
+            )
+            .await
+            .map_err(mongo_err)?;
+    }
+    Ok(calls)
+}
+
 /// Rate limits outside the claim. The first three methods are for apps without
 /// the publication; the others serve both kinds, because one server can have runs
 /// of both: see [`Runs`].
@@ -1047,47 +1181,6 @@ pub(crate) struct MongoRateLimits {
 }
 
 impl MongoRateLimits {
-    async fn aggregate(
-        &self,
-        name: &str,
-        index: Document,
-        pipeline: Vec<Document>,
-    ) -> RustvelloResult<Vec<Document>> {
-        let documents = collection(&self.pool, name).await?;
-        let hint = self.pool.indexed().then_some(Hint::Keys(index));
-        documents
-            .aggregate(pipeline)
-            .with_options(AggregateOptions::builder().hint(hint).build())
-            .await
-            .map_err(mongo_err)?
-            .try_collect()
-            .await
-            .map_err(mongo_err)
-    }
-
-    /// Entries of a line, in its order.
-    async fn front(
-        &self,
-        runs: Runs,
-        filter: Document,
-        limit: usize,
-    ) -> RustvelloResult<Vec<Document>> {
-        let options = FindOptions::builder()
-            .sort(runs.sort())
-            .hint(line_hint(&self.pool, runs))
-            .limit(count_of(limit))
-            .build();
-        collection(&self.pool, runs.collection())
-            .await?
-            .find(filter)
-            .with_options(options)
-            .await
-            .map_err(mongo_err)?
-            .try_collect()
-            .await
-            .map_err(mongo_err)
-    }
-
     /// Remove the runs at the front of the line that ended, or started, without
     /// leaving it.
     async fn drop_ended(&self, runs: Runs, line: &str) -> RustvelloResult<()> {
@@ -1108,9 +1201,7 @@ impl MongoRateLimits {
             } },
             doc! { "$match": { "run.status_name": { "$nin": not_started } } },
         ];
-        let ended = self
-            .aggregate(runs.collection(), runs.index(), pipeline)
-            .await?;
+        let ended = aggregate(&self.pool, runs.collection(), runs.index(), pipeline).await?;
         for entry in &ended {
             remove_one(&self.pool, runs, named(runs, entry)).await?;
         }
@@ -1119,9 +1210,13 @@ impl MongoRateLimits {
 
     /// Send runs of a task without a limit back to their queues, due now.
     async fn release(&self, runs: Runs, line: &str) -> RustvelloResult<Vec<Call>> {
-        let freed = self
-            .front(runs, doc! { LINE: line }, RATE_MAINTENANCE_BATCH)
-            .await?;
+        let freed = front(
+            &self.pool,
+            runs,
+            doc! { LINE: line },
+            RATE_MAINTENANCE_BATCH,
+        )
+        .await?;
         if freed.is_empty() {
             return Ok(Vec::new());
         }
@@ -1177,9 +1272,7 @@ impl MongoRateLimits {
             doc! { "$unionWith": { "coll": RUNS_COL, "pipeline": [matched, kind] } },
             doc! { "$group": { "_id": "$waits", "runs": { "$sum": 1_i64 } } },
         ];
-        let counts = self
-            .aggregate(QUEUE_COL, Runs::Queue.index(), pipeline)
-            .await?;
+        let counts = aggregate(&self.pool, QUEUE_COL, Runs::Queue.index(), pipeline).await?;
         let count = |waits: bool| {
             counts
                 .iter()
@@ -1232,59 +1325,6 @@ impl MongoRateLimits {
             }
         }
         Ok(())
-    }
-
-    /// Give an earlier time to called runs that are due later than their place in
-    /// the line, after the limit was raised or the clock went back. Beside another
-    /// queue also call those again whose queue entry seems to be lost.
-    async fn bring_forward(
-        &self,
-        runs: Runs,
-        line: &str,
-        policy: RatePolicy,
-    ) -> RustvelloResult<Vec<Call>> {
-        let filter = doc! { LINE: line, "queue_name": { "$ne": RATE_QUEUE } };
-        let mut called = self.front(runs, filter, RATE_MAINTENANCE_BATCH).await?;
-        if called.is_empty() {
-            return Ok(Vec::new());
-        }
-        let pipeline = vec![
-            doc! { "$match": { "_id": line } },
-            doc! { "$set": { "now": now_us() } },
-        ];
-        let stored = self
-            .aggregate(LIMITS_COL, doc! { "_id": 1 }, pipeline)
-            .await?;
-        let Some(key) = stored.first().map(Key::read).transpose()? else {
-            return Ok(Vec::new());
-        };
-        let now = key.now;
-        called.sort_by_key(|entry| entry.get_datetime("not_before").ok().copied());
-        let mut calls = Vec::new();
-        for (ahead, entry) in (0_u64..).zip(&called) {
-            let Ok(old) = entry.get_datetime("not_before") else {
-                continue;
-            };
-            let due = key.state.due(policy, now, ahead);
-            let at = old.timestamp_millis();
-            let late = at > millis(due);
-            let again = match runs {
-                // Due and hidden for no longer than a delivery: a worker has it.
-                Runs::Queue => late && (due > now || at > millis(now) + DELIVERY_LEASE_MS),
-                Runs::Own => late || at.saturating_mul(1000) + micros(RATE_CALL_LOST_AFTER) <= now,
-            };
-            if !again {
-                continue;
-            }
-            let mut unchanged = named(runs, entry);
-            unchanged.insert("not_before", *old);
-            let update = vec![doc! { "$set": { "not_before": runs.not_before(now, due) } }];
-            let changed = change_one(&self.pool, runs.collection(), unchanged, update).await?;
-            if changed.is_some() {
-                calls.push(Call::read(entry, now, due)?);
-            }
-        }
-        Ok(calls)
     }
 
     /// Delete at most `limit` documents that match `filter`.
@@ -1489,7 +1529,7 @@ impl RateLimitStore for MongoRateLimits {
         pipeline.extend(BOTH.map(|runs| lines_with_runs(runs, &after, limit)));
         pipeline.push(doc! { "$group": { "_id": "$_id" } });
         pipeline.extend(first);
-        self.aggregate(LIMITS_COL, open_lines_index(), pipeline)
+        aggregate(&self.pool, LIMITS_COL, open_lines_index(), pipeline)
             .await?
             .iter()
             .map(|line| key_of(text(line, "_id")?))
@@ -1515,7 +1555,7 @@ impl RateLimitStore for MongoRateLimits {
         }
         self.recount(key, &line, Some(policy)).await?;
         for runs in BOTH {
-            let mut called = self.bring_forward(runs, &line, policy).await?;
+            let mut called = bring_forward(&self.pool, runs, &line, policy).await?;
             called.extend(settle(&self.pool, runs, &line, Left::default()).await?);
             // The queue has its own already.
             if runs == Runs::Own {
@@ -1552,7 +1592,7 @@ impl RateLimitStore for MongoRateLimits {
             doc! { "$limit": count_of(size + 1) },
             doc! { "$set": { "now": now_us() } },
         ];
-        let keys = self.aggregate(LIMITS_COL, index, pipeline).await?;
+        let keys = aggregate(&self.pool, LIMITS_COL, index, pipeline).await?;
         Ok(RateLimitPage::new(self.views(&keys, false).await?, size))
     }
 
@@ -1561,9 +1601,7 @@ impl RateLimitStore for MongoRateLimits {
             doc! { "$match": { "_id": line_of(key) } },
             doc! { "$set": { "now": now_us() } },
         ];
-        let keys = self
-            .aggregate(LIMITS_COL, doc! { "_id": 1 }, pipeline)
-            .await?;
+        let keys = aggregate(&self.pool, LIMITS_COL, doc! { "_id": 1 }, pipeline).await?;
         Ok(self.views(&keys, true).await?.pop())
     }
 
@@ -1585,7 +1623,7 @@ impl RateLimitStore for MongoRateLimits {
             } },
             doc! { "$unwind": "$key" },
         ];
-        let entries = self.aggregate(QUEUE_COL, of_invocation(), pipeline).await?;
+        let entries = aggregate(&self.pool, QUEUE_COL, of_invocation(), pipeline).await?;
         let mut seen = HashSet::new();
         let mut waits = Vec::with_capacity(entries.len());
         for entry in &entries {
@@ -1624,7 +1662,7 @@ impl RateLimitStore for MongoRateLimits {
             doc! { "$sort": { "line": -1, "_id": 1 } },
             doc! { "$limit": count_of(limit) },
         ];
-        self.aggregate(LIMITS_COL, open_lines_index(), pipeline)
+        aggregate(&self.pool, LIMITS_COL, open_lines_index(), pipeline)
             .await?
             .iter()
             .map(|task| {

@@ -146,7 +146,9 @@ impl Line {
             self.with_run(&call.invocation_id, |run| {
                 assert_eq!(call.task_id, run.request.key.task_id);
                 assert_eq!(call.route, run.request.route, "queue and priority are kept");
-                run.due = Some(Utc::now() + call.delay);
+                // A real queue has every message, so the earliest one counts.
+                let due = Utc::now() + call.delay;
+                run.due = Some(run.due.map_or(due, |other| other.min(due)));
             });
         }
     }
@@ -745,6 +747,15 @@ pub async fn test_twenty_claims_at_once(line: Arc<Line>) {
         assert_eq!(in_line.len(), 20 - burst as usize);
         let called = in_line.iter().filter(|(_, called)| *called).count();
         assert_eq!(called, burst as usize);
+
+        // No start in between is lost, whoever reserved which place first.
+        let waits = line.store.rate_waits(&ids).await.unwrap();
+        let mut due: Vec<_> = waits.iter().filter_map(|wait| wait.due).collect();
+        due.sort();
+        for (earlier, later) in due.iter().zip(&due[1..]) {
+            let gap = (*later - *earlier).num_milliseconds();
+            assert!((gap - 3_600_000).abs() <= ROUNDING_MS, "a hole: {due:#?}");
+        }
 
         for _ in burst..20 {
             line.age(&limit, GAP).await;
