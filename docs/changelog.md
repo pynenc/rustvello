@@ -75,6 +75,12 @@ workers take under a `running_concurrency` limit, so the limit can be passed whi
   standalone MongoDB server, RabbitMQ and memory do not.
 - Before you go back to an older version, let the workers finish what is queued.
 
+### Packages
+
+- The wheel for Intel Macs is optional: every release tries to build it, and no longer
+  waits for it. When it is missing, `pip` compiles Rustvello on those machines, which
+  needs Rust.
+
 ## 0.16.3 - 2026-12-24
 
 The rest of the retry fix of 0.16.2, and an early error for a RabbitMQ setup that cannot
