@@ -131,14 +131,14 @@ default is 5 minutes ({doc}`configuration/index`).
 
 ## What is guaranteed
 
-On **SQLite** and **PostgreSQL**, tests kill the process at each step of
-submitting, retrying and finishing a task, and a release does not ship unless
-they pass. An accepted task is not lost, and it has one final result. In a
+On **SQLite**, **PostgreSQL** and a **MongoDB** replica set, tests kill the process at
+each step of submitting, retrying and finishing a task, and a release does not ship
+unless they pass. An accepted task is not lost, and it has one final result. In a
 workflow, a saved step does not run again, and a sleep or a signal is not lost.
 
 A task can run more than once: a worker may die after a side effect and before
 it saved the result. {doc}`idempotency` shows how to make that safe. Redis
-and MongoDB work with weaker promises; {doc}`guarantees` lists each backend and the
+and a single MongoDB server work with weaker promises; {doc}`guarantees` lists each backend and the
 test behind each guarantee.
 
 ## See what happened
@@ -171,10 +171,11 @@ scheduler process.
 {doc}`getting_started`
 ::::
 
-::::{grid-item-card} Concurrency limits
-One run at a time per task, per set of arguments or per key, such as a customer.
+::::{grid-item-card} Limits
+One run at a time per task or per customer, or 60 starts a minute. Both count over all
+workers together.
 
-{doc}`configuration/index`
+{doc}`rate-limits`, {doc}`configuration/index`
 ::::
 
 ::::{grid-item-card} Workflows when you need them
@@ -222,7 +223,7 @@ Each one runs with one command and needs no server:
 | PostgreSQL | `postgres`      | Several machines                              |
 | Memory     | `mem` (default) | Tests and local tries                         |
 | Redis      | `redis`         | Where Redis is already required (weaker)      |
-| MongoDB    | `mongodb`       | Where MongoDB is already required (weaker)    |
+| MongoDB    | `mongodb`       | A replica set; a single server is weaker      |
 | RabbitMQ   | `rabbitmq`      | The queue only, together with MongoDB         |
 
 The Python package includes all of them. "Weaker" is explained in
