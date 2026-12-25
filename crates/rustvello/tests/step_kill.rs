@@ -14,7 +14,7 @@
 //!
 //! SQLite runs in `make test-fault`. PostgreSQL runs in
 //! `make test-fault-postgres`, with `RUSTVELLO_POSTGRES_DSN` set to a
-//! disposable database.
+//! disposable database. MongoDB runs in `make test-fault-mongo`, on a replica set.
 #![cfg(all(feature = "sqlite", feature = "fault-injection"))]
 
 use std::io::Write;
@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 use rustvello::app::RustvelloApp;
 use rustvello::prelude::*;
 
-const DEADLINE: Duration = Duration::from_secs(60);
+/// More than the 60 s after which MongoDB's queue hands out a run again whose worker
+/// died before it took the run.
+const DEADLINE: Duration = Duration::from_secs(90);
 
 /// Where the worker dies, and the step that then runs twice.
 const KILLS: [(&str, Option<&str>); 8] = [
@@ -109,12 +111,21 @@ async fn app(backend: &str, location: &str, app_id: &str) -> RustvelloApp {
             rustvello::postgres::db::PostgresOptions {
                 // Generous budget: CI hosts may be loaded while schemas initialize.
                 operation_timeout_ms: 30_000,
+                // The killed worker may have received the child, but not taken it.
+                delivery_lease_ms: 3_000,
                 ..Default::default()
             },
         ),
+        #[cfg(feature = "mongodb")]
+        "mongodb" => builder.mongodb(location, "rvtest", app_id),
         other => panic!("unsupported backend {other}"),
     };
-    builder.build().await.unwrap()
+    let app = builder.build().await.unwrap();
+    if backend == "mongodb" {
+        // Without transactions the test would prove the wrong thing.
+        app.require_crash_consistent_publication().unwrap();
+    }
+    app
 }
 
 struct Worker(Child);
@@ -282,6 +293,16 @@ async fn sqlite_saved_steps_survive_kill_at_every_boundary() {
 async fn postgres_saved_steps_survive_kill_at_every_boundary() {
     let dsn = std::env::var("RUSTVELLO_POSTGRES_DSN").expect("RUSTVELLO_POSTGRES_DSN");
     kill_at_every_boundary("postgres", |_| dsn.clone()).await;
+}
+
+/// Fails if a step is saved outside the check of its attempt, or if saving a
+/// child's id and submitting the child can create two children.
+#[cfg(feature = "mongodb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs RUSTVELLO_MONGODB_URI (disposable replica set)"]
+async fn mongodb_saved_steps_survive_kill_at_every_boundary() {
+    let uri = std::env::var("RUSTVELLO_MONGODB_URI").expect("RUSTVELLO_MONGODB_URI");
+    kill_at_every_boundary("mongodb", |_| uri.clone()).await;
 }
 
 /// Child worker process body; a no-op unless spawned by the tests above.

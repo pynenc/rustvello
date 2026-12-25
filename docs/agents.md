@@ -92,7 +92,7 @@ On the producer side, `Invocation.result()` raises:
 `TaskHandle.submit_with_key(key, ...)` raises when the same key was already
 submitted with other arguments or lineage ("different content or lineage"),
 and when the backend cannot submit durably ("does not support crash-consistent
-..."; use SQLite or PostgreSQL). See {doc}`idempotency`.
+..."; use SQLite, PostgreSQL, a MongoDB replica set or Redis). See {doc}`idempotency`.
 
 Inside a task body, `TaskTimeoutError` is
 raised when the attempt reaches its `timeout`; catch it only to clean up.

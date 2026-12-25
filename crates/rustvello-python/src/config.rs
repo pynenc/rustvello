@@ -6,6 +6,7 @@ use rustvello_core::broker::validate_routing;
 use rustvello_proto::config::{
     AppConfig, BrokerPriorityRule, QueueSelectionStrategy, RetryJitter, TaskConfig,
 };
+use rustvello_proto::rate::{RateLimit, RateLimitBy, MAX_RATE_BURST};
 use rustvello_proto::status::ConcurrencyControlType;
 
 fn seconds_to_ms(name: &str, seconds: f64) -> PyResult<u64> {
@@ -56,6 +57,47 @@ pub(crate) fn apply_retry_policy(
     };
     config.retry_on_timeout = retry_on_timeout;
     config.timeout_grace_ms = seconds_to_ms("timeout_grace", timeout_grace)?;
+    Ok(())
+}
+
+/// Apply the rate limit options to a config that already has its `key_arguments`
+/// and `concurrency_control`, which are checked with them.
+///
+/// Shared by both registration paths. Values and messages are those of the Rust
+/// macro. `limit` is read as `str(limit)`, so that `rate_limit=10`, valid in
+/// Celery, is answered with what to write instead.
+pub(crate) fn apply_rate_limit(
+    config: &mut TaskConfig,
+    limit: Option<&Bound<'_, PyAny>>,
+    by: &str,
+    burst: Option<i64>,
+) -> PyResult<()> {
+    let refused = |error: String| pyo3::exceptions::PyValueError::new_err(error);
+    config.rate_limit = match limit {
+        None => None,
+        Some(limit) => {
+            let text = limit.str()?.to_string();
+            let limit = text.parse::<RateLimit>();
+            Some(limit.map_err(|error| refused(error.to_string()))?)
+        }
+    };
+    config.rate_limit_by = by
+        .parse::<RateLimitBy>()
+        .map_err(|error| refused(error.to_string()))?;
+    config.rate_limit_burst = match burst {
+        None => None,
+        Some(burst) => match u32::try_from(burst) {
+            Ok(burst) if (1..=MAX_RATE_BURST).contains(&burst) => Some(burst),
+            _ => {
+                return Err(refused(format!(
+                    "invalid rate_limit_burst {burst}; expected 1 to {MAX_RATE_BURST}"
+                )))
+            }
+        },
+    };
+    config
+        .rate_policy()
+        .map_err(|error| refused(error.to_string()))?;
     Ok(())
 }
 
@@ -229,6 +271,51 @@ impl PyTaskConfig {
         self.inner.on_concurrency_limit.to_string()
     }
 
+    /// Return a copy with a rate limit, for example ``"10/m"``.
+    ///
+    /// ``key_arguments`` make the key of ``rate_limit_by="keys"``. They and
+    /// ``concurrency_control`` are checked with the limit; ``None`` keeps the
+    /// value the config has.
+    #[pyo3(signature = (*, rate_limit=None, rate_limit_by="task", rate_limit_burst=None, key_arguments=None, concurrency_control=None))]
+    fn with_rate_limit(
+        &self,
+        rate_limit: Option<&Bound<'_, PyAny>>,
+        rate_limit_by: &str,
+        rate_limit_burst: Option<i64>,
+        key_arguments: Option<Vec<String>>,
+        concurrency_control: Option<&str>,
+    ) -> PyResult<Self> {
+        let mut inner = self.inner.clone();
+        if let Some(key_arguments) = key_arguments {
+            inner.key_arguments = key_arguments;
+        }
+        if let Some(mode) = concurrency_control {
+            inner.concurrency_control = mode
+                .parse::<ConcurrencyControlType>()
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        }
+        apply_rate_limit(&mut inner, rate_limit, rate_limit_by, rate_limit_burst)?;
+        Ok(Self { inner })
+    }
+
+    /// Most starts per period over all workers, for example ``"10/m"``, or ``None``.
+    #[getter]
+    fn rate_limit(&self) -> Option<String> {
+        self.inner.rate_limit.map(|limit| limit.to_string())
+    }
+
+    /// What shares one limit: ``"task"`` or ``"keys"``.
+    #[getter]
+    fn rate_limit_by(&self) -> String {
+        self.inner.rate_limit_by.to_string()
+    }
+
+    /// Starts allowed at once after a quiet time; ``None``: one second's worth, at least 1.
+    #[getter]
+    fn rate_limit_burst(&self) -> Option<u32> {
+        self.inner.rate_limit_burst
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "TaskConfig(max_retries={}, cache_results={}, queue='{}', priority={}, is_workflow_task={})",
@@ -291,6 +378,7 @@ impl PyAppConfig {
         runner_queues = None,
         queue_selection_strategy = None,
         priority_rules = None,
+        max_lent_slots = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -307,10 +395,12 @@ impl PyAppConfig {
         runner_queues: Option<Vec<String>>,
         queue_selection_strategy: Option<&str>,
         priority_rules: Option<Vec<(String, f64)>>,
+        max_lent_slots: Option<u32>,
     ) -> PyResult<Self> {
         let mut inner = AppConfig::default();
         inner.app_id = app_id.to_string();
         inner.dev_mode_force_sync = dev_mode_force_sync;
+        inner.max_lent_slots = max_lent_slots;
         if let Some(v) = max_pending_seconds {
             inner.max_pending_seconds = v;
         }
@@ -512,6 +602,18 @@ impl PyAppConfig {
         self.inner.max_invocation_recoveries = value;
     }
 
+    /// Most extra slots one worker lends to tasks that wait for others (`0`: none;
+    /// `None`: 256 with threads, 4 times `num_processes` with processes).
+    #[getter]
+    fn max_lent_slots(&self) -> Option<u32> {
+        self.inner.max_lent_slots
+    }
+
+    #[setter]
+    fn set_max_lent_slots(&mut self, value: Option<u32>) {
+        self.inner.max_lent_slots = value;
+    }
+
     #[getter]
     fn heartbeat_interval_seconds(&self) -> u64 {
         self.inner.heartbeat_interval_seconds
@@ -704,6 +806,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(cfg.app_id(), "rustvello");
@@ -715,12 +818,13 @@ mod tests {
         assert_eq!(cfg.scheduler_interval_seconds(), 60);
         assert!(cfg.enable_scheduler());
         assert!(cfg.blocking_control());
+        assert_eq!(cfg.max_lent_slots(), None);
     }
 
     #[test]
     fn app_config_custom() {
         let cfg = PyAppConfig::new(
-            "my_app", true, None, None, None, None, None, None, None, None, None, None, None,
+            "my_app", true, None, None, None, None, None, None, None, None, None, None, None, None,
         )
         .unwrap();
         assert_eq!(cfg.app_id(), "my_app");
@@ -743,6 +847,7 @@ mod tests {
             Some(vec!["critical".to_owned()]),
             Some("ordered"),
             Some(vec![("billing.*".to_owned(), 50.0)]),
+            Some(8),
         )
         .unwrap();
         assert_eq!(cfg.max_pending_seconds(), 600);
@@ -755,6 +860,7 @@ mod tests {
         assert_eq!(cfg.broker_queues(), vec!["default", "critical"]);
         assert_eq!(cfg.runner_queues(), vec!["critical"]);
         assert_eq!(cfg.queue_selection_strategy(), "ordered");
+        assert_eq!(cfg.max_lent_slots(), Some(8));
         assert_eq!(cfg.priority_rules(), vec![("billing.*".to_owned(), 50.0)]);
     }
 
@@ -762,6 +868,7 @@ mod tests {
     fn app_config_repr() {
         let cfg = PyAppConfig::new(
             "test_app", false, None, None, None, None, None, None, None, None, None, None, None,
+            None,
         )
         .unwrap();
         let repr = cfg.__repr__();

@@ -4,6 +4,10 @@
 //! For MongoDB 4.2+ deployments, prefer `rustvello-mongo` which uses the
 //! latest driver version.
 //!
+//! This crate is tested on MongoDB 3.6 and uses no transactions, also on a newer
+//! server: a kill between two writes is made up for by recovery. `rustvello-mongo`
+//! on a replica set changes a run and its queue entry in one transaction.
+//!
 //! Provides all five backend components backed by MongoDB:
 //! - [`Mongo3Broker`] — FIFO invocation queue via MongoDB collections
 //! - [`Mongo3Orchestrator`] — Invocation lifecycle management

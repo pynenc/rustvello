@@ -929,6 +929,47 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_history_runner
                 ON history(runner_id);
+            -- Rate limits, see orchestrator/rate.rs. Times are microseconds since
+            -- the epoch. gap_us and window_us are computed from rate_limit;
+            -- started and decided_at are the answer of the last claim.
+            CREATE TABLE IF NOT EXISTS rate_limits (
+                task_id TEXT NOT NULL,
+                rate_key TEXT NOT NULL,
+                label TEXT NOT NULL,
+                rate_limit TEXT NOT NULL,
+                burst INTEGER NOT NULL,
+                gap_us BIGINT NOT NULL,
+                window_us BIGINT NOT NULL,
+                next_at BIGINT NOT NULL,
+                called BIGINT NOT NULL,
+                waiting BIGINT NOT NULL,
+                started BOOLEAN NOT NULL DEFAULT FALSE,
+                decided_at BIGINT NOT NULL DEFAULT 0,
+                PRIMARY KEY (task_id, rate_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_rate_limits_line
+                ON rate_limits((called + waiting) DESC, task_id, rate_key);
+            CREATE INDEX IF NOT EXISTS idx_rate_limits_with_line
+                ON rate_limits(task_id, rate_key) WHERE called + waiting > 0;
+            CREATE INDEX IF NOT EXISTS idx_rate_limits_idle
+                ON rate_limits(next_at) WHERE called + waiting = 0;
+            CREATE TABLE IF NOT EXISTS rate_starts (
+                task_id TEXT NOT NULL,
+                rate_key TEXT NOT NULL,
+                window_at BIGINT NOT NULL,
+                starts BIGINT NOT NULL,
+                expires_at BIGINT NOT NULL,
+                PRIMARY KEY (task_id, rate_key, window_at)
+            );
+            CREATE INDEX IF NOT EXISTS idx_rate_starts_expires
+                ON rate_starts(expires_at);
+            -- The place of an entry in the line of a rate limit; NULL: in no line.
+            ALTER TABLE broker_queue ADD COLUMN IF NOT EXISTS rate_key TEXT;
+            ALTER TABLE broker_queue ADD COLUMN IF NOT EXISTS rate_queue TEXT;
+            ALTER TABLE broker_queue ADD COLUMN IF NOT EXISTS rate_since BIGINT;
+            CREATE INDEX IF NOT EXISTS idx_broker_queue_rate
+                ON broker_queue(task_id, rate_key, priority DESC, id ASC)
+                WHERE rate_key IS NOT NULL;
             -- Marks this DDL version as applied; see SCHEMA_DDL_VERSION.
             CREATE TABLE IF NOT EXISTS rustvello_schema_version (
                 singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
@@ -954,7 +995,7 @@ impl Database {
 }
 
 /// Version of the DDL batch in `apply_schema_ddl`; bump it whenever that batch changes.
-const SCHEMA_DDL_VERSION: i32 = 4;
+const SCHEMA_DDL_VERSION: i32 = 5;
 
 pub(crate) fn pg_err(e: RustvelloError) -> RustvelloError {
     e

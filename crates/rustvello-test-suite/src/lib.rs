@@ -27,5 +27,21 @@ pub mod lifecycle;
 pub mod orchestrator;
 pub mod payload_store;
 pub mod purge;
+pub mod rate;
 pub mod state_backend;
 pub mod trigger;
+
+/// One test of the suites that take `(guard, value)` from their setup; not for
+/// direct use. `$value` names the value inside `$test`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __suite_test {
+    ([$($attr:meta)?] $setup:expr, $name:ident, $value:ident => $test:expr) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        $(#[$attr])?
+        async fn $name() {
+            let (_guard, $value) = $setup;
+            $test.await;
+        }
+    };
+}

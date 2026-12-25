@@ -154,6 +154,7 @@ def _create_component_backends(
         )
 
         mongo_pool = RustMongoPool(mongo_url, mongo_db, app_id, verbatim=mongo_db_verbatim)
+        mongo_pool.connect()  # finds out whether the server has transactions; raises when it is down
         return {
             "orchestrator": RustMongoOrchestrator(mongo_pool),
             "state_backend": RustMongoStateBackend(mongo_pool, **payloads),

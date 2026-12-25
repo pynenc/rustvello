@@ -31,6 +31,7 @@ pub mod orchestrator;
 pub mod payload;
 pub mod publication;
 pub mod purge;
+pub mod rate;
 pub mod reconnectable;
 pub mod runner;
 pub mod serializer;
@@ -39,6 +40,7 @@ pub mod steps;
 pub mod suspension;
 pub mod task;
 pub mod trigger;
+pub mod waiting;
 pub mod workflow;
 
 pub mod prelude {
@@ -53,16 +55,17 @@ pub mod prelude {
     pub use crate::observability::{
         capture_w3c_trace_context, extract_w3c_trace_context, is_valid_w3c_trace_context,
         AsyncExportConfig, AsyncExportStats, BoundedAsyncEmitter, CompositeEmitter, EventEmitter,
-        EventLevel, LifecycleEvent, LifecycleExporter, NoopEmitter, TaskAttemptContext,
-        TaskLifecycleEvent, TaskLifecycleKind, TraceContextCarrier, WorkerLifecycleEvent,
-        WorkerLifecycleKind, WorkerTelemetryContext, WorkflowLifecycleEvent, WorkflowLifecycleKind,
-        WorkflowOutcome, LIFECYCLE_CONTEXT_VERSION,
+        EventLevel, LifecycleEvent, LifecycleExporter, NoopEmitter, RateLimitEvent, RateLimitKind,
+        TaskAttemptContext, TaskLifecycleEvent, TaskLifecycleKind, TraceContextCarrier,
+        WorkerLifecycleEvent, WorkerLifecycleKind, WorkerTelemetryContext, WorkflowLifecycleEvent,
+        WorkflowLifecycleKind, WorkflowOutcome, LIFECYCLE_CONTEXT_VERSION,
     };
     pub use crate::orchestrator::{
         InvocationControlBackend, OrchestratorBlocking, OrchestratorConcurrency, OrchestratorQuery,
         OrchestratorRecovery, OrchestratorStatus, ParkedInvocation,
     };
     pub use crate::payload::{PayloadManager, PayloadStore};
+    pub use crate::rate::{RateLimitPage, RateLimitQuery, RateLimitStore, RateLimitView};
     pub use crate::runner::Runner;
     pub use crate::serializer::{SerdeSerializer, Serializer};
     pub use crate::state_backend::{StateBackend, StateBackendJoin};

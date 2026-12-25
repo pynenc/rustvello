@@ -11,6 +11,7 @@ pub mod invocations;
 pub mod log_explorer;
 pub mod orchestrator;
 pub mod payloads;
+pub mod rate_limits;
 pub mod runners;
 pub mod state_backend;
 pub mod tasks;
@@ -31,6 +32,7 @@ pub fn router() -> Router<AppState> {
         .nest("/atomic-service", atomic_service::router())
         .nest("/state-backend", state_backend::router())
         .nest("/payloads", payloads::router())
+        .nest("/rate-limits", rate_limits::router())
         .nest("/tasks", tasks::router())
         .nest("/runners", runners::router())
         .nest("/invocations", invocations::router())

@@ -34,6 +34,25 @@ The script checks selection, pagination, empty selection after reload, chart
 rendering, mobile page overflow, and main navigation. Screenshots are written to
 `/tmp/rustvello-workflows-desktop.png` and `/tmp/rustvello-workflows-mobile.png`.
 
+## Rate Limits Fixture
+
+Two customers with a limit of 60 starts per minute each. The runs are submitted 20 seconds
+after the start, so that a recording can begin first:
+
+```bash
+cargo test -p rustvello-monitoring --test monitoring_rate_limits \
+  rate_limit_clip_fixture -- --ignored --nocapture
+```
+
+Open the printed URL and add `/rate-limits`. To record the clip of
+[Rate limits](../rate-limits.md#see-it-in-the-monitor) (needs `ffmpeg` and the Playwright of
+the section above), start this within 15 seconds:
+
+```bash
+PLAYWRIGHT_MODULE=/tmp/rustvello-browser/node_modules/playwright \
+  node scripts/monitoring_rate_limits_clip.cjs http://127.0.0.1:PORT docs/_static
+```
+
 ## Cross-Language Timeline Fixture
 
 Small fixture for validating task language, runner language, executor badges,

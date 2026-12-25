@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use super::data::TimelineData;
-use super::{render_atomic_service, render_axis, render_elements, render_lanes};
+use super::{rate_waits, render_atomic_service, render_axis, render_elements, render_lanes};
 
 /// Renders `TimelineData` into a complete SVG string.
 pub struct TimelineSvgRenderer;
@@ -48,12 +48,15 @@ impl TimelineSvgRenderer {
             ),
             label_clip_w,
         );
+        buf.push_str(rate_waits::RATE_WAIT_PATTERN);
 
         // Grid lines
         render_axis::render_grid(&mut buf, &data.config, &data.bounds, data.total_height);
 
         // Time axis labels
         render_axis::render_time_axis(&mut buf, &data.config, &data.bounds);
+
+        rate_waits::render(&mut buf, &data.config, &data.bounds, &data.rate_waits);
 
         // Lane group backgrounds
         render_lanes::render_group_containers(&mut buf, &data.config, &data.groups);

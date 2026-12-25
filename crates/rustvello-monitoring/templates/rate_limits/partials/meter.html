@@ -1,0 +1,14 @@
+<div
+  class="rate-meter"
+  role="meter"
+  aria-label="Starts used in this window"
+  aria-valuemin="0"
+  aria-valuemax="100"
+  aria-valuenow="{{ row.used_percent }}"
+  aria-valuetext="{{ row.used }} of {{ row.quota }}"
+>
+  <div
+    class="rate-meter-fill{% if row.used_percent == 100 %} rate-meter-full{% endif %}"
+    style="width: {{ row.used_percent }}%"
+  ></div>
+</div>

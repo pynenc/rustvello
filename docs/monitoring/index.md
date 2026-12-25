@@ -93,6 +93,46 @@ have a `waiting` object, which is `null` when the workflow does not wait:
 the signal. The dashboard cannot send signals; use
 [`rustvello signal`](../cli/index.md) or your application.
 
+### Tasks That Wait for Other Runs
+
+A running task that waits for its children says so on its invocation page: "Waits for 3
+runs", with a link to each. The JSON of an invocation has the same as `waits_for`
+(`runs` and `complete`; `complete` is `false` when the task has more open children than the
+page checks, 50).
+
+The runner pages show the slots a worker lends to such tasks: "2 lent" next to a runner,
+and **Lent Slots** for the whole app. They come on top of `num_workers`; see
+[Tasks that wait for other tasks](../workflows.md#tasks-that-wait-for-other-tasks). The
+orchestrator page lists waited-for runs that no worker has taken yet. A run that stays there
+usually has no worker for its queue or language.
+
+### Rate Limits
+
+A task with a [rate limit](../rate-limits.md) can have many runs that wait although workers
+are idle. The page **Rate limits** (`/rate-limits`) has one row per task and key, the longest
+lines first:
+
+| Column              | Meaning                                                                                  |
+| ------------------- | ---------------------------------------------------------------------------------------- |
+| State               | "Holds back work", "Ready to start" (the runs wait for a worker), "At its limit", "Free" |
+| Quota               | The limit, for example "10 per minute", and the burst                                    |
+| Used in this window | Starts in the current period. It can go over the quota by the burst, less one            |
+| Remaining           | Runs that may start at this moment                                                       |
+| Runs in line        | How many runs wait                                                                       |
+| Next start          | When the first run in line can start                                                     |
+| Last start          | When the last run in line starts if no more are submitted                                |
+
+Click a task to see its starts in the last 60 periods. A limit appears with the first run of
+its task and leaves when it was quiet for an hour or more. The names of the keys are printed
+as `argument_print_mode` says, so hidden arguments stay hidden.
+
+The page of a waiting run says so, since when, and when its turn comes. In the timeline this
+wait has its own colour, apart from a run that waits for a worker or for a concurrency place.
+The queue page counts these runs apart from the queued ones.
+
+As JSON: `/api/rate-limits` (options `task_id`, `limit`, `offset`), `/api/rate-limits/key` for
+one key with its starts, and `rate_wait` in the JSON of an invocation.
+
 ### Timeline Controls
 
 The invocation timeline supports bounded time ranges, task filters, workflow type
@@ -275,6 +315,7 @@ lists the routes:
 | `/api/invocations?status=Failed&task_id=...&limit=50&offset=0` | Invocations by status (newest first) with task id, timestamps and the investigation link |
 | `/invocations/{id}/investigation`                              | One invocation: status, what it waits for, stored error, history, runners, workflow      |
 | `/api/queues`                                                  | Queued invocations per declared queue                                                    |
+| `/api/rate-limits`                                             | Rate limits per task and key: limit, starts used, runs waiting, next and last start      |
 | `/api/config`                                                  | Effective `AppConfig`, backend implementations, registered tasks, `retention`            |
 | `/api/health`                                                  | The health report above                                                                  |
 
@@ -319,6 +360,16 @@ rustvello-monitoring = "0.16"
 The exporter maps retries as sibling execution spans under the persisted W3C parent,
 logs survive unsampled or incomplete spans, and completion metrics exclude invocation,
 attempt, trace, span, and workflow IDs.
+
+### Rate limit metrics
+
+| Metric                                | Kind               | Meaning                                                     |
+| ------------------------------------- | ------------------ | ----------------------------------------------------------- |
+| `rustvello.rate_limit.delayed_starts` | Counter            | Runs that had to wait for a [rate limit](../rate-limits.md) |
+| `rustvello.rate_limit.wait.duration`  | Histogram, seconds | How long they waited                                        |
+
+The only attribute is the task, `rustvello.task.id`. The key is left out, because it would make
+one series per customer.
 
 ### Workflow run events
 

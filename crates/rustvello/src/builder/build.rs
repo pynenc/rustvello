@@ -334,6 +334,9 @@ impl RustvelloBuilder {
                 let pool = Arc::new(rustvello_mongo::prelude::MongoPool::new(
                     uri, db_name, app_id,
                 ));
+                // Finds out whether the server has transactions. So a build fails
+                // while MongoDB is down.
+                pool.connect().await?;
                 Ok(Some(ResolvedBackends {
                     broker: Arc::new(rustvello_mongo::prelude::MongoBroker::new(Arc::clone(
                         &pool,

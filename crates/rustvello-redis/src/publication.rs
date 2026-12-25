@@ -1,6 +1,7 @@
 //! Crash-consistent publication for co-located Redis runtime ports.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -8,10 +9,12 @@ use redis::AsyncCommands;
 use rustvello_core::{
     broker::validate_routing,
     error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult},
+    orchestrator::claim_refused,
     publication::{
         PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
         SubmissionPublication,
     },
+    rate::{waited_message, RateRequest, RatedClaim},
 };
 use rustvello_proto::{
     call::SerializedArguments,
@@ -21,8 +24,113 @@ use rustvello_proto::{
     status::{status_record_transition, InvocationStatus, InvocationStatusRecord},
 };
 
-use crate::broker::{broker_script, delay_millis};
+use crate::broker::{delay_millis, line_script};
 use crate::connection::{redis_err, RedisPool};
+use crate::orchestrator::rate::{joined_at, key_text, policy_args, time, CLAIM_LUA};
+
+/// Body of [`RuntimePublication::submit`]. ARGV 14 is the key of the rate limit,
+/// empty without one; the limit itself follows from 23 on.
+const SUBMIT_LUA: &str = r#"
+local p = ARGV[1]
+local id = ARGV[2]
+local publication = p .. 'publication:submission:' .. id
+local existing = redis.call('GET', publication)
+if existing then
+    if existing == '' then return -2 end
+    if existing ~= ARGV[3] then return -3 end
+    return 0
+end
+local inv_key = p .. 'state:inv:' .. id
+local status_key = p .. 'orch:status:' .. id
+if redis.call('EXISTS', inv_key, status_key, p .. 'state:history:' .. id,
+    p .. 'state:result:' .. id, p .. 'state:error:' .. id,
+    p .. 'state:wf_data:' .. id) > 0 then return -6 end
+local call_key = p .. 'state:call:' .. ARGV[5]
+local old_call = redis.call('GET', call_key)
+if old_call and old_call ~= ARGV[6] then return -5 end
+if is_full(p, ARGV[13]) then return -4 end
+
+redis.call('SET', inv_key, ARGV[4])
+redis.call('SET', call_key, ARGV[6])
+redis.call('SET', status_key, ARGV[7])
+redis.call('SADD', p .. 'orch:task_inv:' .. ARGV[10], id)
+redis.call('SADD', p .. 'orch:call_inv:' .. ARGV[5], id)
+redis.call('SADD', p .. 'orch:inv_idx:' .. id,
+    p .. 'orch:task_inv:' .. ARGV[10], p .. 'orch:call_inv:' .. ARGV[5])
+redis.call('SADD', p .. 'state:call_inv:' .. ARGV[5], id)
+redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[8])
+redis.call('ZADD', p .. 'state:history_ts', ARGV[9], ARGV[8])
+if ARGV[15] ~= '' then redis.call('SADD', p .. 'state:wf:' .. ARGV[15], id) end
+if ARGV[16] ~= '' then redis.call('SADD', p .. 'state:child:' .. ARGV[16], id) end
+if ARGV[19] == '1' and ARGV[15] ~= '' then
+    redis.call('SADD', p .. 'state:wf_types', ARGV[17])
+    redis.call('HSET', p .. 'state:wf_runs:' .. ARGV[17], ARGV[15], ARGV[18])
+end
+if ARGV[21] ~= '' then redis.call('SETNX', p .. 'state:runner:' .. ARGV[20], ARGV[21]) end
+local pairs = cjson.decode(ARGV[22])
+local reverse = p .. 'orch:cc_rev:' .. id
+for _, pair in ipairs(pairs) do
+    local key = p .. 'orch:cc:' .. ARGV[10] .. '\31' .. pair[1] .. '\31' .. pair[2]
+    redis.call('SADD', key, id)
+    redis.call('SADD', reverse, key)
+end
+local member = new_member(p, id)
+if ARGV[14] == '' then
+    enqueue(p, id, ARGV[11], member, ARGV[12], ARGV[10])
+else
+    local entry = {member = member, queue = ARGV[11], priority = ARGV[12]}
+    join_line(p, id, entry, ARGV[14], policy_at(23), server_now_us())
+end
+add_count(p, 1)
+redis.call('SET', publication, ARGV[3])
+return 1
+"#;
+
+/// Body of [`RuntimePublication::change`].
+const CHANGE_LUA: &str = r#"
+local p, id = ARGV[1], ARGV[2]
+if redis.call('GET', KEYS[1]) ~= ARGV[3] then return 0 end
+if ARGV[21] ~= '' then
+    local heartbeat = redis.call('GET', ARGV[21])
+    if ARGV[22] == '__missing__' then
+        if heartbeat then return -2 end
+    elseif heartbeat ~= ARGV[22] then return -2 end
+end
+local queued = ARGV[17] == '1'
+if queued and is_full(p, ARGV[20]) and not has_entry(p, id) then return -4 end
+local had = forget_entry(p, id)
+add_count(p, (queued and 1 or 0) - (had and 1 or 0))
+redis.call('SET', KEYS[1], ARGV[4])
+redis.call('SET', p .. 'state:inv:' .. id, ARGV[5])
+redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[6])
+redis.call('ZADD', p .. 'state:history_ts', ARGV[8], ARGV[6])
+if ARGV[7] ~= '' then
+    redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[7])
+    redis.call('ZADD', p .. 'state:history_ts', ARGV[9], ARGV[7])
+end
+if ARGV[10] == 'result' then redis.call('SET', p .. 'state:result:' .. id, ARGV[11]) end
+if ARGV[10] == 'error' then redis.call('SET', p .. 'state:error:' .. id, ARGV[11]) end
+if ARGV[12] == '1' then redis.call('INCR', p .. 'orch:retries:' .. id) end
+if queued then
+    enqueue_after(p, id, ARGV[18], new_member(p, id), ARGV[19], ARGV[16], ARGV[23])
+end
+if ARGV[13] == '1' then
+    redis.call('DEL', p .. 'orch:waiters:' .. id)
+    local reverse = p .. 'orch:cc_rev:' .. id
+    for _, key in ipairs(redis.call('SMEMBERS', reverse)) do redis.call('SREM', key, id) end
+    redis.call('DEL', reverse)
+    if ARGV[14] == '1' then redis.call('ZADD', p .. 'orch:auto_purge', ARGV[15], id) end
+end
+return 1
+"#;
+
+/// A run as it is stored.
+struct StoredRun {
+    /// As stored, to notice a change.
+    status_json: String,
+    status: InvocationStatusRecord,
+    invocation: InvocationDTO,
+}
 
 pub(crate) struct RedisPublication {
     pool: Arc<RedisPool>,
@@ -33,27 +141,40 @@ impl RedisPublication {
         Self { pool }
     }
 
-    async fn current(
-        &self,
-        id: &InvocationId,
-    ) -> RustvelloResult<(String, InvocationStatusRecord, String, InvocationDTO)> {
-        let prefix = self.pool.prefix();
+    async fn current(&self, id: &InvocationId) -> RustvelloResult<StoredRun> {
         let mut conn = self.pool.conn().await?;
-        let (status_json, invocation_json): (Option<String>, Option<String>) = redis::pipe()
-            .get(format!("{prefix}orch:status:{}", id.as_str()))
-            .get(format!("{prefix}state:inv:{}", id.as_str()))
+        let stored = self
+            .read_run(id)
             .query_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        let status_json = status_json.ok_or_else(|| RustvelloError::InvocationNotFound {
-            invocation_id: id.clone(),
-        })?;
-        let invocation_json =
-            invocation_json.ok_or_else(|| configuration("invocation state is incomplete"))?;
-        let status = decode(&status_json, "status record")?;
-        let invocation = decode(&invocation_json, "invocation")?;
-        Ok((status_json, status, invocation_json, invocation))
+        decode_run(id, stored)
     }
+
+    /// The commands whose answers [`decode_run`] takes.
+    fn read_run(&self, id: &InvocationId) -> redis::Pipeline {
+        let prefix = self.pool.prefix();
+        let mut pipe = redis::pipe();
+        pipe.get(format!("{prefix}orch:status:{}", id.as_str()))
+            .get(format!("{prefix}state:inv:{}", id.as_str()));
+        pipe
+    }
+}
+
+fn decode_run(
+    id: &InvocationId,
+    (status_json, invocation_json): (Option<String>, Option<String>),
+) -> RustvelloResult<StoredRun> {
+    let status_json = status_json.ok_or_else(|| RustvelloError::InvocationNotFound {
+        invocation_id: id.clone(),
+    })?;
+    let invocation_json =
+        invocation_json.ok_or_else(|| configuration("invocation state is incomplete"))?;
+    Ok(StoredRun {
+        status: decode(&status_json, "status record")?,
+        invocation: decode(&invocation_json, "invocation")?,
+        status_json,
+    })
 }
 
 fn configuration(message: impl Into<String>) -> RustvelloError {
@@ -78,9 +199,10 @@ fn history_json(
     id: &InvocationId,
     record: &InvocationStatusRecord,
     runner: &RunnerId,
+    message: Option<String>,
 ) -> RustvelloResult<String> {
     encode(
-        &InvocationHistory::new(id.clone(), record.clone(), None).with_runner(runner.clone()),
+        &InvocationHistory::new(id.clone(), record.clone(), message).with_runner(runner.clone()),
         "invocation history",
     )
 }
@@ -91,14 +213,6 @@ fn validate_route(route: &PublicationRoute) -> RustvelloResult<()> {
         return Err(configuration("queue name exceeds 256 bytes"));
     }
     Ok(())
-}
-
-fn queue_member(sequence: u64, id: &InvocationId) -> String {
-    format!(
-        "{:019}:{}",
-        i64::MAX as u64 - sequence.min(i64::MAX as u64),
-        id.as_str()
-    )
 }
 
 #[async_trait]
@@ -114,6 +228,86 @@ impl RuntimePublication for RedisPublication {
         true
     }
 
+    fn limits_rates(&self) -> bool {
+        true
+    }
+
+    /// One script checks the status, spends the start, sets `Pending` and calls the
+    /// next runs, so nothing is lost or wasted. `entry` is not needed: Redis hands
+    /// out none, and a retry is only taken once its queue entry is due.
+    async fn claim_rated(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        _entry: Option<i64>,
+        rate: &RateRequest,
+    ) -> RustvelloResult<Option<RatedClaim>> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| line_script(CLAIM_LUA));
+        validate_route(&rate.route)?;
+        let prefix = self.pool.prefix();
+        let key = key_text(&rate.key);
+        let mut conn = self.pool.conn().await?;
+        for _ in 0..8 {
+            let (status_json, invocation_json, line): (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = self
+                .read_run(id)
+                .hget(format!("{prefix}rate:runs"), id.as_str())
+                .query_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            let StoredRun {
+                status_json,
+                status: old,
+                mut invocation,
+            } = decode_run(id, (status_json, invocation_json))?;
+            if !old.status.is_available_for_run() {
+                return Err(claim_refused(id, old.status));
+            }
+            let record =
+                status_record_transition(Some(&old), InvocationStatus::Pending, Some(runner))
+                    .map_err(|error| status_machine_error_to_rustvello(error, id, old.status))?;
+            invocation.status = record.status;
+            invocation.updated_at = record.timestamp;
+            let line = line.unwrap_or_default();
+            let message = joined_at(&line, &key).map(waited_message);
+
+            let answer: Vec<String> = SCRIPT
+                .key(format!("{prefix}orch:status:{}", id.as_str()))
+                .arg(prefix)
+                .arg(id.as_str())
+                .arg(&status_json)
+                .arg(&line)
+                .arg(&key)
+                .arg(policy_args(&rate.label, rate.policy))
+                .arg(rate.policy.window_us())
+                .arg(&rate.route.queue)
+                .arg(rate.route.priority)
+                .arg(i32::from(old.status == InvocationStatus::Retry))
+                .arg(encode(&record, "status record")?)
+                .arg(encode(&invocation, "invocation")?)
+                .arg(history_json(id, &record, runner, message)?)
+                .arg(record.timestamp.timestamp_millis())
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            let us = answer.get(1).and_then(|us| us.parse::<i64>().ok());
+            match answer.first().map(String::as_str) {
+                Some("changed") => {}
+                Some("early") => return Err(claim_refused(id, old.status)),
+                Some("waiting") => return Ok(Some(RatedClaim::waiting(us.map(time)))),
+                Some("started") => {
+                    let waited = us.map(|us| Duration::from_micros(us.max(0).unsigned_abs()));
+                    return Ok(Some(RatedClaim::started(record, waited)));
+                }
+                _ => return Err(configuration("unexpected Redis claim response")),
+            }
+        }
+        Err(configuration("status changed concurrently"))
+    }
+
     async fn begin_execution(
         &self,
         id: &InvocationId,
@@ -124,7 +318,11 @@ impl RuntimePublication for RedisPublication {
         use rustvello_core::execution::{next_execution_identity, IDENTITY_KEY};
 
         for _ in 0..8 {
-            let (status_json, status, _, _) = self.current(id).await?;
+            let StoredRun {
+                status_json,
+                status,
+                ..
+            } = self.current(id).await?;
             if status.status != InvocationStatus::Running
                 || status.runner_id.as_ref() != Some(runner)
             {
@@ -183,7 +381,11 @@ impl RuntimePublication for RedisPublication {
     }
 
     async fn submit(&self, s: SubmissionPublication) -> RustvelloResult<bool> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| line_script(SUBMIT_LUA));
         validate_route(&s.route)?;
+        // Where the run is queued.
+        let route = s.rate.as_ref().map_or(&s.route, |rate| &rate.route);
+        validate_route(route)?;
         let inv = &s.invocation;
         if inv.task_id != s.call.task_id || inv.call_id != s.call.call_id {
             return Err(configuration("invocation and call identities differ"));
@@ -213,7 +415,7 @@ impl RuntimePublication for RedisPublication {
             timestamp: Utc::now(),
         };
         let status_json = encode(&status, "status record")?;
-        let history = history_json(&inv.invocation_id, &status, &s.runner_id)?;
+        let history = history_json(&inv.invocation_id, &status, &s.runner_id, None)?;
         let workflow_id = inv
             .workflow
             .as_ref()
@@ -248,69 +450,11 @@ impl RuntimePublication for RedisPublication {
             .unwrap_or_default();
         let cc_json = encode(&cc_pairs, "concurrency keys")?;
         let mut conn = self.pool.conn().await?;
-        let sequence: u64 = conn
-            .incr(format!("{}broker:sequence", self.pool.prefix()), 1_u64)
-            .await
-            .map_err(redis_err)?;
-        let member = queue_member(sequence, &inv.invocation_id);
-        let script = redis::Script::new(
-            r#"
-            local p = ARGV[1]
-            local id = ARGV[2]
-            local publication = p .. 'publication:submission:' .. id
-            local existing = redis.call('GET', publication)
-            if existing then
-                if existing == '' then return -2 end
-                if existing ~= ARGV[3] then return -3 end
-                return 0
-            end
-            local inv_key = p .. 'state:inv:' .. id
-            local status_key = p .. 'orch:status:' .. id
-            if redis.call('EXISTS', inv_key, status_key, p .. 'state:history:' .. id,
-                p .. 'state:result:' .. id, p .. 'state:error:' .. id,
-                p .. 'state:wf_data:' .. id) > 0 then return -6 end
-            local call_key = p .. 'state:call:' .. ARGV[5]
-            local old_call = redis.call('GET', call_key)
-            if old_call and old_call ~= ARGV[6] then return -5 end
-            local count_key = p .. 'broker:count'
-            local count = tonumber(redis.call('GET', count_key) or '0')
-            if count >= tonumber(ARGV[13]) then return -4 end
-
-            redis.call('SET', inv_key, ARGV[4])
-            redis.call('SET', call_key, ARGV[6])
-            redis.call('SET', status_key, ARGV[7])
-            redis.call('SADD', p .. 'orch:task_inv:' .. ARGV[10], id)
-            redis.call('SADD', p .. 'orch:call_inv:' .. ARGV[5], id)
-            redis.call('SADD', p .. 'orch:inv_idx:' .. id,
-                p .. 'orch:task_inv:' .. ARGV[10], p .. 'orch:call_inv:' .. ARGV[5])
-            redis.call('SADD', p .. 'state:call_inv:' .. ARGV[5], id)
-            redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[8])
-            redis.call('ZADD', p .. 'state:history_ts', ARGV[9], ARGV[8])
-            if ARGV[15] ~= '' then redis.call('SADD', p .. 'state:wf:' .. ARGV[15], id) end
-            if ARGV[16] ~= '' then redis.call('SADD', p .. 'state:child:' .. ARGV[16], id) end
-            if ARGV[19] == '1' and ARGV[15] ~= '' then
-                redis.call('SADD', p .. 'state:wf_types', ARGV[17])
-                redis.call('HSET', p .. 'state:wf_runs:' .. ARGV[17], ARGV[15], ARGV[18])
-            end
-            if ARGV[21] ~= '' then redis.call('SETNX', p .. 'state:runner:' .. ARGV[20], ARGV[21]) end
-            local pairs = cjson.decode(ARGV[22])
-            local reverse = p .. 'orch:cc_rev:' .. id
-            for _, pair in ipairs(pairs) do
-                local key = p .. 'orch:cc:' .. ARGV[10] .. '\31' .. pair[1] .. '\31' .. pair[2]
-                redis.call('SADD', key, id)
-                redis.call('SADD', reverse, key)
-            end
-            local queue_key = p .. 'broker:queue:' .. ARGV[11]
-            local metadata_key = p .. 'broker:metadata:' .. ARGV[11]
-            redis.call('ZADD', queue_key, ARGV[12], ARGV[14])
-            redis.call('HSET', metadata_key, ARGV[14], ARGV[10])
-            redis.call('HSET', p .. 'broker:queued_by_inv', id, ARGV[11] .. '\31' .. ARGV[14])
-            redis.call('SET', count_key, count + 1)
-            redis.call('SET', publication, ARGV[3])
-            return 1
-            "#,
-        );
-        let code: i32 = script
+        let (rate_key, policy) = match &s.rate {
+            Some(rate) => (key_text(&rate.key), policy_args(&rate.label, rate.policy)),
+            None => (String::new(), Vec::new()),
+        };
+        let code: i32 = SCRIPT
             .arg(self.pool.prefix())
             .arg(inv.invocation_id.as_str())
             .arg(identity)
@@ -321,10 +465,10 @@ impl RuntimePublication for RedisPublication {
             .arg(history)
             .arg(status.timestamp.timestamp_millis())
             .arg(inv.task_id.to_string())
-            .arg(&s.route.queue)
-            .arg(s.route.priority)
+            .arg(&route.queue)
+            .arg(route.priority)
             .arg(self.pool.options.max_queue_rows)
-            .arg(member)
+            .arg(rate_key)
             .arg(workflow_id)
             .arg(parent_id)
             .arg(workflow_type)
@@ -333,6 +477,7 @@ impl RuntimePublication for RedisPublication {
             .arg(s.runner_id.as_str())
             .arg(runner_json)
             .arg(cc_json)
+            .arg(policy)
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
@@ -359,8 +504,13 @@ impl RuntimePublication for RedisPublication {
         change: PublicationChange,
         auto_purge: bool,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| line_script(CHANGE_LUA));
         for _ in 0..8 {
-            let (old_json, old, _, mut invocation) = self.current(id).await?;
+            let StoredRun {
+                status_json: old_json,
+                status: old,
+                mut invocation,
+            } = self.current(id).await?;
             let mut heartbeat_key = String::new();
             let mut heartbeat_value = String::new();
             let mut records = Vec::with_capacity(2);
@@ -478,7 +628,7 @@ impl RuntimePublication for RedisPublication {
             let status_json = encode(&final_record, "status record")?;
             let histories = records
                 .iter()
-                .map(|record| history_json(id, record, runner))
+                .map(|record| history_json(id, record, runner, None))
                 .collect::<RustvelloResult<Vec<_>>>()?;
             let (payload_mode, payload) = match &change {
                 PublicationChange::Success(result) => ("result", result.encode_text()),
@@ -493,67 +643,13 @@ impl RuntimePublication for RedisPublication {
             }
             let task = invocation.task_id.to_string();
             let mut conn = self.pool.conn().await?;
-            let sequence: u64 = if route.is_some() {
-                conn.incr(format!("{}broker:sequence", self.pool.prefix()), 1_u64)
-                    .await
-                    .map_err(redis_err)?
-            } else {
-                0
-            };
-            let member = queue_member(sequence, id);
             let route_queue = route.map(|value| value.queue.as_str()).unwrap_or_default();
             let route_priority = route.map_or(0.0, |value| value.priority);
             let delay_ms = match &change {
                 PublicationChange::DelayedRetry { delay, .. } => delay_millis(*delay).to_string(),
                 _ => String::new(),
             };
-            let script = broker_script(
-                r#"
-                local p, id = ARGV[1], ARGV[2]
-                if redis.call('GET', KEYS[1]) ~= ARGV[3] then return 0 end
-                if ARGV[22] ~= '' then
-                    local heartbeat = redis.call('GET', ARGV[22])
-                    if ARGV[23] == '__missing__' then
-                        if heartbeat then return -2 end
-                    elseif heartbeat ~= ARGV[23] then return -2 end
-                end
-                local had = has_entry(p, id)
-                local count_key = p .. 'broker:count'
-                local count = tonumber(redis.call('GET', count_key) or '0')
-                if ARGV[17] == '1' and not had and count >= tonumber(ARGV[20]) then return -4 end
-                forget_entry(p, id)
-                if had and ARGV[17] ~= '1' then count = math.max(0, count - 1) end
-                redis.call('SET', KEYS[1], ARGV[4])
-                redis.call('SET', p .. 'state:inv:' .. id, ARGV[5])
-                redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[6])
-                redis.call('ZADD', p .. 'state:history_ts', ARGV[8], ARGV[6])
-                if ARGV[7] ~= '' then
-                    redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[7])
-                    redis.call('ZADD', p .. 'state:history_ts', ARGV[9], ARGV[7])
-                end
-                if ARGV[10] == 'result' then redis.call('SET', p .. 'state:result:' .. id, ARGV[11]) end
-                if ARGV[10] == 'error' then redis.call('SET', p .. 'state:error:' .. id, ARGV[11]) end
-                if ARGV[12] == '1' then redis.call('INCR', p .. 'orch:retries:' .. id) end
-                if ARGV[17] == '1' then
-                    if ARGV[24] == '' then
-                        enqueue(p, id, ARGV[18], ARGV[21], ARGV[19], ARGV[16])
-                    else
-                        enqueue_delayed(p, id, ARGV[18], ARGV[21], ARGV[19], ARGV[16], ARGV[24])
-                    end
-                    if not had then count = count + 1 end
-                end
-                redis.call('SET', count_key, count)
-                if ARGV[13] == '1' then
-                    redis.call('DEL', p .. 'orch:waiters:' .. id)
-                    local reverse = p .. 'orch:cc_rev:' .. id
-                    for _, key in ipairs(redis.call('SMEMBERS', reverse)) do redis.call('SREM', key, id) end
-                    redis.call('DEL', reverse)
-                    if ARGV[14] == '1' then redis.call('ZADD', p .. 'orch:auto_purge', ARGV[15], id) end
-                end
-                return 1
-                "#,
-            );
-            let code: i32 = script
+            let code: i32 = SCRIPT
                 .key(format!("{}orch:status:{}", self.pool.prefix(), id.as_str()))
                 .arg(self.pool.prefix())
                 .arg(id.as_str())
@@ -594,7 +690,6 @@ impl RuntimePublication for RedisPublication {
                 .arg(route_queue)
                 .arg(route_priority)
                 .arg(self.pool.options.max_queue_rows)
-                .arg(member)
                 .arg(heartbeat_key)
                 .arg(heartbeat_value)
                 .arg(delay_ms)

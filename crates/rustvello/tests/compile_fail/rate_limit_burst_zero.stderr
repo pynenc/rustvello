@@ -1,0 +1,5 @@
+error: invalid rate_limit_burst 0; expected 1 to 1000
+ --> tests/compile_fail/rate_limit_burst_zero.rs:1:59
+  |
+1 | #[rustvello::task(rate_limit = "10/m", rate_limit_burst = 0)]
+  |                                                           ^

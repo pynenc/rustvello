@@ -1,0 +1,32 @@
+{% extends "base.html" %} {% block title %}Rate limit: {{ content.row.task_id }} —
+Rustvello Monitor{% endblock %} {% block content %}
+<div class="container-fluid">
+  <!-- Page Header -->
+  <div class="d-flex justify-content-between align-items-center mb-3">
+    <h2 class="h4 mb-0 text-primary">
+      <span
+        class="material-icons"
+        style="vertical-align: middle; margin-right: 0.25rem"
+        >speed</span
+      >
+      {{ content.row.limit }}
+    </h2>
+    <div class="d-flex gap-2">
+      <a href="/rate-limits" class="btn btn-sm btn-outline-secondary">All limits</a>
+      <a href="{{ task_url }}" class="btn btn-sm btn-outline-primary">Limits of this task</a>
+    </div>
+  </div>
+
+  <!-- An open table of windows is left as it is while it is read. -->
+  <div
+    id="rate-limit-content"
+    hx-get="{{ refresh_url }}"
+    hx-trigger="every 5s [!document.getElementById('rate-windows').open]"
+    hx-swap="innerHTML"
+  >
+    {% include "rate_limits/partials/key_content.html" %}
+  </div>
+
+  <div class="mt-4">{% include "rate_limits/partials/words.html" %}</div>
+</div>
+{% endblock %}

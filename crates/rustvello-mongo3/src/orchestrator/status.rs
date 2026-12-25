@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use mongodb::bson::doc;
@@ -5,15 +7,17 @@ use mongodb::bson::doc;
 use rustvello_core::error::RustvelloError;
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::orchestrator::{OrchestratorConcurrency, OrchestratorStatus};
+use rustvello_core::rate::RateLimitStore;
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
+use super::rate::{self, MongoRateLimits, RATED};
 use super::{
     deserialize_record, serialize_record, Mongo3Orchestrator, AUTO_PURGE_COL, CC_COL,
     HEARTBEAT_COL, STATUS_COL, WAITERS_COL,
 };
-use crate::connection::mongo_err;
+use crate::connection::{is_duplicate_key, mongo_err};
 
 /// PURGE RECORDS (control, MongoDB 3.6): collections holding one invocation's
 /// control records under its `_id`.
@@ -27,6 +31,12 @@ impl OrchestratorStatus for Mongo3Orchestrator {
 
     fn guarantee_profile(&self) -> Option<&'static str> {
         Some("mongodb3")
+    }
+
+    fn rate_limits(&self) -> Option<Arc<dyn RateLimitStore>> {
+        Some(Arc::new(MongoRateLimits {
+            pool: Arc::clone(&self.pool),
+        }))
     }
 
     async fn register_invocation(&self, call: &CallDTO) -> RustvelloResult<InvocationId> {
@@ -113,11 +123,14 @@ impl OrchestratorStatus for Mongo3Orchestrator {
             "_id": invocation_id.to_string(),
             "status_name": current_record.status.to_string(),
         };
-        let update = doc! { "$set": {
-            "record": serialize_record(&new_record)?,
-            "status_name": new_record.status.to_string(),
-            "runner_id": new_record.runner_id.as_ref().map(std::string::ToString::to_string),
-        } };
+        let update = doc! {
+            "$set": {
+                "record": serialize_record(&new_record)?,
+                "status_name": new_record.status.to_string(),
+                "runner_id": new_record.runner_id.as_ref().map(std::string::ToString::to_string),
+            },
+            "$unset": { RATED: "" },
+        };
         let result = col
             .update_one(filter, update, None)
             .await
@@ -154,11 +167,8 @@ impl OrchestratorStatus for Mongo3Orchestrator {
         // Insert only if not already present; ignore duplicate key error
         match col.insert_one(doc_to_insert, None).await {
             Ok(_) => {}
-            Err(e) => {
-                if !e.to_string().contains("E11000") {
-                    return Err(mongo_err(e));
-                }
-            }
+            Err(e) if is_duplicate_key(&e) => {}
+            Err(e) => return Err(mongo_err(e)),
         }
         Ok(record)
     }
@@ -233,7 +243,10 @@ impl OrchestratorStatus for Mongo3Orchestrator {
             "orch_retries",
             AUTO_PURGE_COL,
             super::PARKED_COL,
-        ] {
+        ]
+        .into_iter()
+        .chain(rate::PURGED)
+        {
             db.collection::<mongodb::bson::Document>(col_name)
                 .delete_many(doc! {}, None)
                 .await

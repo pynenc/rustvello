@@ -1,0 +1,109 @@
+{% if !content.supported %}
+<div class="alert alert-info mb-0">This backend has no rate limits.</div>
+{% else %}
+
+<!-- What is held back -->
+{% if let Some(waiting) = content.waiting %}
+<div class="metric-card rate-summary mb-3">
+  {% if waiting.total > 0 %}
+  <div class="rate-summary-total">
+    <div class="rate-figure">{{ waiting.text() }}</div>
+    <div class="text-muted small">in line for a rate limit</div>
+  </div>
+  <div class="rate-tasks" role="list" aria-label="Runs in line by task">
+    {% for task in waiting.shown() %}
+    <a role="listitem" class="rate-task" href="{{ task.url }}" title="Show the limits of this task">
+      <span class="rate-task-name">{{ task.task_id }}</span>
+      <span class="rate-line-track"
+        ><span class="rate-line-fill" style="width: {{ task.percent }}%"></span
+      ></span>
+      <span class="rate-number">{{ task.count() }}</span>
+    </a>
+    {% endfor %}
+    {% if waiting.not_shown() > 0 %}
+    <div class="text-muted small">and {{ waiting.not_shown() }} more tasks</div>
+    {% endif %}
+  </div>
+  {% else %}
+  <div class="rate-state rate-state-free">
+    <span class="material-icons" aria-hidden="true">check_circle</span>No run
+    waits for a rate limit
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="card pynmon-card">
+  <div class="card-header pynmon-card-header d-flex justify-content-between">
+    <span class="compact-header">One row per limit, the longest lines first</span>
+    <span class="metadata-text">Read at {{ content.read_at }}</span>
+  </div>
+  {% if content.rows.is_empty() %}
+  <div class="card-body pynmon-card-body text-muted">
+    No limit to show. A limit appears here once a run of its task was submitted,
+    and leaves after a quiet hour.
+  </div>
+  {% else %}
+  <div class="table-responsive">
+    <table class="table table-hover pynmon-table rate-table mb-0">
+      <thead>
+        <tr>
+          <th>State</th>
+          <th>Task and partition key</th>
+          <th>Quota</th>
+          <th>Used in this window</th>
+          <th>Remaining</th>
+          <th>Runs in line</th>
+          <th>Next start</th>
+          <th>Last start</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in content.rows %}
+        <tr>
+          <td>{% include "rate_limits/partials/state.html" %}</td>
+          <td>
+            <a href="{{ row.url }}" class="text-decoration-none"><strong>{{ row.task_id }}</strong></a>
+            <div class="metadata-text">
+              {% if !row.label.is_empty() %}{{ row.label }}{% else if !row.partition_key.is_empty() %}{{ row.partition_key }}{% else %}whole task{% endif %}
+            </div>
+          </td>
+          <td>
+            {{ row.limit }}
+            <div class="metadata-text">burst {{ row.burst }}</div>
+          </td>
+          <td class="rate-meter-cell">
+            {% include "rate_limits/partials/meter.html" %}
+            <div class="metadata-text">{{ row.used }} of {{ row.quota }}{% if row.used_percent == 100 %}, quota used{% endif %}</div>
+          </td>
+          <td>
+            <span class="rate-number">{{ row.remaining }}</span>
+            <div class="metadata-text" title="{{ row.reset.utc }}">reset {{ row.reset.relative }}</div>
+          </td>
+          <td class="rate-line-cell">
+            <span class="rate-number">{{ row.line }}</span>
+            {% if row.waiting > 0 %}
+            <span class="rate-line-track"
+              ><span class="rate-line-fill" style="width: {{ row.line_percent }}%"></span
+            ></span>
+            {% endif %}
+          </td>
+          <td>
+            {% if let Some(time) = row.next_start %}{{ time.relative }}
+            <div class="metadata-text">{{ time.utc }}</div>
+            {% else %}<span class="text-muted">—</span>{% endif %}
+          </td>
+          <td>
+            {% if let Some(time) = row.last_start %}<strong>{{ time.relative }}</strong>
+            <div class="metadata-text">{{ time.utc }}</div>
+            {% else %}<span class="text-muted">—</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% include "components/pagination.html" %}
+</div>
+{% endif %}

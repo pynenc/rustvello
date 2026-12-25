@@ -76,8 +76,8 @@ impl RustvelloApp {
 
     /// Submit one task many times: one invocation per item of `args`, in order.
     ///
-    /// Much faster than a loop of [`submit`](Self::submit) on SQLite and
-    /// PostgreSQL, which save each block of up to 500 tasks in one transaction:
+    /// Much faster than a loop of [`submit`](Self::submit) on SQLite,
+    /// PostgreSQL and a MongoDB replica set, which save each block of up to 500 tasks in one transaction:
     /// 500 tasks or fewer are all submitted or none. In a longer list a failure
     /// can leave the earlier blocks submitted; the error is then
     /// [`RustvelloError::PartialSubmission`] and says how many. Other backends
@@ -177,9 +177,14 @@ impl RustvelloApp {
         invocation_id: &InvocationId,
     ) -> RustvelloResult<crate::orchestration::CancelOutcome> {
         let runner_id = rustvello_core::context::get_or_create_runner_context().runner_id;
-        self.orchestrator
+        let outcome = self
+            .orchestrator
             .cancel_invocation(invocation_id, &runner_id)
-            .await
+            .await?;
+        if outcome.was_cancelled() && self.has_rate_limits() {
+            self.orchestrator.leave_line(invocation_id).await;
+        }
+        Ok(outcome)
     }
 
     /// Send the signal `name` to a workflow, which receives it with
@@ -379,8 +384,8 @@ impl RustvelloApp {
     /// and the submission is [`submit_call_with_id`](Self::submit_call_with_id):
     /// repeating it with the same key, arguments and lineage returns the same
     /// invocation instead of creating another one; the same key with different
-    /// arguments fails. Needs a backend with atomic publication (SQLite or
-    /// PostgreSQL); others fail closed. The key deduplicates *submissions*:
+    /// arguments fails. Needs a backend with atomic publication (SQLite,
+    /// PostgreSQL, a MongoDB replica set or Redis); others fail closed. The key deduplicates *submissions*:
     /// the task body still runs at least once (see the idempotency guide).
     pub async fn submit_call_with_key<T: Task>(
         &self,

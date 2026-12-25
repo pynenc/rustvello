@@ -9,7 +9,10 @@ use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
-use super::{deserialize_status_record, prefixed_key, serialize_status_record, RedisOrchestrator};
+use super::{
+    deserialize_status_record, prefixed_key, rate, serialize_status_record, RedisOrchestrator,
+};
+use crate::broker::line_script;
 use crate::connection::redis_err;
 
 #[async_trait]
@@ -28,6 +31,12 @@ impl OrchestratorStatus for RedisOrchestrator {
         Some(std::sync::Arc::new(
             crate::publication::RedisPublication::new(std::sync::Arc::clone(&self.pool)),
         ))
+    }
+
+    fn rate_limits(&self) -> Option<std::sync::Arc<dyn rustvello_core::rate::RateLimitStore>> {
+        Some(std::sync::Arc::new(rate::RedisRateLimits::new(
+            std::sync::Arc::clone(&self.pool),
+        )))
     }
 
     async fn register_invocation(&self, call: &CallDTO) -> RustvelloResult<InvocationId> {
@@ -207,9 +216,11 @@ impl OrchestratorStatus for RedisOrchestrator {
     async fn remove_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
         // PURGE RECORDS (control, Redis): every per-invocation key or set
         // member below, removed in one script; the schedule entry is last.
-        let script = redis::Script::new(
+        let script = line_script(
             r#"
             local p, id = ARGV[1], ARGV[2]
+            -- Out of the line of its rate limit, which goes on.
+            if read_run(p, id) and forget_entry(p, id) then add_count(p, -1) end
             local idx = p .. 'orch:inv_idx:' .. id
             for _, key in ipairs(redis.call('SMEMBERS', idx)) do redis.call('SREM', key, id) end
             local cc_rev = p .. 'orch:cc_rev:' .. id
@@ -239,12 +250,16 @@ impl OrchestratorStatus for RedisOrchestrator {
     }
 
     async fn purge(&self) -> RustvelloResult<()> {
+        // First, so that no run of a line stays queued.
+        rate::empty_lines(&self.pool, None).await?;
         let mut conn = self.pool.conn().await?;
         let patterns = [
             format!("{}*", self.status_prefix),
             format!("{}*", self.task_inv_prefix),
             format!("{}*", self.call_inv_prefix),
             format!("{}*", self.waiters_prefix),
+            format!("{}orch:waiting_for:*", self.pool.prefix()),
+            format!("{}orch:waited_for", self.pool.prefix()),
             format!("{}*", self.cc_prefix),
             format!("{}*", self.cc_rev_prefix),
             format!("{}*", self.heartbeat_prefix),
@@ -252,6 +267,7 @@ impl OrchestratorStatus for RedisOrchestrator {
             self.auto_purge_key.clone(),
             format!("{}*", self.inv_idx_prefix),
             format!("{}orch:parked*", self.pool.prefix()),
+            format!("{}rate:*", self.pool.prefix()),
         ];
         for pattern in &patterns {
             let keys = crate::connection::scan_keys(&mut conn, pattern).await?;

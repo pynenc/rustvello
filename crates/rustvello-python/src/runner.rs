@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use crate::telemetry::TelemetryEmitter;
 use rustvello_core::broker::{validate_routing, Broker};
 use rustvello_core::error::RustvelloError;
-use rustvello_core::observability::EventLevel;
 use rustvello_core::orchestrator::InvocationControlBackend;
 use rustvello_core::runner::Runner;
 use rustvello_core::state_backend::StateBackend;
@@ -279,7 +278,8 @@ impl PyTaskRunnerBuilder {
         Ok(slf)
     }
 
-    /// Set number of worker threads.
+    /// Set the number of tasks that run at once. Tasks that wait for other runs come
+    /// on top, up to `AppConfig.max_lent_slots`.
     fn with_num_workers(mut slf: PyRefMut<'_, Self>, n: usize) -> PyRefMut<'_, Self> {
         slf.num_workers = Some(n.max(1));
         slf
@@ -363,6 +363,9 @@ impl PyTaskRunnerBuilder {
         timeout_grace = 10.0,
         max_recoveries = None,
         on_concurrency_limit = "skip",
+        rate_limit = None,
+        rate_limit_by = "task",
+        rate_limit_burst = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn register_task(
@@ -393,6 +396,9 @@ impl PyTaskRunnerBuilder {
         timeout_grace: f64,
         max_recoveries: Option<u32>,
         on_concurrency_limit: &str,
+        rate_limit: Option<&Bound<'_, PyAny>>,
+        rate_limit_by: &str,
+        rate_limit_burst: Option<i64>,
     ) -> PyResult<()> {
         validate_routing(queue, priority)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
@@ -444,6 +450,7 @@ impl PyTaskRunnerBuilder {
         config.on_concurrency_limit = on_concurrency_limit
             .parse::<rustvello_proto::config::OnConcurrencyLimit>()
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        crate::config::apply_rate_limit(&mut config, rate_limit, rate_limit_by, rate_limit_burst)?;
 
         self.task_registry
             .register(TaskDefinition::new(task_id, config, task_fn))
@@ -518,7 +525,7 @@ impl PyTaskRunnerBuilder {
         }
 
         if let Some(emitter) = &self.telemetry {
-            runner = runner.with_event_emitter(EventLevel::TaskLifecycle, emitter.clone());
+            runner = runner.with_event_emitter(crate::telemetry::LEVEL, emitter.clone());
         }
 
         Ok(PyTaskRunner {

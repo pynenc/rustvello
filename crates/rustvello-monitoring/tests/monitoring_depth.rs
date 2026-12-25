@@ -1011,3 +1011,151 @@ async fn test_sleeping_workflow_until_it_runs_again() {
 
     handle_keep_alive(server).await;
 }
+
+// ===========================================================================
+// 7.8 Runs that wait for other runs
+// ===========================================================================
+
+/// The run page names the runs a task body waits for, and only those.
+#[tokio::test]
+async fn test_run_page_shows_the_runs_it_waits_for() {
+    let setup = create_test_app("test-waits-for");
+    let task_id = TaskId::new("test", "process_order");
+    let parent = setup
+        .app
+        .submit(&task_id, SerializedArguments::new())
+        .await
+        .unwrap();
+    let mut children = Vec::new();
+    for number in 0..5 {
+        let mut args = SerializedArguments::new();
+        args.insert("order_id", format!("child-{number}"));
+        let workflow = WorkflowIdentity::root(parent.clone(), task_id.clone());
+        let child = submit_with_parent(
+            &setup.orchestrator,
+            &setup.state_backend,
+            &setup.broker,
+            &task_id,
+            args,
+            &parent,
+            workflow,
+        )
+        .await
+        .unwrap();
+        children.push(child);
+    }
+    // Waits for four; one of them is final, and nobody waits for the fifth.
+    let (waited, other) = children.split_at(4);
+    setup
+        .orchestrator
+        .set_waiting_for_many(&parent, waited)
+        .await
+        .unwrap();
+    for status in [
+        InvocationStatus::Pending,
+        InvocationStatus::Running,
+        InvocationStatus::Success,
+    ] {
+        record_status(&setup, &waited[3], status).await;
+    }
+    for status in [InvocationStatus::Pending, InvocationStatus::Running] {
+        record_status(&setup, &parent, status).await;
+    }
+    let server = start_test_server(setup).await;
+
+    let record = get_json(&server, &format!("/invocations/{parent}/api")).await;
+    let mut expected: Vec<String> = waited[..3].iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(
+        record["waits_for"],
+        serde_json::json!({ "runs": expected, "complete": true })
+    );
+    let report = get_json(&server, &format!("/invocations/{parent}/investigation")).await;
+    assert_eq!(report["waits_for"], record["waits_for"]);
+
+    let body = get_text(&server, &format!("/invocations/{parent}")).await;
+    assert!(body.contains("Waits for 3 runs"));
+    for run in &expected {
+        assert!(body.contains(&format!("href=\"/invocations/{run}\"")));
+    }
+    assert!(!body.contains(&format!("href=\"/invocations/{}\"", other[0])));
+
+    let child = get_json(&server, &format!("/invocations/{}/api", waited[0])).await;
+    assert!(child["waits_for"].is_null());
+
+    handle_keep_alive(server).await;
+}
+
+/// Lent slots count at every runner above them, whether they hang from it directly
+/// or from one of its workers.
+#[tokio::test]
+async fn test_runner_pages_count_lent_slots() {
+    use rustvello_core::state_backend::StoredRunnerContext;
+    use rustvello_proto::identifiers::{ExecutorKind, TaskLanguage};
+
+    let setup = create_test_app("test-lent-slots");
+    for (id, class, parent) in [
+        ("runner-1", "PersistentTokioRunner", None),
+        ("worker-1", "PersistentTokioWorker", Some("runner-1")),
+        ("lent-1", "LentWorker", Some("runner-1")),
+        ("lent-2", "LentWorker", Some("worker-1")),
+        ("lent-3", "LentWorker", Some("lent-2")),
+        // Without a heartbeat: not a slot in use.
+        ("lent-4", "LentWorker", Some("runner-1")),
+    ] {
+        setup
+            .state_backend
+            .store_runner_context(&StoredRunnerContext {
+                runner_cls: class.to_owned(),
+                runner_language: TaskLanguage::Rust,
+                executor_kind: ExecutorKind::Tokio,
+                runner_id: id.to_owned(),
+                pid: 1,
+                hostname: "test-host".to_owned(),
+                thread_id: 1,
+                started_at: chrono::Utc::now(),
+                parent_runner_id: parent.map(str::to_owned),
+                parent_runner_cls: None,
+            })
+            .await
+            .unwrap();
+        if id != "lent-4" {
+            setup
+                .orchestrator
+                .register_heartbeat(&RunnerId::from_string(id), false)
+                .await
+                .unwrap();
+        }
+    }
+    let server = start_test_server(setup).await;
+
+    let report = get_json(&server, "/api/runners").await;
+    let counts: Vec<(&str, u64)> = report["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["runner_id"].as_str().unwrap(),
+                row["lent_slots"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            ("lent-1", 0),
+            ("lent-2", 1),
+            ("lent-3", 0),
+            ("runner-1", 3),
+            ("worker-1", 2),
+        ]
+    );
+    assert!(get_text(&server, "/runners").await.contains("3 lent"));
+    // The page of one runner lists only what hangs from it directly.
+    assert!(get_text(&server, "/runners/runner-1")
+        .await
+        .contains("1 lent"));
+
+    handle_keep_alive(server).await;
+}

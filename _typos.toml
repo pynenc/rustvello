@@ -5,3 +5,5 @@
 ba = "ba"
 # CSS class prefix for overlap-tooltip (ot-row, ot-dot, etc.)
 ot = "ot"
+# MongoDB operator $nin ("not in")
+nin = "nin"

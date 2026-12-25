@@ -77,6 +77,7 @@ Application-level settings that apply to the entire `RustvelloApp`.
 | `recovery_check_interval_seconds`     | `f64`                     | `60.0`        | How often the management loop scans for stale invocations                                                                            |
 | `max_invocation_recoveries`           | `u32`                     | `3`           | Recoveries after which an invocation fails with `RecoveryLimitExceeded` instead of being re-queued again; `0` recovers without limit |
 | `num_workers`                         | `usize`                   | CPU count     | Number of concurrent async workers per runner                                                                                        |
+| `max_lent_slots`                      | `Option<u32>`             | `None`        | Most extra slots a worker lends to tasks that wait for others; `0` lends none. See [below](#tasks-that-wait-for-other-tasks)         |
 | `idle_sleep_ms`                       | `u64`                     | `100`         | Longest a worker waits after finding its queues empty before it polls again (brokers that notify, like memory, may wake it sooner)   |
 | `logging_level`                       | `String`                  | `"info"`      | Log level for both Rust and Python runtimes (`trace`, `debug`, `info`, `warn`, `error`)                                              |
 | `log_format`                          | `LogFormat`               | `Text`        | Log output format: `Text` (human-readable) or `Json` (NDJSON)                                                                        |
@@ -84,6 +85,27 @@ Application-level settings that apply to the entire `RustvelloApp`.
 | `auto_final_invocation_purge_hours`   | `f64`                     | `168.0`       | Hours a finished invocation is kept before a worker purges it (7 days); `0` keeps finished invocations forever                       |
 
 See {doc}`../monitoring/logging` for details on the unified logging format.
+
+### Tasks that wait for other tasks
+
+`num_workers` (Python: `num_workers` or `num_processes` of `app.run()`) is how many tasks
+run at once. A task that waits for other tasks keeps its place, so its worker lends it
+one extra slot, in which only waited-for tasks run (see
+[Tasks that wait for other tasks](../workflows.md#tasks-that-wait-for-other-tasks)).
+`max_lent_slots` is the most a worker lends at the same time:
+
+| Value            | Meaning                                                                                                                                 |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `None` (default) | 256 with threads, fewer if `num_workers` is above 192; 4 times `num_processes` with processes                                           |
+| A number         | That many. Lower it when memory is short: with processes each lent slot is one more Python interpreter                                  |
+| `0`              | None. Waiting tasks then keep the slots their children need: start more workers than tasks that wait, or they end only at their timeout |
+
+```bash
+RUSTVELLO__MAX_LENT_SLOTS=32
+```
+
+From Python: `app.config.max_lent_slots = 32` before `app.run()`. A worker that reaches the
+limit says so in its log. Tasks that do not wait cost nothing extra.
 
 ### Retention of finished invocations
 
@@ -181,6 +203,9 @@ in a TOML file, or via env vars.
 | `timeout_grace_ms`           | `u64`                    | `10000`            | Time a body may run after its deadline before it is abandoned or killed     |
 | `max_recoveries`             | `Option<u32>`            | `None` (app value) | Recoveries after a dead worker; `0` runs the body at most once              |
 | `on_concurrency_limit`       | `OnConcurrencyLimit`     | `skip`             | A run refused by the limit: `skip` drops it, `wait` parks it                |
+| `rate_limit`                 | `Option<RateLimit>`      | `None`             | Most starts per period over all workers, for example `"10/m"`               |
+| `rate_limit_by`              | `RateLimitBy`            | `task`             | `task`: one limit; `keys`: one per value of `key_arguments`                 |
+| `rate_limit_burst`           | `Option<u32>`            | `None`             | Starts at once after a quiet time, 1 to 1000; `None`: one second's worth    |
 
 Retry delays are stored in the backend, not slept in a worker; see
 {doc}`../retries-timeouts-cancellation` for the backoff formula, per-backend
@@ -308,6 +333,24 @@ def nightly_report() -> str: ...
 
 TOML `on_concurrency_limit = "wait"`, environment
 `RUSTVELLO__TASK__<TASK_NAME>__ON_CONCURRENCY_LIMIT=wait`.
+
+### Limit how often a task starts: `rate_limit`
+
+`running_concurrency` caps how many runs are open at once. `rate_limit` caps how many start
+per period, counted over all workers; a run over the limit waits in the database. See
+{doc}`../rate-limits`.
+
+```python
+@app.task(rate_limit="10/m", rate_limit_by="keys", key_arguments=["customer_id"])
+def sync_orders(customer_id: int) -> None: ...
+```
+
+```bash
+RUSTVELLO__TASK__SYNC_ORDERS__RATE_LIMIT=20/m   # empty: no limit
+RUSTVELLO__TASK__SYNC_ORDERS__RATE_LIMIT_BURST=5
+```
+
+A bad value here stops the worker when it starts, with a message that names the task.
 
 ### Skip a trigger firing while the task runs: `skip_if_running`
 

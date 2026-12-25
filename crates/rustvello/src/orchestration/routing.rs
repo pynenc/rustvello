@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::publication::PublicationRoute;
+use rustvello_core::rate::RateRequest;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId};
@@ -47,15 +49,21 @@ impl Orchestrator {
             .ok_or_else(|| RustvelloError::TaskNotRegistered {
                 task_id: call_dto.task_id.clone(),
             })?;
-        self.route_call(
+        let rate = self.catalog_rate_request(
+            app_config,
+            task_catalog,
+            &call_dto.task_id,
+            &call_dto.serialized_arguments,
+        )?;
+        self.route_call_with(
             new_invocation_id,
             call_dto,
             cc_args,
             registration_cc,
             index_cc,
             runner_id,
-            &queue,
-            priority,
+            PublicationRoute { queue, priority },
+            rate,
         )
         .await
     }
@@ -106,6 +114,35 @@ impl Orchestrator {
         queue_name: &str,
         priority: f64,
     ) -> RustvelloResult<RouteCallResult> {
+        self.route_call_with(
+            new_invocation_id,
+            call_dto,
+            cc_args,
+            registration_cc,
+            index_cc,
+            runner_id,
+            PublicationRoute {
+                queue: queue_name.to_owned(),
+                priority,
+            },
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::route_call`] for a task whose rate limit is known.
+    #[allow(clippy::too_many_arguments)]
+    async fn route_call_with(
+        &self,
+        new_invocation_id: &InvocationId,
+        call_dto: &CallDTO,
+        cc_args: Option<&SerializedArguments>,
+        registration_cc: ConcurrencyControlType,
+        index_cc: bool,
+        runner_id: &RunnerId,
+        route: PublicationRoute,
+        rate: Option<RateRequest>,
+    ) -> RustvelloResult<RouteCallResult> {
         if registration_cc == ConcurrencyControlType::Unlimited {
             return self
                 .create_and_route_invocation(
@@ -114,8 +151,8 @@ impl Orchestrator {
                     cc_args,
                     index_cc,
                     runner_id,
-                    queue_name,
-                    priority,
+                    route,
+                    rate,
                 )
                 .await
                 .map(RouteCallResult::New);
@@ -149,8 +186,8 @@ impl Orchestrator {
             cc_args,
             index_cc,
             runner_id,
-            queue_name,
-            priority,
+            route,
+            rate,
         )
         .await
         .map(RouteCallResult::New)
@@ -164,8 +201,8 @@ impl Orchestrator {
         cc_args: Option<&SerializedArguments>,
         index_cc: bool,
         runner_id: &RunnerId,
-        queue_name: &str,
-        priority: f64,
+        route: PublicationRoute,
+        rate: Option<RateRequest>,
     ) -> RustvelloResult<InvocationId> {
         // Seal before any write; concurrency arguments reuse the sealed
         // values so a large one is never copied into an index record.
@@ -192,10 +229,8 @@ impl Orchestrator {
                     runner_context: None,
                     workflow_root: false,
                     cc_arguments: if index_cc { cc_args.cloned() } else { None },
-                    route: rustvello_core::publication::PublicationRoute {
-                        queue: queue_name.into(),
-                        priority,
-                    },
+                    rate,
+                    route,
                 })
                 .await?;
             if created {
@@ -243,14 +278,7 @@ impl Orchestrator {
                 .await?;
         }
 
-        self.backends
-            .broker
-            .route_invocation_with_options(
-                invocation_id,
-                Some(&call_dto.task_id),
-                queue_name,
-                priority,
-            )
+        self.queue_new(invocation_id, &call_dto.task_id, &route, rate.as_ref())
             .await?;
 
         Ok(invocation_id.clone())

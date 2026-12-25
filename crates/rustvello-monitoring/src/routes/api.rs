@@ -8,11 +8,13 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::Router;
+use rustvello_core::guarantees::{MONGODB, MONGODB_STANDALONE};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::status::InvocationStatus;
 
 use crate::health::health_report;
 use crate::query::{DEFAULT_PAGE_SIZE, PAGE_SIZES};
+use crate::routes::rate_limits::{self, load_waiting_tasks};
 use crate::routes::runners::collect_runner_rows;
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, AppResult};
@@ -27,6 +29,8 @@ pub fn router() -> Router<AppState> {
         .route("/runners", axum::routing::get(runners))
         .route("/invocations", axum::routing::get(invocations))
         .route("/queues", axum::routing::get(queues))
+        .route("/rate-limits", axum::routing::get(rate_limits::api_list))
+        .route("/rate-limits/key", axum::routing::get(rate_limits::api_key))
         .route("/config", axum::routing::get(config))
 }
 
@@ -53,6 +57,8 @@ async fn capabilities(State(state): State<AppState>) -> AppResult<impl IntoRespo
             "invocations": "/api/invocations?status={status}&task_id={task_id}&limit={limit}&offset={offset}",
             "invocation_statuses": ["Registered", "Pending", "Running", "Success", "Failed", "Retry", "Paused", "Scheduled", "ConcurrencyControlled"],
             "queues": "/api/queues",
+            "rate_limits": "/api/rate-limits?task_id={task_id}&limit={limit}&offset={offset}",
+            "rate_limit": "/api/rate-limits/key?task_id={task_id}&key={partition_key}",
             "config": "/api/config",
         },
         "investigation": {
@@ -60,6 +66,8 @@ async fn capabilities(State(state): State<AppState>) -> AppResult<impl IntoRespo
             "invocation_record": "/invocations/{invocation_id}/api",
             "invocation_history": "/invocations/{invocation_id}/history",
             "waiting": "`invocation` and `invocation_record` have a `waiting` object while a workflow sleeps or waits for a signal, else null: kind (sleep or signal), name, until (RFC3339 or null), since; its status is Retry",
+            "waits_for": "`invocation` and `invocation_record` have a `waits_for` object while a running task waits for its child runs, else null: runs (ids) and complete (false when it has more open child runs than were checked)",
+            "rate_wait": "`invocation` and `invocation_record` have a `rate_wait` object while a run stands in the line of its rate limit, else null: limit, partition_key, since, due (null until it is among the next to start), runs_in_line, last_start; its status does not change",
             "cli": "rustvello investigate <invocation-id> --app-id <app-id> --db-path <sqlite-db> --format json",
         },
         "lists": {
@@ -68,6 +76,7 @@ async fn capabilities(State(state): State<AppState>) -> AppResult<impl IntoRespo
             "workflows": "/workflows?page={page}&limit={limit}",
             "workflow_runs": "/workflows/{workflow_type}?page={page}&limit={limit}",
             "runners": "/runners",
+            "rate_limits": "/rate-limits?task_id={task_id}&page={page}&limit={limit}",
             "events": "/events?page={page}&limit={limit}",
             "atomic_service": "/atomic-service?page={page}&limit={limit}",
         },
@@ -218,7 +227,8 @@ async fn invocations(
     .into_response())
 }
 
-/// Queued invocations per declared broker queue.
+/// Queued invocations per declared broker queue, and those that stand in the line
+/// of a rate limit. The few called for their next start count in both.
 async fn queues(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let mut depths = serde_json::Map::new();
@@ -241,10 +251,12 @@ async fn queues(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
         }
     }
     let total = app.broker.count_invocations(None).await.unwrap_or(0);
+    let rate_limited = load_waiting_tasks(&app).await;
     Ok(Json(serde_json::json!({
         "app_id": app.app_id,
         "queues": depths,
         "total": total,
+        "rate_limited": rate_limited.map(|waiting| waiting.json()),
         "runner_queues": app.config.runner_queues,
     }))
     .into_response())
@@ -269,14 +281,26 @@ async fn config(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     })))
 }
 
+/// The row that holds for this app. MongoDB with transactions, but with the queue
+/// in another broker, promises no more than a standalone server.
+fn effective_profile(
+    declared: Option<&'static str>,
+    atomic_publication: bool,
+) -> Option<&'static str> {
+    match declared {
+        Some(MONGODB) if !atomic_publication => Some(MONGODB_STANDALONE),
+        other => other,
+    }
+}
+
 /// Declared guarantees of the active app's backend plus the full matrix.
 fn guarantees(app: &crate::AppInstance) -> serde_json::Value {
-    let profile = app.orchestrator.guarantee_profile();
     let publication = app.orchestrator.runtime_publication().map(|p| p.domain());
     let atomic_publication = publication.is_some_and(|domain| {
         app.broker.publication_domain().as_ref() == Some(&domain)
             && app.state_backend.publication_domain().as_ref() == Some(&domain)
     });
+    let profile = effective_profile(app.orchestrator.guarantee_profile(), atomic_publication);
     serde_json::json!({
         "schema_version": 1,
         "documentation": "docs/guarantees.md",
@@ -298,5 +322,17 @@ mod tests {
     fn advertised_page_sizes_match_public_contract() {
         assert_eq!(PAGE_SIZES, [25, 50, 100, 200]);
         assert!(PAGE_SIZES.contains(&DEFAULT_PAGE_SIZE));
+    }
+
+    #[test]
+    fn mongodb_with_another_broker_shows_the_standalone_row() {
+        assert_eq!(effective_profile(Some(MONGODB), true), Some(MONGODB));
+        assert_eq!(
+            effective_profile(Some(MONGODB), false),
+            Some(MONGODB_STANDALONE)
+        );
+        for other in [Some("postgres"), Some(MONGODB_STANDALONE), None] {
+            assert_eq!(effective_profile(other, false), other);
+        }
     }
 }

@@ -90,8 +90,10 @@ async fn order_flow(order_id: String) -> RustvelloResult<String> {
   `tokio::task::spawn_blocking` inside the body.
 - Each body occupies one worker slot until it finishes. `num_workers` bounds
   how many invocations run at once, async or not, and task-level concurrency
-  control applies unchanged. For concurrency inside one invocation, use
-  `tokio::join!` or a `JoinSet` in the body.
+  control applies unchanged. A body that waits for other invocations gets an extra
+  slot for them ([Tasks that wait for other
+  tasks](workflows.md#tasks-that-wait-for-other-tasks)). For concurrency inside one
+  invocation, use `tokio::join!` or a `JoinSet` in the body.
 - The invocation context (`get_invocation_context()`, workflow identity,
   retry count), the runner context and the W3C trace context are attached to
   the future. They hold on every poll, across every `.await`, whichever runtime
@@ -183,8 +185,11 @@ if __name__ == "__main__":
   (async or sync) keep running. CPU-bound code inside a coroutine holds the GIL
   and stalls that worker's loop; use `num_processes` for CPU-bound work.
 - Each async body occupies one worker until it returns, so `num_workers` bounds
-  concurrent invocations exactly as for synchronous tasks. Use
-  `asyncio.gather` inside a body for concurrency within one invocation.
+  concurrent invocations exactly as for synchronous tasks. While a body awaits other
+  invocations, its worker lends an extra slot to them, with a thread and an event loop of
+  its own ([Tasks that wait for other
+  tasks](workflows.md#tasks-that-wait-for-other-tasks)). Use `asyncio.gather` inside a
+  body for concurrency within one invocation.
 - Tasks that a coroutine starts and leaves running when it returns are
   cancelled before the worker takes its next invocation, as `asyncio.run` does.
 - Work handed to `asyncio.to_thread` runs on another thread and still belongs to
@@ -194,7 +199,8 @@ if __name__ == "__main__":
   give them `contextvars.copy_context().run` and your function, also in a synchronous
   task. A timeout is raised only in the body's own thread.
 - Inside an async body use `await invocation.result_async(...)`;
-  `invocation.result(...)` blocks the loop while it polls.
+  `invocation.result(...)` blocks the loop while it polls. For many children at once,
+  `await asyncio.to_thread(app.wait_results, children)` reads all their states together.
 - In dev mode (`dev_mode_force_sync=True`) calling an async task runs the
   coroutine to completion before the call returns. If the caller is itself
   inside a running event loop, the coroutine runs on a helper thread with its

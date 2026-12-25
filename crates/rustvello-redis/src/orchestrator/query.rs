@@ -2,13 +2,16 @@ use async_trait::async_trait;
 use redis::AsyncCommands;
 
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::orchestrator::{OrchestratorQuery, OrchestratorStatus};
+use rustvello_core::orchestrator::OrchestratorQuery;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
 use rustvello_proto::status::InvocationStatus;
 
 use super::{cc_pair_redis_key, deserialize_status_record, prefixed_key, RedisOrchestrator};
 use crate::connection::{redis_err, scan_keys};
+
+/// Ids per statement of `get_invocation_statuses`.
+const STATUS_BLOCK: usize = 500;
 
 #[async_trait]
 impl OrchestratorQuery for RedisOrchestrator {
@@ -164,39 +167,42 @@ impl OrchestratorQuery for RedisOrchestrator {
     }
 
     async fn get_blocking_invocations(&self, max_num: usize) -> RustvelloResult<Vec<InvocationId>> {
-        // Scan waiter keys, find waited-on invocations in a runnable status
-        // that are NOT themselves waiting on another invocation.
-        let mut conn = self.pool.conn().await?;
-        let keys = scan_keys(&mut conn, &format!("{}*", self.waiters_prefix)).await?;
+        let statuses = [InvocationStatus::Registered, InvocationStatus::Rerouted];
+        self.waited_for(&statuses, max_num).await
+    }
 
-        // Collect all IDs that are themselves waiters (appear as members in any waiter set)
-        let mut self_waiting: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for key in &keys {
-            let members: Vec<String> = conn.smembers(key).await.map_err(redis_err)?;
-            self_waiting.extend(members);
+    async fn get_waited_for(&self, limit: usize) -> RustvelloResult<Vec<InvocationId>> {
+        let statuses = [
+            InvocationStatus::Registered,
+            InvocationStatus::Rerouted,
+            InvocationStatus::Retry,
+        ];
+        self.waited_for(&statuses, limit).await
+    }
+
+    async fn get_invocation_statuses(
+        &self,
+        invocation_ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, InvocationStatus)>> {
+        let mut statuses = Vec::with_capacity(invocation_ids.len());
+        if invocation_ids.is_empty() {
+            return Ok(statuses);
         }
-
-        let mut result = Vec::new();
-        for key in keys {
-            if result.len() >= max_num {
-                break;
-            }
-            let inv_id_str = &key[self.waiters_prefix.len()..];
-            // Skip invocations that are themselves waiting on something
-            if self_waiting.contains(inv_id_str) {
-                continue;
-            }
-            let inv_id = InvocationId::from_string(inv_id_str.to_string());
-            if let Ok(record) = self.get_invocation_status(&inv_id).await {
-                if matches!(
-                    record.status,
-                    InvocationStatus::Registered | InvocationStatus::Rerouted
-                ) {
-                    result.push(inv_id);
+        let mut conn = self.pool.conn().await?;
+        for block in invocation_ids.chunks(STATUS_BLOCK) {
+            let keys: Vec<String> = block.iter().map(|id| self.status_key(id)).collect();
+            let records: Vec<Option<String>> = redis::cmd("MGET")
+                .arg(&keys)
+                .query_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            for (id, record) in block.iter().zip(records) {
+                if let Some(record) = record {
+                    statuses.push((id.clone(), deserialize_status_record(&record)?.status));
                 }
             }
         }
-        Ok(result)
+        Ok(statuses)
     }
 
     async fn get_existing_invocations(

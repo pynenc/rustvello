@@ -1,5 +1,12 @@
 //! Integration tests using the shared test suite.
 
+use std::sync::Arc;
+
+use rustvello_mem::broker::MemBroker;
+use rustvello_mem::orchestrator::MemOrchestrator;
+use rustvello_mem::state_backend::MemStateBackend;
+use rustvello_test_suite::lifecycle::BackendTriple;
+
 mod broker_suite {
     use rustvello_mem::broker::MemBroker;
     rustvello_test_suite::broker_suite!(MemBroker::new());
@@ -10,9 +17,19 @@ mod broker_suite {
     }
 }
 
+mod waited_delivery_suite {
+    use rustvello_mem::broker::MemBroker;
+    rustvello_test_suite::waited_delivery_suite!(((), MemBroker::new()));
+}
+
 mod orchestrator_suite {
     use rustvello_mem::orchestrator::MemOrchestrator;
     rustvello_test_suite::orchestrator_suite!(MemOrchestrator::new());
+}
+
+mod waiting_suite {
+    use rustvello_mem::orchestrator::MemOrchestrator;
+    rustvello_test_suite::waiting_suite!(((), MemOrchestrator::new()));
 }
 
 mod state_backend_suite {
@@ -40,21 +57,22 @@ mod concurrency_suite {
     rustvello_test_suite::concurrency_suite!(MemOrchestrator::new());
 }
 
+fn make_triple() -> BackendTriple {
+    BackendTriple {
+        broker: Arc::new(MemBroker::new()),
+        orchestrator: Arc::new(MemOrchestrator::new()),
+        state_backend: Arc::new(MemStateBackend::new()),
+    }
+}
+
 mod lifecycle_suite {
-    use std::sync::Arc;
+    use super::*;
+    rustvello_test_suite::lifecycle_suite!(make_triple());
+}
 
-    use rustvello_mem::broker::MemBroker;
-    use rustvello_mem::orchestrator::MemOrchestrator;
-    use rustvello_mem::state_backend::MemStateBackend;
-    use rustvello_test_suite::lifecycle::BackendTriple;
-
-    rustvello_test_suite::lifecycle_suite!({
-        BackendTriple {
-            broker: Arc::new(MemBroker::new()),
-            orchestrator: Arc::new(MemOrchestrator::new()),
-            state_backend: Arc::new(MemStateBackend::new()),
-        }
-    });
+mod rate_suite {
+    use super::*;
+    rustvello_test_suite::rate_store_suite!(((), make_triple()));
 }
 
 mod purge_suite {

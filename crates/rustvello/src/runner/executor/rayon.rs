@@ -45,6 +45,11 @@ impl TaskExecutor for RayonExecutor {
         ExecutorKind::Rayon
     }
 
+    /// A pool of one extra thread: the threads of this pool may all wait.
+    fn lend(&self) -> RustvelloResult<Arc<dyn TaskExecutor>> {
+        Ok(Arc::new(Self::new(1)?))
+    }
+
     async fn execute(
         &self,
         task: Arc<dyn DynTask>,

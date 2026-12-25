@@ -14,7 +14,7 @@ use rustvello_core::task::DynTask;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::ExecutorKind;
 
-pub(crate) use native_async::execute_native_async;
+pub(crate) use native_async::{execute_native_async, AbortOnDrop};
 #[cfg(feature = "rayon")]
 pub(crate) use rayon::RayonExecutor;
 pub(crate) use subprocess::SubprocessExecutor;
@@ -33,6 +33,11 @@ pub(crate) trait TaskExecutor: Send + Sync {
     async fn start(&self) -> RustvelloResult<()> {
         Ok(())
     }
+
+    /// The executor of one lent slot: the same way to run task code, for one task
+    /// at a time and apart from this executor's own limit, which may be used up by
+    /// the bodies that wait.
+    fn lend(&self) -> RustvelloResult<Arc<dyn TaskExecutor>>;
 
     async fn execute(
         &self,

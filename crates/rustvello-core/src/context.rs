@@ -29,6 +29,7 @@ use rustvello_proto::invocation::{TraceContextCarrier, WorkflowIdentity};
 use serde::{Deserialize, Serialize};
 
 use crate::state_backend::StateBackend;
+use crate::waiting::WaitHandle;
 
 /// Get a numeric thread identifier. Uses `ThreadId`'s debug representation
 /// since `as_u64()` is nightly-only (`thread_id_value` feature).
@@ -462,6 +463,9 @@ type AbandonHook = Box<dyn FnOnce() + Send>;
 ///    cannot preempt (a synchronous body on a blocking thread, a coroutine on
 ///    a foreign event loop) can poll [`AttemptSignal::is_abandoned`] or
 ///    register [`AttemptSignal::on_abandon`] to stop cooperatively.
+///
+/// The other way round, the body tells the runner through [`AttemptSignal::waits`]
+/// which runs it waits for.
 #[derive(Clone, Default)]
 pub struct AttemptSignal(Arc<AttemptSignalInner>);
 
@@ -472,6 +476,7 @@ struct AttemptSignalInner {
     timeout_hooks: Mutex<Vec<AbandonHook>>,
     abandoned: AtomicBool,
     hooks: Mutex<Vec<AbandonHook>>,
+    waits: WaitHandle,
 }
 
 /// Run `hook` once when `flag` is raised; at once if it already is.
@@ -550,6 +555,11 @@ impl AttemptSignal {
         raise_flag(&self.0.timed_out, &self.0.timeout_hooks);
     }
 
+    /// What the body waits for now; see [`crate::waiting`].
+    pub fn waits(&self) -> &WaitHandle {
+        &self.0.waits
+    }
+
     /// Whether the runner has abandoned this attempt.
     pub fn is_abandoned(&self) -> bool {
         self.0.abandoned.load(Ordering::Acquire)
@@ -563,8 +573,10 @@ impl AttemptSignal {
         register_hook(&self.0.abandoned, &self.0.hooks, Box::new(hook));
     }
 
-    /// Mark the attempt abandoned and run the registered hooks (once).
+    /// Mark the attempt abandoned, stop its waits and run the registered hooks
+    /// (once).
     pub fn abandon(&self) {
+        self.0.waits.stop();
         raise_flag(&self.0.abandoned, &self.0.hooks);
     }
 }

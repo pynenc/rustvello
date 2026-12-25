@@ -73,6 +73,7 @@ fn all_shared_tests_are_consumed() {
         "payload_store.rs",
         "lifecycle.rs",
         "purge.rs",
+        "rate.rs",
     ];
     for module in &modules {
         let path = suite_dir.join(module);

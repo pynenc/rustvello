@@ -1,6 +1,7 @@
 use cistell_core::Config;
 use serde::{Deserialize, Serialize};
 
+use crate::rate::{RateLimit, RateLimitBy, RateLimitError, RatePolicy};
 use crate::status::ConcurrencyControlType;
 
 pub const DEFAULT_QUEUE: &str = "default";
@@ -323,9 +324,41 @@ pub struct TaskConfig {
     /// [`OnConcurrencyLimit::Wait`] parks it until a place frees up.
     #[serde(default)]
     pub on_concurrency_limit: OnConcurrencyLimit,
+    /// Most starts per period, counted over all workers, for example `10/m`.
+    /// A run over the limit waits without a worker. `None` (default): no limit.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
+    /// Whether the task has one limit, or one per value of `key_arguments`.
+    /// Has no effect without `rate_limit`.
+    #[serde(default)]
+    pub rate_limit_by: RateLimitBy,
+    /// Starts allowed at once after a quiet time, 1 to 1000. `None` (default):
+    /// one second's worth, at least 1. Has no effect without `rate_limit`.
+    #[serde(default)]
+    pub rate_limit_burst: Option<u32>,
 }
 
 impl TaskConfig {
+    /// The checked rate limit; `Ok(None)` when the task has none.
+    ///
+    /// The three options are checked together here and nowhere else. Call it on
+    /// the resolved config (after TOML and environment overrides), when the task
+    /// is registered and when a runner starts.
+    pub fn rate_policy(&self) -> Result<Option<RatePolicy>, RateLimitError> {
+        let Some(limit) = self.rate_limit else {
+            return Ok(None);
+        };
+        if self.rate_limit_by == RateLimitBy::Keys {
+            if self.key_arguments.is_empty() {
+                return Err(RateLimitError::KeysWithoutArguments);
+            }
+            if self.concurrency_control == ConcurrencyControlType::Task {
+                return Err(RateLimitError::KeysWithTaskConcurrency);
+            }
+        }
+        RatePolicy::new(limit, self.rate_limit_burst).map(Some)
+    }
+
     /// Delay before retry number `retry_count + 1` (`retry_count` retries
     /// already happened).
     ///
@@ -396,6 +429,9 @@ impl Default for TaskConfig {
             timeout_grace_ms: DEFAULT_TIMEOUT_GRACE_MS,
             max_recoveries: None,
             on_concurrency_limit: OnConcurrencyLimit::Skip,
+            rate_limit: None,
+            rate_limit_by: RateLimitBy::Task,
+            rate_limit_burst: None,
         }
     }
 }
@@ -502,6 +538,12 @@ pub struct AppConfig {
     #[config(default = 1.0f64)]
     #[serde(default = "default_cancellation_check_interval_seconds")]
     pub cancellation_check_interval_seconds: f64,
+    /// Most extra slots one worker lends to task bodies that wait for other
+    /// runs. `0` lends none: a waiting body then keeps a normal slot from the
+    /// runs it waits for. `None` (default): 256 with threads, 4 times
+    /// `num_processes` with worker processes.
+    #[serde(default)]
+    pub max_lent_slots: Option<u32>,
 }
 
 fn default_cancellation_check_interval_seconds() -> f64 {
@@ -541,6 +583,7 @@ impl Default for AppConfig {
             atomic_service_spread_margin_minutes: 1.0,
             atomic_service_check_interval_minutes: 0.5,
             cancellation_check_interval_seconds: 1.0,
+            max_lent_slots: None,
         }
     }
 }
@@ -698,6 +741,9 @@ mod tests {
             timeout_grace_ms: 250,
             max_recoveries: Some(0),
             on_concurrency_limit: OnConcurrencyLimit::Wait,
+            rate_limit: Some("10/m".parse().unwrap()),
+            rate_limit_by: RateLimitBy::Keys,
+            rate_limit_burst: Some(3),
         };
         let json = serde_json::to_string(&tc).unwrap();
         let back: TaskConfig = serde_json::from_str(&json).unwrap();
@@ -722,6 +768,54 @@ mod tests {
         assert_eq!(back.timeout_ms, Some(1_500));
         assert!(!back.retry_on_timeout);
         assert_eq!(back.timeout_grace_ms, 250);
+        assert_eq!(back.rate_limit, tc.rate_limit);
+        assert_eq!(back.rate_limit_by, RateLimitBy::Keys);
+        assert_eq!(back.rate_limit_burst, Some(3));
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn rate_policy_checks_the_options_together() {
+        let mut tc = TaskConfig::default();
+        tc.rate_limit_by = RateLimitBy::Keys;
+        tc.rate_limit_burst = Some(0);
+        assert_eq!(tc.rate_policy(), Ok(None), "no limit: nothing to check");
+
+        tc.rate_limit = Some("10/m".parse().unwrap());
+        assert_eq!(tc.rate_policy(), Err(RateLimitError::KeysWithoutArguments));
+        tc.key_arguments = vec!["customer_id".to_owned()];
+        assert_eq!(tc.rate_policy(), Err(RateLimitError::Burst(0)));
+        tc.rate_limit_burst = None;
+        assert_eq!(tc.rate_policy().unwrap().unwrap().burst(), 1);
+
+        tc.concurrency_control = ConcurrencyControlType::Task;
+        assert_eq!(
+            tc.rate_policy(),
+            Err(RateLimitError::KeysWithTaskConcurrency)
+        );
+        tc.concurrency_control = ConcurrencyControlType::Argument;
+        assert!(tc.rate_policy().unwrap().is_some());
+        tc.concurrency_control = ConcurrencyControlType::Task;
+        tc.rate_limit_by = RateLimitBy::Task;
+        assert!(tc.rate_policy().unwrap().is_some());
+    }
+
+    /// Configs written by an older version have no rate limit and lend slots.
+    #[test]
+    fn configs_without_the_new_fields_keep_their_defaults() {
+        let mut task = serde_json::to_value(TaskConfig::default()).unwrap();
+        for key in ["rate_limit", "rate_limit_by", "rate_limit_burst"] {
+            task.as_object_mut().unwrap().remove(key).unwrap();
+        }
+        let task: TaskConfig = serde_json::from_value(task).unwrap();
+        assert_eq!(task.rate_policy(), Ok(None));
+        let mut app = serde_json::to_value(AppConfig::default()).unwrap();
+        app.as_object_mut()
+            .unwrap()
+            .remove("max_lent_slots")
+            .unwrap();
+        let app: AppConfig = serde_json::from_value(app).unwrap();
+        assert_eq!(app.max_lent_slots, None);
     }
 
     /// Configs serialized before retry backoff and deadlines existed keep

@@ -5,6 +5,7 @@ use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::Router;
 
+use crate::routes::rate_limits::{load_waiting_tasks, WaitingTasks};
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
 
@@ -16,6 +17,7 @@ struct BrokerOverviewTemplate {
     app_ids: Vec<String>,
     nav_path: &'static str,
     pending_count: usize,
+    rate_waiting: Option<WaitingTasks>,
 }
 
 struct QueueRow {
@@ -29,6 +31,7 @@ struct QueueRow {
 struct QueueContentPartial {
     queues: Vec<QueueRow>,
     total_count: usize,
+    rate_waiting: Option<WaitingTasks>,
 }
 
 pub fn router() -> Router<AppState> {
@@ -47,6 +50,7 @@ async fn overview(State(state): State<AppState>) -> AppResult<impl IntoResponse>
         app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "broker",
         pending_count,
+        rate_waiting: load_waiting_tasks(&app).await,
     }))
 }
 
@@ -54,12 +58,16 @@ async fn overview(State(state): State<AppState>) -> AppResult<impl IntoResponse>
 #[template(path = "broker/partials/info.html")]
 struct BrokerInfoPartial {
     pending_count: usize,
+    rate_waiting: Option<WaitingTasks>,
 }
 
 async fn refresh(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let pending_count = app.broker.count_invocations(None).await.unwrap_or(0);
-    Ok(HtmlTemplate(BrokerInfoPartial { pending_count }))
+    Ok(HtmlTemplate(BrokerInfoPartial {
+        pending_count,
+        rate_waiting: load_waiting_tasks(&app).await,
+    }))
 }
 
 /// Show configured logical queues without consuming or reordering messages.
@@ -89,6 +97,7 @@ async fn queue_preview(State(state): State<AppState>) -> AppResult<impl IntoResp
     Ok(HtmlTemplate(QueueContentPartial {
         queues,
         total_count,
+        rate_waiting: load_waiting_tasks(&app).await,
     }))
 }
 

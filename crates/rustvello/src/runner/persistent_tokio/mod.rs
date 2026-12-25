@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rustvello_core::broker::Broker;
@@ -19,7 +20,7 @@ use rustvello_proto::identifiers::{RunnerId, TaskLanguage};
 
 use tracing::Instrument;
 
-use super::control_plane::RunnerControlPlane;
+use super::control_plane::{RunnerControlPlane, WorkerStates};
 use super::executor::{SubprocessExecutor, SubprocessSpec, TaskExecutor, TokioExecutor};
 use crate::task_catalog::TaskCatalog;
 
@@ -39,9 +40,19 @@ mod worker;
 /// All status transitions use the worker's runner_id, enabling per-worker
 /// monitoring and attribution.
 ///
+/// # Waiting tasks
+///
+/// A task that waits for other runs keeps its worker. Its worker lends it one extra
+/// slot, which runs only work that somebody waits for, so N workers never fill up
+/// with N waiting tasks. At most `max_lent_slots` of the configuration are lent.
+/// The body has to run on a thread of its own or be `async`: mark a synchronous
+/// Rust task that waits as `blocking`.
+///
 /// # Shutdown
 ///
-/// `shutdown()` is safe to call from any thread or task via a cloned handle.
+/// `shutdown()` is safe to call from any thread or task via a cloned handle. The
+/// runner takes no new work then, but still starts the runs that its running tasks
+/// wait for, because they could not end without them.
 pub struct PersistentTokioRunner {
     /// Main runner identity (parent of all workers).
     runner_id: RunnerId,
@@ -52,7 +63,8 @@ pub struct PersistentTokioRunner {
     pub(crate) middlewares: Vec<Arc<dyn TaskMiddleware>>,
     pub(crate) emitter: Arc<dyn EventEmitter>,
     /// Per-worker state: maps worker RunnerId → WorkerState.
-    pub(crate) worker_states: Arc<std::sync::Mutex<HashMap<RunnerId, WorkerState>>>,
+    pub(crate) worker_states: WorkerStates,
+    lent_slots: Arc<AtomicUsize>,
     pub(crate) idle_sleep_ms: u64,
     pub(crate) num_workers: usize,
 }
@@ -67,6 +79,7 @@ impl Clone for PersistentTokioRunner {
             middlewares: self.middlewares.clone(),
             emitter: Arc::clone(&self.emitter),
             worker_states: Arc::clone(&self.worker_states),
+            lent_slots: Arc::clone(&self.lent_slots),
             idle_sleep_ms: self.idle_sleep_ms,
             num_workers: self.num_workers,
         }
@@ -163,7 +176,8 @@ impl PersistentTokioRunner {
             subprocess: None,
             middlewares: Vec::new(),
             emitter: Arc::new(NoopEmitter),
-            worker_states: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            worker_states: WorkerStates::default(),
+            lent_slots: Arc::default(),
             idle_sleep_ms: 100,
             num_workers,
         }
@@ -195,6 +209,8 @@ impl PersistentTokioRunner {
         self
     }
 
+    /// How many tasks run at once. Tasks that wait for others come on top, see
+    /// [`Self::lent_slots`].
     pub fn with_num_workers(mut self, n: usize) -> Self {
         self.num_workers = n.max(1);
         self.executor = match &self.subprocess {
@@ -239,6 +255,11 @@ impl PersistentTokioRunner {
         self.num_workers
     }
 
+    /// Extra slots lent now to tasks that wait for other runs.
+    pub fn lent_slots(&self) -> usize {
+        self.lent_slots.load(Ordering::Relaxed)
+    }
+
     pub fn with_middleware(mut self, middleware: impl TaskMiddleware + 'static) -> Self {
         self.middlewares.push(Arc::new(middleware));
         self
@@ -266,7 +287,7 @@ impl PersistentTokioRunner {
     /// large results and lets the retention purge release them. Without it
     /// the runner handles only values under the inline threshold (64 KiB).
     pub fn with_payloads(mut self, payloads: Arc<rustvello_core::payload::PayloadManager>) -> Self {
-        self.control_plane.payloads = Some(payloads);
+        self.control_plane.set_payloads(payloads);
         self
     }
 
@@ -339,6 +360,7 @@ impl Runner for PersistentTokioRunner {
     }
 
     /// Enter a temporary worker session, poll once, and stop on empty, success or error.
+    /// It runs one task, so a task that waits gets no extra slot.
     async fn run_one(&self) -> RustvelloResult<bool> {
         let ctx = RunnerContext::new_with_runtime(
             self.runner_id.clone(),
@@ -403,7 +425,7 @@ impl Runner for PersistentTokioRunner {
         let result = async {
             match self.control_plane.claim_next().await? {
                 Some(candidate) => {
-                    self.execute_invocation(&candidate, &worker_runner_id, &worker_ctx)
+                    self.execute_invocation(&candidate, &worker_ctx, None)
                         .await?;
                     Ok(true)
                 }

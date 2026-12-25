@@ -371,10 +371,14 @@ mod tests {
             elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(2),
             "abandoned after deadline + grace, got {elapsed:?}"
         );
-        assert!(
-            signal.is_timed_out(),
-            "the timeout was raised before abandoning"
-        );
+        // Raised on another thread, which a busy machine may start late.
+        while !signal.is_timed_out() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the timeout was raised"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]

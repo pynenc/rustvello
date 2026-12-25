@@ -8,6 +8,9 @@
 //! [`PersistentTokioRunner::with_subprocess_executor`] swaps the in-process executor for a pool
 //! of worker processes (one interpreter per process for Python tasks).
 //!
+//! A task that waits for other runs keeps its worker slot, so its runner lends it one extra
+//! slot for those runs (`max_lent_slots` in the configuration limits how many).
+//!
 //! The [`TaskRunner`] type alias points to [`PersistentTokioRunner`].
 
 mod attempt;
@@ -17,6 +20,7 @@ mod dispatcher;
 mod executor;
 pub(crate) mod executor_common;
 mod failure_log;
+mod lending;
 mod persistent_tokio;
 #[cfg(feature = "rayon")]
 mod rayon_runner;

@@ -20,6 +20,7 @@ use crate::orchestrator::SqliteOrchestrator;
 use crate::publication::SqlitePublication;
 use crate::state_backend::SqliteStateBackend;
 
+mod rate;
 mod suspension;
 
 fn submission() -> SubmissionPublication {
@@ -41,6 +42,7 @@ fn submission() -> SubmissionPublication {
         runner_context: None,
         workflow_root: true,
         cc_arguments: None,
+        rate: None,
         route: PublicationRoute {
             queue: "critical".into(),
             priority: 8.0,

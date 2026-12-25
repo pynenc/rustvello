@@ -73,8 +73,7 @@ def fetch(url: str) -> str: ...
 The same fields can be set in TOML (`[tasks.<name>]`, `[task_defaults]`) and
 through environment variables such as `RUSTVELLO__TASK__FETCH__RETRY_DELAY_MS`,
 `RETRY_MAX_DELAY_MS`, `RETRY_BACKOFF`, `RETRY_JITTER`, `TIMEOUT_MS`,
-`RETRY_ON_TIMEOUT` and `TIMEOUT_GRACE_MS`.
-`RETRY_ON_TIMEOUT` and `MAX_RECOVERIES`.
+`RETRY_ON_TIMEOUT`, `TIMEOUT_GRACE_MS` and `MAX_RECOVERIES`.
 
 ### Which errors retry
 
@@ -150,6 +149,12 @@ the next attempt's worker. If the worker dies between the two writes, the
 recovered run already sees the new carry
 (`crates/rustvello/tests/retry_carry_kill.rs`). The monitor's
 `/invocations/{id}/investigation` shows it as `retry_carry`.
+
+**A service that answers 429 (too many requests).** `Retry(delay=...)` with the time the
+service gives is right for the run that was refused, and it uses up a retry. To stay under
+a quota you know, for all runs and all workers, set a [rate limit](rate-limits.md) as well.
+Each attempt of a task with a rate limit counts as a start, so a retry that is due may wait
+a little longer.
 
 The arguments of a retry never change: they are the invocation's identity
 (call id, concurrency and idempotency keys). Pass progress through the carry.

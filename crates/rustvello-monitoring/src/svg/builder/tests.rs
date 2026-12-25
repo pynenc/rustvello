@@ -1,12 +1,15 @@
 use super::TimelineDataBuilder;
 use chrono::{DateTime, Duration, Utc};
 use rustvello_core::orchestrator::AtomicServiceExecution;
+use rustvello_core::rate::{waited_message, RateKey, RateWait};
 use rustvello_core::state_backend::StoredRunnerContext;
-use rustvello_proto::identifiers::{ExecutorKind, InvocationId, RunnerId, TaskLanguage};
+use rustvello_proto::identifiers::{ExecutorKind, InvocationId, RunnerId, TaskId, TaskLanguage};
 use rustvello_proto::invocation::InvocationHistory;
+use rustvello_proto::rate::RatePolicy;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::svg::config::TimelineConfig;
+use crate::svg::render::TimelineSvgRenderer;
 
 /// Helper: create an InvocationHistory entry with a specific timestamp.
 fn make_entry(
@@ -544,4 +547,61 @@ fn test_rendered_svg_sequential_invocations_same_y() {
         "all sequential invocations on same runner should have identical segment Y, got {:?}",
         y_values
     );
+}
+
+/// One run of the policy `10/m` that waits since `since`.
+fn open_wait(inv_id: &str, since: DateTime<Utc>) -> RateWait {
+    RateWait::new(
+        InvocationId::from_string(inv_id),
+        RateKey::new(TaskId::new("shop", "send"), "k1"),
+        RatePolicy::new("10/m".parse().unwrap(), None).unwrap(),
+        since,
+        None,
+    )
+}
+
+#[test]
+fn rate_waits_have_a_band_above_the_runners() {
+    let t0 = Utc::now() - Duration::seconds(100);
+    let at = |second| t0 + Duration::seconds(second);
+    let mut builder = TimelineDataBuilder::new(TimelineConfig::default());
+    builder.set_time_bounds(at(30), at(100));
+    // Its wait is over, and began before the visible range.
+    let mut started = make_invocation_history("started", "runner-1", at(0), at(40), at(41), at(50));
+    started[1].message = Some(waited_message(at(1)));
+    builder.add_history_batch_for_task(started, "rust::shop.send");
+    // Waits now.
+    let waits = make_entry("waits", InvocationStatus::Registered, None, at(60));
+    builder.add_history_batch_for_task(vec![waits], "rust::shop.send");
+    builder.set_rate_waits(vec![open_wait("waits", at(60))]);
+
+    let data = builder.build();
+    let band = data.rate_waits.height();
+    assert!(band > 0.0);
+    assert_eq!(data.groups[0].y_start, data.config.top_margin + band);
+
+    let svg = TimelineSvgRenderer::render(&data);
+    assert_eq!(svg.matches("class=\"rate-wait\"").count(), 2);
+    assert!(svg.contains("Waited for its rate limit"));
+    assert!(svg.contains("Waits for its rate limit 10/m"));
+    // The one that is over ends where the run was taken.
+    assert!(svg.contains(&format!("data-end=\"{}\"", at(40).to_rfc3339())));
+}
+
+#[test]
+fn a_timeline_without_rate_waits_keeps_its_layout() {
+    let t0 = Utc::now();
+    let mut builder = TimelineDataBuilder::new(TimelineConfig::default());
+    let history = make_invocation_history(
+        "plain",
+        "runner-1",
+        t0,
+        t0 + Duration::seconds(1),
+        t0 + Duration::seconds(2),
+        t0 + Duration::seconds(3),
+    );
+    builder.add_history_batch_for_task(history, "rust::shop.send");
+    let data = builder.build();
+    assert_eq!(data.groups[0].y_start, data.config.top_margin);
+    assert!(!TimelineSvgRenderer::render(&data).contains("rate-wait-band"));
 }

@@ -7,10 +7,13 @@
 //!
 //! SQLite runs with `--features sqlite-fault-injection`. PostgreSQL runs with
 //! `--features postgres-fault-injection` and `RUSTVELLO_POSTGRES_DSN` set to an
-//! isolated database (the cases are `#[ignore]`d without it).
+//! isolated database (the cases are `#[ignore]`d without it). MongoDB runs with
+//! `--features mongodb-fault-injection` and `RUSTVELLO_MONGODB_URI` set to an
+//! isolated replica set.
 #![cfg(any(
     feature = "sqlite-fault-injection",
-    feature = "postgres-fault-injection"
+    feature = "postgres-fault-injection",
+    feature = "mongodb-fault-injection"
 ))]
 
 use std::path::{Path, PathBuf};
@@ -31,7 +34,7 @@ impl Drop for Process {
     }
 }
 impl Process {
-    fn finish(&mut self) {
+    async fn finish(&mut self) {
         let start = Instant::now();
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
@@ -39,7 +42,7 @@ impl Process {
                 return;
             }
             assert!(start.elapsed() < TIMEOUT, "child deadline");
-            std::thread::sleep(Duration::from_millis(5));
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
     fn kill(&mut self) {
@@ -52,12 +55,14 @@ impl Process {
 enum Backend {
     Sqlite,
     Postgres,
+    Mongodb,
 }
 
 impl Backend {
     fn from_env() -> Self {
         match std::env::var("TRGC_BACKEND").as_deref() {
             Ok("postgres") => Self::Postgres,
+            Ok("mongodb") => Self::Mongodb,
             _ => Self::Sqlite,
         }
     }
@@ -65,6 +70,7 @@ impl Backend {
         match self {
             Self::Sqlite => "sqlite",
             Self::Postgres => "postgres",
+            Self::Mongodb => "mongodb",
         }
     }
 }
@@ -105,7 +111,12 @@ impl Fixture {
             .stderr(Stdio::inherit());
         // The same point name is armed in every failpoint family; only the
         // layer that owns the name ever reaches it.
-        for family in ["RUSTVELLO", "RUSTVELLO_SQLITE", "RUSTVELLO_POSTGRES"] {
+        for family in [
+            "RUSTVELLO",
+            "RUSTVELLO_SQLITE",
+            "RUSTVELLO_POSTGRES",
+            "RUSTVELLO_MONGO",
+        ] {
             command
                 .env(format!("{family}_FAILPOINT"), point)
                 .env(format!("{family}_FAULT"), fault)
@@ -152,8 +163,22 @@ async fn app(dir: &Path, backend: Backend, app_id: &str) -> RustvelloApp {
                 panic!("PostgreSQL trigger crash cases need postgres-fault-injection")
             }
         }
+        Backend::Mongodb => {
+            #[cfg(feature = "mongodb-fault-injection")]
+            {
+                let _ = dir;
+                let uri = std::env::var("RUSTVELLO_MONGODB_URI").unwrap();
+                builder.mongodb(&uri, "rvtest", app_id)
+            }
+            #[cfg(not(feature = "mongodb-fault-injection"))]
+            {
+                panic!("MongoDB trigger crash cases need mongodb-fault-injection")
+            }
+        }
     };
     let mut app = builder.build().await.unwrap();
+    // A replica set taken for a standalone server would prove nothing.
+    app.require_crash_consistent_publication().unwrap();
     let mut config = TaskConfig::default();
     config.queue = "critical".into();
     config.priority = 3.0;
@@ -313,11 +338,26 @@ const KILL_POINTS: &[&str] = &[
     "trigger.completed",
 ];
 
+/// Every point at once, each with its own application: most of the time is
+/// waiting for processes, and on MongoDB for the transaction a kill leaves open.
+async fn at_once<F>(points: &[&'static str], run: impl Fn(&'static str) -> F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut cases = tokio::task::JoinSet::new();
+    for &point in points {
+        cases.spawn(run(point));
+    }
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
+}
+
 async fn kill_at_every_boundary(backend: Backend) {
-    for point in KILL_POINTS {
+    at_once(KILL_POINTS, |point| async move {
         let started = Instant::now();
         let f = Fixture::new(backend);
-        f.spawn("seed", "", "").finish();
+        f.spawn("seed", "", "").finish().await;
 
         let mut firing = f.spawn("fire", point, "pause");
         wait_for(&f.path().join("barrier"), &mut firing, point).await;
@@ -325,42 +365,46 @@ async fn kill_at_every_boundary(backend: Backend) {
         f.clear_barrier();
 
         // Recovery happens in fresh processes; a second pass must be a no-op.
-        f.spawn("fire", "", "").finish();
-        f.spawn("fire", "", "").finish();
+        f.spawn("fire", "", "").finish().await;
+        f.spawn("fire", "", "").finish().await;
         assert_exactly_one_invocation(&f, point).await;
         println!("TRGC {backend:?} {point} {:?}", started.elapsed());
-    }
+    })
+    .await;
 }
 
 async fn write_failure_at_every_boundary(backend: Backend) {
-    for point in KILL_POINTS {
+    at_once(KILL_POINTS, |point| async move {
         let f = Fixture::new(backend);
-        f.spawn("seed", "", "").finish();
-        f.spawn("fire", point, "error").finish();
-        f.spawn("fire", "", "").finish();
-        f.spawn("fire", "", "").finish();
+        f.spawn("seed", "", "").finish().await;
+        f.spawn("fire", point, "error").finish().await;
+        f.spawn("fire", "", "").finish().await;
+        f.spawn("fire", "", "").finish().await;
         assert_exactly_one_invocation(&f, point).await;
-    }
+    })
+    .await;
 }
 
 async fn concurrent_recoverers_publish_once(backend: Backend) {
-    for point in [
+    let points = [
         "trigger.claimed",
         "submit.after_commit",
         "trigger.published",
-    ] {
+    ];
+    at_once(&points, |point| async move {
         let f = Fixture::new(backend);
-        f.spawn("seed", "", "").finish();
+        f.spawn("seed", "", "").finish().await;
         let mut firing = f.spawn("fire", point, "pause");
         wait_for(&f.path().join("barrier"), &mut firing, point).await;
         firing.kill();
         f.clear_barrier();
         let mut racers: Vec<_> = (0..3).map(|_| f.spawn("fire", "", "")).collect();
         for racer in &mut racers {
-            racer.finish();
+            racer.finish().await;
         }
         assert_exactly_one_invocation(&f, point).await;
-    }
+    })
+    .await;
 }
 
 #[cfg(feature = "sqlite-fault-injection")]
@@ -400,4 +444,29 @@ async fn postgres_trigger_firing_survives_write_failure_at_every_boundary() {
 #[ignore = "isolated PostgreSQL gate: set RUSTVELLO_POSTGRES_DSN"]
 async fn postgres_concurrent_trigger_recoverers_publish_once() {
     concurrent_recoverers_publish_once(Backend::Postgres).await;
+}
+
+/// Fails if a claimed run is committed apart from its record or from the
+/// condition it consumes: the firing is then lost, or happens twice.
+#[cfg(feature = "mongodb-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "isolated MongoDB gate: set RUSTVELLO_MONGODB_URI"]
+async fn mongodb_trigger_firing_survives_kill_at_every_boundary() {
+    kill_at_every_boundary(Backend::Mongodb).await;
+}
+
+/// Fails if an error inside a transaction still commits what came before it.
+#[cfg(feature = "mongodb-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "isolated MongoDB gate: set RUSTVELLO_MONGODB_URI"]
+async fn mongodb_trigger_firing_survives_write_failure_at_every_boundary() {
+    write_failure_at_every_boundary(Backend::Mongodb).await;
+}
+
+/// Fails if three recoverers of one run can each publish it.
+#[cfg(feature = "mongodb-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "isolated MongoDB gate: set RUSTVELLO_MONGODB_URI"]
+async fn mongodb_concurrent_trigger_recoverers_publish_once() {
+    concurrent_recoverers_publish_once(Backend::Mongodb).await;
 }

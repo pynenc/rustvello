@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_proto::identifiers::InvocationId;
 
 /// Shared SQLite database connection wrapper with schema initialization.
 ///
@@ -75,6 +76,50 @@ fn enter_wal(conn: &Connection, busy_timeout: Duration) -> RustvelloResult<()> {
         }
     }
 }
+
+/// Rate limits ([`crate::orchestrator::rate`]). Times are microseconds since the
+/// epoch. After the columns of `broker_queue`, which an older file gets later.
+///
+/// `idx_broker_queue_rate` has the queue name before the priority: waiting runs
+/// (`~rate`) are found without reading the called ones, up to a whole burst.
+const RATE_SCHEMA: &str = "
+    CREATE INDEX IF NOT EXISTS idx_broker_queue_rate
+        ON broker_queue(task_id, rate_key, queue_name, priority DESC, id)
+        WHERE rate_key IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS rate_limits (
+        task_id TEXT NOT NULL,
+        rate_key TEXT NOT NULL,
+        label TEXT NOT NULL,
+        rate_limit TEXT NOT NULL,
+        burst INTEGER NOT NULL,
+        next_at INTEGER NOT NULL,
+        called INTEGER NOT NULL,
+        waiting INTEGER NOT NULL,
+        PRIMARY KEY (task_id, rate_key)
+    ) WITHOUT ROWID;
+    -- The monitor's lists, the maintenance pass, and the clean-up.
+    CREATE INDEX IF NOT EXISTS idx_rate_limits_backlog
+        ON rate_limits(called + waiting DESC, task_id, rate_key);
+    CREATE INDEX IF NOT EXISTS idx_rate_limits_task_backlog
+        ON rate_limits(task_id, called + waiting DESC, rate_key);
+    CREATE INDEX IF NOT EXISTS idx_rate_limits_line
+        ON rate_limits(task_id, rate_key) WHERE called + waiting > 0;
+    CREATE INDEX IF NOT EXISTS idx_rate_limits_idle
+        ON rate_limits(next_at) WHERE called + waiting = 0;
+
+    -- Starts per period, for the monitor.
+    CREATE TABLE IF NOT EXISTS rate_starts (
+        task_id TEXT NOT NULL,
+        rate_key TEXT NOT NULL,
+        window_at INTEGER NOT NULL,
+        starts INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (task_id, rate_key, window_at)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_rate_starts_expires
+        ON rate_starts(expires_at);
+";
 
 impl Database {
     /// Open or create a SQLite database at the given path.
@@ -175,6 +220,8 @@ impl Database {
 
         // These are connection-local and must precede every schema/data write.
         conn.busy_timeout(options.busy_timeout).map_err(sql_err)?;
+        // The default of 16 is less than one claim and its delivery use.
+        conn.set_prepared_statement_cache_capacity(64);
         enter_wal(&conn, options.busy_timeout)?;
         conn.pragma_update(
             None,
@@ -567,6 +614,12 @@ impl Database {
         let _ = conn.execute_batch(
             "ALTER TABLE trg_triggers ADD COLUMN skip_if_running INTEGER NOT NULL DEFAULT 0",
         );
+        // Rate limits: a queue entry in the line of a key (NULL: none).
+        let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_key TEXT");
+        let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_queue TEXT");
+        let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_since INTEGER");
+        conn.execute_batch(RATE_SCHEMA)
+            .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_trg_runs_pending ON trg_trigger_runs(claimed_at)
              WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL",
@@ -585,6 +638,14 @@ pub(crate) fn lock_err(e: impl std::fmt::Display) -> RustvelloError {
 
 pub(crate) fn sql_err(e: rusqlite::Error) -> RustvelloError {
     RustvelloError::state_backend(format!("SQLite error: {}", e))
+}
+
+/// Ids as one parameter for `json_each`.
+pub(crate) fn id_list(ids: &[InvocationId]) -> RustvelloResult<String> {
+    let ids: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+    serde_json::to_string(&ids).map_err(|error| RustvelloError::Serialization {
+        message: error.to_string(),
+    })
 }
 
 /// Run a blocking closure on the tokio blocking thread pool.
@@ -612,4 +673,114 @@ pub(crate) fn parse_timestamp(s: &str) -> RustvelloResult<chrono::DateTime<chron
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&chrono::Utc))
         .map_err(|e| RustvelloError::state_backend(format!("invalid timestamp in database: {e}")))
+}
+
+/// The statements a connection runs, for tests of their number and query plans.
+#[cfg(test)]
+pub(crate) mod trace {
+    use std::ffi::{c_int, c_uint, c_void, CStr};
+    use std::sync::{Arc, Mutex};
+
+    use rusqlite::ffi;
+
+    use super::Database;
+
+    type Statements = Mutex<Vec<String>>;
+
+    pub(crate) struct Trace {
+        db: Arc<Database>,
+        statements: Box<Statements>,
+    }
+
+    impl Trace {
+        pub(crate) fn start(db: &Arc<Database>) -> Self {
+            let trace = Self {
+                db: Arc::clone(db),
+                statements: Box::default(),
+            };
+            let context: *const Statements = &*trace.statements;
+            trace.set(Some(record), context.cast_mut().cast());
+            trace
+        }
+
+        /// The statements run since the start or the last call, in order.
+        pub(crate) fn take(&self) -> Vec<String> {
+            std::mem::take(&mut self.statements.lock().unwrap())
+        }
+
+        #[allow(unsafe_code)]
+        fn set(&self, callback: Callback, context: *mut c_void) {
+            let conn = self.db.conn.lock().unwrap();
+            // SAFETY: the connection is open, and `drop` clears the callback
+            // before `context`, the boxed list, is freed.
+            let code = unsafe {
+                ffi::sqlite3_trace_v2(conn.handle(), ffi::SQLITE_TRACE_STMT, callback, context)
+            };
+            assert_eq!(code, ffi::SQLITE_OK);
+        }
+    }
+
+    impl Drop for Trace {
+        fn drop(&mut self) {
+            self.set(None, std::ptr::null_mut());
+        }
+    }
+
+    type Callback =
+        Option<unsafe extern "C" fn(c_uint, *mut c_void, *mut c_void, *mut c_void) -> c_int>;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn record(
+        _event: c_uint,
+        context: *mut c_void,
+        _statement: *mut c_void,
+        text: *mut c_void,
+    ) -> c_int {
+        // SAFETY: `context` is the list of a live `Trace`, and for this event
+        // `text` is a C string.
+        let (statements, text) = unsafe {
+            (
+                &*context.cast_const().cast::<Statements>(),
+                CStr::from_ptr(text.cast_const().cast()),
+            )
+        };
+        let text = text.to_string_lossy();
+        // The start of a trigger is reported as a comment.
+        if !text.starts_with("--") {
+            if let Ok(mut statements) = statements.lock() {
+                statements.push(text.into_owned());
+            }
+        }
+        0
+    }
+
+    /// The query plan of a statement, one step per line.
+    pub(crate) fn plan(db: &Database, statement: &str) -> Vec<String> {
+        let conn = db.conn.lock().unwrap();
+        let mut explain = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .unwrap();
+        let mut rows = explain.raw_query();
+        let mut steps = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            steps.push(row.get::<_, String>(3).unwrap());
+        }
+        steps
+    }
+
+    /// Steps of `statements` that read a table or an index from end to end,
+    /// but for JSON parameters and subqueries.
+    pub(crate) fn full_reads(db: &Database, statements: &[String]) -> Vec<String> {
+        statements
+            .iter()
+            .filter(|statement| !statement.starts_with("BEGIN") && *statement != "COMMIT")
+            .flat_map(|statement| plan(db, statement))
+            .filter(|step| {
+                step.starts_with("SCAN")
+                    && !step.contains("VIRTUAL TABLE")
+                    && !step.starts_with("SCAN (")
+                    && step != "SCAN CONSTANT ROW"
+            })
+            .collect()
+    }
 }

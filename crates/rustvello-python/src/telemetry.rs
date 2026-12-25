@@ -4,12 +4,15 @@ use std::time::Duration;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::PyResult;
 use rustvello_core::observability::{
-    AsyncExportConfig, AsyncExportStats, BoundedAsyncEmitter, EventEmitter, TaskLifecycleEvent,
-    WorkerLifecycleEvent, WorkflowLifecycleEvent,
+    AsyncExportConfig, AsyncExportStats, BoundedAsyncEmitter, EventEmitter, EventLevel,
+    RateLimitEvent, TaskLifecycleEvent, WorkerLifecycleEvent, WorkflowLifecycleEvent,
 };
 use rustvello_otel::{
     OtlpExportAccounting, OtlpLifecycleConfig, OtlpLifecycleExporter, SignalExportStats,
 };
+
+/// The level to add a [`TelemetryEmitter`] with: the lowest one that has rate limit events.
+pub(crate) const LEVEL: EventLevel = EventLevel::QueueConcurrency;
 
 #[derive(Clone)]
 pub(crate) struct TelemetryEmitter {
@@ -28,6 +31,10 @@ impl EventEmitter for TelemetryEmitter {
 
     fn on_workflow_lifecycle(&self, event: &WorkflowLifecycleEvent) {
         self.queue.on_workflow_lifecycle(event);
+    }
+
+    fn on_rate_limit(&self, event: &RateLimitEvent) {
+        self.queue.on_rate_limit(event);
     }
 
     fn wants_workflow_events(&self) -> bool {

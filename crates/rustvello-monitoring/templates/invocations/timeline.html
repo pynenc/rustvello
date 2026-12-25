@@ -1209,7 +1209,7 @@
     html += '<div class="col-md-6">';
     html += '<table class="table table-sm" style="font-size: 12px"><tbody>';
     html += '<tr><td class="detail-label">Invocation ID</td><td class="detail-value"><code style="font-size:10px">' + invId + '</code></td></tr>';
-    html += '<tr><td class="detail-label">Status</td><td><span class="badge ' + statusClass + '">' + status + '</span>' + (api.waiting ? '<div data-waiting></div>' : '') + '</td></tr>';
+    html += '<tr><td class="detail-label">Status</td><td><span class="badge ' + statusClass + '">' + status + '</span>' + (api.waiting ? '<div data-waiting></div>' : '') + (api.rate_wait ? '<div><span class="rate-swatch" aria-hidden="true"></span> <a data-rate-wait></a></div>' : '') + '</td></tr>';
     // Task — clickable link with language badge
     html += '<tr><td class="detail-label">Task</td><td>';
     if (api.task_language) {
@@ -1277,6 +1277,16 @@
 
     html += '</div>';
     panelBody.innerHTML = html;
+
+    if (api.rate_wait) {
+      var limit = api.rate_wait;
+      var limitLink = panelBody.querySelector('[data-rate-wait]');
+      limitLink.href = '/rate-limits/key?task_id=' + encodeURIComponent(limit.task_id)
+        + '&key=' + encodeURIComponent(limit.partition_key);
+      limitLink.textContent = 'Waits for its rate limit ' + limit.limit
+        + ', since ' + formatUTCDate(limit.since)
+        + (limit.due ? '; may start at ' + formatUTCDate(limit.due) : '');
+    }
 
     if (api.waiting) {
       var w = api.waiting;

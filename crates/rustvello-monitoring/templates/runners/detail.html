@@ -209,7 +209,14 @@ Monitor{% endblock %} {% block content %}
     <div class="col-12">
       <div class="card">
         <div class="card-header">
-          <h6 class="mb-0">Workers ({{ workers.len() }})</h6>
+          <h6 class="mb-0">
+            Workers ({{ workers.len() }}){% if lent_slots > 0 %}
+            <span
+              class="badge bg-info text-dark ms-1"
+              title="Extra slots lent to task bodies that wait for other runs, with a recent heartbeat"
+              >{{ lent_slots }} lent</span
+            >{% endif %}
+          </h6>
         </div>
         <div class="card-body p-0">
           <div class="table-responsive">

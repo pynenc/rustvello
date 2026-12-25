@@ -51,6 +51,29 @@ impl RustvelloApp {
         self.orchestrator.set_waiting_for(waiter, waited_on).await
     }
 
+    /// Mark one invocation as waiting for all of `waited_on`, with one statement
+    /// per 500 of them.
+    pub async fn set_waiting_for_many(
+        &self,
+        waiter: &InvocationId,
+        waited_on: &[InvocationId],
+    ) -> RustvelloResult<()> {
+        self.orchestrator
+            .set_waiting_for_many(waiter, waited_on)
+            .await
+    }
+
+    /// The status of each invocation, in any order and without those that do not
+    /// exist, with one statement per 500 of them: to wait for many at once.
+    pub async fn get_invocation_statuses(
+        &self,
+        invocation_ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, InvocationStatus)>> {
+        self.orchestrator
+            .get_invocation_statuses(invocation_ids)
+            .await
+    }
+
     /// Atomic status transition with explicit trigger context.
     pub async fn set_invocation_status_with_context(
         &self,

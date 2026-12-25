@@ -5,15 +5,16 @@ use std::sync::{Arc, Mutex};
 
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
 use opentelemetry_proto::tonic::metrics::v1::{
-    metric, number_data_point, AggregationTemporality, Metric, NumberDataPoint, ResourceMetrics,
-    ScopeMetrics, Sum,
+    metric, number_data_point, AggregationTemporality, Histogram, HistogramDataPoint, Metric,
+    NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
 };
 use opentelemetry_proto::transform::common::tonic::{Attributes, ResourceAttributesWithSchema};
 use prost::Message;
+use rustvello_core::observability::{RATE_LIMIT_DELAYED_METRIC, RATE_LIMIT_WAIT_METRIC};
 
 use super::{
     instrumentation_scope, terminal_outcome, Duration, Instant, KeyValue, OtlpLifecycleConfig,
-    SystemTime, TaskLifecycleEvent, UNIX_EPOCH,
+    RateLimitEvent, RateLimitKind, SystemTime, TaskLifecycleEvent, UNIX_EPOCH,
 };
 
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
@@ -296,64 +297,153 @@ impl Transport {
     }
 }
 
-/// Delta sums avoid an unbounded SDK metric-series cache and shutdown re-export.
+/// Upper bounds, in seconds, of the buckets of the rate limit wait: from a
+/// moment to a day, because a limit can be per second or per day.
+const WAIT_BOUNDS: [f64; 10] = [
+    0.1, 1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3_600.0, 14_400.0, 86_400.0,
+];
+
+/// One observation, in a worker interval that no other one shares and that does
+/// not depend on how long the attempt ran. The original event timestamps are on
+/// logs and spans. Delta values avoid an unbounded SDK metric-series cache and
+/// shutdown re-export.
+struct Observation {
+    attributes: Attributes,
+    start_ns: u64,
+    end_ns: u64,
+}
+
+impl Observation {
+    fn new(
+        attributes: Vec<KeyValue>,
+        (start, end): (SystemTime, SystemTime),
+    ) -> Result<Self, String> {
+        let nanos = |time: SystemTime| {
+            let since = time
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "invalid metric timestamp".to_owned())?;
+            u64::try_from(since.as_nanos()).map_err(|_| "metric timestamp overflow".to_owned())
+        };
+        Ok(Self {
+            attributes: attributes.into(),
+            start_ns: nanos(start)?,
+            end_ns: nanos(end)?,
+        })
+    }
+
+    /// Count one.
+    fn count(self) -> metric::Data {
+        metric::Data::Sum(Sum {
+            data_points: vec![NumberDataPoint {
+                attributes: self.attributes.0,
+                start_time_unix_nano: self.start_ns,
+                time_unix_nano: self.end_ns,
+                value: Some(number_data_point::Value::AsInt(1)),
+                ..Default::default()
+            }],
+            aggregation_temporality: AggregationTemporality::Delta as i32,
+            is_monotonic: true,
+        })
+    }
+
+    fn histogram(self, value: f64, bounds: &[f64]) -> metric::Data {
+        let mut bucket_counts = vec![0; bounds.len() + 1];
+        bucket_counts[bounds.partition_point(|bound| *bound < value)] = 1;
+        metric::Data::Histogram(Histogram {
+            data_points: vec![HistogramDataPoint {
+                attributes: self.attributes.0,
+                start_time_unix_nano: self.start_ns,
+                time_unix_nano: self.end_ns,
+                count: 1,
+                sum: Some(value),
+                min: Some(value),
+                max: Some(value),
+                bucket_counts,
+                explicit_bounds: bounds.to_vec(),
+                ..Default::default()
+            }],
+            aggregation_temporality: AggregationTemporality::Delta as i32,
+        })
+    }
+}
+
+fn worker_metric(
+    resource: &ResourceAttributesWithSchema,
+    name: &str,
+    description: &str,
+    unit: &str,
+    data: metric::Data,
+) -> ResourceMetrics {
+    ResourceMetrics {
+        resource: Some(opentelemetry_proto::tonic::resource::v1::Resource {
+            attributes: resource.attributes.0.clone(),
+            ..Default::default()
+        }),
+        scope_metrics: vec![ScopeMetrics {
+            scope: Some((&instrumentation_scope(), None).into()),
+            metrics: vec![Metric {
+                name: name.to_owned(),
+                description: description.to_owned(),
+                unit: unit.to_owned(),
+                data: Some(data),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        schema_url: resource.schema_url.clone().unwrap_or_default(),
+    }
+}
+
 pub(super) fn completion_metric(
     resource: &ResourceAttributesWithSchema,
     event: &TaskLifecycleEvent,
-    start: SystemTime,
-    end: SystemTime,
-) -> Result<metrics::v1::ExportMetricsServiceRequest, String> {
-    // Count observations in disjoint worker intervals, independent of overlapping
-    // execution durations. Original event timestamps remain on logs and spans.
-    let end = end
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "invalid metric timestamp".to_owned())?;
-    let start = start
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "invalid metric timestamp".to_owned())?;
-    let end_ns =
-        u64::try_from(end.as_nanos()).map_err(|_| "metric timestamp overflow".to_owned())?;
-    let start_ns =
-        u64::try_from(start.as_nanos()).map_err(|_| "metric timestamp overflow".to_owned())?;
-    let attributes = Attributes::from(vec![
+    interval: (SystemTime, SystemTime),
+) -> Result<ResourceMetrics, String> {
+    let attributes = vec![
         KeyValue::new("rustvello.task.id", event.context.task_id.to_string()),
         KeyValue::new("rustvello.queue", event.context.queue.to_string()),
         KeyValue::new(
             "outcome",
             terminal_outcome(&event.kind).expect("terminal event"),
         ),
-    ])
-    .0;
-    Ok(metrics::v1::ExportMetricsServiceRequest {
-        resource_metrics: vec![ResourceMetrics {
-            resource: Some(opentelemetry_proto::tonic::resource::v1::Resource {
-                attributes: resource.attributes.0.clone(),
-                ..Default::default()
-            }),
-            scope_metrics: vec![ScopeMetrics {
-                scope: Some((&instrumentation_scope(), None).into()),
-                metrics: vec![Metric {
-                    name: "rustvello.task.completed".to_owned(),
-                    description: "Completed Rustvello task attempts".to_owned(),
-                    unit: "{attempt}".to_owned(),
-                    data: Some(metric::Data::Sum(Sum {
-                        data_points: vec![NumberDataPoint {
-                            attributes,
-                            start_time_unix_nano: start_ns,
-                            time_unix_nano: end_ns,
-                            value: Some(number_data_point::Value::AsInt(1)),
-                            ..Default::default()
-                        }],
-                        aggregation_temporality: AggregationTemporality::Delta as i32,
-                        is_monotonic: true,
-                    })),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            schema_url: resource.schema_url.clone().unwrap_or_default(),
-        }],
-    })
+    ];
+    Ok(worker_metric(
+        resource,
+        "rustvello.task.completed",
+        "Completed Rustvello task attempts",
+        "{attempt}",
+        Observation::new(attributes, interval)?.count(),
+    ))
+}
+
+/// The task is the only attribute: the key would make one series per customer.
+pub(super) fn rate_limit_metric(
+    resource: &ResourceAttributesWithSchema,
+    event: &RateLimitEvent,
+    interval: (SystemTime, SystemTime),
+) -> Result<ResourceMetrics, String> {
+    let attributes = vec![KeyValue::new(
+        "rustvello.task.id",
+        event.task_id.to_string(),
+    )];
+    let observation = Observation::new(attributes, interval)?;
+    match event.kind {
+        RateLimitKind::Delayed => Ok(worker_metric(
+            resource,
+            RATE_LIMIT_DELAYED_METRIC,
+            "Starts delayed by a rate limit",
+            "{start}",
+            observation.count(),
+        )),
+        RateLimitKind::Started { waited } => Ok(worker_metric(
+            resource,
+            RATE_LIMIT_WAIT_METRIC,
+            "Time runs waited for their rate limit",
+            "s",
+            observation.histogram(waited.as_secs_f64(), &WAIT_BOUNDS),
+        )),
+        _ => Err("unsupported rate limit event".to_owned()),
+    }
 }
 
 #[cfg(test)]

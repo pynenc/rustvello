@@ -18,8 +18,9 @@ use rustvello_proto::identifiers::InvocationId;
 /// Error type recorded when an async task body is cancelled before finishing.
 pub(crate) const TASK_CANCELLED: &str = "TaskCancelled";
 
-/// Aborts the spawned task body if the awaiting executor future is dropped.
-struct AbortOnDrop(AbortHandle);
+/// Aborts a spawned task when dropped, here the task body when the awaiting
+/// executor future is dropped.
+pub(crate) struct AbortOnDrop(pub(crate) AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

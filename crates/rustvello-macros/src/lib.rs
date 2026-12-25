@@ -5,6 +5,9 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
+use rustvello_proto::config::TaskConfig;
+use rustvello_proto::rate::{RateLimit, RateLimitBy, RateLimitError, MAX_RATE_BURST};
+use rustvello_proto::status::ConcurrencyControlType;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
@@ -102,6 +105,9 @@ use syn::{
 /// | `timeout_grace_ms` | `u64`   | Time a body may run after its deadline before it is abandoned (default 10000) |
 /// | `max_recoveries` | `u32`     | Recoveries after a dead worker; 0 runs at most once |
 /// | `on_concurrency_limit` | `&str` | "skip" (default) or "wait": what a run refused by the concurrency limit does |
+/// | `rate_limit`    | `&str`     | Most starts per period over all workers: "10/s", "10/m", "10/h" or "10/d" |
+/// | `rate_limit_by` | `&str`     | "task" (default), or "keys": one limit per value of `key_arguments` |
+/// | `rate_limit_burst` | `u32`   | Starts allowed at once after a quiet time, 1 to 1000 (default: one second's worth, at least 1) |
 #[proc_macro_attribute]
 pub fn task(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attrs = parse_macro_input!(attr as TaskAttrs);
@@ -151,6 +157,15 @@ struct TaskAttrs {
     priority: Option<f64>,
     retry: RetryAttrs,
     on_concurrency_limit: Option<String>,
+    rate: RateAttrs,
+}
+
+/// Rate limit attributes (all optional), checked where they are written.
+#[derive(Default)]
+struct RateAttrs {
+    limit: Option<RateLimit>,
+    by: Option<RateLimitBy>,
+    burst: Option<u32>,
 }
 
 /// Retry backoff and deadline attributes (all optional).
@@ -183,6 +198,7 @@ impl Parse for TaskAttrs {
         let mut priority = None;
         let mut retry = RetryAttrs::default();
         let mut on_concurrency_limit = None;
+        let mut rate = RateAttrs::default();
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
@@ -375,6 +391,23 @@ impl Parse for TaskAttrs {
                     }
                     on_concurrency_limit = Some(value);
                 }
+                "rate_limit" => {
+                    check_dup!(rate.limit);
+                    rate.limit = Some(parse_str(input)?);
+                }
+                "rate_limit_by" => {
+                    check_dup!(rate.by);
+                    rate.by = Some(parse_str(input)?);
+                }
+                "rate_limit_burst" => {
+                    check_dup!(rate.burst);
+                    let lit: LitInt = input.parse()?;
+                    let burst: u32 = lit.base10_parse()?;
+                    if !(1..=MAX_RATE_BURST).contains(&burst) {
+                        return Err(syn::Error::new(lit.span(), RateLimitError::Burst(burst)));
+                    }
+                    rate.burst = Some(burst);
+                }
                 other => {
                     let known = [
                         "max_retries",
@@ -399,6 +432,9 @@ impl Parse for TaskAttrs {
                         "timeout_grace_ms",
                         "max_recoveries",
                         "on_concurrency_limit",
+                        "rate_limit",
+                        "rate_limit_by",
+                        "rate_limit_burst",
                     ];
                     let suggestion = known
                         .iter()
@@ -449,8 +485,21 @@ impl Parse for TaskAttrs {
             priority,
             retry,
             on_concurrency_limit,
+            rate,
         })
     }
+}
+
+/// A string literal with a value of type `T`; its error points at the literal.
+fn parse_str<T>(input: ParseStream) -> syn::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let lit: LitStr = input.parse()?;
+    lit.value()
+        .parse()
+        .map_err(|error| syn::Error::new(lit.span(), error))
 }
 
 fn validate_concurrency_str(lit: &LitStr) -> syn::Result<()> {
@@ -665,7 +714,20 @@ fn validate_attrs_against_params(attrs: &TaskAttrs, func: &ItemFn) -> syn::Resul
             }
         }
     }
-    Ok(())
+    validate_rate(attrs).map_err(|error| syn::Error::new(func.sig.ident.span(), error))
+}
+
+/// Check the rate limit together with the options it depends on.
+fn validate_rate(attrs: &TaskAttrs) -> Result<(), RateLimitError> {
+    let mut config = TaskConfig::default();
+    config.rate_limit = attrs.rate.limit;
+    config.rate_limit_by = attrs.rate.by.unwrap_or_default();
+    config.rate_limit_burst = attrs.rate.burst;
+    config.key_arguments = attrs.key_arguments.clone().unwrap_or_default();
+    if attrs.concurrency.as_deref() == Some("task") {
+        config.concurrency_control = ConcurrencyControlType::Task;
+    }
+    config.rate_policy().map(|_| ())
 }
 
 /// Generate the task implementation for a zero-parameter function.
@@ -1003,6 +1065,24 @@ fn build_config(
         };
         setters.push(quote! {
             config.on_concurrency_limit = #proto_path::config::OnConcurrencyLimit::#variant;
+        });
+    }
+    if let Some(limit) = attrs.rate.limit {
+        let limit = limit.to_string();
+        setters.push(quote! {
+            config.rate_limit = ::core::option::Option::Some(
+                #limit.parse().expect("checked when it was compiled"),
+            );
+        });
+    }
+    if attrs.rate.by == Some(RateLimitBy::Keys) {
+        setters.push(quote! {
+            config.rate_limit_by = #proto_path::rate::RateLimitBy::Keys;
+        });
+    }
+    if let Some(burst) = attrs.rate.burst {
+        setters.push(quote! {
+            config.rate_limit_burst = ::core::option::Option::Some(#burst);
         });
     }
 

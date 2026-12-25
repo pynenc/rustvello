@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
 use tracing::instrument;
 
-use rustvello_core::broker::{validate_routing, Broker, DEFAULT_QUEUE};
+use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
 use rustvello_core::error::RustvelloResult;
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 /// In-memory broker with a global queue and per-task queues.
@@ -28,7 +28,7 @@ use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 /// Workers can call [`wait_for_work`] instead of polling with sleep.
 /// When new work is routed, one waiting worker is woken via `tokio::sync::Notify`.
 pub struct MemBroker {
-    queue: Mutex<VecDeque<QueuedInvocation>>,
+    queue: Mutex<Queue>,
     /// Notification channel for waking idle workers.
     notify: tokio::sync::Notify,
 }
@@ -47,12 +47,87 @@ impl QueuedInvocation {
     fn is_due(&self, now: tokio::time::Instant) -> bool {
         self.not_before.is_none_or(|at| at <= now)
     }
+
+    /// An entry without a task is Rust work.
+    fn is_for(&self, language: TaskLanguage) -> bool {
+        self.task_id
+            .as_ref()
+            .map_or(language == TaskLanguage::Rust, |task_id| {
+                task_id.language() == language
+            })
+    }
+}
+
+/// The entries by age. Those of one run are found without reading the others.
+#[derive(Default)]
+struct Queue {
+    entries: BTreeMap<u64, QueuedInvocation>,
+    by_invocation: HashMap<InvocationId, Vec<u64>>,
+    next: u64,
+}
+
+impl Queue {
+    fn push(&mut self, item: QueuedInvocation) {
+        self.by_invocation
+            .entry(item.invocation_id.clone())
+            .or_default()
+            .push(self.next);
+        self.entries.insert(self.next, item);
+        self.next += 1;
+    }
+
+    fn remove(&mut self, entry: u64) -> Option<InvocationId> {
+        let id = self.entries.remove(&entry)?.invocation_id;
+        if let Some(entries) = self.by_invocation.get_mut(&id) {
+            entries.retain(|other| *other != entry);
+            if entries.is_empty() {
+                self.by_invocation.remove(&id);
+            }
+        }
+        Some(id)
+    }
+
+    /// Take the first due entry that `fits`, by priority, then age.
+    fn take(&mut self, fits: impl Fn(&QueuedInvocation) -> bool) -> Option<InvocationId> {
+        let entry = first(self.entries.iter().map(|(at, item)| (*at, item)), fits)?;
+        self.remove(entry)
+    }
+
+    /// The same, among the entries of `ids`.
+    fn take_one_of(
+        &mut self,
+        ids: &[InvocationId],
+        fits: impl Fn(&QueuedInvocation) -> bool,
+    ) -> Option<InvocationId> {
+        let entries = ids
+            .iter()
+            .filter_map(|id| self.by_invocation.get(id))
+            .flatten()
+            .filter_map(|at| Some((*at, self.entries.get(at)?)));
+        let entry = first(entries, fits)?;
+        self.remove(entry)
+    }
+}
+
+fn first<'a>(
+    entries: impl Iterator<Item = (u64, &'a QueuedInvocation)>,
+    fits: impl Fn(&QueuedInvocation) -> bool,
+) -> Option<u64> {
+    let now = tokio::time::Instant::now();
+    entries
+        .filter(|(_, item)| item.is_due(now) && fits(item))
+        .max_by(|(left_at, left), (right_at, right)| {
+            left.priority
+                .total_cmp(&right.priority)
+                .then_with(|| right_at.cmp(left_at))
+        })
+        .map(|(at, _)| at)
 }
 
 impl MemBroker {
     pub fn new() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(Queue::default()),
             notify: tokio::sync::Notify::new(),
         }
     }
@@ -79,7 +154,7 @@ impl Broker for MemBroker {
         priority: f64,
     ) -> RustvelloResult<()> {
         validate_routing(queue_name, priority)?;
-        self.queue.lock().await.push_back(QueuedInvocation {
+        self.queue.lock().await.push(QueuedInvocation {
             invocation_id: invocation_id.clone(),
             task_id: task_id.cloned(),
             queue_name: queue_name.to_owned(),
@@ -105,7 +180,7 @@ impl Broker for MemBroker {
         delay: std::time::Duration,
     ) -> RustvelloResult<()> {
         validate_routing(queue_name, priority)?;
-        self.queue.lock().await.push_back(QueuedInvocation {
+        self.queue.lock().await.push(QueuedInvocation {
             invocation_id: invocation_id.clone(),
             task_id: task_id.cloned(),
             queue_name: queue_name.to_owned(),
@@ -137,23 +212,10 @@ impl Broker for MemBroker {
         task_id: Option<&TaskId>,
     ) -> RustvelloResult<Option<InvocationId>> {
         validate_routing(queue_name, 0.0)?;
-        let mut queue = self.queue.lock().await;
-        let now = tokio::time::Instant::now();
-        let selected = queue
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                item.queue_name == queue_name
-                    && item.is_due(now)
-                    && task_id.is_none_or(|task_id| item.task_id.as_ref() == Some(task_id))
-            })
-            .max_by(|(left_index, left), (right_index, right)| {
-                left.priority
-                    .total_cmp(&right.priority)
-                    .then_with(|| right_index.cmp(left_index))
-            })
-            .map(|(index, _)| index);
-        Ok(selected.and_then(|index| queue.remove(index).map(|item| item.invocation_id)))
+        Ok(self.queue.lock().await.take(|item| {
+            item.queue_name == queue_name
+                && task_id.is_none_or(|task_id| item.task_id.as_ref() == Some(task_id))
+        }))
     }
 
     async fn retrieve_invocation(
@@ -170,28 +232,30 @@ impl Broker for MemBroker {
         queue_name: &str,
     ) -> RustvelloResult<Option<InvocationId>> {
         validate_routing(queue_name, 0.0)?;
-        let mut queue = self.queue.lock().await;
-        let now = tokio::time::Instant::now();
-        let selected = queue
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                if item.queue_name != queue_name || !item.is_due(now) {
-                    return false;
-                }
-                item.task_id
-                    .as_ref()
-                    .map_or(language == TaskLanguage::Rust, |task_id| {
-                        task_id.language() == language
-                    })
-            })
-            .max_by(|(left_index, left), (right_index, right)| {
-                left.priority
-                    .total_cmp(&right.priority)
-                    .then_with(|| right_index.cmp(left_index))
-            })
-            .map(|(index, _)| index);
-        Ok(selected.and_then(|index| queue.remove(index).map(|item| item.invocation_id)))
+        Ok(self
+            .queue
+            .lock()
+            .await
+            .take(|item| item.queue_name == queue_name && item.is_for(language)))
+    }
+
+    fn delivers_waited(&self) -> bool {
+        true
+    }
+
+    async fn deliver_waited(
+        &self,
+        ids: &[InvocationId],
+        language: TaskLanguage,
+        queues: &[String],
+    ) -> RustvelloResult<Option<Delivery>> {
+        for queue_name in queues {
+            validate_routing(queue_name, 0.0)?;
+        }
+        let taken = self.queue.lock().await.take_one_of(ids, |item| {
+            queues.contains(&item.queue_name) && item.is_for(language)
+        });
+        Ok(taken.map(|id| Delivery::new(id, None)))
     }
 
     async fn retrieve_invocation_for_language(
@@ -213,7 +277,8 @@ impl Broker for MemBroker {
         let queue = self.queue.lock().await;
         let now = tokio::time::Instant::now();
         Ok(queue
-            .iter()
+            .entries
+            .values()
             .filter(|item| {
                 item.is_due(now)
                     && (queue_names.is_empty() || queue_names.contains(&item.queue_name))
@@ -228,15 +293,26 @@ impl Broker for MemBroker {
 
     async fn forget_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
         let mut queue = self.queue.lock().await;
-        queue.retain(|item| item.invocation_id != *invocation_id);
+        for entry in queue
+            .by_invocation
+            .remove(invocation_id)
+            .unwrap_or_default()
+        {
+            queue.entries.remove(&entry);
+        }
         Ok(())
     }
 
     async fn purge(&self, task_id: Option<&TaskId>) -> RustvelloResult<()> {
         let mut queue = self.queue.lock().await;
-        match task_id {
-            Some(task_id) => queue.retain(|item| item.task_id.as_ref() != Some(task_id)),
-            None => queue.clear(),
+        let purged: Vec<u64> = queue
+            .entries
+            .iter()
+            .filter(|(_, item)| task_id.is_none_or(|id| item.task_id.as_ref() == Some(id)))
+            .map(|(entry, _)| *entry)
+            .collect();
+        for entry in purged {
+            queue.remove(entry);
         }
         Ok(())
     }
@@ -250,7 +326,8 @@ impl Broker for MemBroker {
             let queue = self.queue.lock().await;
             let now = tokio::time::Instant::now();
             queue
-                .iter()
+                .entries
+                .values()
                 .filter_map(|item| item.not_before)
                 .filter(|at| *at > now)
                 .min()

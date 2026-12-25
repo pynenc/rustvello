@@ -8,6 +8,9 @@ use rustvello_core::trigger::{TriggerManager, TriggerStore};
 use rustvello_mongo::payload_store::MongoPayloadStore;
 use rustvello_mongo::prelude::*;
 
+use crate::error::to_py_err;
+use crate::runtime::shared_runtime;
+
 // ─── Connection Pool ───────────────────────────────────────────
 
 /// Shared MongoDB connection pool for reuse across components.
@@ -34,6 +37,19 @@ impl PyMongoPool {
         Self {
             inner: Arc::new(inner),
         }
+    }
+
+    /// Connect now, create the collections and indexes, and find out whether the
+    /// server has transactions (a replica set) or not (a standalone server). Call it
+    /// before the pool is used: a pool that connects on its first use stays without
+    /// transactions. Raises when the server cannot be reached.
+    fn connect(&self, py: Python<'_>) -> PyResult<()> {
+        let pool = Arc::clone(&self.inner);
+        py.detach(|| {
+            shared_runtime()?
+                .block_on(pool.connect())
+                .map_err(to_py_err)
+        })
     }
 
     /// The database this pool uses: the name the credentials need `readWrite` on.

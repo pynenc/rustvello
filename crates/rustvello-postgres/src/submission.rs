@@ -1,7 +1,7 @@
 //! Submissions in two trips to the server, one transaction per block.
 //!
 //! 1. Open the transaction, claim every submission ID and check them.
-//! 2. Insert every record and commit.
+//! 2. Insert every record, join the lines of rate limits, and commit.
 //!
 //! One submission is a block of one, so both paths have the same guarantees.
 
@@ -12,12 +12,13 @@ use rustvello_core::error::RustvelloResult;
 use rustvello_core::publication::{SubmissionPublication, MAX_SUBMIT_BLOCK};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::{call::SerializedArguments, identifiers::InvocationId};
-use tokio_postgres::types::ToSql;
+use tokio_postgres::{types::ToSql, Row};
 
 use crate::{
     bounded::{Client, Step},
     db::Database,
     failpoints::{armed, boundary},
+    orchestrator::rate::{Joining, CALL_NEXT, JOIN},
     publication::{invalid, validate_route, QUEUE_DEPTH, QUEUE_FULL},
 };
 
@@ -68,11 +69,24 @@ const UNQUEUE: &str = "DELETE FROM broker_queue WHERE invocation_id = ANY($1::te
 const QUEUE: &str = "INSERT INTO broker_queue (invocation_id,task_id,queue_name,priority) \
     SELECT i,t,q,p FROM unnest($1::text[],$2::text[],$3::text[],$4::float8[]) WITH ORDINALITY AS n(i,t,q,p,o) \
     ORDER BY o";
+/// [`QUEUE`] for a block with runs that have a rate limit: those are queued as
+/// waiting, and [`CALL_NEXT`] then moves the first ones to their queues.
+const QUEUE_RATED: &str = "INSERT INTO broker_queue (invocation_id,task_id,queue_name,priority,rate_key,rate_queue,rate_since) \
+    SELECT i,t,CASE WHEN k IS NULL THEN q ELSE '~rate' END,p,k,CASE WHEN k IS NULL THEN NULL ELSE q END,\
+    CASE WHEN k IS NULL THEN NULL ELSE $6::bigint END \
+    FROM unnest($1::text[],$2::text[],$3::text[],$4::float8[],$5::text[]) WITH ORDINALITY AS n(i,t,q,p,k,o) \
+    ORDER BY o";
 
 fn identity(s: &SubmissionPublication) -> RustvelloResult<String> {
     let inv = &s.invocation;
     if inv.task_id != s.call.task_id || inv.call_id != s.call.call_id {
         return Err(invalid("invocation and call identities differ"));
+    }
+    if s.rate
+        .as_ref()
+        .is_some_and(|rate| rate.key.task_id != inv.task_id)
+    {
+        return Err(invalid("the rate limit belongs to another task"));
     }
     validate_route(&s.route)?;
     serde_json::to_string(&serde_json::json!({
@@ -123,8 +137,7 @@ pub(crate) async fn submit_block(
     let (new, timestamp) = claim(db, &client, &identities).await?;
     if new.is_empty() {
         // Every item is an identical replay: nothing to write.
-        client.batch_execute("ROLLBACK").await?;
-        client.transaction_closed();
+        roll_back(&client).await?;
         return Ok(vec![false; items.len()]);
     }
     let created: Vec<bool> = items
@@ -141,6 +154,33 @@ pub(crate) async fn submit_block(
     db.admission.added(fresh.len());
     boundary("submit.after_commit", first).await?;
     Ok(created)
+}
+
+/// End a transaction that wrote nothing, and keep its connection.
+pub(crate) async fn roll_back(client: &Client) -> RustvelloResult<()> {
+    client.batch_execute("ROLLBACK").await?;
+    client.transaction_closed();
+    Ok(())
+}
+
+/// Last trip of a transaction: `steps`, then the commit. `stops` names where a
+/// process-kill test may stop, each after that many steps; the trip is then cut
+/// there.
+pub(crate) async fn finish(
+    client: &Client,
+    steps: &[Step<'_>],
+    stops: &[(&str, usize)],
+    id: &str,
+) -> RustvelloResult<Vec<Vec<Row>>> {
+    let mut answers = Vec::new();
+    let mut rest = steps;
+    if let Some((name, at)) = stops.iter().find(|(name, _)| armed(name)) {
+        answers = client.send_together(None, &steps[..*at], None).await?;
+        boundary(name, id).await?;
+        rest = &steps[*at..];
+    }
+    answers.extend(client.send_together(None, rest, Some("COMMIT")).await?);
+    Ok(answers)
 }
 
 /// First trip. Leaves the transaction open; an error drops the connection,
@@ -345,6 +385,16 @@ async fn write(
     let unqueue: [&(dyn ToSql + Sync); 1] = [&ids];
     let queue: [&(dyn ToSql + Sync); 4] = [&ids, &tasks, &queues, &priorities];
 
+    let joining = Joining::new(items.iter().filter_map(|s| s.rate.as_ref()));
+    let rate_keys: Vec<Option<&str>> = items
+        .iter()
+        .map(|s| s.rate.as_ref().map(|rate| rate.key.key.as_str()))
+        .collect();
+    let since = timestamp.timestamp_micros();
+    let queue_rated: [&(dyn ToSql + Sync); 6] =
+        [&ids, &tasks, &queues, &priorities, &rate_keys, &since];
+    let (join, next) = (joining.rows(), joining.keys());
+
     let mut steps = vec![
         Step {
             sql: INVOCATIONS,
@@ -390,19 +440,29 @@ async fn write(
         sql: UNQUEUE,
         params: &unqueue,
     });
-    steps.push(Step {
-        sql: QUEUE,
-        params: &queue,
-    });
-    stops.push(("submit.queue", steps.len()));
-    stops.push(("submit.before_commit", steps.len()));
-
-    let mut rest = steps.as_slice();
-    if let Some((name, at)) = stops.into_iter().find(|(name, _)| armed(name)) {
-        client.send_together(None, &steps[..at], None).await?;
-        boundary(name, &ids[0]).await?;
-        rest = &steps[at..];
+    if joining.is_empty() {
+        steps.push(Step {
+            sql: QUEUE,
+            params: &queue,
+        });
+        stops.push(("submit.queue", steps.len()));
+    } else {
+        steps.push(Step {
+            sql: QUEUE_RATED,
+            params: &queue_rated,
+        });
+        stops.push(("submit.queue", steps.len()));
+        steps.push(Step {
+            sql: JOIN,
+            params: &join,
+        });
+        stops.push(("submit.rate", steps.len()));
+        steps.push(Step {
+            sql: CALL_NEXT,
+            params: &next,
+        });
     }
-    client.send_together(None, rest, Some("COMMIT")).await?;
+    stops.push(("submit.before_commit", steps.len()));
+    finish(client, &steps, &stops, &ids[0]).await?;
     Ok(())
 }

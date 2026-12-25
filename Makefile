@@ -58,13 +58,14 @@ test-rust: ## Run Rust tests
 	@cargo test --workspace --exclude py-rustvello
 
 .PHONY: test-fault
-test-fault: ## Run the fault-injection suites (SQLite process kills at every publication, trigger, join, delayed-retry, retry-carry, saved-step, sleep and signal boundary, a worker killed after its side effects, in-process trigger faults)
+test-fault: ## Run the fault-injection suites (SQLite process kills at every publication, trigger, join, delayed-retry, retry-carry, saved-step, sleep, signal and rate-limit boundary, a waiting chain and random kills under a rate limit, a worker killed after its side effects, in-process trigger faults)
 	@echo "🚀 Testing Rust: SQLite process kills, trigger outbox faults and durable retries"
 	@cargo test -p rustvello --features sqlite-fault-injection \
 		--test publication_crash_acceptance --test trigger_crash_acceptance \
 		--test stale_owner_concurrency --test trigger_fallback_faults \
 		--test durable_retry_kill --test idempotency_kill --test retry_carry_kill --test join_kill \
-		--test step_kill --test wait_kill --test saved_steps --test waits \
+		--test step_kill --test wait_kill --test waiting_kill --test rate_limit_kill \
+		--test saved_steps --test waits \
 		-- --test-threads=1
 	@echo "🚀 Testing Rust: SQLite backend with failpoints compiled in"
 	@cargo test -p rustvello-sqlite --features fault-injection -- --test-threads=1
@@ -74,11 +75,50 @@ test-fault-postgres: ## Run the PostgreSQL suites and process kills (needs RUSTV
 	@test -n "$$RUSTVELLO_POSTGRES_DSN" || { echo "set RUSTVELLO_POSTGRES_DSN to an isolated PostgreSQL database"; exit 1; }
 	@echo "🚀 Testing Rust: PostgreSQL compliance, network gates and publication process kills"
 	@cargo test -p rustvello-postgres --features fault-injection -- --include-ignored --test-threads=1
-	@echo "🚀 Testing Rust: PostgreSQL trigger, delayed-retry, saved-step, sleep and signal process kills"
+	@echo "🚀 Testing Rust: PostgreSQL trigger, delayed-retry, saved-step, sleep, signal and rate-limit process kills"
 	@cargo test -p rustvello --features sqlite,postgres-fault-injection \
 		--test trigger_crash_acceptance --test durable_retry_kill --test step_kill \
-		--test wait_kill \
+		--test wait_kill --test rate_limit_kill \
 		-- --include-ignored --test-threads=1 postgres_
+
+# Servers of `test-fault-mongo`: a replica set of one node and a standalone. Docker
+# removes them, with their data, when they stop. The data is not in memory: it
+# would fill the 4 GB that Docker often has. A transaction that a killed client leaves open ends after 3 s
+# here, not after 60 s; the test that needs the default starts its own server.
+MONGO_TEST_RUN = docker run -d --rm -p 127.0.0.1::27017 mongo:7 --wiredTigerCacheSizeGB 0.5 --wiredTigerEngineConfigString "file_manager=(close_idle_time=15,close_scan_interval=5,close_handle_minimum=100)"
+
+.PHONY: test-fault-mongo
+test-fault-mongo: ## Run the MongoDB suites (replica set and standalone) and process kills (needs Docker, starts its own servers)
+	@set -e; ids=""; \
+	trap 'docker stop -t 2 $$ids >/dev/null || true' EXIT; trap 'exit 130' INT TERM; \
+	replica_set=$$($(MONGO_TEST_RUN) --replSet rs --oplogSize 990 --setParameter transactionLifetimeLimitSeconds=3); ids="$$replica_set"; \
+	standalone=$$($(MONGO_TEST_RUN)); ids="$$ids $$standalone"; \
+	rabbitmq=$$(docker run -d --rm -p 127.0.0.1::5672 rabbitmq:3.13.7-alpine); ids="$$ids $$rabbitmq"; \
+	ready() { \
+		tries=0; \
+		until "$$@" >/dev/null 2>&1; do \
+			tries=$$((tries + 1)); \
+			test $$tries -lt 60 || { echo "not ready: $$*" >&2; exit 1; }; \
+			sleep 1; \
+		done; \
+	}; \
+	ready docker exec $$replica_set mongosh --quiet --eval 'try { rs.initiate({_id: "rs", members: [{_id: 0, host: "localhost:27017"}]}) } catch (e) {}; quit(db.hello().isWritablePrimary ? 0 : 1)'; \
+	ready docker exec $$standalone mongosh --quiet --eval 'db.hello()'; \
+	ready docker exec $$rabbitmq rabbitmq-diagnostics -q check_port_connectivity; \
+	export RUSTVELLO_MONGODB_URI="mongodb://$$(docker port $$replica_set 27017)/?directConnection=true"; \
+	export RUSTVELLO_MONGODB_STANDALONE_URI="mongodb://$$(docker port $$standalone 27017)/?directConnection=true"; \
+	export RUSTVELLO_RABBITMQ_URI="amqp://guest:guest@$$(docker port $$rabbitmq 5672)/%2f"; \
+	echo "🚀 Testing Rust: MongoDB process kills, races and an abandoned transaction"; \
+	cargo test -p rustvello-mongo --features fault-injection --lib -- --include-ignored --test-threads=4; \
+	echo "🚀 Testing Rust: MongoDB compliance on a replica set, then on a standalone server"; \
+	cargo test -p rustvello-mongo --features fault-injection --test suite -- --include-ignored --test-threads=8; \
+	RUSTVELLO_MONGODB_URI="$$RUSTVELLO_MONGODB_STANDALONE_URI" \
+		cargo test -p rustvello-mongo --features fault-injection --test suite -- --include-ignored --test-threads=8; \
+	echo "🚀 Testing Rust: MongoDB trigger, delayed-retry, saved-step, sleep, signal, concurrency- and rate-limit process kills"; \
+	cargo test -p rustvello --features sqlite,rabbitmq,mongodb-fault-injection \
+		--test trigger_crash_acceptance --test durable_retry_kill --test step_kill \
+		--test wait_kill --test limit_kill --test rate_limit_kill --test saved_steps \
+		-- --include-ignored --test-threads=3 mongodb_
 
 .PHONY: test
 test: test-rust test-fault test-python ## Run all tests (Rust + fault suites + Python)
@@ -108,6 +148,10 @@ bench-up: ## Start the benchmark's Redis, RabbitMQ, MongoDB and PostgreSQL conta
 .PHONY: bench
 bench: develop ## Run the benchmark against Celery and DBOS; BENCH_ARGS="--systems rustvello-sqlite celery-redis" narrows it
 	@uv run --no-sync --with-requirements benchmarks/requirements.txt python benchmarks/run.py $(BENCH_ARGS)
+
+.PHONY: bench-rate-limits
+bench-rate-limits: develop ## Starts per second of tasks with a rate limit, about a minute per database (needs Docker, starts its own servers); BENCH_ARGS="--databases sqlite postgres" narrows it
+	@uv run --no-sync python benchmarks/rate_limits.py $(BENCH_ARGS)
 
 .PHONY: bench-down
 bench-down: ## Stop and remove the benchmark containers and their volumes

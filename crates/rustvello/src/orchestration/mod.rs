@@ -9,11 +9,14 @@
 //! broker, trigger, and payload ports. It does not execute user task code.
 
 mod backends;
+#[cfg(all(test, feature = "mem"))]
+mod claim_tests;
 mod control;
 mod dispatch;
 mod joins;
 mod maintenance;
 mod parking;
+mod rate;
 mod retention;
 mod retrieval;
 mod routing;
@@ -36,6 +39,7 @@ use rustvello_core::observability::{EventEmitter, NoopEmitter};
 use rustvello_core::orchestrator::{require_not_started, InvocationControlBackend};
 use rustvello_core::payload::PayloadManager;
 use rustvello_core::publication::{PublicationChange, PublicationRoute, RuntimePublication};
+use rustvello_core::rate::RatedClaim;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::trigger::TriggerManager;
 use rustvello_proto::call::CallDTO;
@@ -56,8 +60,12 @@ use crate::task_catalog::TaskCatalog;
 pub struct Orchestrator {
     backends: backends::RuntimeBackends,
     stored_runner_cache: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    waited_look: Arc<dispatch::WaitedLook>,
+    rate_upkeep: Arc<rate::Upkeep>,
     auto_purge_delay_secs: u64,
     event_emitter: Arc<dyn EventEmitter>,
+    /// Whether `event_emitter` was set, so that an event is worth a read.
+    is_observed: bool,
     /// Receives workflow run events only. The app sets it with `event_emitter`;
     /// a runner sets it alone, so its orchestrator sends no task events.
     workflow_emitter: Arc<dyn EventEmitter>,
@@ -121,6 +129,9 @@ impl Orchestrator {
         }
     }
 
+    /// The publication to write through. `None`: write one thing after another,
+    /// because the backend has none, or because the queue or the state are in
+    /// another database and it can do without them.
     fn publication(&self) -> RustvelloResult<Option<Arc<dyn RuntimePublication>>> {
         let Some(publication) = self.backends.invocation_control.runtime_publication() else {
             return Ok(None);
@@ -137,6 +148,9 @@ impl Orchestrator {
                 .publication_domain()
                 .is_none_or(|d| d != domain)
         {
+            if !publication.needs_own_queue() {
+                return Ok(None);
+            }
             return Err(rustvello_core::error::RustvelloError::Configuration {
                 message: "this backend needs its own queue: the queue, the status and the results change in one transaction, so they must be in the same database. Remove the separate broker. RabbitMQ works with the MongoDB and memory backends only".into(),
             });
@@ -179,8 +193,11 @@ impl Orchestrator {
             stored_runner_cache: Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
             ),
+            waited_look: Arc::default(),
+            rate_upkeep: Arc::default(),
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
+            is_observed: false,
             workflow_emitter: Arc::new(NoopEmitter),
         }
     }
@@ -204,8 +221,11 @@ impl Orchestrator {
             stored_runner_cache: Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
             ),
+            waited_look: Arc::default(),
+            rate_upkeep: Arc::default(),
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
+            is_observed: false,
             workflow_emitter: Arc::new(NoopEmitter),
         }
     }
@@ -242,6 +262,7 @@ impl Orchestrator {
     pub(crate) fn set_event_emitter(&mut self, emitter: Arc<dyn EventEmitter>) {
         self.workflow_emitter = Arc::clone(&emitter);
         self.event_emitter = emitter;
+        self.is_observed = true;
     }
 
     pub(crate) async fn purge(&self) -> RustvelloResult<()> {
@@ -274,6 +295,37 @@ impl Orchestrator {
         self.backends
             .invocation_control
             .set_waiting_for(waiter, waited_on)
+            .await
+    }
+
+    /// Record that `waiter` waits for all of `waited_on`.
+    pub async fn set_waiting_for_many(
+        &self,
+        waiter: &InvocationId,
+        waited_on: &[InvocationId],
+    ) -> RustvelloResult<()> {
+        self.backends
+            .invocation_control
+            .set_waiting_for_many(waiter, waited_on)
+            .await
+    }
+
+    /// Forget what `waiter` waits for: its attempt has ended. An error is only
+    /// logged, because a record left behind does no more than give a run priority.
+    pub(crate) async fn clear_waiting(&self, waiter: &InvocationId) {
+        if let Err(error) = self.backends.invocation_control.clear_waiting(waiter).await {
+            tracing::error!(invocation_id = %waiter, %error, "waiting records not removed");
+        }
+    }
+
+    /// The status of each run, in any order and without those that do not exist.
+    pub async fn get_invocation_statuses(
+        &self,
+        invocation_ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, InvocationStatus)>> {
+        self.backends
+            .invocation_control
+            .get_invocation_statuses(invocation_ids)
             .await
     }
 
@@ -406,7 +458,7 @@ impl Orchestrator {
             }
         }
 
-        self.record_status_change(invocation_id, &record, runner_id, task_id, arguments)
+        self.record_status_change(invocation_id, &record, runner_id, task_id, arguments, None)
             .await?;
         Ok(record)
     }
@@ -414,7 +466,27 @@ impl Orchestrator {
     /// Take an admitted invocation for a worker: set `Pending`, if asked only
     /// while no worker has started it. The error is `InvalidStatusTransition`,
     /// as for any lost race.
+    ///
+    /// The answer is `Waiting` when its rate limit does not let it start yet. The
+    /// worker then has nothing to do or to release: the run stands in the line and
+    /// keeps its concurrency place.
     pub(crate) async fn take(
+        &self,
+        candidate: &Candidate,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<RatedClaim> {
+        let claim = match candidate.rate.as_deref() {
+            Some(rate) => self.start_rated(candidate, runner_id, rate).await?,
+            None => RatedClaim::started(self.set_pending(candidate, runner_id).await?, None),
+        };
+        if matches!(claim, RatedClaim::Started { .. }) {
+            self.confirm_place(candidate, runner_id).await?;
+        }
+        Ok(claim)
+    }
+
+    /// [`Self::take`] for a task without a rate limit.
+    async fn set_pending(
         &self,
         candidate: &Candidate,
         runner_id: &RunnerId,
@@ -454,7 +526,7 @@ impl Orchestrator {
                 .await;
         }
         let record = control.claim_not_started(id, runner_id).await?;
-        self.record_status_change(id, &record, runner_id, &task_id, arguments)
+        self.record_status_change(id, &record, runner_id, &task_id, arguments, None)
             .await?;
         if candidate.skips_queue {
             self.forget_queue_entry(id).await;
@@ -478,10 +550,11 @@ impl Orchestrator {
         runner_id: &RunnerId,
         task_id: &TaskId,
         arguments: BTreeMap<String, Payload>,
+        message: Option<String>,
     ) -> RustvelloResult<()> {
         let status = record.status;
         // 3. Record history
-        let history = InvocationHistory::new(invocation_id.clone(), record.clone(), None)
+        let history = InvocationHistory::new(invocation_id.clone(), record.clone(), message)
             .with_runner(runner_id.clone());
         self.backends.state_backend.add_history(&history).await?;
 
@@ -552,6 +625,8 @@ impl Orchestrator {
                             .as_ref()
                             .is_some_and(|w| w.workflow_id == invocation.invocation_id),
                         cc_arguments: None,
+                        // The task's options are not known here: it joins later.
+                        rate: None,
                         route: PublicationRoute {
                             queue: queue.clone(),
                             priority: *priority,

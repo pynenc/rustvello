@@ -3,10 +3,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::orchestrator::OrchestratorBlocking;
+use rustvello_core::orchestrator::{OrchestratorBlocking, MAX_WAITING_BLOCK};
 use rustvello_proto::identifiers::InvocationId;
 
-use crate::db::{blocking, lock_err, sql_err};
+use crate::db::{blocking, id_list, lock_err, sql_err};
 
 use super::SqliteOrchestrator;
 
@@ -25,6 +25,53 @@ impl OrchestratorBlocking for SqliteOrchestrator {
             conn.execute(
                 "INSERT OR REPLACE INTO waiting_for (waiter_id, waited_on_id) VALUES (?1, ?2)",
                 rusqlite::params![waiter.as_str(), waited_on.as_str()],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_waiting_for_many(
+        &self,
+        waiter: &InvocationId,
+        waited_on: &[InvocationId],
+    ) -> RustvelloResult<()> {
+        if waited_on.is_empty() {
+            return Ok(());
+        }
+        let db = Arc::clone(&self.db);
+        let waiter = waiter.clone();
+        let blocks = waited_on
+            .chunks(MAX_WAITING_BLOCK)
+            .map(id_list)
+            .collect::<RustvelloResult<Vec<_>>>()?;
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let mut statement = conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO waiting_for (waiter_id, waited_on_id)
+                     SELECT ?1, value FROM json_each(?2)",
+                )
+                .map_err(sql_err)?;
+            for block in &blocks {
+                statement
+                    .execute([waiter.as_str(), block])
+                    .map_err(sql_err)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn clear_waiting(&self, waiter: &InvocationId) -> RustvelloResult<()> {
+        let db = Arc::clone(&self.db);
+        let waiter = waiter.clone();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            conn.execute(
+                "DELETE FROM waiting_for WHERE waiter_id = ?1",
+                [waiter.as_str()],
             )
             .map_err(sql_err)?;
             Ok(())

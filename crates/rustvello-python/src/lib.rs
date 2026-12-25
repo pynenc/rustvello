@@ -44,6 +44,7 @@ pub mod status;
 mod telemetry;
 pub mod trigger;
 pub mod utils;
+pub mod waiting;
 pub mod workflow;
 
 // Backend-specific modules (feature-gated)

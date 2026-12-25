@@ -326,13 +326,70 @@ module-discovery layer to emulate that API.
 Monitoring labels a defining invocation as **Workflow root**. Ordinary members
 retain the workflow link without that label.
 
+## Tasks that wait for other tasks
+
+To run tasks one after another, write it as plain code: submit, wait, submit the
+next one with the result.
+
+```python
+from rustvello import App
+
+app = App(backend="sqlite", db_path="./tasks.db")
+
+
+@app.task
+def fetch_price(item: int) -> float: ...
+
+
+@app.task
+def send_receipt(amount: float, email: str) -> str: ...
+
+
+@app.workflow
+def checkout(items: list[int], email: str) -> str:
+    prices = app.wait_results([fetch_price(item) for item in items], timeout=60)
+    return send_receipt(sum(prices), email).result(timeout=30)
+```
+
+This works in any task, not only in a workflow, with `result()`, `result_async()`
+and `wait_results()`, and in Rust with `handle.wait(..)`.
+
+**Waiting does not block the children.** `num_workers` (or `num_processes`) says how
+many tasks run at once. A task that waits keeps its place, so its worker lends it one
+extra slot. The slot runs what the task waits for, or else another run that somebody
+waits for, never new work. So a worker with 2 slots finishes 100 parents that all wait
+for children.
+
+- A child that waits for its own children gets a lent slot too. With tasks that wait
+  for tasks three levels deep, a worker has about 3 times `num_workers` tasks open, but
+  only about `num_workers` of them compute.
+- `max_lent_slots` is the most a worker lends: 256 with threads, 4 times
+  `num_processes` with processes, where each slot is one more Python interpreter. See
+  [Configuration](configuration/index.md#tasks-that-wait-for-other-tasks).
+- The `timeout` of the parent includes the time it waits. When it ends or the parent is
+  cancelled, the wait stops and the children go on.
+- A worker that shuts down still runs the children its open tasks wait for.
+
+**What can still wait for ever**, or rather until the `timeout`:
+
+- **No worker serves the child.** A child runs only on a worker of its own queue and
+  language, also when somebody waits for it.
+- **Parent and child share a `running_concurrency` limit** with
+  `on_concurrency_limit="wait"`, for example a task with limit 1 that calls itself. The
+  child gets its place when the parent ends. The worker logs a warning.
+- **Two tasks wait for each other.** A task that waits for itself gets an error at once.
+- **A loop of your own that reads `status`.** The worker cannot see that it waits; use
+  one of the calls above.
+
+With RabbitMQ, a child that is retried needs a free normal slot, because RabbitMQ cannot
+hand out one chosen message.
+
 ## Group, chain and chord
 
-A workflow body that waits on `app.wait_results([...])` holds a worker slot
-until every child finishes. A **join** does the same job without anyone
-waiting: Rustvello stores it next to the invocations, and when the last member
-reaches a final status (success, failure, cancellation) it submits the
-callback once, with the results in member order. A join holds no worker slot.
+A **join** is for a callback that only needs the results. Nobody waits: Rustvello
+stores the join next to the invocations, and when the last member reaches a final
+status (success, failure, cancellation) it submits the callback once, with the results
+in member order.
 
 ```python
 from rustvello import App
@@ -390,10 +447,10 @@ let raw_json = handle.result(&app, Duration::from_secs(60)).await?;
 app.chain(first).then(&double_id).then(&send_receipt_id).submit().await?;
 ```
 
-**When to use which.** Use a join when the callback only needs the results:
-fan-out then sum, a pipeline of tasks. Use a workflow body when the code
-decides what to submit next from intermediate results, or needs
-[saved steps](#saved-steps), sleeps, signals or deterministic `WorkflowRoot` values.
+**When to use which.** Start with [plain code](#tasks-that-wait-for-other-tasks). It
+can decide what to submit next, and in a workflow it can use
+[saved steps](#saved-steps), sleeps and signals. Use a join when the callback only needs
+the results and nothing should wait for them, for example when the members take hours.
 
 **Durability.** The join keeps the set of finished members, so a repeated
 report changes nothing, and the callback's invocation id is derived from the

@@ -19,7 +19,8 @@ pub struct RedisOptions {
     pub operation_timeout_ms: u64,
     /// Time a dequeued invocation remains reserved before it is redelivered.
     pub delivery_lease_ms: u64,
-    /// Maximum queued plus leased invocations in this application namespace.
+    /// Maximum queued plus leased invocations in this application namespace,
+    /// runs that wait for a rate limit included.
     pub max_queue_rows: u32,
     /// Maximum size of one record: a submission (call with its inline
     /// arguments), a result or an error. Large values go to the payload store
@@ -35,7 +36,7 @@ impl Default for RedisOptions {
             connection_timeout_ms: 1_000,
             operation_timeout_ms: 1_000,
             delivery_lease_ms: 5_000,
-            max_queue_rows: 10_000,
+            max_queue_rows: 100_000,
             max_payload_bytes: 1024 * 1024,
             require_durable_server: false,
         }

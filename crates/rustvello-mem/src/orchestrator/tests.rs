@@ -235,3 +235,32 @@ async fn test_stale_running_with_old_heartbeat() {
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0], inv_id);
 }
+
+/// A waiter keeps its other runs when one of them ends, and no edge stays behind.
+#[tokio::test]
+async fn a_waiter_can_wait_for_many() {
+    let orch = MemOrchestrator::new();
+    let call = make_call();
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(orch.register_invocation(&call).await.unwrap());
+    }
+    let (parent, children) = (&ids[0], &ids[1..]);
+    orch.set_waiting_for_many(parent, children).await.unwrap();
+    let released = orch.release_waiters(&children[0]).await.unwrap();
+    assert_eq!(released, std::slice::from_ref(parent));
+    assert_eq!(orch.get_waited_for(8).await.unwrap().len(), 2);
+    // The parent still waits, so it is not offered itself.
+    orch.set_waiting_for(&children[0], parent).await.unwrap();
+    assert!(!orch.get_waited_for(8).await.unwrap().contains(parent));
+
+    orch.remove_invocation(&children[1]).await.unwrap();
+    orch.clear_waiting(parent).await.unwrap();
+    assert_eq!(
+        orch.get_waited_for(8).await.unwrap(),
+        std::slice::from_ref(parent)
+    );
+    orch.clear_waiting(&children[0]).await.unwrap();
+    let state = orch.state.lock().await;
+    assert!(state.waiting_for.is_empty() && state.waiters.is_empty());
+}

@@ -9,6 +9,7 @@ use crate::connection::MongoPool;
 mod blocking;
 mod concurrency;
 mod query;
+pub(crate) mod rate;
 mod recovery;
 mod status;
 #[cfg(test)]

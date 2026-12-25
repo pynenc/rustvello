@@ -361,6 +361,8 @@ impl Orchestrator {
                         runner_context: Some(StoredRunnerContext::from_runtime(&caller)),
                         workflow_root: step.workflow_root,
                         cc_arguments: None,
+                        // The task's options are not known here: it joins later.
+                        rate: None,
                         route: PublicationRoute {
                             queue: step.queue.clone(),
                             priority: step.priority,
@@ -572,36 +574,66 @@ impl Orchestrator {
             .is_some_and(|error| error.error_type == JOIN_MEMBER_FAILED_ERROR)
     }
 
-    /// Where the join `join_id` stands; a chain is followed to its last link.
-    pub async fn join_outcome(&self, join_id: &JoinId) -> RustvelloResult<JoinOutcome> {
+    /// The link a chain has reached: its first that is not completed, else its
+    /// last. A plain join is its own only link.
+    async fn current_link(&self, join_id: &JoinId) -> RustvelloResult<Option<JoinRecord>> {
         let mut current = join_id.clone();
         loop {
+            // The next chain link is created when the previous one completes.
             let Some(join) = self.backends.state_backend.get_join(&current).await? else {
-                // The next chain link is created when the previous one completes.
-                return Ok(JoinOutcome::Waiting);
+                return Ok(None);
             };
-            match join.state {
-                JoinState::Waiting | JoinState::Claimed => return Ok(JoinOutcome::Waiting),
-                JoinState::Failed => {
-                    let member = join
-                        .failed_member
-                        .clone()
-                        .unwrap_or_else(|| join.members.first().cloned().unwrap_or_default());
-                    let status = self
-                        .backends
-                        .invocation_control
-                        .get_invocation_status(&member)
-                        .await
-                        .ok()
-                        .map(|record| record.status);
-                    return Ok(JoinOutcome::Failed { member, status });
-                }
-                JoinState::Completed if join.remaining_steps.is_empty() => {
-                    return Ok(JoinOutcome::Submitted(join.callback_invocation_id()));
-                }
-                JoinState::Completed => current = current.next_in_chain(),
+            if join.state != JoinState::Completed || join.remaining_steps.is_empty() {
+                return Ok(Some(join));
             }
+            current = current.next_in_chain();
         }
+    }
+
+    /// Where the join `join_id` stands; a chain is followed to its last link.
+    pub async fn join_outcome(&self, join_id: &JoinId) -> RustvelloResult<JoinOutcome> {
+        let Some(join) = self.current_link(join_id).await? else {
+            return Ok(JoinOutcome::Waiting);
+        };
+        match join.state {
+            JoinState::Waiting | JoinState::Claimed => Ok(JoinOutcome::Waiting),
+            JoinState::Failed => {
+                let member = join
+                    .failed_member
+                    .clone()
+                    .unwrap_or_else(|| join.members.first().cloned().unwrap_or_default());
+                let status = self
+                    .backends
+                    .invocation_control
+                    .get_invocation_status(&member)
+                    .await
+                    .ok()
+                    .map(|record| record.status);
+                Ok(JoinOutcome::Failed { member, status })
+            }
+            JoinState::Completed => Ok(JoinOutcome::Submitted(join.callback_invocation_id())),
+        }
+    }
+
+    /// The runs that hold up the final callback of `join_id` now: the unfinished
+    /// members of the link it has reached, then the callback itself.
+    pub(super) async fn open_join_runs(
+        &self,
+        join_id: &JoinId,
+    ) -> RustvelloResult<Vec<InvocationId>> {
+        let Some(join) = self.current_link(join_id).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(match join.state {
+            JoinState::Waiting | JoinState::Claimed => join
+                .members
+                .iter()
+                .filter(|member| !join.finished.contains(member))
+                .cloned()
+                .collect(),
+            JoinState::Completed => vec![join.callback_invocation_id()],
+            JoinState::Failed => Vec::new(),
+        })
     }
 
     /// The first stored join that waits on `invocation_id`, if any.

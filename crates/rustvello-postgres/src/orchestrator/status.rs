@@ -9,15 +9,15 @@ use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
-use super::PostgresOrchestrator;
+use super::{rate, PostgresOrchestrator};
 use crate::db::{parse_status, pg_err};
 
 /// PURGE RECORDS (control, PostgreSQL): every table holding one invocation's
 /// control records, as `(table, invocation column)`. Deleted in this order in
-/// one transaction; the purge-schedule entry is last.
+/// one transaction; the purge-schedule entry is last. The queue entry goes first,
+/// and takes the run out of the line of its rate limit.
 const CONTROL_RECORDS: &[(&str, &str)] = &[
     ("submission_publications", "invocation_id"),
-    ("broker_queue", "invocation_id"),
     ("cc_arg_pairs", "invocation_id"),
     ("parked_invocations", "invocation_id"),
     ("waiting_for", "waiter_id"),
@@ -120,6 +120,13 @@ impl OrchestratorStatus for PostgresOrchestrator {
             },
         ))
     }
+
+    fn rate_limits(&self) -> Option<std::sync::Arc<dyn rustvello_core::rate::RateLimitStore>> {
+        Some(std::sync::Arc::new(rate::PostgresRateLimits {
+            db: std::sync::Arc::clone(&self.db),
+        }))
+    }
+
     async fn register_invocation(&self, call: &CallDTO) -> RustvelloResult<InvocationId> {
         let invocation_id = InvocationId::new();
         let now = Utc::now();
@@ -298,6 +305,8 @@ impl OrchestratorStatus for PostgresOrchestrator {
             &[&invocation_id.as_str()],
         )
         .await?;
+        let mut leaving = rate::Leaving::default();
+        leaving.unqueue(&tx, invocation_id.as_str()).await?;
         for (table, column) in CONTROL_RECORDS {
             tx.execute(
                 format!("DELETE FROM {table} WHERE {column} = $1").as_str(),
@@ -306,6 +315,7 @@ impl OrchestratorStatus for PostgresOrchestrator {
             .await
             .map_err(pg_err)?;
         }
+        leaving.settle(&tx, invocation_id.as_str()).await?;
         tx.commit().await.map_err(pg_err)?;
         Ok(())
     }
@@ -315,7 +325,6 @@ impl OrchestratorStatus for PostgresOrchestrator {
         let tx = client.transaction().await.map_err(pg_err)?;
         tx.execute("UPDATE submission_publications SET identity_json=''", &[])
             .await?;
-        tx.execute("DELETE FROM broker_queue", &[]).await?;
         tx.execute("DELETE FROM cc_arg_pairs", &[])
             .await
             .map_err(pg_err)?;
@@ -338,6 +347,9 @@ impl OrchestratorStatus for PostgresOrchestrator {
         tx.execute("DELETE FROM invocations", &[])
             .await
             .map_err(pg_err)?;
+        // After the status rows, see the lock order in `rate`.
+        tx.execute("DELETE FROM broker_queue", &[]).await?;
+        rate::purge(&tx).await?;
         tx.commit().await.map_err(pg_err)?;
         Ok(())
     }

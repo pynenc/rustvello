@@ -66,11 +66,21 @@ one feature flag and an env var — no code changes. Scale to `redis` or `mongod
 for multi-host deployments.
 
 :::{note}
-The `mongodb` backend uses MongoDB driver v3 and targets modern MongoDB deployments.
-The `mongodb3` backend uses MongoDB driver v2 (legacy) and targets MongoDB 3.6+
-without transaction support, using optimistic CAS for status transitions instead.
-Both require a replica-set connection string for change-stream support.
+The `mongodb` backend is for MongoDB 4.4 and newer. On a replica set it uses transactions
+(one node is enough); on a standalone server it cannot, and promises less. See
+[Replica set or standalone server](storage-and-permissions.md#replica-set-or-standalone-server).
+The `mongodb3` backend is for older servers, from 3.6, and never uses transactions.
 :::
+
+---
+
+## Can a task wait for other tasks?
+
+Yes: submit them and call `result()` or `app.wait_results([...])` in the task body. Waiting
+tasks do not take the slots their children need, because the worker lends each of them an
+extra one. See
+[Tasks that wait for other tasks](workflows.md#tasks-that-wait-for-other-tasks), also for
+the few cases where a task can still wait until its timeout.
 
 ---
 
@@ -99,7 +109,7 @@ The original `add` function is preserved unchanged for direct calls.
 Apply at the macro level:
 
 ```rust
-#[rustvello::task(concurrency = "keys", key_arguments = ["user_id"])]
+#[rustvello::task(concurrency = "argument", key_arguments = ["user_id"])]
 fn update_user_profile(user_id: u64, data: String) -> String { ... }
 ```
 

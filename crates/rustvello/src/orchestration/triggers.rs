@@ -4,6 +4,7 @@ use chrono::Utc;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::failpoints;
 use rustvello_core::orchestrator::ActiveRunnerInfo;
+use rustvello_core::rate::RateRequest;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
@@ -118,8 +119,21 @@ impl Orchestrator {
                 queue: queue_name.clone(),
                 priority: *priority,
             };
-            self.publish_trigger_run(&run, &invocation_id, runner_id, route, publication.as_ref())
-                .await?;
+            let rate = self.catalog_rate_request(
+                app_config,
+                task_catalog,
+                &run.task_id,
+                &json_value_to_serialized_args(&run.arguments),
+            )?;
+            self.publish_trigger_run(
+                &run,
+                &invocation_id,
+                runner_id,
+                route,
+                rate,
+                publication.as_ref(),
+            )
+            .await?;
             failpoints::boundary("trigger.published", invocation_id.as_str()).await?;
             tm.complete_trigger_run(&run.trigger_run_id, &invocation_id)
                 .await?;
@@ -189,6 +203,7 @@ impl Orchestrator {
         invocation_id: &InvocationId,
         runner_id: &RunnerId,
         route: rustvello_core::publication::PublicationRoute,
+        rate: Option<RateRequest>,
         publication: Option<&std::sync::Arc<dyn rustvello_core::publication::RuntimePublication>>,
     ) -> RustvelloResult<()> {
         let call_dto = CallDTO::new(
@@ -227,6 +242,7 @@ impl Orchestrator {
                         runner_context: None,
                         workflow_root: false,
                         cc_arguments: None,
+                        rate,
                         route,
                     })
                     .await?;
@@ -278,14 +294,7 @@ impl Orchestrator {
             self.backends.state_backend.add_history(&history).await?;
         }
         failpoints::boundary("trigger.fallback.history", invocation_id.as_str()).await?;
-        self.backends
-            .broker
-            .route_invocation_with_options(
-                invocation_id,
-                Some(&run.task_id),
-                &route.queue,
-                route.priority,
-            )
+        self.queue_new(invocation_id, &run.task_id, &route, rate.as_ref())
             .await?;
         failpoints::boundary("trigger.fallback.routed", invocation_id.as_str()).await?;
         Ok(())

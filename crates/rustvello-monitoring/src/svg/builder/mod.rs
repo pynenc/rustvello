@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use rustvello_core::orchestrator::AtomicServiceExecution;
+use rustvello_core::rate::{waited_since, RateWait};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::status::InvocationStatus;
@@ -14,6 +15,7 @@ use super::config::TimelineConfig;
 use super::data::TimelineData;
 use super::lane::LaneGroup;
 use super::lane_assign::{self, ElementChain};
+use super::rate_waits::{RateWaitBand, RateWaitSpan};
 use super::runner_info::RunnerInfo;
 
 mod global_lines;
@@ -38,6 +40,8 @@ pub struct TimelineDataBuilder {
     pub(crate) explicit_start: Option<DateTime<Utc>>,
     pub(crate) explicit_end: Option<DateTime<Utc>>,
     pub(crate) atomic_service_executions: Vec<AtomicServiceExecution>,
+    /// Runs that wait for their rate limit now, by invocation id.
+    rate_waits: HashMap<String, RateWait>,
 }
 
 impl TimelineDataBuilder {
@@ -52,6 +56,7 @@ impl TimelineDataBuilder {
             explicit_start: None,
             explicit_end: None,
             atomic_service_executions: Vec::new(),
+            rate_waits: HashMap::new(),
         }
     }
 
@@ -69,6 +74,15 @@ impl TimelineDataBuilder {
     /// Add recorded atomic-service executions for correlation with task activity.
     pub fn set_atomic_service_executions(&mut self, executions: Vec<AtomicServiceExecution>) {
         self.atomic_service_executions = executions;
+    }
+
+    /// The runs that wait for their rate limit now. Waits that are over are read
+    /// from the history.
+    pub fn set_rate_waits(&mut self, waits: Vec<RateWait>) {
+        self.rate_waits = waits
+            .into_iter()
+            .map(|wait| (wait.invocation_id.to_string(), wait))
+            .collect();
     }
 
     /// Add a batch of history entries with their associated task ID.
@@ -92,6 +106,9 @@ impl TimelineDataBuilder {
 
     /// Build the timeline data, consuming the builder.
     pub fn build(mut self) -> TimelineData {
+        // From the whole histories: a wait can begin before the visible range.
+        let rate_waits = self.rate_wait_spans();
+
         // Filter entries by explicit time bounds if set
         if let (Some(start), Some(end)) = (self.explicit_start, self.explicit_end) {
             for entries in self.histories.values_mut() {
@@ -114,8 +131,13 @@ impl TimelineDataBuilder {
             };
             let bounds =
                 TimelineBounds::new(s, e, self.config.left_margin, self.config.drawable_width());
-            let mut data =
-                TimelineData::new(self.config.clone(), bounds, self.atomic_lane_groups());
+            let band = RateWaitBand::new(rate_waits, &bounds, &self.config);
+            let mut data = TimelineData::with_rate_waits(
+                self.config.clone(),
+                bounds,
+                self.atomic_lane_groups(),
+                band,
+            );
             data.atomic_service_executions = self.atomic_service_executions;
             return data;
         }
@@ -144,13 +166,39 @@ impl TimelineDataBuilder {
         let mut groups = self.build_lane_groups(&chains, &bounds);
         self.add_missing_atomic_lane_groups(&mut groups);
 
-        let mut data = TimelineData::new(self.config.clone(), bounds, groups);
+        let band = RateWaitBand::new(rate_waits, &bounds, &self.config);
+        let mut data = TimelineData::with_rate_waits(self.config.clone(), bounds, groups, band);
 
         // Generate cross-lane connecting lines for invocations spanning multiple runners
         self.build_global_lines(&chains, &mut data);
         data.atomic_service_executions = self.atomic_service_executions;
 
         data
+    }
+
+    /// Every wait for a rate limit in the collected histories, and the open ones.
+    fn rate_wait_spans(&self) -> Vec<RateWaitSpan> {
+        let now = Utc::now();
+        let mut spans = Vec::new();
+        for (inv_id, entries) in &self.histories {
+            let span = |start, end, open| RateWaitSpan {
+                invocation_id: inv_id.clone(),
+                task_id: self.task_ids.get(inv_id).cloned().unwrap_or_default(),
+                start,
+                end,
+                open,
+            };
+            for entry in entries {
+                let since = entry.message.as_deref().and_then(waited_since);
+                if let Some(since) = since {
+                    spans.push(span(since, entry.status_record.timestamp, None));
+                }
+            }
+            if let Some(wait) = self.rate_waits.get(inv_id) {
+                spans.push(span(wait.since, now, Some(wait.clone())));
+            }
+        }
+        spans
     }
 
     fn atomic_lane_groups(&self) -> Vec<LaneGroup> {

@@ -35,6 +35,12 @@
             title="Child worker"
             >subdirectory_arrow_right</span
           >
+          {% endif %} {% if runner.lent_slots > 0 %}
+          <span
+            class="badge bg-info text-dark"
+            title="Extra slots lent to task bodies that wait for other runs"
+            >{{ runner.lent_slots }} lent</span
+          >
           {% endif %}
         </td>
         <td><span class="badge language-badge language-{{ runner.runner_language }}">{{ runner.runner_language }}</span></td>

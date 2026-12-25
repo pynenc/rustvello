@@ -1,6 +1,7 @@
 mod blocking;
 mod concurrency;
 mod query;
+mod rate;
 mod recovery;
 mod status;
 
@@ -29,8 +30,8 @@ pub struct OrchestratorState {
     pub(crate) task_invocations: HashMap<String, HashSet<Arc<str>>>,
     /// call_id string -> set of invocation_id strings
     pub(crate) call_invocations: HashMap<String, HashSet<Arc<str>>>,
-    /// waiter_id -> waited_on_id
-    pub(crate) waiting_for: HashMap<Arc<str>, Arc<str>>,
+    /// waiter_id -> set of waited_on_ids. No set in here or in `waiters` is empty.
+    pub(crate) waiting_for: HashMap<Arc<str>, HashSet<Arc<str>>>,
     /// waited_on_id -> set of waiter_ids
     pub(crate) waiters: HashMap<Arc<str>, HashSet<Arc<str>>>,
     /// Concurrency control index: (task_id, arg_key, arg_value) -> set of invocation_ids
@@ -60,9 +61,49 @@ pub struct OrchestratorState {
     pub(crate) parked_by_id: HashMap<Arc<str>, (TaskId, String)>,
     /// The same schedule ordered by time, so a purge pass reads only due entries.
     pub(crate) auto_purge_by_time: BTreeSet<(DateTime<Utc>, Arc<str>)>,
+    /// Rate limits and the runs in their lines.
+    pub(crate) rates: rate::RateLines,
+}
+
+/// Remove `member` from the set of `key`, and the set with its last member.
+fn remove_edge(edges: &mut HashMap<Arc<str>, HashSet<Arc<str>>>, key: &str, member: &str) {
+    if let Some(members) = edges.get_mut(key) {
+        members.remove(member);
+        if members.is_empty() {
+            edges.remove(key);
+        }
+    }
 }
 
 impl OrchestratorState {
+    pub(crate) fn add_waiting(&mut self, waiter: &Arc<str>, waited_on: &InvocationId) {
+        let waited_on: Arc<str> = Arc::from(waited_on.as_str());
+        self.waiters
+            .entry(Arc::clone(&waited_on))
+            .or_default()
+            .insert(Arc::clone(waiter));
+        self.waiting_for
+            .entry(Arc::clone(waiter))
+            .or_default()
+            .insert(waited_on);
+    }
+
+    /// Remove everything `waiter` waits for.
+    pub(crate) fn clear_waiting(&mut self, waiter: &str) {
+        for waited_on in self.waiting_for.remove(waiter).unwrap_or_default() {
+            remove_edge(&mut self.waiters, &waited_on, waiter);
+        }
+    }
+
+    /// Remove everyone who waits for `waited_on`; returns them.
+    pub(crate) fn release_waiters(&mut self, waited_on: &str) -> HashSet<Arc<str>> {
+        let waiters = self.waiters.remove(waited_on).unwrap_or_default();
+        for waiter in &waiters {
+            remove_edge(&mut self.waiting_for, waiter, waited_on);
+        }
+        waiters
+    }
+
     /// Remove one run from the parked set; returns whether it was parked.
     pub(crate) fn unpark(&mut self, invocation_id: &str) -> bool {
         let Some(key) = self.parked_by_id.remove(invocation_id) else {
@@ -88,13 +129,14 @@ impl OrchestratorState {
 
 pub struct MemOrchestrator {
     /// Internal state. Use query/mutation methods instead of direct access.
-    pub(crate) state: Mutex<OrchestratorState>,
+    /// Shared with the rate limit store.
+    pub(crate) state: Arc<Mutex<OrchestratorState>>,
 }
 
 impl MemOrchestrator {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(OrchestratorState {
+            state: Arc::new(Mutex::new(OrchestratorState {
                 invocations: HashMap::with_capacity(64),
                 status_records: HashMap::with_capacity(64),
                 task_invocations: HashMap::with_capacity(8),
@@ -114,7 +156,8 @@ impl MemOrchestrator {
                 parked: HashMap::new(),
                 parked_by_id: HashMap::new(),
                 auto_purge_by_time: BTreeSet::new(),
-            }),
+                rates: rate::RateLines::default(),
+            })),
         }
     }
 }

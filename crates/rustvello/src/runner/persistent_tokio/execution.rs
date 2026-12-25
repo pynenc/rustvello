@@ -2,38 +2,21 @@ use std::sync::Arc;
 
 use rustvello_core::context::RunnerContext;
 use rustvello_core::error::RustvelloResult;
-use rustvello_proto::identifiers::RunnerId;
-use tracing::Instrument;
 
 use super::PersistentTokioRunner;
 use crate::orchestration::Candidate;
 use crate::runner::executor_common::{execute_invocation_common, ExecutionDeps};
+use crate::runner::lending::Lender;
 
 impl PersistentTokioRunner {
-    /// Execute a single invocation using the given worker's identity.
+    /// Execute a single invocation as the worker of `worker_ctx`.
     pub(super) async fn execute_invocation(
         &self,
         candidate: &Candidate,
-        worker_runner_id: &RunnerId,
         worker_ctx: &RunnerContext,
+        lender: Option<&Arc<Lender>>,
     ) -> RustvelloResult<()> {
-        let inv_span = tracing::info_span!(
-            "invocation",
-            invocation_id = %candidate.invocation_id,
-            task_id = tracing::field::Empty,
-        );
-        self.execute_invocation_inner(candidate, worker_runner_id, worker_ctx)
-            .instrument(inv_span)
-            .await
-    }
-
-    async fn execute_invocation_inner(
-        &self,
-        candidate: &Candidate,
-        worker_runner_id: &RunnerId,
-        worker_ctx: &RunnerContext,
-    ) -> RustvelloResult<()> {
-        let deps = ExecutionDeps {
+        let deps = Arc::new(ExecutionDeps {
             lifecycle: self
                 .control_plane
                 .lifecycle()
@@ -44,15 +27,16 @@ impl PersistentTokioRunner {
             task_catalog: Arc::clone(&self.control_plane.task_catalog),
             app_config: self.control_plane.config.clone(),
             worker_states: Some(Arc::clone(&self.worker_states)),
-        };
+            lender: lender.cloned(),
+        });
 
         execute_invocation_common(
             &deps,
             candidate,
-            worker_runner_id,
             "Worker",
             worker_ctx,
             self.executor.as_ref(),
+            None,
         )
         .await
     }

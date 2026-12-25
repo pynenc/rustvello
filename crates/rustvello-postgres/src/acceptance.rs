@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod rate;
 mod suspension;
 
 fn options() -> PostgresOptions {
@@ -91,6 +92,7 @@ fn submission(id: &InvocationId) -> SubmissionPublication {
         runner_context: None,
         workflow_root: true,
         cc_arguments: None,
+        rate: None,
         route: route(),
     }
 }
@@ -802,6 +804,14 @@ fn publication_child() {
             }
             "pending" => f.change(PublicationChange::Status(Status::Pending)).await,
             "running" => f.change(PublicationChange::Status(Status::Running)).await,
+            "claim_rated" => {
+                f.claim_rated(&f.id).await.unwrap();
+            }
+            "cancel" => f.change(PublicationChange::Status(Status::Cancelled)).await,
+            "submit_rated" => {
+                let new = rate::limited(&f.id, rate::KEY);
+                f.publication().submit(new).await.unwrap();
+            }
             _ => panic!("unknown test role"),
         }
     });

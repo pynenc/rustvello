@@ -39,6 +39,10 @@ impl TaskExecutor for TokioExecutor {
         ExecutorKind::Tokio
     }
 
+    fn lend(&self) -> RustvelloResult<Arc<dyn TaskExecutor>> {
+        Ok(Arc::new(Self::new(1)))
+    }
+
     async fn execute(
         &self,
         task: Arc<dyn DynTask>,

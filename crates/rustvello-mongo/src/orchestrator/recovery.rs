@@ -43,7 +43,11 @@ impl OrchestratorRecovery for MongoOrchestrator {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(STATUS_COL);
         let filter = doc! { "status_name": "PENDING" };
-        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
+        let mut cursor = col
+            .find(filter)
+            .projection(doc! { "record": 1 })
+            .await
+            .map_err(mongo_err)?;
 
         let mut stale = Vec::new();
         use futures_util::StreamExt;

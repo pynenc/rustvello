@@ -462,6 +462,42 @@ fn macro_concurrency_none() {
     );
 }
 
+#[rustvello::task(
+    rate_limit = "10/m",
+    rate_limit_by = "keys",
+    rate_limit_burst = 3,
+    key_arguments = ["customer_id"],
+    concurrency = "argument"
+)]
+fn limited_per_customer(customer_id: u64) -> u64 {
+    customer_id
+}
+
+#[rustvello::task(rate_limit = "100/s")]
+fn limited_whole_task() -> u32 {
+    1
+}
+
+#[test]
+fn macro_rate_limit_attributes() {
+    use rustvello_proto::rate::RateLimitBy;
+    let task = LimitedPerCustomerTask::new();
+    let config = Task::config(&task);
+    assert_eq!(config.rate_limit_by, RateLimitBy::Keys);
+    let policy = config.rate_policy().unwrap().unwrap();
+    assert_eq!(policy.limit().to_string(), "10/m");
+    assert_eq!(policy.burst(), 3);
+
+    let task = LimitedWholeTaskTask::new();
+    let config = Task::config(&task);
+    assert_eq!(config.rate_limit_by, RateLimitBy::Task);
+    assert_eq!(config.rate_limit_burst, None);
+    assert_eq!(config.rate_policy().unwrap().unwrap().burst(), 100);
+
+    let task = NoConcurrencyTask::new();
+    assert_eq!(Task::config(&task).rate_policy(), Ok(None));
+}
+
 #[test]
 fn macro_fully_configured_run() {
     let task = FullyConfiguredTask::new();

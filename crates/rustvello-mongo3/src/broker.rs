@@ -2,10 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use mongodb::bson::{doc, Bson, DateTime, Document};
-use mongodb::options::FindOneAndDeleteOptions;
+use mongodb::options::{FindOneAndDeleteOptions, FindOptions};
 
-use rustvello_core::broker::{validate_routing, Broker, DEFAULT_QUEUE};
+use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
@@ -29,6 +30,16 @@ fn due_after(delay: Duration) -> DateTime {
 /// Matches entries whose not-before time has passed.
 fn due_now() -> Document {
     doc! { "$lte": DateTime::now() }
+}
+
+/// Matches work for `language`; an entry without a task is Rust work.
+fn for_language(language: TaskLanguage) -> Document {
+    let tasks = doc! { "task_id": { "$regex": format!("^{language}::") } };
+    if language == TaskLanguage::Rust {
+        doc! { "$or": [{ "task_id": Bson::Null }, tasks] }
+    } else {
+        tasks
+    }
 }
 
 #[non_exhaustive]
@@ -170,18 +181,10 @@ impl Broker for Mongo3Broker {
         queue_name: &str,
     ) -> RustvelloResult<Option<InvocationId>> {
         validate_routing(queue_name, 0.0)?;
-        let language_filter = if language == TaskLanguage::Rust {
-            doc! { "$or": [
-                { "task_id": Bson::Null },
-                { "task_id": { "$regex": format!("^{language}::") } }
-            ] }
-        } else {
-            doc! { "task_id": { "$regex": format!("^{language}::") } }
-        };
         let filter = doc! {
             "queue_name": queue_name,
             "not_before": due_now(),
-            "$and": [language_filter],
+            "$and": [for_language(language)],
         };
         let db = self.pool.db().await?;
         db.collection::<Document>(COLLECTION)
@@ -191,6 +194,63 @@ impl Broker for Mongo3Broker {
             .as_ref()
             .map(Self::invocation_id)
             .transpose()
+    }
+
+    fn delivers_waited(&self) -> bool {
+        true
+    }
+
+    /// Finds the entries of `ids` by the index on `invocation_id`, then removes
+    /// the first one nobody else took meanwhile. Sorted here: asked to sort, the
+    /// server could walk the whole queue in its order instead.
+    async fn deliver_waited(
+        &self,
+        ids: &[InvocationId],
+        language: TaskLanguage,
+        queues: &[String],
+    ) -> RustvelloResult<Option<Delivery>> {
+        for queue_name in queues {
+            validate_routing(queue_name, 0.0)?;
+        }
+        if ids.is_empty() || queues.is_empty() {
+            return Ok(None);
+        }
+        let ids: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+        let filter = doc! {
+            "invocation_id": { "$in": ids },
+            "queue_name": { "$in": queues },
+            "not_before": due_now(),
+            "$and": [for_language(language)],
+        };
+        let options = FindOptions::builder()
+            .projection(doc! { "priority": 1 })
+            .build();
+        let db = self.pool.db().await?;
+        let col = db.collection::<Document>(COLLECTION);
+        let mut due: Vec<Document> = col
+            .find(filter, options)
+            .await
+            .map_err(mongo_err)?
+            .try_collect()
+            .await
+            .map_err(mongo_err)?;
+        due.sort_by_key(|entry| entry.get_object_id("_id").ok());
+        // Stable: entries of one priority stay in the order of their age.
+        let priority = |entry: &Document| entry.get_f64("priority").unwrap_or(0.0);
+        due.sort_by(|a, b| priority(b).total_cmp(&priority(a)));
+        for entry in due {
+            let Some(id) = entry.get("_id") else {
+                continue;
+            };
+            let taken = col
+                .find_one_and_delete(doc! { "_id": id.clone(), "not_before": due_now() }, None)
+                .await
+                .map_err(mongo_err)?;
+            if let Some(taken) = taken {
+                return Ok(Some(Delivery::new(Self::invocation_id(&taken)?, None)));
+            }
+        }
+        Ok(None)
     }
 
     async fn retrieve_invocation_for_language(

@@ -76,6 +76,22 @@ with `RVBENCH_REDIS_PORT`, `RVBENCH_AMQP_PORT`, `RVBENCH_POSTGRES_PORT` and
 Versions are pinned in [`requirements.txt`](requirements.txt) (Python packages) and
 [`docker-compose.yml`](docker-compose.yml) (images).
 
+### What a rate limit costs
+
+```bash
+make bench-rate-limits                                          # five databases
+make bench-rate-limits BENCH_ARGS="--databases sqlite postgres"
+```
+
+This compares Rustvello with itself: starts per second of a task without a limit, with
+one limit for all runs, with a limit for each of 100 keys, and without a limit while
+98,000 runs of another task wait for theirs. It takes about a minute per database, needs
+Docker and a Rust toolchain, starts its own servers one after the other, prints one table
+and removes everything it started. One worker with 4 slots runs tasks that do nothing.
+Where the 98,000 runs cannot be submitted in 30 seconds the backlog is smaller, and the
+table says how large it was; `--fill-seconds 600` gives it more time. Details:
+[`rate_limits.py`](rate_limits.py).
+
 ## What is compared
 
 | System               | Queue                                     | Results                    | Durability settings                                                                                                          |

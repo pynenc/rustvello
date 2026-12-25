@@ -12,6 +12,7 @@ use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::InvocationDTO;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
+use super::rate::{MemRateLimits, RateLines};
 use super::MemOrchestrator;
 
 impl MemOrchestrator {
@@ -78,6 +79,10 @@ impl MemOrchestrator {
 impl OrchestratorStatus for MemOrchestrator {
     fn guarantee_profile(&self) -> Option<&'static str> {
         Some("memory")
+    }
+
+    fn rate_limits(&self) -> Option<Arc<dyn rustvello_core::rate::RateLimitStore>> {
+        Some(Arc::new(MemRateLimits::new(Arc::clone(&self.state))))
     }
 
     #[instrument(skip(self, call))]
@@ -179,20 +184,10 @@ impl OrchestratorStatus for MemOrchestrator {
             }
         }
         // Waiting edges in both directions.
-        if let Some(waited_on) = state.waiting_for.remove(inv_key) {
-            if let Some(set) = state.waiters.get_mut(&waited_on) {
-                set.remove(inv_key);
-                if set.is_empty() {
-                    state.waiters.remove(&waited_on);
-                }
-            }
-        }
-        if let Some(waiters) = state.waiters.remove(inv_key) {
-            for waiter in waiters {
-                state.waiting_for.remove(&waiter);
-            }
-        }
+        state.clear_waiting(inv_key);
+        state.release_waiters(inv_key);
         state.unpark(inv_key);
+        state.rates.remove(inv_key);
         // The schedule entry goes last.
         state.unschedule_purge(inv_key);
         Ok(())
@@ -294,6 +289,7 @@ impl OrchestratorStatus for MemOrchestrator {
         state.cc_reverse.clear();
         state.parked.clear();
         state.parked_by_id.clear();
+        state.rates = RateLines::default();
         state.retries.clear();
         // Intentionally keep heartbeats — runners are still alive
         // Intentionally keep atomic_timeline — monitoring history, capped at 200 entries
