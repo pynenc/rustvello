@@ -129,19 +129,6 @@
   }
 }
 
-/* ── Scroll-triggered fade-in for content sections ── */
-.scroll-reveal {
-  opacity: 0;
-  transform: translateY(20px);
-  transition:
-    opacity 0.6s ease,
-    transform 0.6s ease;
-}
-.scroll-reveal.revealed {
-  opacity: 1;
-  transform: translateY(0);
-}
-
 /* ── Fun bounce for grid cards on appear ── */
 .sd-card {
   transition:
@@ -264,7 +251,6 @@ article div[class*="mermaid"] svg:hover {
   .pynenc-float,
   .pynenc-peek,
   .pynenc-spin-accent,
-  .scroll-reveal,
   .sd-card {
     animation: none !important;
     transition: none !important;
