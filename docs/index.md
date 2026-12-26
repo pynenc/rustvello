@@ -55,7 +55,8 @@ contributing/index
 # Rustvello
 
 **Background tasks for Python and Rust that survive a crash, and workflows when
-you need them. Start with one SQLite file, grow to PostgreSQL.**
+you need them. Start with one SQLite file, then use the database you already run:
+PostgreSQL, MongoDB or Redis, with RabbitMQ for the queue next to MongoDB.**
 
 ````{tab} Python
 ```bash

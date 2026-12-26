@@ -4,7 +4,8 @@
 <h1 align="center">Rustvello</h1>
 <p align="center">
     <strong>Background tasks for Python and Rust that survive a crash, and workflows when you need them.</strong><br>
-    Start with one SQLite file, grow to PostgreSQL.
+    Start with one SQLite file, then use the database you already run:<br>
+    PostgreSQL, MongoDB or Redis, with RabbitMQ for the queue next to MongoDB.
 </p>
 <p align="center">
     <a href="https://github.com/pynenc/rustvello/actions/workflows/main.yml">
