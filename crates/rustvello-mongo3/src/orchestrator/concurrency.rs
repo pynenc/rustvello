@@ -751,7 +751,7 @@ mod tests {
         assert!(f.take(&retried).await, "confirmed: new again");
         let none = f.control.release_stale_places(PLACE_GRACE, 0).await;
         assert!(none.unwrap().is_empty());
-        assert_eq!(f.free_stale().await, [f.task.clone()]);
+        assert_eq!(f.free_stale().await, std::slice::from_ref(&f.task));
         let left = f.listed().await;
         for (id, stays) in [
             (&ended, false),

@@ -36,7 +36,7 @@ fn cut(at: DateTime<Utc>) -> mongodb::bson::DateTime {
 
 /// Rounded up: a run is never due early.
 fn rounded_up(at: DateTime<Utc>) -> mongodb::bson::DateTime {
-    let is_exact = at.timestamp_subsec_nanos() % 1_000_000 == 0;
+    let is_exact = at.timestamp_subsec_nanos().is_multiple_of(1_000_000);
     mongodb::bson::DateTime::from_millis(at.timestamp_millis() + i64::from(!is_exact))
 }
 
