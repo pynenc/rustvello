@@ -88,7 +88,7 @@ impl Orchestrator {
         if written.is_ok() {
             failpoints::boundary("trigger.report.committed", &note.note_id).await?;
         } else if refused {
-            self.drop_note(note).await;
+            self.forget_report(note).await;
         }
         written
     }
@@ -101,13 +101,13 @@ impl Orchestrator {
     ) -> RustvelloResult<()> {
         if let (Some(tm), Some(note)) = (&self.backends.trigger_manager, note) {
             tm.record_change(note, record.timestamp).await?;
-            self.drop_note(note).await;
+            self.forget_report(note).await;
         }
         Ok(())
     }
 
     /// A note left behind does no harm: the sweep finds out what became of it.
-    async fn drop_note(&self, note: &ReportNote) {
+    async fn forget_report(&self, note: &ReportNote) {
         if let Some(tm) = &self.backends.trigger_manager {
             if let Err(error) = tm.store().clear_report(&note.note_id).await {
                 tracing::warn!(note_id = %note.note_id, %error, "trigger report note not removed");

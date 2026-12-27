@@ -53,9 +53,8 @@ impl Orchestrator {
         }
         let dropped = InvocationStatus::ConcurrencyControlledFinal;
         let is_rated = config.rate_limit.is_some();
-        let publication = self.publication()?.filter(|_| is_rated);
-        let written = if let Some(publication) = publication {
-            // Its queue entry holds a place in the line and has to go with it.
+        let written = if let Some(publication) = self.publication()? {
+            // Its queue entry has to go with it, and its place in the line.
             let runner = runner_id.cloned().unwrap_or_else(|| {
                 rustvello_core::context::get_or_create_runner_context().runner_id
             });

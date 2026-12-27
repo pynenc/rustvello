@@ -62,6 +62,10 @@ impl Orchestrator {
         task_catalog: &TaskCatalog,
         runner_id: &RunnerId,
     ) -> RustvelloResult<u32> {
+        // First: once a run has moved on, a change nobody reported is hard to find.
+        if let Err(error) = self.sweep_trigger_reports().await {
+            tracing::error!("recovery: status changes not reported to triggers: {error}");
+        }
         let mut candidates: Vec<(InvocationId, InvocationStatus)> = Vec::new();
         for invocation_id in self
             .backends
