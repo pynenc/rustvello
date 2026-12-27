@@ -461,8 +461,10 @@ jobs:
         run: |
           warned=""
           while [ "$SECONDS" -lt $((115 * 60)) ]; do
-            run=$(gh api "repos/$REPO/actions/workflows/main.yml/runs?head_sha=$SHA&event=pull_request&per_page=1" \
-              --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.conclusion)"' || true)
+            # GitHub can start two runs for one push and cancel one at once: a run
+            # that passed counts first, then one that still runs, then the newest.
+            run=$(gh api "repos/$REPO/actions/workflows/main.yml/runs?head_sha=$SHA&event=pull_request&per_page=20" \
+              --jq '.workflow_runs | (map(select(.conclusion == "success")) + map(select(.status != "completed")) + map(select(.conclusion != "cancelled")) + .)[0] // empty | "\(.id) \(.status) \(.conclusion)"' || true)
             read -r id status conclusion <<< "$run"
             if [ "$status $conclusion" = "completed success" ]; then
               echo "Main CI passed on $SHA"

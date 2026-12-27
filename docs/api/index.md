@@ -1,5 +1,13 @@
 # API Reference
 
+```{toctree}
+:maxdepth: 1
+
+python
+```
+
+For Python, see the [Python API](python.md). For Rust, see the crates below.
+
 ## Rust API (docs.rs)
 
 All public Rust APIs are documented with `cargo doc` and published to docs.rs.

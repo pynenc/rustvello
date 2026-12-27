@@ -286,6 +286,9 @@ jobs:
       - name: Check links into this repository (offline, against this branch)
         run: python3 scripts/check_repo_links.py
 
+      - name: Check the versions in the Cargo snippets
+        run: python3 scripts/check_doc_versions.py
+
       - name: Check Markdown links
         uses: lycheeverse/lychee-action@v2
         with:

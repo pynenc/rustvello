@@ -36,10 +36,6 @@ semver:  ## Check semver compatibility
 	cargo semver-checks check-release -p rustvello-core
 	cargo semver-checks check-release -p rustvello
 
-.PHONY: changelog
-changelog:  ## Generate CHANGELOG with git-cliff
-	git cliff -o ../CHANGELOG.md
-
 .PHONY: test
 test:  ## Run tests
 	cargo test --all-features \

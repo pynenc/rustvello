@@ -62,6 +62,12 @@ repos:
         entry: python3 scripts/check_repo_links.py
         language: system
         files: '(\.md|llms\.txt)$'
+      - id: doc-versions
+        name: Cargo snippets in the docs name the current version
+        entry: python3 scripts/check_doc_versions.py
+        language: system
+        files: '(\.md|llms\.txt|^Cargo\.toml)$'
+        pass_filenames: false
       - id: readme-examples
         name: README examples match their files
         entry: python3 scripts/readme_examples.py check
