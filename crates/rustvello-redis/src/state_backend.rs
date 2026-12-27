@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use redis::AsyncCommands;
@@ -16,7 +16,7 @@ use crate::connection::{redis_err, scan_keys, RedisPool};
 use rustvello_core::error::TaskError;
 
 /// A single payload as text: `Payload::encode_text`.
-fn decode_payload(text: Option<String>) -> RustvelloResult<Option<Payload>> {
+pub(crate) fn decode_payload(text: Option<String>) -> RustvelloResult<Option<Payload>> {
     text.map(|t| {
         Payload::decode_text(&t).map_err(|e| RustvelloError::Serialization {
             message: e.to_string(),
@@ -595,6 +595,38 @@ impl StateBackendQuery for RedisStateBackend {
         .await
         .map_err(redis_err)?;
         Ok(())
+    }
+
+    /// The check and the write are one script, so an attempt that was replaced
+    /// meanwhile saves nothing. Payload text has one form per value: comparing it is
+    /// comparing the values.
+    async fn set_workflow_data_if(
+        &self,
+        workflow_id: &InvocationId,
+        guard: (&str, &Payload),
+        key: &str,
+        value: &Payload,
+    ) -> RustvelloResult<bool> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+            redis::Script::new(
+                r#"
+                if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+                redis.call('HSET', KEYS[1], ARGV[3], ARGV[4])
+                return 1
+                "#,
+            )
+        });
+        let mut conn = self.pool.conn().await?;
+        let written: i32 = SCRIPT
+            .key(prefixed_key(&self.wf_data_prefix, workflow_id.as_ref()))
+            .arg(guard.0)
+            .arg(guard.1.encode_text())
+            .arg(key)
+            .arg(value.encode_text())
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(written == 1)
     }
 
     async fn get_workflow_data(

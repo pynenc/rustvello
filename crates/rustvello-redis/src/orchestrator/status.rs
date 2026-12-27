@@ -94,8 +94,10 @@ impl OrchestratorStatus for RedisOrchestrator {
         let status_key = self.status_key(invocation_id);
 
         // Lua CAS script: atomically compare-and-set the status record.
+        // The whole record is compared: another run of the same status may belong
+        // to the worker that replaced this one.
         // KEYS[1] = status key
-        // ARGV[1] = expected current status name (e.g. "Pending")
+        // ARGV[1] = the record as it was read
         // ARGV[2] = new JSON record to write
         // Returns: 1 = success, 0 = key not found, -1 = status conflict
         let cas_script = redis::Script::new(
@@ -104,12 +106,7 @@ impl OrchestratorStatus for RedisOrchestrator {
             if current == false then
                 return 0
             end
-            local current_status = string.match(current, '^{"status":"([^"]*)"')
-            -- The record stores `ConcurrencyControlled`, ARGV[1] is the
-            -- display name `CONCURRENCY_CONTROLLED`: compare without case
-            -- and underscores, or a two-word status never matches.
-            local function norm(s) return (string.gsub(string.upper(s or ''), '_', '')) end
-            if norm(current_status) ~= norm(ARGV[1]) then
+            if current ~= ARGV[1] then
                 return -1
             end
             redis.call('SET', KEYS[1], ARGV[2])
@@ -119,8 +116,12 @@ impl OrchestratorStatus for RedisOrchestrator {
 
         // CAS retry loop: read → validate in Rust → atomic write in Lua
         loop {
-            let current_record = self.get_invocation_status(invocation_id).await?;
-            let expected_status = current_record.status.to_string();
+            let mut conn = self.pool.conn().await?;
+            let current: Option<String> = conn.get(&status_key).await.map_err(redis_err)?;
+            let current = current.ok_or_else(|| RustvelloError::InvocationNotFound {
+                invocation_id: invocation_id.clone(),
+            })?;
+            let current_record = deserialize_status_record(&current)?;
 
             let new_record = status_record_transition(Some(&current_record), status, runner_id)
                 .map_err(|e| {
@@ -133,10 +134,9 @@ impl OrchestratorStatus for RedisOrchestrator {
 
             let new_record_json = serialize_status_record(&new_record)?;
 
-            let mut conn = self.pool.conn().await?;
             let result: i32 = cas_script
                 .key(&status_key)
-                .arg(&expected_status)
+                .arg(&current)
                 .arg(&new_record_json)
                 .invoke_async(&mut conn)
                 .await

@@ -12,6 +12,9 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+fault-injection = []
+
 [dependencies]
 rustvello-core = { workspace = true }
 rustvello-proto = { workspace = true }
