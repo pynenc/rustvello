@@ -10,6 +10,7 @@
 //! points at a disposable database:
 //! `cargo test -p rustvello --features postgres --test durable_retry_kill -- --ignored`.
 //! MongoDB runs in `make test-fault-mongo`, on a replica set.
+//! Redis runs with `RUSTVELLO_REDIS_URI` set to a disposable server.
 #![cfg(feature = "sqlite")]
 
 use std::io::Write;
@@ -66,10 +67,21 @@ async fn app(target: &Target, attempts: Option<PathBuf>) -> RustvelloApp {
         ),
         #[cfg(feature = "mongodb")]
         "mongodb" => builder.mongodb(&target.location, "rvtest", &target.app_id),
+        #[cfg(feature = "redis")]
+        "redis" => builder.redis_with_options(
+            &target.location,
+            &target.app_id,
+            rustvello::redis::prelude::RedisOptions {
+                // Generous budget: many worker processes share one server.
+                connection_timeout_ms: 10_000,
+                operation_timeout_ms: 30_000,
+                ..Default::default()
+            },
+        ),
         other => panic!("unsupported backend {other}"),
     };
     let mut app = builder.heartbeat_interval(1).build().await.unwrap();
-    if target.backend == "mongodb" {
+    if matches!(target.backend, "mongodb" | "redis") {
         // Without transactions the test would prove the wrong thing.
         app.require_crash_consistent_publication().unwrap();
     }
@@ -253,6 +265,21 @@ async fn mongodb_retry_survives_worker_kill_during_backoff_and_fires_once() {
     kill_worker_during_backoff(target, dir.path()).await;
 }
 
+/// Fails if the delay is committed after the `RETRY` status (a kill would lose it),
+/// or if it is kept by the worker's clock and not by the stored time.
+#[cfg(feature = "redis")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs RUSTVELLO_REDIS_URI (disposable server)"]
+async fn redis_retry_survives_worker_kill_during_backoff_and_fires_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = Target {
+        backend: "redis",
+        location: std::env::var("RUSTVELLO_REDIS_URI").expect("RUSTVELLO_REDIS_URI"),
+        app_id: format!("m2kill{}", std::process::id()),
+    };
+    kill_worker_during_backoff(target, dir.path()).await;
+}
+
 /// Child worker process body; a no-op unless spawned by the tests above.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_retry_child() {
@@ -264,6 +291,7 @@ async fn durable_retry_child() {
             "sqlite" => "sqlite",
             "postgres" => "postgres",
             "mongodb" => "mongodb",
+            "redis" => "redis",
             other => panic!("unknown backend {other}"),
         },
         location: std::env::var("M2_KILL_LOCATION").unwrap(),

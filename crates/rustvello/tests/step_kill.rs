@@ -15,6 +15,7 @@
 //! SQLite runs in `make test-fault`. PostgreSQL runs in
 //! `make test-fault-postgres`, with `RUSTVELLO_POSTGRES_DSN` set to a
 //! disposable database. MongoDB runs in `make test-fault-mongo`, on a replica set.
+//! Redis runs with `RUSTVELLO_REDIS_URI` set to a disposable server.
 #![cfg(all(feature = "sqlite", feature = "fault-injection"))]
 
 use std::io::Write;
@@ -118,10 +119,23 @@ async fn app(backend: &str, location: &str, app_id: &str) -> RustvelloApp {
         ),
         #[cfg(feature = "mongodb")]
         "mongodb" => builder.mongodb(location, "rvtest", app_id),
+        #[cfg(feature = "redis")]
+        "redis" => builder.redis_with_options(
+            location,
+            app_id,
+            rustvello::redis::prelude::RedisOptions {
+                // Generous budget: many worker processes share one server.
+                connection_timeout_ms: 10_000,
+                operation_timeout_ms: 30_000,
+                // The killed worker may have received a run, but not taken it.
+                delivery_lease_ms: 3_000,
+                ..Default::default()
+            },
+        ),
         other => panic!("unsupported backend {other}"),
     };
     let app = builder.build().await.unwrap();
-    if backend == "mongodb" {
+    if matches!(backend, "mongodb" | "redis") {
         // Without transactions the test would prove the wrong thing.
         app.require_crash_consistent_publication().unwrap();
     }
@@ -303,6 +317,16 @@ async fn postgres_saved_steps_survive_kill_at_every_boundary() {
 async fn mongodb_saved_steps_survive_kill_at_every_boundary() {
     let uri = std::env::var("RUSTVELLO_MONGODB_URI").expect("RUSTVELLO_MONGODB_URI");
     kill_at_every_boundary("mongodb", |_| uri.clone()).await;
+}
+
+/// Fails if a step is saved outside the check of its attempt, or if saving a
+/// child's id and submitting the child can create two children.
+#[cfg(feature = "redis")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs RUSTVELLO_REDIS_URI (disposable server)"]
+async fn redis_saved_steps_survive_kill_at_every_boundary() {
+    let uri = std::env::var("RUSTVELLO_REDIS_URI").expect("RUSTVELLO_REDIS_URI");
+    kill_at_every_boundary("redis", |_| uri.clone()).await;
 }
 
 /// Child worker process body; a no-op unless spawned by the tests above.
