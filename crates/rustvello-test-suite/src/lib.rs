@@ -27,6 +27,7 @@ pub mod lifecycle;
 pub mod orchestrator;
 pub mod payload_store;
 pub mod purge;
+pub mod queue_intent;
 pub mod rate;
 pub mod state_backend;
 pub mod trigger;

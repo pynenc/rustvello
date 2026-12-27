@@ -31,6 +31,7 @@ pub mod orchestrator;
 pub mod payload;
 pub mod publication;
 pub mod purge;
+pub mod queue_intent;
 pub mod rate;
 pub mod reconnectable;
 pub mod runner;

@@ -12,6 +12,7 @@ use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::InvocationDTO;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
+use super::intents::MemQueueIntents;
 use super::rate::{MemRateLimits, RateLines};
 use super::MemOrchestrator;
 
@@ -83,6 +84,10 @@ impl OrchestratorStatus for MemOrchestrator {
 
     fn rate_limits(&self) -> Option<Arc<dyn rustvello_core::rate::RateLimitStore>> {
         Some(Arc::new(MemRateLimits::new(Arc::clone(&self.state))))
+    }
+
+    fn queue_intents(&self) -> Option<Arc<dyn rustvello_core::queue_intent::QueueIntents>> {
+        Some(Arc::new(MemQueueIntents(Arc::clone(&self.state))))
     }
 
     #[instrument(skip(self, call))]
@@ -188,6 +193,7 @@ impl OrchestratorStatus for MemOrchestrator {
         state.release_waiters(inv_key);
         state.unpark(inv_key);
         state.rates.remove(inv_key);
+        state.intents.remove(inv_key);
         // The schedule entry goes last.
         state.unschedule_purge(inv_key);
         Ok(())
@@ -290,6 +296,7 @@ impl OrchestratorStatus for MemOrchestrator {
         state.parked.clear();
         state.parked_by_id.clear();
         state.rates = RateLines::default();
+        state.intents.clear();
         state.retries.clear();
         // Intentionally keep heartbeats — runners are still alive
         // Intentionally keep atomic_timeline — monitoring history, capped at 200 entries

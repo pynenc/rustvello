@@ -131,6 +131,13 @@ pub trait OrchestratorStatus: Send + Sync {
         None
     }
 
+    /// Notes of the runs about to be queued, for backends that do not change the
+    /// status and the queue in one transaction; see [`crate::queue_intent`].
+    /// `None`: a process that dies between the two can leave a run in no queue.
+    fn queue_intents(&self) -> Option<std::sync::Arc<dyn crate::queue_intent::QueueIntents>> {
+        None
+    }
+
     /// Backend profile in the guarantee matrix ([`crate::guarantees`]).
     ///
     /// A backend whose promises depend on the server names the row of the mode it
