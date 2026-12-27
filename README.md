@@ -101,8 +101,8 @@ before it saved the result, and then the whole task runs again. The invocation
 id stays the same, so you can use it as an idempotency key:
 [how to make side effects safe](docs/idempotency.md).
 
-Redis and a single MongoDB server work too, with weaker promises, and RabbitMQ can hold
-the queue of an app on MongoDB. The [guarantee matrix](docs/guarantees.md) lists each backend, and
+On Redis, on a single MongoDB server, and with RabbitMQ as the queue of an app on MongoDB, no
+accepted task is lost either, but some of the other promises are weaker. The [guarantee matrix](docs/guarantees.md) lists each backend, and
 the test behind each guarantee.
 
 ## Work that takes days

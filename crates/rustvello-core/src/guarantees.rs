@@ -337,12 +337,20 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 &[],
             ),
             delayed_retry: g(
-                BestEffort,
-                "not-before time stored in Redis with the queued entry; depends on Redis persistence; no kill test yet",
-                DELAYED_DELIVERY_SUITE,
+                Guaranteed,
+                "one script writes the status and the queue entry with its not-before time, on the clock of the worker; kill-tested; what a crash of Redis itself forgets depends on its persistence",
+                &["crates/rustvello/tests/durable_retry_kill.rs::redis_retry_survives_worker_kill_during_backoff_and_fires_once"],
             ),
-            saved_steps: g(BestEffort, UNGUARDED_STEPS_NOTE, STEP_SUITE),
-            sleeps_and_signals: g(BestEffort, UNGUARDED_WAITS_NOTE, &[]),
+            saved_steps: g(
+                Guaranteed,
+                "one script checks that the attempt is still the current one and saves the step; kill-tested; what a crash of Redis itself forgets depends on its persistence",
+                &["crates/rustvello/tests/step_kill.rs::redis_saved_steps_survive_kill_at_every_boundary"],
+            ),
+            sleeps_and_signals: g(
+                Guaranteed,
+                "one script writes the wait or the signal, the status and the queue; kill-tested; what a crash of Redis itself forgets depends on its persistence",
+                &["crates/rustvello/tests/wait_kill.rs::redis_waits_survive_kill_at_every_boundary"],
+            ),
             rate_limits: g(
                 BestEffort,
                 "one script checks and spends the start, on the Redis clock; what a crash of Redis forgets depends on its persistence, and can allow starts again; no kill test yet",
@@ -531,7 +539,7 @@ pub fn render_markdown() -> String {
          the monitoring API at `/api/capabilities` (`guarantees`). A backend may only\n\
          claim *guaranteed* when the listed tests prove it; those tests run in the\n\
          release gate (`make test-fault`, `make test-fault-postgres`,\n\
-         `make test-fault-mongo` and the backend suites in `release-gate.yml`), which\n\
+         `make test-fault-mongo`, `make test-fault-redis` and the backend suites in `release-gate.yml`), which\n\
          also runs on pull requests that touch a backend, so a failing one blocks the\n\
          release.\n\n",
     );
@@ -551,6 +559,11 @@ pub fn render_markdown() -> String {
         };
         out.push_str(&format!("| {largest} |\n"));
     }
+    out.push_str(
+        "\n*No lost run*: once a submission has returned, its run is started and finished,\n\
+         whichever worker or client dies and at whatever moment. It can start more than\n\
+         once. This holds as long as the database keeps what it stored (*Durability*).\n",
+    );
     out.push_str(
         "\n*Mixed backends* (for example a RabbitMQ broker with another control\n\
          backend) never qualify for atomic publication: every port must share one\n\

@@ -139,9 +139,9 @@ unless they pass. An accepted task is not lost, and it has one final result. In 
 workflow, a saved step does not run again, and a sleep or a signal is not lost.
 
 A task can run more than once: a worker may die after a side effect and before
-it saved the result. {doc}`idempotency` shows how to make that safe. Redis
-and a single MongoDB server work with weaker promises; {doc}`guarantees` lists each backend and the
-test behind each guarantee.
+it saved the result. {doc}`idempotency` shows how to make that safe. On Redis, on a single
+MongoDB server and with RabbitMQ no accepted task is lost either, but some of the other
+promises are weaker; {doc}`guarantees` lists each backend and the test behind each guarantee.
 
 ## See what happened
 
