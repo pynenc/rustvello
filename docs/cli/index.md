@@ -214,6 +214,9 @@ python -m rustvello.worker package.module:app [--processes N | --workers N] \
 | `--no-triggers`   | Do not evaluate trigger conditions on this runner              | —       |
 | `--loglevel`      | Python logging and runner log level                            | config  |
 
+Python workflows need `--workers`: in a worker with `--processes` they fail. See
+[Workflows](../workflows.md#define-a-workflow).
+
 Configuration comes from `RUSTVELLO__*` environment variables and the optional
 TOML / `pyproject.toml` sources (see Configuration), so a Kubernetes manifest
 can set `RUSTVELLO__RUNNER_QUEUES=hpa` per deployment instead of passing flags.

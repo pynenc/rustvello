@@ -24,6 +24,14 @@ macro does. It also marks the invocation as workflow-defining and guarantees
 blocking execution, which allows the synchronous function to use persistent
 deterministic operations safely.
 
+```{important}
+In Python, a workflow needs a worker with threads: `--workers N`, or `app.run()` without
+`num_processes`. In a worker with `--processes` it fails with "is not a workflow member".
+Give workflows a queue of their own, for example `@app.workflow(queue="workflows")` and a
+second worker with `--queues workflows --workers 4`. The tasks it submits can run in
+worker processes.
+```
+
 ## Identity rules
 
 | Submission                    | Result                                          |
