@@ -8,6 +8,7 @@ use crate::connection::MongoPool;
 
 mod blocking;
 mod concurrency;
+mod intents;
 mod query;
 pub(crate) mod rate;
 mod recovery;
@@ -22,6 +23,11 @@ pub(crate) const HEARTBEAT_COL: &str = "orch_heartbeat";
 pub(crate) const ATOMIC_TIMELINE_COL: &str = "orch_atomic_service_timeline";
 pub(crate) const AUTO_PURGE_COL: &str = "orch_auto_purge";
 pub(crate) const PARKED_COL: &str = "orch_parked";
+/// When each run took its place under a concurrency limit, one document per run. The
+/// runs that count are listed in [`CC_COL`].
+pub(crate) const PLACES_COL: &str = "orch_places";
+/// Notes of the runs about to be queued, one document per run.
+pub(crate) const INTENTS_COL: &str = "orch_queue_intents";
 
 /// Build the per-pair `_id` for the `orch_concurrency` collection.
 pub(crate) fn cc_pair_mongo_key(task_id: &TaskId, arg_key: &str, arg_value: &str) -> String {

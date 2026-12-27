@@ -5,8 +5,10 @@
 //! latest driver version.
 //!
 //! This crate is tested on MongoDB 3.6 and uses no transactions, also on a newer
-//! server: a kill between two writes is made up for by recovery. `rustvello-mongo`
-//! on a replica set changes a run and its queue entry in one transaction.
+//! server. A queue entry stays until its run is claimed, and a run is noted before
+//! it is queued, so a kill between two writes loses no run: another worker takes it
+//! up later. `rustvello-mongo` on a replica set changes a run and its queue entry in
+//! one transaction.
 //!
 //! Provides all five backend components backed by MongoDB:
 //! - [`Mongo3Broker`] — FIFO invocation queue via MongoDB collections
@@ -17,6 +19,7 @@
 
 pub mod broker;
 mod connection;
+mod fence;
 mod join;
 pub mod orchestrator;
 pub mod payload_store;

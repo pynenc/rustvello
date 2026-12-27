@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
+use mongodb::bson::oid::ObjectId;
 use mongodb::bson::{doc, Bson, DateTime, Document};
-use mongodb::options::{FindOneAndDeleteOptions, FindOptions};
+use mongodb::options::{FindOneAndDeleteOptions, FindOneAndUpdateOptions, FindOptions};
 
 use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
@@ -13,6 +14,26 @@ use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 use crate::connection::{mongo_err, MongoPool};
 
 const COLLECTION: &str = "broker_queue";
+
+/// Field of a delivered entry: a new value each time it is handed out, which
+/// [`Delivery::entry`] carries. An entry that was handed out again is not removed by
+/// the worker that had it before.
+const DELIVERY_FIELD: &str = "delivery";
+
+/// How long a delivered entry stays hidden, waiting for [`Broker::settle`].
+const DELIVERY_LEASE_MS: i64 = 60_000;
+
+/// The first entry by priority, then by age.
+fn first() -> Document {
+    doc! { "priority": -1, "_id": 1 }
+}
+
+/// Different for each delivery: an object id without its time is a random number of
+/// this process and a counter.
+fn new_token() -> i64 {
+    let [_, _, _, _, token @ ..] = ObjectId::new().bytes();
+    i64::from_be_bytes(token)
+}
 
 /// Not-before time of an entry that is due at once: the Unix epoch, so a
 /// worker whose clock runs behind the producer's never hides ready work.
@@ -89,10 +110,54 @@ impl Mongo3Broker {
         Ok(InvocationId::from_string(value.to_owned()))
     }
 
-    fn priority_options() -> FindOneAndDeleteOptions {
-        FindOneAndDeleteOptions::builder()
-            .sort(doc! { "priority": -1, "_id": 1 })
-            .build()
+    /// Take the first entry that matches. `leased`: it is only hidden for
+    /// [`DELIVERY_LEASE_MS`], until [`Broker::settle`] removes it, so a worker killed
+    /// before its claim loses nothing. Otherwise nobody would remove it, so it goes
+    /// at once.
+    ///
+    /// The end of the lease is on this worker's clock: MongoDB 3.6 has no update that
+    /// adds to its own. If the clocks of the workers differ, the entry comes back
+    /// that much earlier or later; the claim still lets only one worker have the run.
+    async fn take(
+        &self,
+        filter: Document,
+        sort: Option<Document>,
+        leased: bool,
+    ) -> RustvelloResult<Option<Delivery>> {
+        let db = self.pool.db().await?;
+        let queue = db.collection::<Document>(COLLECTION);
+        let token = leased.then(new_token);
+        let entry = if let Some(token) = token {
+            let hidden_until = DateTime::now().timestamp_millis() + DELIVERY_LEASE_MS;
+            let lease = doc! { "$set": {
+                "not_before": DateTime::from_millis(hidden_until),
+                DELIVERY_FIELD: token,
+            } };
+            let options = FindOneAndUpdateOptions::builder().sort(sort).build();
+            queue.find_one_and_update(filter, lease, options).await
+        } else {
+            let options = FindOneAndDeleteOptions::builder().sort(sort).build();
+            queue.find_one_and_delete(filter, options).await
+        };
+        let Some(entry) = entry.map_err(mongo_err)? else {
+            return Ok(None);
+        };
+        Ok(Some(Delivery::new(Self::invocation_id(&entry)?, token)))
+    }
+
+    async fn take_for_language(
+        &self,
+        language: TaskLanguage,
+        queue_name: &str,
+        leased: bool,
+    ) -> RustvelloResult<Option<Delivery>> {
+        validate_routing(queue_name, 0.0)?;
+        let filter = doc! {
+            "queue_name": queue_name,
+            "not_before": due_now(),
+            "$and": [for_language(language)],
+        };
+        self.take(filter, Some(first()), leased).await
     }
 }
 
@@ -157,14 +222,8 @@ impl Broker for Mongo3Broker {
         if let Some(task_id) = task_id {
             filter.insert("task_id", task_id.to_string());
         }
-        let db = self.pool.db().await?;
-        db.collection::<Document>(COLLECTION)
-            .find_one_and_delete(filter, Some(Self::priority_options()))
-            .await
-            .map_err(mongo_err)?
-            .as_ref()
-            .map(Self::invocation_id)
-            .transpose()
+        let taken = self.take(filter, Some(first()), false).await?;
+        Ok(taken.map(|delivery| delivery.invocation_id))
     }
 
     async fn retrieve_invocation(
@@ -180,27 +239,35 @@ impl Broker for Mongo3Broker {
         language: TaskLanguage,
         queue_name: &str,
     ) -> RustvelloResult<Option<InvocationId>> {
-        validate_routing(queue_name, 0.0)?;
-        let filter = doc! {
-            "queue_name": queue_name,
-            "not_before": due_now(),
-            "$and": [for_language(language)],
-        };
+        let taken = self.take_for_language(language, queue_name, false).await?;
+        Ok(taken.map(|delivery| delivery.invocation_id))
+    }
+
+    async fn deliver_for_language_from_queue(
+        &self,
+        language: TaskLanguage,
+        queue_name: &str,
+    ) -> RustvelloResult<Option<Delivery>> {
+        self.take_for_language(language, queue_name, true).await
+    }
+
+    async fn settle(&self, invocation_id: &InvocationId, entry: i64) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         db.collection::<Document>(COLLECTION)
-            .find_one_and_delete(filter, Some(Self::priority_options()))
+            .delete_one(
+                doc! { "invocation_id": invocation_id.as_str(), DELIVERY_FIELD: entry },
+                None,
+            )
             .await
-            .map_err(mongo_err)?
-            .as_ref()
-            .map(Self::invocation_id)
-            .transpose()
+            .map_err(mongo_err)?;
+        Ok(())
     }
 
     fn delivers_waited(&self) -> bool {
         true
     }
 
-    /// Finds the entries of `ids` by the index on `invocation_id`, then removes
+    /// Finds the entries of `ids` by the index on `invocation_id`, then takes
     /// the first one nobody else took meanwhile. Sorted here: asked to sort, the
     /// server could walk the whole queue in its order instead.
     async fn deliver_waited(
@@ -242,12 +309,10 @@ impl Broker for Mongo3Broker {
             let Some(id) = entry.get("_id") else {
                 continue;
             };
-            let taken = col
-                .find_one_and_delete(doc! { "_id": id.clone(), "not_before": due_now() }, None)
-                .await
-                .map_err(mongo_err)?;
-            if let Some(taken) = taken {
-                return Ok(Some(Delivery::new(Self::invocation_id(&taken)?, None)));
+            let still_due = doc! { "_id": id.clone(), "not_before": due_now() };
+            let taken = self.take(still_due, None, true).await?;
+            if taken.is_some() {
+                return Ok(taken);
             }
         }
         Ok(None)
@@ -289,7 +354,7 @@ impl Broker for Mongo3Broker {
         self.count_invocations_in_queues(&[], task_id).await
     }
 
-    /// Removes due and delayed entries alike.
+    /// Removes due, delayed and leased entries alike.
     async fn forget_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         db.collection::<Document>(COLLECTION)
@@ -309,5 +374,114 @@ impl Broker for Mongo3Broker {
             .await
             .map_err(mongo_err)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::testing;
+
+    #[test]
+    fn every_delivery_has_its_own_token() {
+        assert_ne!(new_token(), new_token());
+    }
+
+    async fn deliver(broker: &Mongo3Broker) -> Option<Delivery> {
+        broker
+            .deliver_for_language_from_queue(TaskLanguage::Rust, DEFAULT_QUEUE)
+            .await
+            .unwrap()
+    }
+
+    async fn deliver_waited(broker: &Mongo3Broker, run: &InvocationId) -> Option<Delivery> {
+        let queues = [DEFAULT_QUEUE.to_owned()];
+        broker
+            .deliver_waited(std::slice::from_ref(run), TaskLanguage::Rust, &queues)
+            .await
+            .unwrap()
+    }
+
+    async fn queue_of(pool: &MongoPool) -> mongodb::Collection<Document> {
+        pool.db().await.unwrap().collection(COLLECTION)
+    }
+
+    /// As if the lease of every entry had ended.
+    async fn end_leases(queue: &mongodb::Collection<Document>) {
+        queue
+            .update_many(
+                doc! {},
+                doc! { "$set": { "not_before": due_at_once() } },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn a_delivered_entry_comes_back_until_it_is_settled() {
+        let (_server, pool) = testing::pool().await;
+        let broker = Mongo3Broker::new(Arc::clone(&pool));
+        let queue = queue_of(&pool).await;
+        let run = InvocationId::new();
+        broker.route_invocation(&run).await.unwrap();
+
+        let first = deliver(&broker).await.unwrap();
+        assert_eq!(first.invocation_id, run);
+        assert_eq!(deliver(&broker).await, None);
+        assert_eq!(deliver_waited(&broker, &run).await, None);
+        assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+        assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
+        assert_eq!(queue.count_documents(doc! {}, None).await.unwrap(), 1);
+
+        // Its worker was killed: the entry is handed out again, as another delivery.
+        end_leases(&queue).await;
+        let second = deliver_waited(&broker, &run).await.unwrap();
+        assert_eq!(second.invocation_id, run);
+        assert_ne!(first.entry, second.entry);
+
+        let (old, new) = (first.entry.unwrap(), second.entry.unwrap());
+        broker.settle(&run, old).await.unwrap();
+        broker.settle(&InvocationId::new(), new).await.unwrap();
+        assert_eq!(queue.count_documents(doc! {}, None).await.unwrap(), 1);
+        broker.settle(&run, new).await.unwrap();
+        assert_eq!(queue.count_documents(doc! {}, None).await.unwrap(), 0);
+        broker.settle(&run, new).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn a_leased_entry_is_forgotten_with_its_run() {
+        let (_server, pool) = testing::pool().await;
+        let broker = Mongo3Broker::new(Arc::clone(&pool));
+        let run = InvocationId::new();
+        broker.route_invocation(&run).await.unwrap();
+        assert!(deliver(&broker).await.is_some());
+        broker.forget_invocation(&run).await.unwrap();
+        let queue = queue_of(&pool).await;
+        assert_eq!(queue.count_documents(doc! {}, None).await.unwrap(), 0);
+    }
+
+    /// Who retrieves an entry never settles it, so it must not come back.
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn a_retrieved_entry_is_gone() {
+        let (_server, pool) = testing::pool().await;
+        let broker = Mongo3Broker::new(Arc::clone(&pool));
+        let queue = queue_of(&pool).await;
+        let run = InvocationId::new();
+
+        broker.route_invocation(&run).await.unwrap();
+        let got = broker.retrieve_invocation(None).await.unwrap();
+        assert_eq!(got.as_ref(), Some(&run));
+        assert_eq!(queue.count_documents(doc! {}, None).await.unwrap(), 0);
+        broker.route_invocation(&run).await.unwrap();
+        let got = broker
+            .retrieve_invocation_for_language(TaskLanguage::Rust)
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), Some(&run));
+        assert_eq!(queue.count_documents(doc! {}, None).await.unwrap(), 0);
     }
 }
