@@ -12,8 +12,11 @@ use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
 use rustvello_proto::payload::Payload;
+use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::connection::{mongo_err, MongoPool};
+use crate::fence;
+use crate::orchestrator::{deserialize_record, STATUS_COL};
 use crate::publication::{lock, upsert};
 use crate::submission::{forget_submissions, SUBMISSIONS_COL};
 use crate::transaction::{self, TxError};
@@ -195,22 +198,80 @@ impl MongoStateBackend {
         Self { pool }
     }
 
+    /// Set fields of the document `id`, or create it, whoever wrote it before.
+    async fn store(&self, collection: &str, id: &str, fields: Document) -> RustvelloResult<()> {
+        self.pool
+            .db()
+            .await?
+            .collection::<Document>(collection)
+            .update_one(doc! { "_id": id }, doc! { "$set": fence::marked(fields) })
+            .upsert(true)
+            .await
+            .map_err(mongo_err)?;
+        Ok(())
+    }
+
     /// Store the end of an attempt only while `runner_id` runs it.
     async fn store_for_runner(
         &self,
         invocation_id: &InvocationId,
         runner_id: &RunnerId,
-        collection: &str,
+        end: InvocationStatus,
         fields: Document,
     ) -> RustvelloResult<()> {
+        let stored = if self.pool.transactions() {
+            let db = self.pool.db().await?;
+            let (id, runner) = (invocation_id.clone(), runner_id.clone());
+            let fields = fields.clone();
+            transaction::run(&self.pool, async move |session| {
+                store_owned(&db, session, &id, &runner, end, &fields).await
+            })
+            .await
+        } else {
+            self.store_fenced(invocation_id, runner_id, end, &fields)
+                .await
+        };
+        match stored {
+            // The statuses are in another database: nothing here tells who runs it.
+            Err(RustvelloError::InvocationNotFound { .. }) => {
+                self.store(end_collection(end), invocation_id.as_str(), fields)
+                    .await
+            }
+            stored => stored,
+        }
+    }
+
+    /// [`Self::store_for_runner`] without a transaction; see [`fence`].
+    async fn store_fenced(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+        end: InvocationStatus,
+        fields: &Document,
+    ) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
-        let (id, runner) = (invocation_id.clone(), runner_id.clone());
-        // A captured `&str` keeps the compiler from proving that the future is `Send`.
-        let collection = collection.to_owned();
-        transaction::run(&self.pool, async move |session| {
-            store_owned(&db, session, &id, &runner, &collection, &fields).await
-        })
-        .await
+        let statuses = db.collection::<Document>(STATUS_COL);
+        let payloads = db.collection::<Document>(end_collection(end));
+        let id = invocation_id.as_str();
+        let mut seen = None;
+        for _ in 0..fence::MAX_TRIES {
+            let status = statuses
+                .find_one(doc! { "_id": id })
+                .await
+                .map_err(mongo_err)?
+                .ok_or_else(|| RustvelloError::InvocationNotFound {
+                    invocation_id: invocation_id.clone(),
+                })?;
+            let record = status
+                .get_str("record")
+                .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
+            require_runner(invocation_id, &deserialize_record(record)?, runner_id, end)?;
+            if fence::write(&payloads, id, seen, fields.clone()).await? {
+                return Ok(());
+            }
+            seen = fence::mark_of(&payloads, id).await?;
+        }
+        Err(fence::too_many_writers())
     }
 
     /// Delete a call that no invocation uses. A submission writes or refreshes
@@ -297,21 +358,56 @@ pub(crate) async fn sweep_unused_calls(db: &Database) -> RustvelloResult<()> {
     Ok(())
 }
 
+/// Where the payload of an attempt that ends with this status is stored.
+fn end_collection(end: InvocationStatus) -> &'static str {
+    if end == InvocationStatus::Success {
+        RESULT_COL
+    } else {
+        ERROR_COL
+    }
+}
+
+/// Fail unless `runner` runs the invocation.
+fn require_runner(
+    id: &InvocationId,
+    record: &InvocationStatusRecord,
+    runner: &RunnerId,
+    end: InvocationStatus,
+) -> RustvelloResult<()> {
+    if record.status == InvocationStatus::Running && record.runner_id.as_ref() == Some(runner) {
+        return Ok(());
+    }
+    Err(RustvelloError::OwnershipViolation {
+        invocation_id: id.clone(),
+        from_status: record.status,
+        to_status: end,
+        current_owner: record
+            .runner_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        attempted_owner: runner.to_string(),
+        reason: "completion payload requires current Running ownership".into(),
+    })
+}
+
 async fn store_owned(
     db: &Database,
     session: &mut ClientSession,
     id: &InvocationId,
     runner: &RunnerId,
-    collection: &str,
+    end: InvocationStatus,
     fields: &Document,
 ) -> Result<(), TxError> {
-    if !lock(db, session, id).await?.is_run_by(runner) {
-        return Err(RustvelloError::state_backend(
-            "payload write requires current Running ownership",
-        )
-        .into());
-    }
-    upsert(db, session, collection, id.as_str(), fields.clone()).await
+    require_runner(id, &lock(db, session, id).await?.record, runner, end)?;
+    upsert(
+        db,
+        session,
+        end_collection(end),
+        id.as_str(),
+        fields.clone(),
+    )
+    .await
 }
 
 /// Write a workflow value while the guard document still holds `guard`. The guard
@@ -449,15 +545,8 @@ impl StateBackendCore for MongoStateBackend {
         invocation_id: &InvocationId,
         result: &Payload,
     ) -> RustvelloResult<()> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(RESULT_COL);
-        let filter = doc! { "_id": invocation_id.to_string() };
-        let update = doc! { "$set": result_fields(result)? };
-        col.update_one(filter, update)
-            .upsert(true)
+        self.store(RESULT_COL, invocation_id.as_str(), result_fields(result)?)
             .await
-            .map_err(mongo_err)?;
-        Ok(())
     }
 
     async fn store_result_for_runner(
@@ -466,10 +555,8 @@ impl StateBackendCore for MongoStateBackend {
         result: &Payload,
         runner_id: &RunnerId,
     ) -> RustvelloResult<()> {
-        if !self.pool.transactions() {
-            return self.store_result(invocation_id, result).await;
-        }
-        self.store_for_runner(invocation_id, runner_id, RESULT_COL, result_fields(result)?)
+        let (end, fields) = (InvocationStatus::Success, result_fields(result)?);
+        self.store_for_runner(invocation_id, runner_id, end, fields)
             .await
     }
 
@@ -479,10 +566,8 @@ impl StateBackendCore for MongoStateBackend {
         error: &TaskError,
         runner_id: &RunnerId,
     ) -> RustvelloResult<()> {
-        if !self.pool.transactions() {
-            return self.store_error(invocation_id, error).await;
-        }
-        self.store_for_runner(invocation_id, runner_id, ERROR_COL, error_fields(error)?)
+        let (end, fields) = (InvocationStatus::Failed, error_fields(error)?);
+        self.store_for_runner(invocation_id, runner_id, end, fields)
             .await
     }
 
@@ -502,15 +587,8 @@ impl StateBackendCore for MongoStateBackend {
         invocation_id: &InvocationId,
         error: &TaskError,
     ) -> RustvelloResult<()> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(ERROR_COL);
-        let filter = doc! { "_id": invocation_id.to_string() };
-        let update = doc! { "$set": error_fields(error)? };
-        col.update_one(filter, update)
-            .upsert(true)
+        self.store(ERROR_COL, invocation_id.as_str(), error_fields(error)?)
             .await
-            .map_err(mongo_err)?;
-        Ok(())
     }
 
     async fn get_error(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<TaskError>> {
@@ -871,15 +949,9 @@ impl StateBackendQuery for MongoStateBackend {
         key: &str,
         value: &Payload,
     ) -> RustvelloResult<()> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(WF_DATA_COL);
-        let filter = doc! { "_id": workflow_data_id(workflow_id, key) };
-        let update = doc! { "$set": workflow_data_fields(workflow_id, key, value)? };
-        col.update_one(filter, update)
-            .upsert(true)
-            .await
-            .map_err(mongo_err)?;
-        Ok(())
+        let id = workflow_data_id(workflow_id, key);
+        let fields = workflow_data_fields(workflow_id, key, value)?;
+        self.store(WF_DATA_COL, &id, fields).await
     }
 
     async fn set_workflow_data_if(
@@ -889,21 +961,29 @@ impl StateBackendQuery for MongoStateBackend {
         key: &str,
         value: &Payload,
     ) -> RustvelloResult<bool> {
-        if !self.pool.transactions() {
-            let held = self.get_workflow_data(workflow_id, guard.0).await?;
-            if held.as_ref() != Some(guard.1) {
-                return Ok(false);
-            }
-            self.set_workflow_data(workflow_id, key, value).await?;
-            return Ok(true);
-        }
         let db = self.pool.db().await?;
+        let id = workflow_data_id(workflow_id, key);
+        let fields = workflow_data_fields(workflow_id, key, value)?;
+        if !self.pool.transactions() {
+            // The guard and the value are two documents; see `fence`.
+            let data = db.collection::<Document>(WF_DATA_COL);
+            let mut seen = None;
+            for _ in 0..fence::MAX_TRIES {
+                let held = self.get_workflow_data(workflow_id, guard.0).await?;
+                if held.as_ref() != Some(guard.1) {
+                    return Ok(false);
+                }
+                if fence::write(&data, &id, seen, fields.clone()).await? {
+                    return Ok(true);
+                }
+                seen = fence::mark_of(&data, &id).await?;
+            }
+            return Err(fence::too_many_writers());
+        }
         let guard = (
             workflow_data_id(workflow_id, guard.0),
             payload_bson(guard.1)?,
         );
-        let id = workflow_data_id(workflow_id, key);
-        let fields = workflow_data_fields(workflow_id, key, value)?;
         transaction::run(&self.pool, async move |session| {
             write_guarded(&db, session, &guard, &id, &fields).await
         })

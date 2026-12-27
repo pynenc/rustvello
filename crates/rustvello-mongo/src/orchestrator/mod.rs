@@ -1,5 +1,6 @@
 mod blocking;
 pub(crate) mod concurrency;
+mod intents;
 pub(crate) mod parking;
 mod query;
 pub(crate) mod rate;
@@ -37,6 +38,8 @@ const HEARTBEAT_COL: &str = "orch_heartbeat";
 pub(crate) const ATOMIC_TIMELINE_COL: &str = "orch_atomic_service_timeline";
 pub(crate) const AUTO_PURGE_COL: &str = "orch_auto_purge";
 pub(crate) const PARKED_COL: &str = "orch_parked";
+/// Notes of the runs about to be queued, one document per run.
+pub(crate) const INTENTS_COL: &str = "orch_queue_intents";
 
 /// MongoDB-backed orchestrator for distributed invocation lifecycle management.
 #[non_exhaustive]

@@ -11,13 +11,16 @@
 //!
 //! On a replica set (one node is enough) a submission and the end of an attempt
 //! are transactions; see [`MongoPool::connect`](prelude::MongoPool::connect). A
-//! standalone server has none, and the same changes are separate writes there.
+//! standalone server has none, and the same changes are separate writes there. A run
+//! is still never lost: a delivered queue entry stays until its run is taken, and what
+//! has to be queued is noted before the status says so.
 
 #[cfg(test)]
 mod acceptance;
 pub mod broker;
 mod connection;
 pub mod failpoints;
+mod fence;
 mod join;
 pub mod orchestrator;
 pub mod payload_store;

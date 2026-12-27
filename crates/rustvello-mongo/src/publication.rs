@@ -157,7 +157,7 @@ pub(crate) fn next_count(field: &str) -> Document {
 
 /// The status document of a run, blocked for others until the transaction ends.
 pub(crate) struct Locked {
-    record: InvocationStatusRecord,
+    pub(crate) record: InvocationStatusRecord,
     /// The server's clock.
     at: DateTime<Utc>,
     task: String,
@@ -357,7 +357,7 @@ async fn read_status(db: &Database, id: &InvocationId) -> RustvelloResult<Docume
         })
 }
 
-fn delivered_entry(id: &InvocationId, entry: i64) -> Document {
+pub(crate) fn delivered_entry(id: &InvocationId, entry: i64) -> Document {
     doc! { "invocation_id": id.as_str(), DELIVERY_FIELD: entry }
 }
 
