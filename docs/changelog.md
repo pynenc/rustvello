@@ -24,6 +24,9 @@ that this version writes. No stored data has to be migrated.
   the queue in one script. A worker that was replaced can no longer change the run. What
   Redis forgets when Redis itself crashes depends on its persistence, as before.
 - **MongoDB 3.6:** the place of a killed worker under a concurrency limit is given back.
+- **The price:** a submission writes a note and removes it. On one machine it took about 4 ms in
+  place of 3 on a single MongoDB server, and 7 in place of 4 with RabbitMQ. Nothing changes on
+  SQLite, PostgreSQL, Redis and a MongoDB replica set.
 - Each claim has a test that kills real processes at every point; see the new first column of
   the [guarantee matrix](guarantees.md).
 
