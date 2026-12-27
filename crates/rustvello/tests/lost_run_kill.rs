@@ -328,6 +328,9 @@ async fn submit(client: &RustvelloApp, role: &str) -> InvocationId {
 async fn kill_at(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpoint: &str) {
     let what = format!("{app_id}: {role} at {failpoint}");
     let client = app(servers, app_id).await;
+    // Connects, which creates the indexes. On a slow disk MongoDB 3.6 takes minutes for
+    // those of many cases, and that is not what the deadline is for.
+    assert!(client.get_status(&InvocationId::new()).await.is_err());
     let barrier = dir.join("barrier");
     let spawn = |role: &str, failpoint: &str| Process::spawn(servers, app_id, dir, role, failpoint);
 
