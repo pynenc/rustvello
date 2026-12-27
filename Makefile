@@ -160,6 +160,7 @@ bench-down: ## Stop and remove the benchmark containers and their volumes
 .PHONY: links
 links: ## Check repository-relative links in Markdown (offline, needs lychee)
 	@python3 scripts/check_repo_links.py
+	@python3 scripts/check_doc_versions.py
 	@lychee --config lychee.toml --no-progress --offline $(LINK_SOURCES)
 
 .PHONY: links-online
@@ -242,7 +243,7 @@ docs-install: ## Install rustvello documentation dependencies (uv docs group)
 docs-render: docs-install ## Render rustvello documentation to docs/_build/html
 	@echo "🚀 Building rustvello documentation"
 	@rm -rf docs/_build
-	@uv run --no-sync python -m sphinx -b html docs/ docs/_build/html
+	@uv run --no-sync python -m sphinx -W --keep-going -b html docs/ docs/_build/html
 	@echo "📖 Rustvello docs built — open docs/_build/html/index.html"
 
 .PHONY: docs

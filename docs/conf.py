@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -17,8 +18,10 @@ copyright = f"{current_year}, {author}"
 
 # -- General configuration ---------------------------------------------------
 extensions = [
+    "sphinx.ext.autodoc",
     "sphinx.ext.extlinks",
     "sphinx.ext.intersphinx",
+    "sphinx.ext.napoleon",
     "sphinx.ext.todo",
     "myst_parser",
     "sphinx_copybutton",
@@ -26,6 +29,16 @@ extensions = [
     "sphinx_inline_tabs",
     "sphinxcontrib.mermaid",
 ]
+
+# -- Python API page ---------------------------------------------------------
+# Read from the Python sources; the compiled module is replaced by a stand-in,
+# so building the docs never builds the extension.
+sys.path.insert(0, str(_cargo.parent / "py-rustvello"))
+autodoc_mock_imports = ["rustvello.rustvello"]
+autodoc_member_order = "bysource"
+autodoc_typehints = "description"
+autodoc_typehints_description_target = "documented"
+autodoc_preserve_defaults = True
 
 # -- Options for extlinks ----------------------------------------------------
 extlinks = {

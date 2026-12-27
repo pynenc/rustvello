@@ -2,6 +2,14 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
+## Unreleased
+
+- **New page: Python API.** Every public class and function, taken from the code
+  ([Python API](api/python.md)).
+- The Cargo snippets named version 0.16. They name the current version now, and a
+  check fails when a release forgets them. A warning in the documentation fails its
+  build.
+
 ## 0.18.0 - 2026-12-25
 
 Say what runs next when you submit: `then` and `when_all` replace group, chord and chain.
