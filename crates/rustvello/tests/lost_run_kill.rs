@@ -222,6 +222,12 @@ struct Process(Child);
 
 impl Process {
     fn spawn(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpoint: &str) -> Self {
+        // Printed when the case fails.
+        let stderr = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join("stderr.log"))
+            .unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", "lost_run_child", "--nocapture"])
@@ -233,7 +239,7 @@ impl Process {
             .env("RUSTVELLO_FAILPOINT", failpoint)
             .env("RUSTVELLO_BARRIER_FILE", dir.join("barrier"))
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         if let Some(rabbitmq) = &servers.rabbitmq {
             command.env("LOST_RUN_RABBITMQ", rabbitmq);
         }
@@ -249,10 +255,14 @@ impl Drop for Process {
     }
 }
 
-async fn until(what: &str, mut holds: impl AsyncFnMut() -> bool) {
+async fn until(what: &str, dir: &Path, mut holds: impl AsyncFnMut() -> bool) {
     let start = Instant::now();
     while !holds().await {
-        assert!(start.elapsed() < DEADLINE, "timed out: {what}");
+        assert!(
+            start.elapsed() < DEADLINE,
+            "timed out: {what}\n{}",
+            std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default()
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -330,7 +340,7 @@ async fn kill_at(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpo
     }
     if role == "recover" {
         let dead = spawn("work", "none");
-        until(&what, async || !starts(dir).is_empty()).await;
+        until(&what, dir, async || !starts(dir).is_empty()).await;
         drop(dead);
         std::fs::write(dir.join("unstuck"), "").unwrap();
     }
@@ -342,7 +352,7 @@ async fn kill_at(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpo
         },
         failpoint,
     );
-    until(&what, async || barrier.exists()).await;
+    until(&what, dir, async || barrier.exists()).await;
     drop(victim);
     if role.starts_with("submit") {
         // The caller tries again. It gets the run of the dead process, unless that
@@ -352,7 +362,7 @@ async fn kill_at(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpo
 
     let _survivor = spawn("work", "none");
     for run in &runs {
-        until(&what, async || {
+        until(&format!("{what}: end of {run}"), dir, async || {
             client.get_status(run).await.unwrap().is_terminal()
         })
         .await;
@@ -478,6 +488,11 @@ async fn lost_run_child() {
     let Ok(backend) = std::env::var("LOST_RUN_BACKEND") else {
         return;
     };
+    tracing_subscriber::fmt()
+        .with_env_filter("warn,rustvello=debug")
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .init();
     let servers = Servers {
         backend: match backend.as_str() {
             "mongodb" => "mongodb",
