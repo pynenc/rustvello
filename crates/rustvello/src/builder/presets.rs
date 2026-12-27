@@ -130,10 +130,9 @@ impl RustvelloBuilder {
 
     /// Use a RabbitMQ broker with the given AMQP URI and queue prefix.
     ///
-    /// Only sets the broker — orchestrator, state backend, payload store,
-    /// and trigger store must be provided separately (e.g. via `.redis()` or
-    /// `.sqlite()`). This matches the Python `pynenc_rabbitmq` plugin which
-    /// only provides a broker implementation.
+    /// Only sets the queue. The statuses, results and triggers go to MongoDB
+    /// (`.mongodb()` or `.mongo3()`), or stay in memory. The other databases keep
+    /// the queue and the status in one transaction, so they need their own queue.
     ///
     /// The connection is established during [`build()`](Self::build), not here.
     ///
@@ -145,7 +144,7 @@ impl RustvelloBuilder {
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let app = Rustvello::builder()
     ///     .rabbitmq("amqp://localhost:5672", "myapp")
-    ///     .redis("redis://127.0.0.1/", "my_app")
+    ///     .mongodb("mongodb://localhost:27017", "rustvello_db", "my_app")
     ///     .build().await?;
     /// # Ok(())
     /// # }

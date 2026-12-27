@@ -1,10 +1,10 @@
 //! End the attempt of a waiting workflow, and wake it with a signal.
 //!
-//! SQLite and PostgreSQL do each in one transaction. The other backends write
-//! one thing after another, and each side looks again after its last write: the
-//! suspend for a signal that arrived meanwhile, the signal for a workflow that
-//! began to wait meanwhile. A wake-up lost in a crash is found by sending the
-//! signal again, or by [`RECHECK`].
+//! Most backends do each in one transaction. The others write one thing after
+//! another, and each side looks again after its last write: the suspend for a signal
+//! that arrived meanwhile, the signal for a workflow that began to wait meanwhile. A
+//! suspend cut short by a crash is finished by the note of `queueing.rs`; a wake-up
+//! lost with the sender of a signal by sending it again, or by [`RECHECK`].
 
 use std::time::Duration;
 
@@ -111,7 +111,9 @@ impl Orchestrator {
         }
 
         // The status write checks that this attempt still owns the run, so
-        // everything else comes after it.
+        // everything else comes after it. A process that dies in between leaves
+        // the note, without the delay: the body runs again and waits again.
+        let mut noted = None;
         if let Some(publication) = publication {
             publication
                 .change(
@@ -122,6 +124,11 @@ impl Orchestrator {
                 )
                 .await?;
         } else {
+            let (queue, priority) = (&config.queue, config.priority);
+            noted = Some(
+                self.note_queueing(invocation_id, task_id, queue, priority, Duration::ZERO)
+                    .await?,
+            );
             let record = self
                 .backends
                 .invocation_control
@@ -135,17 +142,21 @@ impl Orchestrator {
             .state_backend
             .set_workflow_data(invocation_id, WAITING_KEY, &stored)
             .await?;
-        self.route_waiting(
-            invocation_id,
-            task_id,
-            &config.queue,
-            config.priority,
-            delay,
-        )
-        .await?;
+        if let Some(intent) = &noted {
+            self.queue_noted(intent, delay).await?;
+        } else {
+            self.queue(
+                invocation_id,
+                task_id,
+                &config.queue,
+                config.priority,
+                delay,
+            )
+            .await?;
+        }
         if let Some(key) = signal_key {
             if self.has_workflow_data(invocation_id, &key).await? {
-                self.route_waiting(
+                self.queue(
                     invocation_id,
                     task_id,
                     &config.queue,
@@ -217,7 +228,7 @@ impl Orchestrator {
                 state.get_workflow_data(workflow_id, WAITING_KEY).await?
             {
                 let route: WaitingRoute = serde_json::from_str(&text).map_err(serialization)?;
-                self.route_waiting(
+                self.queue(
                     workflow_id,
                     &invocation.task_id,
                     &route.queue,
@@ -245,26 +256,6 @@ impl Orchestrator {
             .get_workflow_data(id, key)
             .await?;
         Ok(value.is_some())
-    }
-
-    async fn route_waiting(
-        &self,
-        invocation_id: &InvocationId,
-        task_id: &TaskId,
-        queue: &str,
-        priority: f64,
-        delay: Duration,
-    ) -> RustvelloResult<()> {
-        let broker = &self.backends.broker;
-        if delay.is_zero() {
-            broker
-                .route_invocation_with_options(invocation_id, Some(task_id), queue, priority)
-                .await
-        } else {
-            broker
-                .route_invocation_after(invocation_id, Some(task_id), queue, priority, delay)
-                .await
-        }
     }
 }
 

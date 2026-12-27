@@ -125,22 +125,15 @@ impl Orchestrator {
                 )
                 .await;
         }
-        self.set_invocation_status_with_context(
+        self.retry_noted(
             invocation_id,
-            InvocationStatus::Retry,
             runner_id,
             task_id,
             arguments,
+            (queue_name, priority),
+            delay,
         )
-        .await?;
-        self.backends
-            .invocation_control
-            .increment_invocation_retries(invocation_id)
-            .await?;
-        self.backends
-            .broker
-            .route_invocation_after(invocation_id, Some(task_id), queue_name, priority, delay)
-            .await
+        .await
     }
 
     /// Cancel an invocation that has not finished yet.

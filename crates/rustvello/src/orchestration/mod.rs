@@ -16,6 +16,7 @@ mod dispatch;
 pub(crate) mod joins;
 mod maintenance;
 mod parking;
+mod queueing;
 mod rate;
 mod retention;
 mod retrieval;
@@ -32,6 +33,7 @@ pub use routing::RouteCallResult;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustvello_core::broker::Broker;
 use rustvello_core::error::{RustvelloResult, TaskError};
@@ -476,9 +478,18 @@ impl Orchestrator {
         runner_id: &RunnerId,
     ) -> RustvelloResult<RatedClaim> {
         let claim = match candidate.rate.as_deref() {
-            Some(rate) => self.start_rated(candidate, runner_id, rate).await?,
-            None => RatedClaim::started(self.set_pending(candidate, runner_id).await?, None),
+            Some(rate) => self.start_rated(candidate, runner_id, rate).await,
+            None => self
+                .set_pending(candidate, runner_id)
+                .await
+                .map(|record| RatedClaim::started(record, None)),
         };
+        if claim.as_ref().err().is_none_or(queueing::is_final_refusal) {
+            let id = &candidate.invocation_id;
+            rustvello_core::failpoints::boundary("take.pending", id.as_str()).await?;
+            self.settle(id, candidate.entry).await;
+        }
+        let claim = claim?;
         if matches!(claim, RatedClaim::Started { .. }) {
             self.confirm_place(candidate, runner_id).await?;
         }
@@ -646,11 +657,22 @@ impl Orchestrator {
             }
             return Ok(());
         }
-        for (inv_dto, call_dto) in invocations {
+        let mut noted = Vec::with_capacity(invocations.len());
+        for ((inv_dto, call_dto), (queue, priority)) in invocations.iter().zip(routes) {
             self.backends
                 .state_backend
                 .upsert_invocation(inv_dto, call_dto)
                 .await?;
+            noted.push(
+                self.note_queueing(
+                    &inv_dto.invocation_id,
+                    &inv_dto.task_id,
+                    queue,
+                    *priority,
+                    Duration::ZERO,
+                )
+                .await?,
+            );
 
             let record = self
                 .backends
@@ -674,16 +696,8 @@ impl Orchestrator {
             }
         }
 
-        for ((invocation, _), (queue_name, priority)) in invocations.iter().zip(routes) {
-            self.backends
-                .broker
-                .route_invocation_with_options(
-                    &invocation.invocation_id,
-                    Some(&invocation.task_id),
-                    queue_name,
-                    *priority,
-                )
-                .await?;
+        for intent in &noted {
+            self.queue_noted(intent, Duration::ZERO).await?;
         }
         Ok(())
     }
@@ -976,6 +990,30 @@ impl Orchestrator {
                 )
                 .await;
         }
+        self.retry_noted(
+            invocation_id,
+            runner_id,
+            task_id,
+            arguments,
+            (queue_name, priority),
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    /// Retry without a transaction, not before `delay`.
+    async fn retry_noted(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+        task_id: &TaskId,
+        arguments: BTreeMap<String, Payload>,
+        (queue, priority): (&str, f64),
+        delay: Duration,
+    ) -> RustvelloResult<()> {
+        let intent = self
+            .note_queueing(invocation_id, task_id, queue, priority, delay)
+            .await?;
         self.set_invocation_status_with_context(
             invocation_id,
             InvocationStatus::Retry,
@@ -984,17 +1022,11 @@ impl Orchestrator {
             arguments,
         )
         .await?;
-
         self.backends
             .invocation_control
             .increment_invocation_retries(invocation_id)
             .await?;
-
-        self.backends
-            .broker
-            .route_invocation_with_options(invocation_id, Some(task_id), queue_name, priority)
-            .await?;
-        Ok(())
+        self.queue_noted(&intent, delay).await
     }
 
     // -----------------------------------------------------------------------

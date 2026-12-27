@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use rustvello_core::broker::{Delivery, MAX_WAITED_IDS};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::failpoints;
 use rustvello_core::orchestrator::{claim_refused, require_not_started, PLACE_GRACE};
 use rustvello_core::rate::RateRequest;
 use rustvello_proto::call::SerializedArguments;
@@ -326,12 +327,17 @@ impl Orchestrator {
         delivery: Delivery,
     ) -> RustvelloResult<Option<Candidate>> {
         let (invocation_id, entry) = (delivery.invocation_id, delivery.entry);
-        // With its entry the claim itself refuses a retry that is not due.
-        let not_started = entry.is_none() && self.is_not_started(&invocation_id).await?;
+        failpoints::boundary("take.delivered", invocation_id.as_str()).await?;
+        // In a transaction the claim itself refuses, by the entry, a retry that is
+        // not due.
+        let by_entry = entry.is_some() && self.publication()?.is_some();
+        let not_started = !by_entry && self.is_not_started(&invocation_id).await?;
         let Admission::Admitted(admitted) = self
             .admit_candidate(config, task_catalog, &invocation_id)
             .await?
         else {
+            failpoints::boundary("take.refused", invocation_id.as_str()).await?;
+            self.settle(&invocation_id, entry).await;
             return Ok(None);
         };
         Ok(Some(Candidate {

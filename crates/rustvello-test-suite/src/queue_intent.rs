@@ -103,7 +103,11 @@ pub async fn test_only_its_own_note_is_dropped(b: BackendTriple) {
         .await
         .unwrap();
     let open = store.open(Utc::now(), None, 10).await.unwrap();
-    assert_eq!(open, [second.clone()], "one note per run, the last one");
+    assert_eq!(
+        open,
+        std::slice::from_ref(&second),
+        "one note per run, the last one"
+    );
     store
         .clear(&second.invocation_id, second.token)
         .await
