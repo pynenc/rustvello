@@ -504,7 +504,10 @@ id, trace carrier, workflow context) with `{"ok": true, "result": ...}` or
 exactly as for in-process execution; a child that dies mid-task is reported as
 `WorkerProcessCrashed` and replaced. Before its answer, a child whose task waits for
 other runs writes `{"event": "wait", "on": [ids]}`, and `{"event": "resume"}` when the wait is
-over; each `wait` replaces the one before. `py-rustvello` uses this executor for
+over; each `wait` replaces the one before. A workflow body saves its steps through the
+child's own connection to the backend, fenced by the attempt the runner stored; when it
+sleeps or waits for a signal, the child answers `{"ok": false, "suspended": {...}}` and the
+runner suspends the workflow. `py-rustvello` uses this executor for
 `App.run(num_processes=N)` with `python -m rustvello.worker --child` as the
 child command, so N CPU-bound Python tasks run on N cores while claiming,
 heartbeats, recovery and trigger evaluation stay in the Rust control plane.

@@ -10,7 +10,9 @@ Two entry points share this module:
   stdin/stdout (see ``crates/rustvello/src/runner/executor/subprocess.rs``): it prints a
   ready line after importing the app, then answers one request per line. Anything the
   task prints goes to stderr so the protocol stream stays clean. A body that waits for
-  other runs is announced in lines before its answer; see :class:`WaitLines`.
+  other runs is announced in lines before its answer; see :class:`WaitLines`. A workflow
+  saves its steps from here, through the app's own backend. When it sleeps or waits for
+  a signal, the answer says so, and the runner puts it back in its queue.
 
 A request's ``deadline_ms`` arms ``SIGALRM`` for the attempt's deadline. Its handler
 raises ``rustvello.TaskTimeoutError`` inside a running synchronous body (interrupting
@@ -172,6 +174,29 @@ def _disarm_deadline(armed: bool) -> None:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
+def _workflow_of(request: dict[str, Any]) -> tuple[str, str, str | None, int] | None:
+    workflow = request.get("workflow")
+    if workflow is None:
+        return None
+    return (
+        workflow["workflow_id"],
+        workflow["workflow_type"],
+        workflow.get("parent_id"),
+        int(workflow.get("depth") or 0),
+    )
+
+
+def _shared_state_backend(app: App) -> Any:
+    """The state backend this process shares with the runner; ``None`` for memory.
+
+    Steps saved in this process's own memory would be lost without a word, so
+    ``workflow_root()`` refuses to work without a shared one.
+    """
+    if app.backend == "memory" or app._backend_objects is None:
+        return None
+    return app._backend_objects["state_backend"]
+
+
 def execute_request(
     app: App, request: dict[str, Any], write_line: Callable[[str], None] | None = None
 ) -> dict[str, Any]:
@@ -180,10 +205,15 @@ def execute_request(
     ``write_line`` sends the lines that come before the response (:class:`WaitLines`).
     """
     from rustvello.app import _report_wait, _run_python_task
-    from rustvello.rustvello import clear_current_invocation_context, set_current_invocation_context
+    from rustvello.rustvello import (
+        clear_current_invocation_context,
+        get_current_suspension,
+        set_current_invocation_context,
+    )
 
     if request.get("protocol") != PROTOCOL_VERSION:
         return _error_response(ValueError(f"unsupported worker protocol {request.get('protocol')!r}"))
+    suspension: str | None = None
     try:
         handle = app.get_task(f"{request.get('language', 'python')}::{request['module']}.{request['name']}")
         set_current_invocation_context(
@@ -195,6 +225,9 @@ def execute_request(
             parent_invocation_id=request.get("parent_invocation_id"),
             traceparent=request.get("traceparent"),
             tracestate=request.get("tracestate"),
+            workflow=_workflow_of(request),
+            is_workflow_defining=bool(request.get("is_workflow_defining")),
+            state_backend=_shared_state_backend(app),
         )
         waits = WaitLines(write_line) if write_line is not None else None
         reporting = _report_wait.set(waits.begin if waits is not None else None)
@@ -206,12 +239,18 @@ def execute_request(
             _report_wait.reset(reporting)
             if waits is not None:
                 waits.close()
+            suspension = get_current_suspension()
             clear_current_invocation_context()
     except BaseException as exc:  # noqa: BLE001 - every failure must reach the executor as a response
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
-        return _error_response(exc)
-    return {"ok": True, "result": result}
+        response = _error_response(exc)
+    else:
+        response = {"ok": True, "result": result}
+    if suspension is not None:
+        # The workflow waits, whatever its body returned or raised.
+        return {"ok": False, "suspended": json.loads(suspension)}
+    return response
 
 
 def serve(app: App, requests: IO[str], responses: IO[str]) -> None:

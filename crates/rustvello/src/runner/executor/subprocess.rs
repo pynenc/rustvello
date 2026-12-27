@@ -9,8 +9,9 @@
 //! - worker start: the worker prints `{"ready": true, ...}` once it can execute;
 //! - request: `{"protocol": 1, "invocation_id", "task_id", "language", "module",
 //!   "name", "args": {key: json}, "num_retries", "parent_invocation_id",
-//!   "traceparent", "tracestate", "workflow": {...} | null,
-//!   "is_workflow_defining", "deadline_ms": <ms> | null}`;
+//!   "traceparent", "tracestate", "workflow": {"workflow_id", "workflow_type",
+//!   "parent_id", "depth"} | null, "is_workflow_defining", "deadline_ms": <ms> |
+//!   null}`;
 //! - while the body runs, any number of event lines: `{"event": "wait", "on":
 //!   ["<invocation id>", ...]}` when it waits for other runs, and `{"event":
 //!   "resume"}` when it waits for nothing any more. A new `wait` replaces the one
@@ -18,7 +19,13 @@
 //! - response: `{"ok": true, "result": "<json>"}` or `{"ok": false, ...}`
 //!   with the error report read by
 //!   [`task_error_from_report`](rustvello_core::error::task_error_from_report)
-//!   (`error_type`, `message`, `traceback`, `error_types`, `retry`).
+//!   (`error_type`, `message`, `traceback`, `error_types`, `retry`). A workflow that
+//!   sleeps or waits for a signal answers `{"ok": false, "suspended": {"kind",
+//!   "name", "until"}}` ([`Suspended`]) and is no failure.
+//!
+//! The body of a workflow saves its steps itself, through the worker's own
+//! connection to the backend. `traceparent` and `tracestate` identify the attempt
+//! there: once a newer attempt has begun, the worker can no longer save a step.
 //!
 //! `deadline_ms` is the time left until the attempt's execution deadline when
 //! the request is sent (at least 1), or `null` without a deadline. The worker
@@ -40,6 +47,7 @@ use tokio::sync::{Mutex, Semaphore};
 use rustvello_core::context::{current_attempt_signal, InvocationContext, RunnerContext};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::payload::expect_inline;
+use rustvello_core::steps::{StepCounter, Suspended};
 use rustvello_core::task::DynTask;
 use rustvello_core::waiting::WaitGuard;
 use rustvello_proto::call::SerializedArguments;
@@ -123,6 +131,21 @@ fn wait_targets(event: &serde_json::Value) -> Vec<InvocationId> {
         .filter_map(serde_json::Value::as_str)
         .map(InvocationId::from_string)
         .collect()
+}
+
+/// The sleep or the signal that ended the attempt, when the response names one.
+fn suspension(response: &serde_json::Value) -> RustvelloResult<Option<Suspended>> {
+    response
+        .get("suspended")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            serde_json::from_value(value.clone()).map_err(|error| {
+                worker_crash(format!(
+                    "worker sent an invalid suspension ({error}): {value}"
+                ))
+            })
+        })
+        .transpose()
 }
 
 impl SubprocessExecutor {
@@ -252,6 +275,7 @@ impl SubprocessExecutor {
                 "workflow_id": workflow.workflow_id.to_string(),
                 "workflow_type": workflow.workflow_type.to_string(),
                 "parent_id": workflow.parent_id.as_ref().map(ToString::to_string),
+                "depth": workflow.depth,
             })
         });
         Ok(serde_json::json!({
@@ -273,7 +297,13 @@ impl SubprocessExecutor {
         .to_string())
     }
 
-    async fn round_trip(worker: &mut WorkerProcess, request: &str) -> RustvelloResult<String> {
+    /// Send the request and read the answer. `steps` is the runner's side of the
+    /// attempt: it learns here that the body was suspended.
+    async fn round_trip(
+        worker: &mut WorkerProcess,
+        request: &str,
+        steps: &StepCounter,
+    ) -> RustvelloResult<String> {
         worker
             .stdin
             .write_all(request.as_bytes())
@@ -290,6 +320,11 @@ impl SubprocessExecutor {
             .await
             .map_err(|error| worker_crash(format!("cannot flush worker stdin: {error}")))?;
         let response = Self::read_response(worker).await?;
+        if let Some(suspended) = suspension(&response)? {
+            let waiting = suspended.name.clone();
+            steps.suspend(suspended);
+            return Err(RustvelloError::WorkflowSuspended { waiting });
+        }
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
             return Ok(response
                 .get("result")
@@ -390,7 +425,7 @@ impl TaskExecutor for SubprocessExecutor {
                     return Err(error);
                 }
             };
-        let outcome = Self::round_trip(&mut worker, &request).await;
+        let outcome = Self::round_trip(&mut worker, &request, &invocation_context.steps).await;
         match &outcome {
             // Protocol or process failures leave the worker unusable: drop it (kill_on_drop).
             Err(RustvelloError::TaskExecution { error_type, .. })
@@ -533,6 +568,96 @@ mod tests {
             .unwrap();
         let left: u64 = left.parse().unwrap();
         assert!((20_000..=30_000).contains(&left), "deadline_ms = {left}");
+    }
+
+    #[test]
+    fn request_carries_the_workflow() {
+        use rustvello_proto::invocation::WorkflowIdentity;
+
+        let request = |context: &InvocationContext| -> serde_json::Value {
+            let text = SubprocessExecutor::request_json(
+                task().as_ref(),
+                &SerializedArguments::new(),
+                context,
+                None,
+            )
+            .unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let mut context = invocation(0);
+        let plain = request(&context);
+        assert_eq!(plain["workflow"], serde_json::Value::Null);
+        assert_eq!(plain["is_workflow_defining"], false);
+
+        let root = InvocationId::from_string("root");
+        context.workflow = Some(WorkflowIdentity::child(
+            root.clone(),
+            TaskId::for_language(TaskLanguage::Python, "mod", "flow"),
+            root,
+            2,
+        ));
+        context.is_workflow_defining = true;
+        let member = request(&context);
+        assert_eq!(
+            member["workflow"],
+            serde_json::json!({
+                "workflow_id": "root",
+                "workflow_type": "python::mod.flow",
+                "parent_id": "root",
+                "depth": 2,
+            })
+        );
+        assert_eq!(member["is_workflow_defining"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_suspended_body_suspends_the_attempt_and_keeps_the_worker() {
+        use rustvello_core::suspension::WaitKind;
+
+        let Some(command) = python_worker(
+            "for line in sys.stdin:\n    print(json.dumps({'ok': False, 'suspended': {'kind': 'sleep', 'name': 'nap', 'until': '2030-01-02T03:04:05.006Z'}}), flush=True)",
+        ) else {
+            return;
+        };
+        let executor = SubprocessExecutor::new(spec(command), 1);
+        let context = invocation(0);
+        let steps = context.steps.clone();
+        let error = executor
+            .execute(task(), SerializedArguments::new(), context, runner())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, RustvelloError::WorkflowSuspended { waiting } if waiting == "nap"),
+            "{error:?}"
+        );
+        let suspended = steps.suspended().expect("the runner's side knows");
+        assert_eq!(suspended.kind, WaitKind::Sleep);
+        assert_eq!(suspended.name, "nap");
+        assert_eq!(
+            suspended.until.map(|until| until.timestamp_millis()),
+            Some(1_893_553_445_006)
+        );
+        assert_eq!(executor.idle.lock().await.len(), 1);
+    }
+
+    #[test]
+    fn a_suspension_is_optional_and_checked() {
+        let none = [
+            serde_json::json!({"ok": true, "result": "1"}),
+            serde_json::json!({"ok": true, "result": "1", "suspended": null}),
+        ];
+        for response in &none {
+            assert_eq!(suspension(response).unwrap(), None);
+        }
+        // A signal without a deadline has no end.
+        let signal = serde_json::json!({"suspended": {"kind": "signal", "name": "go"}});
+        assert_eq!(suspension(&signal).unwrap().unwrap().until, None);
+        let unknown = serde_json::json!({"suspended": {"kind": "moon", "name": "go"}});
+        let error = suspension(&unknown).unwrap_err();
+        assert!(
+            matches!(&error, RustvelloError::TaskExecution { error_type, .. } if error_type == "WorkerProcessCrashed"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

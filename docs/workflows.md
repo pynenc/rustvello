@@ -24,14 +24,6 @@ macro does. It also marks the invocation as workflow-defining and guarantees
 blocking execution, which allows the synchronous function to use persistent
 deterministic operations safely.
 
-```{important}
-In Python, a workflow needs a worker with threads: `--workers N`, or `app.run()` without
-`num_processes`. In a worker with `--processes` it fails with "is not a workflow member".
-Give workflows a queue of their own, for example `@app.workflow(queue="workflows")` and a
-second worker with `--queues workflows --workers 4`. The tasks it submits can run in
-worker processes.
-```
-
 ## Identity rules
 
 | Submission                    | Result                                          |
@@ -315,8 +307,15 @@ ID of the running invocation.
 Workflows need a runner (`app.run()` or `python -m rustvello.worker`). With
 `dev_mode_force_sync=True` the body runs inline without an invocation context,
 so `workflow_root()` raises `RustvelloError` ("workflow context is unavailable").
-The same happens in the worker processes of `app.run(num_processes=...)`: for
-workflows that use `workflow_root()`, start several workers instead.
+
+Workflows work the same in threads (`--workers N`) and in worker processes
+(`--processes N`), with two things to know about processes:
+
+- They need a database backend. The memory backend cannot be shared between
+  processes, so there `workflow_root()` raises `ConfigurationError`.
+- A process that dies in the body, for example killed for its memory use, is a
+  failed attempt (`WorkerProcessCrashed`). Set `max_retries` so that the workflow
+  runs again; its finished steps return their saved results.
 
 [Pydantic AI agents](pydantic_ai.md) can run in a workflow with every model request
 and tool call saved as a step.

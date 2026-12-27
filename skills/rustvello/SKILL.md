@@ -286,8 +286,8 @@ A wait holds no worker, survives crashes and uses up no retry. The body is left
 with `WorkflowSuspended` and runs again from the top when the wait is over, so put
 every effect in a step and never catch `BaseException` around a wait. In an
 `async def` workflow use `await root.sleep_async(...)` and
-`await root.wait_signal_async(...)`. Do not run these workflows with
-`app.run(num_processes=...)`. The stored status of a waiting workflow is `RETRY`;
+`await root.wait_signal_async(...)`. With `app.run(num_processes=...)` a workflow
+needs a database backend, not memory. The stored status of a waiting workflow is `RETRY`;
 `rustvello status <id>` and the dashboard say what it waits for.
 
 ### Pydantic AI agents

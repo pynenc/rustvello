@@ -6,11 +6,12 @@ use chrono::DateTime;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
+use rustvello_core::context::get_invocation_context;
 use rustvello_core::error::RustvelloError;
 use rustvello_core::steps::{PendingStep, StepSlot, StepStart};
 use rustvello_core::workflow::WorkflowRoot;
 
-use crate::error::to_py_err;
+use crate::error::{to_py_err, ConfigurationError};
 
 /// Root-scoped deterministic operations for a running workflow invocation.
 ///
@@ -191,7 +192,33 @@ pub fn workflow_root(py: Python<'_>) -> PyResult<PyWorkflowRoot> {
     let _running = crate::running::adopt(py);
     WorkflowRoot::current()
         .map(|inner| PyWorkflowRoot { inner })
-        .map_err(to_py_err)
+        .map_err(|error| match error {
+            // Only a worker process runs a body without a state backend.
+            RustvelloError::WorkflowContextUnavailable if get_invocation_context().is_some() => {
+                ConfigurationError::new_err(
+                    "a workflow in a worker process needs a database backend: the memory backend \
+                     cannot be shared between processes. Use a database (SQLite is enough on one \
+                     machine), or a worker with threads (--workers N instead of --processes N)",
+                )
+            }
+            error => to_py_err(error),
+        })
+}
+
+/// What the workflow of this thread has to wait for, as JSON, once a sleep or a
+/// signal ended its body. A worker process sends it to the runner.
+#[pyfunction]
+pub fn get_current_suspension() -> PyResult<Option<String>> {
+    get_invocation_context()
+        .and_then(|context| context.steps.suspended())
+        .map(|suspended| {
+            serde_json::to_string(&suspended).map_err(|error| {
+                to_py_err(RustvelloError::Serialization {
+                    message: error.to_string(),
+                })
+            })
+        })
+        .transpose()
 }
 
 #[cfg(test)]

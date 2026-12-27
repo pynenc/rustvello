@@ -38,7 +38,7 @@ WAYS = [
     scope="module", params=[("memory", "threads"), ("sqlite", "threads"), ("sqlite", "processes")], ids="-".join
 )
 def pool(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Any]:
-    """The tasks of ``_pool_app`` with a worker of two slots; its ``workers`` says which kind."""
+    """The tasks of ``_pool_app`` with a worker of two slots."""
     backend, workers = request.param
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("RUSTVELLO_TEST_POOL_BACKEND", backend)
@@ -47,7 +47,6 @@ def pool(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactor
         # The app reads the environment when it is imported, here and in other test files.
         patch.delitem(sys.modules, "_pool_app", raising=False)
         module: Any = importlib.import_module("_pool_app")
-        module.workers = workers
         module.app.config.broker_queues = ["default", "cpu"]
         module.app.config.runner_queues = ["cpu"]
         size = {"num_processes": SLOTS} if workers == "processes" else {"num_workers": SLOTS}
@@ -61,8 +60,6 @@ def pool(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactor
 
 @pytest.mark.parametrize("way", WAYS)
 def test_more_waiting_parents_than_slots(pool: Any, way: str) -> None:
-    if way == "by_submit_step" and pool.workers == "processes":
-        pytest.skip("workflow_root() needs a worker with threads")
     parents = [getattr(pool, way)(n) for n in range(PARENTS)]
     assert pool.app.wait_results(parents, timeout=LIMIT_SECONDS) == [4 * n for n in range(PARENTS)]
 
