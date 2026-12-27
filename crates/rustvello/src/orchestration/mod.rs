@@ -17,6 +17,8 @@ pub(crate) mod joins;
 mod maintenance;
 mod parking;
 mod queueing;
+#[cfg(test)]
+mod queueing_tests;
 mod rate;
 mod retention;
 mod retrieval;
