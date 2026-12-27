@@ -3,15 +3,15 @@
 //! Each function tests a specific behavior of the [`TriggerStore`] trait.
 //! Backend crates call these with their concrete implementation.
 
-use chrono::Utc;
-use rustvello_core::trigger::TriggerStore;
-use rustvello_proto::identifiers::TaskId;
+use chrono::{DateTime, Duration, SubsecRound, Utc};
+use rustvello_core::trigger::{NotedReport, ReportNote, TriggerStore};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::InvocationStatus;
 use rustvello_proto::trigger::{
     ConditionContext, ConditionId, CronCondition, EventCondition, EventContext, EventQuery,
-    EventRecord, ExceptionCondition, ResultCondition, StatusCondition, TriggerCondition,
-    TriggerDefinitionDTO, TriggerDefinitionId, TriggerLogic, TriggerRunId, TriggerRunParticipant,
-    TriggerRunQuery, TriggerRunRecord, ValidCondition,
+    EventRecord, ExceptionCondition, ResultCondition, StatusCondition, StatusContext,
+    TriggerCondition, TriggerDefinitionDTO, TriggerDefinitionId, TriggerLogic, TriggerRunId,
+    TriggerRunParticipant, TriggerRunQuery, TriggerRunRecord, ValidCondition,
 };
 
 use crate::helpers::test_task_id;
@@ -161,6 +161,137 @@ pub async fn test_valid_condition_lifecycle(store: &dyn TriggerStore) {
     store.clear_valid_conditions(&[vc_id]).await.unwrap();
     let vcs = store.get_valid_conditions().await.unwrap();
     assert!(vcs.is_empty());
+}
+
+fn event_condition(key: &str, event_id: &str) -> ValidCondition {
+    ValidCondition::with_key(
+        ConditionId::from("repeated".to_string()),
+        ConditionContext::Event(EventContext {
+            event_id: event_id.to_string(),
+            event_code: "test".to_string(),
+            payload: serde_json::json!({}),
+        }),
+        key,
+    )
+}
+
+/// Recording a condition again changes nothing, neither before nor after it was
+/// consumed: a report repeated after a crash must not fire twice.
+pub async fn test_repeated_valid_condition(store: &dyn TriggerStore) {
+    let first = event_condition("slot_1", "first");
+    let again = event_condition("slot_1", "again");
+    let next = event_condition("slot_2", "next");
+    assert_eq!(first.valid_condition_id, again.valid_condition_id);
+
+    store.record_valid_condition(&first).await.unwrap();
+    store.record_valid_condition(&again).await.unwrap();
+    let valid = store.get_valid_conditions().await.unwrap();
+    assert_eq!(valid.len(), 1);
+    let ConditionContext::Event(event) = &valid[0].context else {
+        panic!("another context: {:?}", valid[0].context);
+    };
+    assert_eq!(event.event_id, "first");
+
+    let used = [first.valid_condition_id.clone()];
+    store.clear_valid_conditions(&used).await.unwrap();
+    store.record_valid_condition(&again).await.unwrap();
+    assert!(store.get_valid_conditions().await.unwrap().is_empty());
+    // Forgetting older ones keeps this one.
+    let long_ago = Utc::now() - Duration::days(1);
+    assert_eq!(store.forget_consumed_conditions(long_ago).await.unwrap(), 0);
+    store.clear_valid_conditions(&used).await.unwrap();
+    store.record_valid_condition(&again).await.unwrap();
+    assert!(store.get_valid_conditions().await.unwrap().is_empty());
+
+    // Forgetting consumed conditions leaves the ones still to use.
+    store.record_valid_condition(&next).await.unwrap();
+    store
+        .forget_consumed_conditions(Utc::now() + Duration::days(1))
+        .await
+        .unwrap();
+    let valid = store.get_valid_conditions().await.unwrap();
+    assert_eq!(valid.len(), 1);
+    assert_eq!(valid[0].valid_condition_id, next.valid_condition_id);
+}
+
+fn report_note(note_id: &str, noted_at: DateTime<Utc>) -> ReportNote {
+    let invocation_id = InvocationId::from_string("noted-run");
+    ReportNote {
+        note_id: note_id.to_string(),
+        invocation_id: invocation_id.clone(),
+        runner_id: RunnerId::from_string("noted-runner"),
+        status: InvocationStatus::Success,
+        reports: vec![NotedReport {
+            context: ConditionContext::Status(StatusContext {
+                invocation_id,
+                task_id: test_task_id("noted"),
+                status: InvocationStatus::Success,
+                arguments: std::collections::BTreeMap::new(),
+            }),
+            condition_ids: vec![ConditionId::from("c1".to_string())],
+        }],
+        noted_at,
+    }
+}
+
+async fn open_note_ids(
+    store: &dyn TriggerStore,
+    noted_before: DateTime<Utc>,
+    skip: usize,
+    limit: usize,
+) -> Vec<String> {
+    store
+        .open_reports(noted_before, skip, limit)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|note| note.note_id)
+        .collect()
+}
+
+/// Notes of status changes: stored, listed by age, dropped.
+pub async fn test_report_notes(store: &dyn TriggerStore) {
+    let start = Utc::now().trunc_subsecs(3) - Duration::seconds(100);
+    let at = |seconds: i64| start + Duration::seconds(seconds);
+    let notes = [("second", 20), ("third", 30), ("first", 10)];
+    for (note_id, seconds) in notes {
+        let note = report_note(note_id, at(seconds));
+        store.note_report(&note).await.unwrap();
+    }
+
+    assert_eq!(
+        open_note_ids(store, at(100), 0, 10).await,
+        ["first", "second", "third"]
+    );
+    assert_eq!(
+        open_note_ids(store, at(20), 0, 10).await,
+        ["first", "second"]
+    );
+    assert_eq!(open_note_ids(store, at(100), 1, 1).await, ["second"]);
+    assert!(open_note_ids(store, at(100), 3, 10).await.is_empty());
+    assert!(open_note_ids(store, at(9), 0, 10).await.is_empty());
+
+    let note = store.open_reports(at(10), 0, 1).await.unwrap().remove(0);
+    assert_eq!(note.invocation_id.as_str(), "noted-run");
+    assert_eq!(note.runner_id.as_str(), "noted-runner");
+    assert_eq!(note.status, InvocationStatus::Success);
+    assert_eq!(note.noted_at, at(10));
+    assert_eq!(note.reports.len(), 1);
+    assert_eq!(note.reports[0].condition_ids[0].as_str(), "c1");
+    assert!(matches!(
+        note.reports[0].context,
+        ConditionContext::Status(_)
+    ));
+
+    store.clear_report("second").await.unwrap();
+    store.clear_report("second").await.unwrap();
+    assert_eq!(
+        open_note_ids(store, at(100), 0, 10).await,
+        ["first", "third"]
+    );
+
+    store.purge().await.unwrap();
+    assert!(open_note_ids(store, at(100), 0, 10).await.is_empty());
 }
 
 /// Cron execution with optimistic locking.
@@ -710,6 +841,18 @@ macro_rules! trigger_suite {
         }
 
         #[tokio::test]
+        async fn suite_trigger_repeated_valid_condition() {
+            let store = $setup;
+            $crate::trigger::test_repeated_valid_condition(&store).await;
+        }
+
+        #[tokio::test]
+        async fn suite_trigger_report_notes() {
+            let store = $setup;
+            $crate::trigger::test_report_notes(&store).await;
+        }
+
+        #[tokio::test]
         async fn suite_trigger_run_outbox() {
             let store = $setup;
             $crate::trigger::test_trigger_run_outbox(&store).await;
@@ -841,6 +984,20 @@ macro_rules! async_trigger_suite {
         async fn suite_trigger_monitoring_records() {
             let (_c, store) = $setup.await;
             $crate::trigger::test_monitoring_records(&store).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_trigger_repeated_valid_condition() {
+            let (_c, store) = $setup.await;
+            $crate::trigger::test_repeated_valid_condition(&store).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_trigger_report_notes() {
+            let (_c, store) = $setup.await;
+            $crate::trigger::test_report_notes(&store).await;
         }
 
         #[tokio::test]

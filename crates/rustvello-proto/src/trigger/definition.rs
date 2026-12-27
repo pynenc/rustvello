@@ -54,7 +54,7 @@ impl TriggerDefinitionDTO {
 /// Stored in the trigger store until the trigger definition is evaluated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidCondition {
-    /// Unique ID: "valid_{condition_id}_{context_id}"
+    /// Unique ID: "valid_{condition_id}_{context_id}", or see [`Self::with_key`].
     pub valid_condition_id: String,
     pub condition_id: ConditionId,
     pub context: ConditionContext,
@@ -63,7 +63,13 @@ pub struct ValidCondition {
 impl ValidCondition {
     pub fn new(condition_id: ConditionId, context: ConditionContext) -> Self {
         let context_id = context.context_id();
-        let valid_condition_id = format!("valid_{}_{}", condition_id.0, context_id);
+        Self::with_key(condition_id, context, &context_id)
+    }
+
+    /// A valid condition named by what satisfied it, for example one time slot of a
+    /// schedule: whoever reports the same thing again records the same id.
+    pub fn with_key(condition_id: ConditionId, context: ConditionContext, key: &str) -> Self {
+        let valid_condition_id = format!("valid_{}_{}", condition_id.0, key);
         Self {
             valid_condition_id,
             condition_id,

@@ -45,13 +45,14 @@ use rustvello_core::payload::PayloadManager;
 use rustvello_core::publication::{PublicationChange, PublicationRoute, RuntimePublication};
 use rustvello_core::rate::RatedClaim;
 use rustvello_core::state_backend::StateBackend;
-use rustvello_core::trigger::TriggerManager;
+use rustvello_core::trigger::{ReportNote, TriggerManager};
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
+use rustvello_proto::trigger::{ConditionContext, ExceptionContext, ResultContext, StatusContext};
 
 use crate::task_catalog::TaskCatalog;
 
@@ -411,10 +412,11 @@ impl Orchestrator {
 
     /// Atomic status transition with all side-effects and explicit trigger context.
     ///
-    /// 1. Atomic status transition (validates state machine)
-    /// 2. If terminal: release waiters + schedule auto-purge
-    /// 3. Record history in state backend
-    /// 4. Notify trigger system (if configured)
+    /// 1. Note what the triggers must learn, if one watches this status
+    /// 2. Atomic status transition (validates state machine)
+    /// 3. If terminal: release waiters + schedule auto-purge
+    /// 4. Record history in state backend
+    /// 5. Report to the trigger system and drop the note
     pub async fn set_invocation_status_with_context(
         &self,
         invocation_id: &InvocationId,
@@ -423,32 +425,56 @@ impl Orchestrator {
         task_id: &TaskId,
         arguments: BTreeMap<String, Payload>,
     ) -> RustvelloResult<InvocationStatusRecord> {
+        let context = ConditionContext::Status(StatusContext {
+            invocation_id: invocation_id.clone(),
+            task_id: task_id.clone(),
+            status,
+            arguments,
+        });
+        let note = self
+            .note_change(invocation_id, runner_id, status, task_id, vec![context])
+            .await?;
+        self.write_noted_status(invocation_id, status, runner_id, note)
+            .await
+    }
+
+    /// Write a status whose reports to the triggers are noted already.
+    async fn write_noted_status(
+        &self,
+        invocation_id: &InvocationId,
+        status: InvocationStatus,
+        runner_id: &RunnerId,
+        note: Option<ReportNote>,
+    ) -> RustvelloResult<InvocationStatusRecord> {
         if let Some(publication) = self.publication()? {
-            let record = publication
+            let written = publication
                 .change(
                     invocation_id,
                     runner_id,
                     PublicationChange::Status(status),
                     self.auto_purge_delay_secs > 0,
                 )
+                .await;
+            let record = self
+                .after_write(note.as_ref(), written)
                 .await?
                 .expect("ordinary status publication always returns a record");
-            self.report_published_status(invocation_id, runner_id, status, task_id, arguments)
-                .await?;
+            self.report_change(note.as_ref(), &record).await?;
             if status.is_terminal() {
                 self.report_join_member_final(invocation_id).await;
                 self.report_workflow_finished(invocation_id, status).await;
             }
             return Ok(record);
         }
-        // 1. Atomic status transition
-        let record = self
+        // 2. Atomic status transition
+        let written = self
             .backends
             .invocation_control
             .set_invocation_status(invocation_id, status, Some(runner_id))
-            .await?;
+            .await;
+        let record = self.after_write(note.as_ref(), written).await?;
 
-        // 2. Terminal side-effects
+        // 3. Terminal side-effects
         if status.is_terminal() {
             self.backends
                 .invocation_control
@@ -462,8 +488,17 @@ impl Orchestrator {
             }
         }
 
-        self.record_status_change(invocation_id, &record, runner_id, task_id, arguments, None)
-            .await?;
+        // 4. Record history
+        let history = InvocationHistory::new(invocation_id.clone(), record.clone(), None)
+            .with_runner(runner_id.clone());
+        self.backends.state_backend.add_history(&history).await?;
+
+        // 5. Triggers, then joins waiting on this invocation and the workflow it ends
+        self.report_change(note.as_ref(), &record).await?;
+        if status.is_terminal() {
+            self.report_join_member_final(invocation_id).await;
+            self.report_workflow_finished(invocation_id, status).await;
+        }
         Ok(record)
     }
 
@@ -733,8 +768,8 @@ impl Orchestrator {
     /// Store a successful result and transition to Success with explicit context.
     ///
     /// 1. Store result in state backend
-    /// 2. Set status to Success (includes release_waiters, auto_purge, history, trigger)
-    /// 3. Notify trigger system of result (if configured)
+    /// 2. Set status to Success (includes release_waiters, auto_purge, history), and
+    ///    report the status and the result to the trigger system (if configured)
     pub async fn set_invocation_result_with_context(
         &self,
         invocation_id: &InvocationId,
@@ -778,51 +813,52 @@ impl Orchestrator {
             }
             Err(error) => return Err(error),
         };
+        let status = InvocationStatus::Success;
+        // The triggers get the payload as stored, never opened.
+        let contexts = vec![
+            ConditionContext::Status(StatusContext {
+                invocation_id: invocation_id.clone(),
+                task_id: task_id.clone(),
+                status,
+                arguments: arguments.clone(),
+            }),
+            ConditionContext::Result(ResultContext {
+                invocation_id: invocation_id.clone(),
+                task_id: task_id.clone(),
+                result: payload.clone(),
+                arguments,
+            }),
+        ];
         if let Some(publication) = self.publication()? {
-            publication
+            let note = self
+                .note_change(invocation_id, runner_id, status, task_id, contexts)
+                .await?;
+            let written = publication
                 .change(
                     invocation_id,
                     runner_id,
-                    PublicationChange::Success(payload.clone()),
+                    PublicationChange::Success(payload),
                     self.auto_purge_delay_secs > 0,
                 )
-                .await?;
-            self.report_published_status(
-                invocation_id,
-                runner_id,
-                InvocationStatus::Success,
-                task_id,
-                arguments.clone(),
-            )
-            .await?;
-            self.report_join_member_final(invocation_id).await;
-            self.report_workflow_finished(invocation_id, InvocationStatus::Success)
                 .await;
+            let record = self
+                .after_write(note.as_ref(), written)
+                .await?
+                .expect("a published result always returns a record");
+            self.report_change(note.as_ref(), &record).await?;
+            self.report_join_member_final(invocation_id).await;
+            self.report_workflow_finished(invocation_id, status).await;
         } else {
             self.backends
                 .state_backend
                 .store_result_for_runner(invocation_id, &payload, runner_id)
                 .await?;
 
-            self.set_invocation_status_with_context(
-                invocation_id,
-                InvocationStatus::Success,
-                runner_id,
-                task_id,
-                arguments.clone(),
-            )
-            .await?;
-        }
-
-        // Trigger result notification: the payload as stored, never opened.
-        if let Some(ref tm) = self.backends.trigger_manager {
-            let ctx = rustvello_proto::trigger::ResultContext {
-                invocation_id: invocation_id.clone(),
-                task_id: task_id.clone(),
-                result: payload,
-                arguments,
-            };
-            tm.report_result(&ctx).await?;
+            let note = self
+                .note_change(invocation_id, runner_id, status, task_id, contexts)
+                .await?;
+            self.write_noted_status(invocation_id, status, runner_id, note)
+                .await?;
         }
 
         Ok(())
@@ -859,8 +895,8 @@ impl Orchestrator {
     /// Store an exception and transition to Failed with explicit context.
     ///
     /// 1. Store error in state backend
-    /// 2. Set status to Failed (includes release_waiters, auto_purge, history, trigger)
-    /// 3. Notify trigger system of failure (if configured)
+    /// 2. Set status to Failed (includes release_waiters, auto_purge, history), and
+    ///    report the status and the failure to the trigger system (if configured)
     pub async fn set_invocation_exception_with_context(
         &self,
         invocation_id: &InvocationId,
@@ -876,51 +912,52 @@ impl Orchestrator {
             traceback: None,
         }
         .bounded(self.backends.payloads.config().inline_threshold);
+        let status = InvocationStatus::Failed;
+        let contexts = vec![
+            ConditionContext::Status(StatusContext {
+                invocation_id: invocation_id.clone(),
+                task_id: task_id.clone(),
+                status,
+                arguments: arguments.clone(),
+            }),
+            ConditionContext::Exception(ExceptionContext {
+                invocation_id: invocation_id.clone(),
+                task_id: task_id.clone(),
+                error_type: task_error.error_type.clone(),
+                error_message: task_error.message.clone(),
+                arguments,
+            }),
+        ];
         if let Some(publication) = self.publication()? {
-            publication
+            let note = self
+                .note_change(invocation_id, runner_id, status, task_id, contexts)
+                .await?;
+            let written = publication
                 .change(
                     invocation_id,
                     runner_id,
-                    PublicationChange::Failure(task_error.clone()),
+                    PublicationChange::Failure(task_error),
                     self.auto_purge_delay_secs > 0,
                 )
-                .await?;
-            self.report_published_status(
-                invocation_id,
-                runner_id,
-                InvocationStatus::Failed,
-                task_id,
-                arguments.clone(),
-            )
-            .await?;
-            self.report_join_member_final(invocation_id).await;
-            self.report_workflow_finished(invocation_id, InvocationStatus::Failed)
                 .await;
+            let record = self
+                .after_write(note.as_ref(), written)
+                .await?
+                .expect("a published failure always returns a record");
+            self.report_change(note.as_ref(), &record).await?;
+            self.report_join_member_final(invocation_id).await;
+            self.report_workflow_finished(invocation_id, status).await;
         } else {
             self.backends
                 .state_backend
                 .store_error_for_runner(invocation_id, &task_error, runner_id)
                 .await?;
 
-            self.set_invocation_status_with_context(
-                invocation_id,
-                InvocationStatus::Failed,
-                runner_id,
-                task_id,
-                arguments.clone(),
-            )
-            .await?;
-        }
-
-        if let Some(ref tm) = self.backends.trigger_manager {
-            let ctx = rustvello_proto::trigger::ExceptionContext {
-                invocation_id: invocation_id.clone(),
-                task_id: task_id.clone(),
-                error_type: task_error.error_type.clone(),
-                error_message: task_error.message.clone(),
-                arguments,
-            };
-            tm.report_failure(&ctx).await?;
+            let note = self
+                .note_change(invocation_id, runner_id, status, task_id, contexts)
+                .await?;
+            self.write_noted_status(invocation_id, status, runner_id, note)
+                .await?;
         }
 
         Ok(())
@@ -1075,6 +1112,9 @@ impl Orchestrator {
         };
         (inv_dto.task_id, args)
     }
+
+    /// Report a status that was written without a note. A process that dies before
+    /// this loses the triggers on it; [`Self::note_change`] prevents that.
     async fn report_published_status(
         &self,
         invocation_id: &InvocationId,

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::trigger::TriggerStore;
+use rustvello_core::trigger::{ReportNote, TriggerStore};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::trigger::{
     ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
@@ -26,10 +26,24 @@ struct TriggerState {
     /// condition_id -> list of trigger IDs
     condition_triggers: HashMap<String, Vec<TriggerDefinitionId>>,
     valid_conditions: HashMap<String, ValidCondition>,
+    /// Ids of consumed conditions: recording one again changes nothing.
+    consumed_conditions: HashMap<String, DateTime<Utc>>,
+    report_notes: HashMap<String, ReportNote>,
     cron_executions: HashMap<String, DateTime<Utc>>,
     trigger_run_claims: HashMap<String, DateTime<Utc>>,
     events: HashMap<String, EventRecord>,
     trigger_runs: HashMap<String, TriggerRunRecord>,
+}
+
+impl TriggerState {
+    fn consume(&mut self, ids: &[String]) {
+        let now = Utc::now();
+        for id in ids {
+            if self.valid_conditions.remove(id).is_some() {
+                self.consumed_conditions.insert(id.clone(), now);
+            }
+        }
+    }
 }
 
 /// In-memory trigger store for testing and development.
@@ -48,6 +62,8 @@ impl MemTriggerStore {
                 triggers: HashMap::new(),
                 condition_triggers: HashMap::new(),
                 valid_conditions: HashMap::new(),
+                consumed_conditions: HashMap::new(),
+                report_notes: HashMap::new(),
                 cron_executions: HashMap::new(),
                 trigger_run_claims: HashMap::new(),
                 events: HashMap::new(),
@@ -236,9 +252,15 @@ impl TriggerStore for MemTriggerStore {
 
     async fn record_valid_condition(&self, vc: &ValidCondition) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
-        state
-            .valid_conditions
-            .insert(vc.valid_condition_id.clone(), vc.clone());
+        if !state
+            .consumed_conditions
+            .contains_key(&vc.valid_condition_id)
+        {
+            state
+                .valid_conditions
+                .entry(vc.valid_condition_id.clone())
+                .or_insert_with(|| vc.clone());
+        }
         Ok(())
     }
 
@@ -248,11 +270,50 @@ impl TriggerStore for MemTriggerStore {
     }
 
     async fn clear_valid_conditions(&self, ids: &[String]) -> RustvelloResult<()> {
-        let mut state = self.state.lock().await;
-        for id in ids {
-            state.valid_conditions.remove(id);
-        }
+        self.state.lock().await.consume(ids);
         Ok(())
+    }
+
+    async fn forget_consumed_conditions(
+        &self,
+        consumed_before: DateTime<Utc>,
+    ) -> RustvelloResult<u64> {
+        let mut state = self.state.lock().await;
+        let before = state.consumed_conditions.len();
+        state
+            .consumed_conditions
+            .retain(|_, consumed_at| *consumed_at >= consumed_before);
+        Ok((before - state.consumed_conditions.len()) as u64)
+    }
+
+    async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
+        let mut state = self.state.lock().await;
+        state
+            .report_notes
+            .insert(note.note_id.clone(), note.clone());
+        Ok(())
+    }
+
+    async fn clear_report(&self, note_id: &str) -> RustvelloResult<()> {
+        self.state.lock().await.report_notes.remove(note_id);
+        Ok(())
+    }
+
+    async fn open_reports(
+        &self,
+        noted_before: DateTime<Utc>,
+        skip: usize,
+        limit: usize,
+    ) -> RustvelloResult<Vec<ReportNote>> {
+        let state = self.state.lock().await;
+        let mut notes: Vec<ReportNote> = state
+            .report_notes
+            .values()
+            .filter(|note| note.noted_at <= noted_before)
+            .cloned()
+            .collect();
+        notes.sort_by(|a, b| (a.noted_at, &a.note_id).cmp(&(b.noted_at, &b.note_id)));
+        Ok(notes.into_iter().skip(skip).take(limit).collect())
     }
 
     async fn get_last_cron_execution(
@@ -416,9 +477,7 @@ impl TriggerStore for MemTriggerStore {
             }
             claimed.push(first);
         }
-        for id in consumed {
-            state.valid_conditions.remove(id);
-        }
+        state.consume(consumed);
         Ok(claimed)
     }
 
@@ -435,6 +494,8 @@ impl TriggerStore for MemTriggerStore {
         state.triggers.clear();
         state.condition_triggers.clear();
         state.valid_conditions.clear();
+        state.consumed_conditions.clear();
+        state.report_notes.clear();
         state.cron_executions.clear();
         state.trigger_run_claims.clear();
         state.events.clear();

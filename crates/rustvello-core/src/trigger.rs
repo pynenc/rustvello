@@ -4,18 +4,21 @@
 //! [`TriggerManager`] (business logic for condition evaluation and
 //! trigger firing).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use croner::Cron;
+use serde::{Deserialize, Serialize};
 
 use crate::context::{get_invocation_context, get_or_create_runner_context};
 use crate::error::RustvelloResult;
 use rustvello_proto::identifiers::InvocationId;
+use rustvello_proto::identifiers::RunnerId;
 use rustvello_proto::identifiers::TaskId;
+use rustvello_proto::status::InvocationStatus;
 use rustvello_proto::trigger::{
     ConditionContext, ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
     TriggerDefinitionId, TriggerLogic, TriggerRunId, TriggerRunParticipant, TriggerRunQuery,
@@ -27,7 +30,18 @@ use rustvello_proto::trigger::{
 /// for longer (no runner alive) is skipped rather than replayed.
 pub const CRON_MISSED_SLOT_GRACE_SECONDS: i64 = 120;
 
-/// Whether a cron schedule has a slot due at `now`.
+/// How old a [`ReportNote`] must be before maintenance acts on it. A status change
+/// and its report take milliseconds.
+pub const REPORT_GRACE_SECONDS: i64 = 60;
+
+/// How long a store remembers the ids of consumed conditions, at least. A repeated
+/// condition comes minutes later, or as soon as maintenance runs again.
+pub const CONSUMED_KEPT_SECONDS: i64 = 7 * 24 * 3600;
+
+/// Claimed runs looked at for conditions they already used.
+const CLAIMED_RUN_BATCH: usize = 1000;
+
+/// The slot of a cron schedule that is due at `now`, if any.
 ///
 /// The due slot is the latest scheduled time at or before `now`. It fires when
 /// it is at most [`CRON_MISSED_SLOT_GRACE_SECONDS`] old and later than
@@ -39,12 +53,49 @@ pub fn cron_slot_due(
     schedule: &Cron,
     now: DateTime<Utc>,
     last_execution: Option<DateTime<Utc>>,
-) -> Result<bool, croner::errors::CronError> {
+) -> Result<Option<DateTime<Utc>>, croner::errors::CronError> {
     let slot = schedule.find_previous_occurrence(&now, true)?;
-    if (now - slot).num_seconds() > CRON_MISSED_SLOT_GRACE_SECONDS {
-        return Ok(false);
-    }
-    Ok(last_execution.is_none_or(|last| slot > last))
+    let is_due = (now - slot).num_seconds() <= CRON_MISSED_SLOT_GRACE_SECONDS
+        && last_execution.is_none_or(|last| slot > last);
+    Ok(is_due.then_some(slot))
+}
+
+// ---------------------------------------------------------------------------
+// Notes of status changes to report
+// ---------------------------------------------------------------------------
+
+/// What a status change that is about to be written has to report to the triggers.
+///
+/// The status and the triggers are separate writes, and a process can die between
+/// them. So the orchestrator
+///
+/// 1. notes what it will report ([`TriggerManager::note_change`]),
+/// 2. writes the status,
+/// 3. records the conditions ([`TriggerManager::record_change`]),
+/// 4. drops the note.
+///
+/// Maintenance reads the notes that are still there after
+/// [`REPORT_GRACE_SECONDS`], looks whether the status was written, and then does 3
+/// and 4. The recorded ids come from the written change, so a report that was
+/// already made changes nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportNote {
+    /// New for each attempt to write a status.
+    pub note_id: String,
+    pub invocation_id: InvocationId,
+    /// Who writes the status.
+    pub runner_id: RunnerId,
+    pub status: InvocationStatus,
+    pub reports: Vec<NotedReport>,
+    pub noted_at: DateTime<Utc>,
+}
+
+/// One context of a [`ReportNote`] and the conditions it satisfies. Payloads are
+/// sealed, as in the state backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotedReport {
+    pub context: ConditionContext,
+    pub condition_ids: Vec<ConditionId>,
 }
 
 // ---------------------------------------------------------------------------
@@ -106,13 +157,57 @@ pub trait TriggerStore: Send + Sync {
     // -- Valid condition management --
 
     /// Record a condition that has been evaluated and found satisfied.
+    ///
+    /// The same id again changes nothing, also after the condition was consumed
+    /// ([`Self::clear_valid_conditions`]): a report repeated after a crash must not
+    /// fire again, alone or together with a newer condition of an `And` trigger.
     async fn record_valid_condition(&self, vc: &ValidCondition) -> RustvelloResult<()>;
 
     /// Get all pending valid conditions.
     async fn get_valid_conditions(&self) -> RustvelloResult<Vec<ValidCondition>>;
 
-    /// Clear valid conditions by their IDs (after processing).
+    /// Consume valid conditions by their IDs (after processing). The store remembers
+    /// the ids for [`CONSUMED_KEPT_SECONDS`] or longer, in the same atomic step.
     async fn clear_valid_conditions(&self, ids: &[String]) -> RustvelloResult<()>;
+
+    /// Forget the ids of the conditions consumed before this time. Returns how many.
+    /// The default is for stores that remember none, or forget them on their own.
+    async fn forget_consumed_conditions(
+        &self,
+        consumed_before: DateTime<Utc>,
+    ) -> RustvelloResult<u64> {
+        let _ = consumed_before;
+        Ok(0)
+    }
+
+    // -- Notes of status changes to report --
+    //
+    // The defaults keep no notes: a process that dies between a status change and
+    // its report then loses the triggers on it.
+
+    /// Store a note.
+    async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
+        let _ = note;
+        Ok(())
+    }
+
+    /// Drop a note. One that is gone is no error.
+    async fn clear_report(&self, note_id: &str) -> RustvelloResult<()> {
+        let _ = note_id;
+        Ok(())
+    }
+
+    /// The notes written at or before `noted_before`, oldest first, without the
+    /// first `skip`, at most `limit`.
+    async fn open_reports(
+        &self,
+        noted_before: DateTime<Utc>,
+        skip: usize,
+        limit: usize,
+    ) -> RustvelloResult<Vec<ReportNote>> {
+        let _ = (noted_before, skip, limit);
+        Ok(Vec::new())
+    }
 
     // -- Cron state --
 
@@ -185,13 +280,19 @@ pub trait TriggerStore: Send + Sync {
         let mut claimed = Vec::with_capacity(records.len());
         for record in records {
             let run_id = record.trigger_run_id.as_str();
-            let first = self.claim_trigger_run(&record.trigger_run_id).await?;
+            // A store may forget an old claim, never the record of its run.
+            let known = self
+                .get_trigger_run(&record.trigger_run_id)
+                .await?
+                .is_some();
+            let first = self.claim_trigger_run(&record.trigger_run_id).await? && !known;
             crate::failpoints::boundary("trigger.claim.claimed", run_id).await?;
             if first
-                || self
-                    .get_trigger_run(&record.trigger_run_id)
-                    .await?
-                    .is_none()
+                || (!known
+                    && self
+                        .get_trigger_run(&record.trigger_run_id)
+                        .await?
+                        .is_none())
             {
                 self.store_trigger_run(record).await?;
             }
@@ -338,8 +439,74 @@ impl TriggerManager {
             .await
     }
 
+    /// Note what a status change will report, before it is written: the conditions
+    /// of the task that these contexts satisfy. `None` when there are none; then
+    /// nothing was written and there is nothing to report.
+    pub async fn note_change(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+        status: InvocationStatus,
+        task_id: &TaskId,
+        contexts: Vec<ConditionContext>,
+    ) -> RustvelloResult<Option<ReportNote>> {
+        let conditions = self.store.get_conditions_for_task(task_id).await?;
+        let mut reports = Vec::new();
+        for context in contexts {
+            let condition_ids: Vec<ConditionId> = conditions
+                .iter()
+                .filter(|(_, condition)| condition.is_satisfied_by(&context))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !condition_ids.is_empty() {
+                reports.push(NotedReport {
+                    context,
+                    condition_ids,
+                });
+            }
+        }
+        if reports.is_empty() {
+            return Ok(None);
+        }
+        let note = ReportNote {
+            note_id: format!("{invocation_id}:{status}:{}", uuid::Uuid::new_v4()),
+            invocation_id: invocation_id.clone(),
+            runner_id: runner_id.clone(),
+            status,
+            reports,
+            noted_at: Utc::now(),
+        };
+        self.store.note_report(&note).await?;
+        crate::failpoints::boundary("trigger.report.noted", &note.note_id).await?;
+        Ok(Some(note))
+    }
+
+    /// Record the conditions of a noted change that was written at `changed_at`, the
+    /// time in its status record. That time tells the attempts of a run apart, and
+    /// repeating this records the same ids.
+    pub async fn record_change(
+        &self,
+        note: &ReportNote,
+        changed_at: DateTime<Utc>,
+    ) -> RustvelloResult<()> {
+        for report in &note.reports {
+            // Milliseconds: a database need not keep more.
+            let key = format!(
+                "{}_{}",
+                report.context.context_id(),
+                changed_at.timestamp_millis()
+            );
+            for condition_id in &report.condition_ids {
+                let valid =
+                    ValidCondition::with_key(condition_id.clone(), report.context.clone(), &key);
+                self.store.record_valid_condition(&valid).await?;
+            }
+        }
+        crate::failpoints::boundary("trigger.report.reported", &note.note_id).await
+    }
+
     /// Emit a custom event — finds and records matching EventConditions.
-    /// Returns the generated event ID.
+    /// Returns the generated event ID, once every matching condition is recorded.
     pub async fn emit_event(
         &self,
         event_code: &str,
@@ -406,7 +573,14 @@ impl TriggerManager {
     ///    after the slot still fires it (evaluations run every few seconds, not on
     ///    the slot's exact second), and older missed slots are skipped, not replayed.
     /// 3. Also enforce `min_interval_seconds` between two firings.
-    /// 4. Use optimistic locking (`store_cron_execution`) across multiple runner instances.
+    /// 4. Record the condition under an id made from the slot, so that all runners
+    ///    record the same one, whatever their clocks say.
+    /// 5. Mark the slot (`store_cron_execution`, with optimistic locking). A process
+    ///    that dies before this step loses nothing: the next evaluation records the
+    ///    same id, which changes nothing, and marks the slot.
+    ///
+    /// A slot that was recorded but never marked does not count for the minimum
+    /// interval of the next one.
     pub async fn evaluate_cron_conditions(&self) -> RustvelloResult<Vec<ValidCondition>> {
         let cron_conditions = self.store.get_cron_conditions().await?;
         let now = Utc::now();
@@ -442,8 +616,9 @@ impl TriggerManager {
                 }
 
                 // Fire the latest slot at or before now, once.
-                let matches = match cron_slot_due(&schedule, now, last_exec) {
-                    Ok(due) => due,
+                let slot = match cron_slot_due(&schedule, now, last_exec) {
+                    Ok(Some(slot)) => slot,
+                    Ok(None) => continue,
                     Err(e) => {
                         tracing::warn!(
                             "Cron match check failed for condition {} (expr {:?}): {}",
@@ -454,23 +629,27 @@ impl TriggerManager {
                         continue;
                     }
                 };
-                if !matches {
-                    continue;
-                }
 
-                // Optimistic lock — only one runner claims this execution slot.
-                let claimed = self
+                let ctx = ConditionContext::Cron(rustvello_proto::trigger::CronContext {
+                    timestamp: now,
+                    last_execution: last_exec,
+                });
+                let vc = ValidCondition::with_key(
+                    cond_id.clone(),
+                    ctx,
+                    &format!("slot_{}", slot.timestamp()),
+                );
+                self.store.record_valid_condition(&vc).await?;
+                crate::failpoints::boundary("trigger.cron.recorded", &vc.valid_condition_id)
+                    .await?;
+
+                // Only one runner marks the slot; the others recorded the same id.
+                let marked = self
                     .store
                     .store_cron_execution(cond_id, now, last_exec)
                     .await?;
-
-                if claimed {
-                    let ctx = ConditionContext::Cron(rustvello_proto::trigger::CronContext {
-                        timestamp: now,
-                        last_execution: last_exec,
-                    });
-                    let vc = ValidCondition::new(cond_id.clone(), ctx);
-                    self.store.record_valid_condition(&vc).await?;
+                crate::failpoints::boundary("trigger.cron.marked", &vc.valid_condition_id).await?;
+                if marked {
                     valid.push(vc);
                 }
             }
@@ -490,10 +669,12 @@ impl TriggerManager {
     /// attaches its invocation; the orchestrator's trigger loop publishes
     /// every pending run, including runs left behind by a crashed process.
     pub async fn evaluate_trigger_runs(&self) -> RustvelloResult<Vec<TriggerExecution>> {
-        let valid_conditions = self.store.get_valid_conditions().await?;
+        let mut valid_conditions = self.store.get_valid_conditions().await?;
         if valid_conditions.is_empty() {
             return Ok(vec![]);
         }
+        // `And` takes the first of each condition: every evaluator the same one.
+        valid_conditions.sort_by(|a, b| a.valid_condition_id.cmp(&b.valid_condition_id));
 
         // Group valid conditions by condition_id
         let mut by_condition: HashMap<ConditionId, Vec<&ValidCondition>> = HashMap::new();
@@ -515,15 +696,41 @@ impl TriggerManager {
 
         let mut candidates: Vec<(TriggerRunRecord, TriggerExecution)> = Vec::new();
         let mut consumed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let used = if trigger_map
+            .values()
+            .any(|trigger| trigger.logic == TriggerLogic::And)
+        {
+            self.used_by_claimed_runs().await?
+        } else {
+            HashSet::new()
+        };
 
         for trigger in trigger_map.values() {
             match trigger.logic {
                 TriggerLogic::And => {
+                    // Used by a run of this trigger that was cut short: consume them.
+                    let is_used = |vc: &ValidCondition| {
+                        used.contains(&(trigger.trigger_id.clone(), vc.valid_condition_id.clone()))
+                    };
+                    let first_unused = |cid: &ConditionId| {
+                        by_condition
+                            .get(cid)
+                            .and_then(|vcs| vcs.iter().copied().find(|vc| !is_used(vc)))
+                    };
+                    consumed.extend(
+                        trigger
+                            .condition_ids
+                            .iter()
+                            .filter_map(|cid| by_condition.get(cid))
+                            .flatten()
+                            .filter(|vc| is_used(vc))
+                            .map(|vc| vc.valid_condition_id.clone()),
+                    );
                     // All conditions must be satisfied
                     let all_satisfied = trigger
                         .condition_ids
                         .iter()
-                        .all(|cid| by_condition.contains_key(cid));
+                        .all(|cid| first_unused(cid).is_some());
 
                     if all_satisfied {
                         // Build a run ID from all valid condition IDs (deterministic)
@@ -531,9 +738,7 @@ impl TriggerManager {
                             .condition_ids
                             .iter()
                             .filter_map(|cid| {
-                                by_condition.get(cid).and_then(|vcs| {
-                                    vcs.first().map(|vc| vc.valid_condition_id.clone())
-                                })
+                                first_unused(cid).map(|vc| vc.valid_condition_id.clone())
                             })
                             .collect();
                         vc_ids.sort();
@@ -545,9 +750,7 @@ impl TriggerManager {
                         let selected: Vec<ValidCondition> = trigger
                             .condition_ids
                             .iter()
-                            .filter_map(|cid| {
-                                by_condition.get(cid)?.first().map(|vc| (*vc).clone())
-                            })
+                            .filter_map(|cid| first_unused(cid).cloned())
                             .collect();
                         // Every valid condition of the participating conditions is consumed.
                         let consumed_here: Vec<String> = trigger
@@ -591,7 +794,11 @@ impl TriggerManager {
             }
         }
 
+        let consumed: Vec<String> = consumed.into_iter().collect();
         if candidates.is_empty() {
+            if !consumed.is_empty() {
+                self.store.clear_valid_conditions(&consumed).await?;
+            }
             return Ok(Vec::new());
         }
         // One claim batch: every run is claimed and recorded before any
@@ -601,7 +808,6 @@ impl TriggerManager {
             .iter()
             .map(|(record, _)| record.clone())
             .collect();
-        let consumed: Vec<String> = consumed.into_iter().collect();
         let claimed = self
             .store
             .claim_trigger_runs_with_records(&records, &consumed)
@@ -610,6 +816,29 @@ impl TriggerManager {
             .into_iter()
             .zip(claimed)
             .filter_map(|((_, execution), claimed)| claimed.then_some(execution))
+            .collect())
+    }
+
+    /// The conditions that each claimed run used, where a claim and the end of its
+    /// conditions are separate writes. A process can die between the two, and a
+    /// condition used once must not fire an `And` trigger again with a newer one.
+    async fn used_by_claimed_runs(
+        &self,
+    ) -> RustvelloResult<HashSet<(TriggerDefinitionId, String)>> {
+        if self.store.atomic_trigger_claims() {
+            return Ok(HashSet::new());
+        }
+        Ok(self
+            .store
+            .get_pending_trigger_runs(CLAIMED_RUN_BATCH)
+            .await?
+            .into_iter()
+            .flat_map(|run| {
+                let trigger_id = run.trigger_id;
+                run.participants
+                    .into_iter()
+                    .map(move |used| (trigger_id.clone(), used.valid_condition_id))
+            })
             .collect())
     }
 
@@ -775,30 +1004,64 @@ mod tests {
     fn minute_cron_fires_when_evaluated_after_second_zero() {
         // Evaluations run every few seconds; the slot's exact second is rarely hit.
         let every_minute = cron("* * * * *");
-        assert!(cron_slot_due(&every_minute, at(12, 0, 17), None).unwrap());
-        assert!(cron_slot_due(&every_minute, at(12, 0, 17), Some(at(11, 59, 3))).unwrap());
+        assert!(cron_slot_due(&every_minute, at(12, 0, 17), None)
+            .unwrap()
+            .is_some());
+        assert!(
+            cron_slot_due(&every_minute, at(12, 0, 17), Some(at(11, 59, 3)))
+                .unwrap()
+                .is_some()
+        );
         let every_5 = cron("*/5 * * * *");
-        assert!(cron_slot_due(&every_5, at(12, 5, 4), Some(at(12, 0, 6))).unwrap());
+        assert!(cron_slot_due(&every_5, at(12, 5, 4), Some(at(12, 0, 6)))
+            .unwrap()
+            .is_some());
     }
 
     #[test]
     fn a_slot_fires_once() {
         let every_minute = cron("* * * * *");
-        assert!(!cron_slot_due(&every_minute, at(12, 0, 17), Some(at(12, 0, 5))).unwrap());
+        assert!(
+            cron_slot_due(&every_minute, at(12, 0, 17), Some(at(12, 0, 5)))
+                .unwrap()
+                .is_none()
+        );
         let every_5 = cron("*/5 * * * *");
-        assert!(!cron_slot_due(&every_5, at(12, 3, 0), Some(at(12, 0, 6))).unwrap());
+        assert!(cron_slot_due(&every_5, at(12, 3, 0), Some(at(12, 0, 6)))
+            .unwrap()
+            .is_none());
         let every_2s = cron("*/2 * * * * *");
-        assert!(!cron_slot_due(&every_2s, at(12, 0, 5), Some(at(12, 0, 4))).unwrap());
-        assert!(cron_slot_due(&every_2s, at(12, 0, 6), Some(at(12, 0, 4))).unwrap());
+        assert!(cron_slot_due(&every_2s, at(12, 0, 5), Some(at(12, 0, 4)))
+            .unwrap()
+            .is_none());
+        assert!(cron_slot_due(&every_2s, at(12, 0, 6), Some(at(12, 0, 4)))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn runners_with_different_clocks_see_the_same_slot() {
+        let every_minute = cron("* * * * *");
+        let nanos = chrono::Duration::nanoseconds(123_456_789);
+        for now in [at(12, 0, 0), at(12, 0, 0) + nanos, at(12, 0, 59) + nanos] {
+            let slot = cron_slot_due(&every_minute, now, None).unwrap().unwrap();
+            assert_eq!(slot.timestamp(), at(12, 0, 0).timestamp());
+        }
     }
 
     #[test]
     fn missed_slots_older_than_the_grace_are_skipped() {
         let daily = cron("0 3 * * *");
-        assert!(!cron_slot_due(&daily, at(12, 0, 0), None).unwrap());
-        assert!(!cron_slot_due(&daily, at(12, 0, 0), Some(at(0, 0, 0))).unwrap());
-        assert!(cron_slot_due(&daily, at(3, 1, 30), Some(at(0, 0, 0))).unwrap());
-        assert!(!cron_slot_due(&daily, at(3, 2, 1), Some(at(0, 0, 0))).unwrap());
+        assert!(cron_slot_due(&daily, at(12, 0, 0), None).unwrap().is_none());
+        assert!(cron_slot_due(&daily, at(12, 0, 0), Some(at(0, 0, 0)))
+            .unwrap()
+            .is_none());
+        assert!(cron_slot_due(&daily, at(3, 1, 30), Some(at(0, 0, 0)))
+            .unwrap()
+            .is_some());
+        assert!(cron_slot_due(&daily, at(3, 2, 1), Some(at(0, 0, 0)))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

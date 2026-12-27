@@ -917,6 +917,21 @@ impl Database {
             -- Trigger outbox: pre-0.6 runs keep NULL and are never re-published.
             ALTER TABLE trg_trigger_runs ADD COLUMN IF NOT EXISTS planned_invocation_id TEXT;
             ALTER TABLE trg_triggers ADD COLUMN IF NOT EXISTS skip_if_running BOOLEAN NOT NULL DEFAULT FALSE;
+            -- Consumed conditions stay for a while, so that a report repeated after a
+            -- crash changes nothing (NULL: not consumed yet).
+            ALTER TABLE trg_valid_conditions ADD COLUMN IF NOT EXISTS consumed_at TIMESTAMPTZ;
+            CREATE INDEX IF NOT EXISTS idx_trg_vc_open
+                ON trg_valid_conditions(valid_condition_id) WHERE consumed_at IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_trg_vc_consumed
+                ON trg_valid_conditions(consumed_at) WHERE consumed_at IS NOT NULL;
+            -- What a status change has to report to the triggers, noted before it.
+            CREATE TABLE IF NOT EXISTS trg_report_notes (
+                note_id TEXT PRIMARY KEY,
+                noted_at TIMESTAMPTZ NOT NULL,
+                note_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_trg_report_notes_at
+                ON trg_report_notes(noted_at, note_id);
             CREATE INDEX IF NOT EXISTS idx_trg_runs_pending ON trg_trigger_runs(claimed_at)
                 WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS submission_publications (
@@ -995,7 +1010,7 @@ impl Database {
 }
 
 /// Version of the DDL batch in `apply_schema_ddl`; bump it whenever that batch changes.
-const SCHEMA_DDL_VERSION: i32 = 5;
+const SCHEMA_DDL_VERSION: i32 = 6;
 
 pub(crate) fn pg_err(e: RustvelloError) -> RustvelloError {
     e

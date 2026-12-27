@@ -614,6 +614,26 @@ impl Database {
         let _ = conn.execute_batch(
             "ALTER TABLE trg_triggers ADD COLUMN skip_if_running INTEGER NOT NULL DEFAULT 0",
         );
+        // Consumed conditions stay for a while, so that a report repeated after a
+        // crash changes nothing (NULL: not consumed yet).
+        let _ =
+            conn.execute_batch("ALTER TABLE trg_valid_conditions ADD COLUMN consumed_at INTEGER");
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_trg_vc_open
+                 ON trg_valid_conditions(valid_condition_id) WHERE consumed_at IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_trg_vc_consumed
+                 ON trg_valid_conditions(consumed_at) WHERE consumed_at IS NOT NULL;
+             -- What a status change has to report to the triggers, noted before it.
+             -- Times are microseconds since the epoch, here and in consumed_at.
+             CREATE TABLE IF NOT EXISTS trg_report_notes (
+                 note_id TEXT PRIMARY KEY,
+                 noted_at INTEGER NOT NULL,
+                 note_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_trg_report_notes_at
+                 ON trg_report_notes(noted_at, note_id);",
+        )
+        .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
         // Rate limits: a queue entry in the line of a key (NULL: none).
         let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_key TEXT");
         let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_queue TEXT");

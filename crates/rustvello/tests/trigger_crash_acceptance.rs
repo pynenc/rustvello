@@ -134,8 +134,26 @@ fn target() -> TaskId {
     TaskId::new("trgcrash", "target")
 }
 
+/// The task whose runs fire the target in the report cases.
+fn source() -> TaskId {
+    TaskId::new("trgcrash", "source")
+}
+
 fn runner() -> RunnerId {
     RunnerId::from_string("trgcrash-atomic-service")
+}
+
+async fn runs_of(application: &RustvelloApp, task: &TaskId) -> Vec<InvocationId> {
+    application
+        .orchestrator()
+        .get_existing_invocations(task, None, ALL_STATUSES)
+        .await
+        .unwrap()
+}
+
+/// Every note is old enough for a sweep at this time.
+fn soon() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() + chrono::Duration::seconds(60)
 }
 
 async fn app(dir: &Path, backend: Backend, app_id: &str) -> RustvelloApp {
@@ -184,7 +202,41 @@ async fn app(dir: &Path, backend: Backend, app_id: &str) -> RustvelloApp {
     config.priority = 3.0;
     app.register_task(target(), config, std::sync::Arc::new(|_| Ok("null".into())))
         .unwrap();
+    app.register_task(
+        source(),
+        TaskConfig::default(),
+        std::sync::Arc::new(|_| Ok("null".into())),
+    )
+    .unwrap();
     app
+}
+
+/// One trigger per kind of report, and one run of the source task, taken.
+async fn seed_source(application: &RustvelloApp) {
+    let store = application.trigger_manager().unwrap().store();
+    let status = |status| TriggerBuilder::new().on_status(&source(), &[status]);
+    for trigger in [
+        status(InvocationStatus::Running),
+        status(InvocationStatus::Success),
+        status(InvocationStatus::Failed),
+        TriggerBuilder::new().on_result(&source()),
+        TriggerBuilder::new().on_exception(&source(), &[]),
+    ] {
+        trigger
+            .with_static_args(serde_json::json!({"batch": 7}))
+            .build_and_register(&target(), store)
+            .await
+            .unwrap();
+    }
+    let id = application
+        .submit(&source(), SerializedArguments::new())
+        .await
+        .unwrap();
+    let taken = application
+        .get_invocations_to_run(1, &runner())
+        .await
+        .unwrap();
+    assert_eq!(taken, vec![id]);
 }
 
 #[test]
@@ -221,6 +273,45 @@ fn trigger_child() {
                     if std::env::var("RUSTVELLO_FAULT").as_deref() != Ok("error") {
                         result.unwrap();
                     }
+                }
+                // A schedule whose only slot of the day is now.
+                "seed_cron" => {
+                    let now = chrono::Utc::now().format("%-S %-M %-H * * *").to_string();
+                    TriggerBuilder::new()
+                        .on_cron(&now)
+                        .unwrap()
+                        .with_static_args(serde_json::json!({"batch": 7}))
+                        .build_and_register(&target(), manager.store())
+                        .await
+                        .unwrap();
+                }
+                "seed_source" => seed_source(&application).await,
+                "start" => {
+                    let id = &runs_of(&application, &source()).await[0];
+                    application
+                        .set_invocation_status(id, InvocationStatus::Running, &runner())
+                        .await
+                        .unwrap();
+                }
+                "succeed" => {
+                    let id = &runs_of(&application, &source()).await[0];
+                    application
+                        .set_invocation_result(id, "1", &runner())
+                        .await
+                        .unwrap();
+                }
+                "fail" => {
+                    let id = &runs_of(&application, &source()).await[0];
+                    application
+                        .set_invocation_exception(id, "ValueError", "broken", &runner())
+                        .await
+                        .unwrap();
+                }
+                "sweep" => {
+                    application
+                        .sweep_trigger_reports_before(soon())
+                        .await
+                        .unwrap();
                 }
                 other => panic!("unknown role {other}"),
             }
@@ -373,6 +464,89 @@ async fn kill_at_every_boundary(backend: Backend) {
     .await;
 }
 
+/// A process dies between the steps of a cron firing: the slot is recorded, then
+/// marked. Marked first, a kill in between would lose the slot.
+async fn cron_kill_at_every_boundary(backend: Backend) {
+    let points = ["trigger.cron.recorded", "trigger.cron.marked"];
+    at_once(&points, |point| async move {
+        let f = Fixture::new(backend);
+        f.spawn("seed_cron", "", "").finish().await;
+        let mut firing = f.spawn("fire", point, "pause");
+        wait_for(&f.path().join("barrier"), &mut firing, point).await;
+        firing.kill();
+        f.clear_barrier();
+        f.spawn("fire", "", "").finish().await;
+        f.spawn("fire", "", "").finish().await;
+        assert_exactly_one_invocation(&f, point).await;
+    })
+    .await;
+}
+
+/// A process dies between the steps of a status change that triggers watch.
+async fn report_kill_at_every_boundary(backend: Backend) {
+    let points = [
+        "trigger.report.noted",
+        "trigger.report.committed",
+        "trigger.report.reported",
+    ];
+    // The change, and how many triggers have fired once it is done: one for the
+    // start, and two for the end (its status, and its result or exception).
+    for (change, fired) in [("start", 1), ("succeed", 3), ("fail", 3)] {
+        at_once(&points, |point| async move {
+            let case = format!("{backend:?} {change} {point}");
+            let f = Fixture::new(backend);
+            f.spawn("seed_source", "", "").finish().await;
+            if change != "start" {
+                f.spawn("start", "", "").finish().await;
+            }
+            let mut changing = f.spawn(change, point, "pause");
+            wait_for(&f.path().join("barrier"), &mut changing, point).await;
+            changing.kill();
+            f.clear_barrier();
+
+            // Fire what was recorded, repeat the report, and fire again.
+            f.spawn("fire", "", "").finish().await;
+            f.spawn("sweep", "", "").finish().await;
+            f.spawn("fire", "", "").finish().await;
+            if point == "trigger.report.noted" {
+                // The status was not written: nothing more has fired.
+                let application = app(f.path(), backend, &f.app_id).await;
+                let targets = runs_of(&application, &target()).await;
+                assert_eq!(targets.len(), usize::from(change != "start"), "{case}");
+                f.spawn(change, "", "").finish().await;
+                f.spawn("fire", "", "").finish().await;
+                f.spawn("sweep", "", "").finish().await;
+                f.spawn("fire", "", "").finish().await;
+            }
+            assert_fired(&f, fired, &case).await;
+        })
+        .await;
+    }
+}
+
+/// Each trigger fired once, and nothing is left to do.
+async fn assert_fired(f: &Fixture, fired: usize, case: &str) {
+    let application = app(f.path(), f.backend, &f.app_id).await;
+    let store = application.trigger_manager().unwrap().store();
+    let targets = runs_of(&application, &target()).await;
+    assert_eq!(targets.len(), fired, "{case}: {targets:?}");
+    let runs = store
+        .get_trigger_runs(&TriggerRunQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), fired, "{case}");
+    assert!(
+        runs.iter().all(|run| run.triggered_invocation_id.is_some()),
+        "{case}: every run is published"
+    );
+    assert!(
+        store.get_valid_conditions().await.unwrap().is_empty(),
+        "{case}: conditions left"
+    );
+    let notes = store.open_reports(soon(), 0, 10).await.unwrap();
+    assert!(notes.is_empty(), "{case}: notes left: {notes:?}");
+}
+
 async fn write_failure_at_every_boundary(backend: Backend) {
     at_once(KILL_POINTS, |point| async move {
         let f = Fixture::new(backend);
@@ -417,6 +591,20 @@ async fn sqlite_trigger_firing_survives_kill_at_every_boundary() {
 #[tokio::test]
 async fn sqlite_trigger_firing_survives_write_failure_at_every_boundary() {
     write_failure_at_every_boundary(Backend::Sqlite).await;
+}
+
+/// Fails if a cron slot is marked before its condition is recorded.
+#[cfg(feature = "sqlite-fault-injection")]
+#[tokio::test]
+async fn sqlite_cron_slot_survives_kill_at_every_boundary() {
+    cron_kill_at_every_boundary(Backend::Sqlite).await;
+}
+
+/// Fails if a status is written before anybody else can know what it reports.
+#[cfg(feature = "sqlite-fault-injection")]
+#[tokio::test]
+async fn sqlite_status_report_survives_kill_at_every_boundary() {
+    report_kill_at_every_boundary(Backend::Sqlite).await;
 }
 
 #[cfg(feature = "sqlite-fault-injection")]
@@ -469,4 +657,32 @@ async fn mongodb_trigger_firing_survives_write_failure_at_every_boundary() {
 #[ignore = "isolated MongoDB gate: set RUSTVELLO_MONGODB_URI"]
 async fn mongodb_concurrent_trigger_recoverers_publish_once() {
     concurrent_recoverers_publish_once(Backend::Mongodb).await;
+}
+
+#[cfg(feature = "postgres-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "isolated PostgreSQL gate: set RUSTVELLO_POSTGRES_DSN"]
+async fn postgres_cron_slot_survives_kill_at_every_boundary() {
+    cron_kill_at_every_boundary(Backend::Postgres).await;
+}
+
+#[cfg(feature = "postgres-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "isolated PostgreSQL gate: set RUSTVELLO_POSTGRES_DSN"]
+async fn postgres_status_report_survives_kill_at_every_boundary() {
+    report_kill_at_every_boundary(Backend::Postgres).await;
+}
+
+#[cfg(feature = "mongodb-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "isolated MongoDB gate: set RUSTVELLO_MONGODB_URI"]
+async fn mongodb_cron_slot_survives_kill_at_every_boundary() {
+    cron_kill_at_every_boundary(Backend::Mongodb).await;
+}
+
+#[cfg(feature = "mongodb-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "isolated MongoDB gate: set RUSTVELLO_MONGODB_URI"]
+async fn mongodb_status_report_survives_kill_at_every_boundary() {
+    report_kill_at_every_boundary(Backend::Mongodb).await;
 }

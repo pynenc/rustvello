@@ -6,7 +6,7 @@ use redis::AsyncCommands;
 use tracing;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::trigger::TriggerStore;
+use rustvello_core::trigger::{ReportNote, TriggerStore, CONSUMED_KEPT_SECONDS};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::trigger::{
     ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
@@ -61,6 +61,8 @@ pub struct RedisTriggerStore {
     trigger_prefix: String,
     cond_trigger_prefix: String,
     valid_cond_prefix: String,
+    /// One key per consumed condition: recording its id again changes nothing.
+    consumed_prefix: String,
     cron_exec_prefix: String,
     run_prefix: String,
     trigger_task_prefix: String,
@@ -70,6 +72,9 @@ pub struct RedisTriggerStore {
     trigger_run_record_prefix: String,
     /// Sorted set of pending outbox run ids, scored by claim time.
     pending_runs: String,
+    /// Hash of report notes by id, and a sorted set of the ids by time.
+    report_notes: String,
+    report_times: String,
 }
 
 impl RedisTriggerStore {
@@ -81,6 +86,7 @@ impl RedisTriggerStore {
             trigger_prefix: format!("{p}trg:def:"),
             cond_trigger_prefix: format!("{p}trg:cond_trg:"),
             valid_cond_prefix: format!("{p}trg:valid:"),
+            consumed_prefix: format!("{p}trg:consumed:"),
             cron_exec_prefix: format!("{p}trg:cron_exec:"),
             run_prefix: format!("{p}trg:run:"),
             trigger_task_prefix: format!("{p}trg:trg_task:"),
@@ -89,6 +95,8 @@ impl RedisTriggerStore {
             event_record_prefix: format!("{p}trg:event_record:"),
             trigger_run_record_prefix: format!("{p}trg:run_record:"),
             pending_runs: format!("{p}trg:run_pending"),
+            report_notes: format!("{p}trg:report_notes"),
+            report_times: format!("{p}trg:report_times"),
             pool,
         }
     }
@@ -321,8 +329,26 @@ impl TriggerStore for RedisTriggerStore {
         let json = serde_json::to_string(vc).map_err(|e| RustvelloError::Serialization {
             message: e.to_string(),
         })?;
-        let key = format!("{}{}", self.valid_cond_prefix, vc.valid_condition_id);
-        conn.set::<_, _, ()>(&key, &json).await.map_err(redis_err)
+        let script = redis::Script::new(
+            r"
+            if redis.call('EXISTS', KEYS[2]) == 1 then
+                return 0
+            end
+            redis.call('SET', KEYS[1], ARGV[1], 'NX')
+            return 1
+            ",
+        );
+        script
+            .key(format!(
+                "{}{}",
+                self.valid_cond_prefix, vc.valid_condition_id
+            ))
+            .key(format!("{}{}", self.consumed_prefix, vc.valid_condition_id))
+            .arg(&json)
+            .invoke_async::<i32>(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(())
     }
 
     async fn get_valid_conditions(&self) -> RustvelloResult<Vec<ValidCondition>> {
@@ -355,11 +381,80 @@ impl TriggerStore for RedisTriggerStore {
             return Ok(());
         }
         let mut conn = self.pool.conn().await?;
-        let keys: Vec<String> = ids
-            .iter()
-            .map(|id| format!("{}{}", self.valid_cond_prefix, id))
-            .collect();
-        conn.del::<_, ()>(keys).await.map_err(redis_err)
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for id in ids {
+            pipe.del(format!("{}{}", self.valid_cond_prefix, id));
+            // Forgotten by Redis itself, so there is nothing to clean up.
+            pipe.set_ex(
+                format!("{}{}", self.consumed_prefix, id),
+                "1",
+                CONSUMED_KEPT_SECONDS.unsigned_abs(),
+            );
+        }
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
+    }
+
+    async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
+        let json = serde_json::to_string(note).map_err(|e| RustvelloError::Serialization {
+            message: e.to_string(),
+        })?;
+        let mut conn = self.pool.conn().await?;
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .hset(&self.report_notes, &note.note_id, json)
+            .zadd(
+                &self.report_times,
+                &note.note_id,
+                note.noted_at.timestamp_micros(),
+            );
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
+    }
+
+    async fn clear_report(&self, note_id: &str) -> RustvelloResult<()> {
+        let mut conn = self.pool.conn().await?;
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .hdel(&self.report_notes, note_id)
+            .zrem(&self.report_times, note_id);
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
+    }
+
+    async fn open_reports(
+        &self,
+        noted_before: DateTime<Utc>,
+        skip: usize,
+        limit: usize,
+    ) -> RustvelloResult<Vec<ReportNote>> {
+        let mut conn = self.pool.conn().await?;
+        let ids: Vec<String> = redis::cmd("ZRANGEBYSCORE")
+            .arg(&self.report_times)
+            .arg("-inf")
+            .arg(noted_before.timestamp_micros())
+            .arg("LIMIT")
+            .arg(i64::try_from(skip).unwrap_or(i64::MAX))
+            .arg(i64::try_from(limit).unwrap_or(i64::MAX))
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let notes: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg(&self.report_notes)
+            .arg(&ids)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        notes
+            .into_iter()
+            .flatten()
+            .map(|json| {
+                serde_json::from_str(&json).map_err(|e| RustvelloError::Serialization {
+                    message: e.to_string(),
+                })
+            })
+            .collect()
     }
 
     async fn get_last_cron_execution(
@@ -656,6 +751,7 @@ impl TriggerStore for RedisTriggerStore {
             &self.trigger_prefix,
             &self.cond_trigger_prefix,
             &self.valid_cond_prefix,
+            &self.consumed_prefix,
             &self.cron_exec_prefix,
             &self.run_prefix,
             &self.trigger_task_prefix,
@@ -671,9 +767,14 @@ impl TriggerStore for RedisTriggerStore {
             }
         }
         // Also delete the singleton cron index and outbox keys
-        conn.del::<_, ()>(&[&self.cron_index, &self.pending_runs])
-            .await
-            .map_err(redis_err)?;
+        conn.del::<_, ()>(&[
+            &self.cron_index,
+            &self.pending_runs,
+            &self.report_notes,
+            &self.report_times,
+        ])
+        .await
+        .map_err(redis_err)?;
         Ok(())
     }
 

@@ -11,10 +11,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rustvello::prelude::*;
 use rustvello_core::failpoints;
-use rustvello_core::trigger::{trigger_run_invocation_id, TriggerManager, TriggerStore};
+use rustvello_core::trigger::{
+    trigger_run_invocation_id, ReportNote, TriggerManager, TriggerStore,
+};
 use rustvello_mem::trigger::MemTriggerStore;
 
 /// Failpoints are process-global; the cases run one at a time.
@@ -83,6 +85,23 @@ impl TriggerStore for SequentialClaimStore {
     async fn clear_valid_conditions(&self, ids: &[String]) -> RustvelloResult<()> {
         self.0.clear_valid_conditions(ids).await
     }
+    async fn forget_consumed_conditions(&self, before: DateTime<Utc>) -> RustvelloResult<u64> {
+        self.0.forget_consumed_conditions(before).await
+    }
+    async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
+        self.0.note_report(note).await
+    }
+    async fn clear_report(&self, note_id: &str) -> RustvelloResult<()> {
+        self.0.clear_report(note_id).await
+    }
+    async fn open_reports(
+        &self,
+        noted_before: DateTime<Utc>,
+        skip: usize,
+        limit: usize,
+    ) -> RustvelloResult<Vec<ReportNote>> {
+        self.0.open_reports(noted_before, skip, limit).await
+    }
     async fn get_last_cron_execution(
         &self,
         id: &ConditionId,
@@ -147,7 +166,7 @@ fn register_target(app: &mut RustvelloApp) {
     .unwrap();
 }
 
-async fn unrouted_app(sequential_claims: bool) -> RustvelloApp {
+async fn app_without_triggers(sequential_claims: bool) -> RustvelloApp {
     let mut app = Rustvello::builder()
         .app_id("fallback-faults")
         .memory()
@@ -159,6 +178,11 @@ async fn unrouted_app(sequential_claims: bool) -> RustvelloApp {
             MemTriggerStore::new(),
         ))));
     }
+    app
+}
+
+async fn unrouted_app(sequential_claims: bool) -> RustvelloApp {
+    let app = app_without_triggers(sequential_claims).await;
     let manager = app.trigger_manager().unwrap().clone();
     TriggerBuilder::new()
         .on_event(EVENT)
@@ -355,4 +379,202 @@ async fn shared_condition_fires_every_trigger_after_failure_between_claims() {
             .unwrap()
             .is_empty());
     }
+}
+
+fn source() -> TaskId {
+    TaskId::new("fallback", "source")
+}
+
+/// An app whose target is triggered by the source task, and one run of the source.
+async fn app_with_source(
+    sequential_claims: bool,
+    trigger: TriggerBuilder,
+) -> (RustvelloApp, InvocationId) {
+    let mut app = app_without_triggers(sequential_claims).await;
+    register_target(&mut app);
+    app.register_task(
+        source(),
+        TaskConfig::default(),
+        Arc::new(|_| Ok("null".into())),
+    )
+    .unwrap();
+    let manager = app.trigger_manager().unwrap().clone();
+    trigger
+        .with_static_args(serde_json::json!({"batch": 3}))
+        .build_and_register(&target(), manager.store())
+        .await
+        .unwrap();
+    let id = app
+        .submit(&source(), SerializedArguments::new())
+        .await
+        .unwrap();
+    (app, id)
+}
+
+async fn start_source(app: &RustvelloApp, id: &InvocationId) {
+    let taken = app.get_invocations_to_run(1, &runner()).await.unwrap();
+    assert_eq!(taken, vec![id.clone()]);
+    app.set_invocation_status(id, InvocationStatus::Running, &runner())
+        .await
+        .unwrap();
+}
+
+async fn open_reports(app: &RustvelloApp) -> Vec<ReportNote> {
+    app.trigger_manager()
+        .unwrap()
+        .store()
+        .open_reports(soon(), 0, 10)
+        .await
+        .unwrap()
+}
+
+/// Every note is old enough for a sweep at this time.
+fn soon() -> DateTime<Utc> {
+    Utc::now() + Duration::seconds(60)
+}
+
+/// Fails if a result is written and its trigger never told, or told twice.
+#[tokio::test]
+async fn result_fires_exactly_once_after_failure_at_every_report_boundary() {
+    let _serial = SERIAL.lock().await;
+    for sequential_claims in [false, true] {
+        for point in [
+            "trigger.report.noted",
+            "trigger.report.committed",
+            "trigger.report.reported",
+        ] {
+            let case = format!("{point} sequential_claims={sequential_claims}");
+            let (app, id) = app_with_source(
+                sequential_claims,
+                TriggerBuilder::new().on_result(&source()),
+            )
+            .await;
+            start_source(&app, &id).await;
+
+            failpoints::arm_error(Some(point));
+            let failed = app.set_invocation_result(&id, "1", &runner()).await;
+            failpoints::arm_error(None);
+            assert!(failed.is_err(), "{case}: failpoint was not reached");
+            assert_eq!(open_reports(&app).await.len(), 1, "{case}");
+            if point == "trigger.report.noted" {
+                // Nothing was written, so nothing is reported and the note waits.
+                assert_eq!(app.sweep_trigger_reports_before(soon()).await.unwrap(), 0);
+                assert_eq!(open_reports(&app).await.len(), 1, "{case}");
+                app.set_invocation_result(&id, "1", &runner())
+                    .await
+                    .unwrap();
+            }
+
+            // Conditions that were recorded are consumed before the sweep repeats them.
+            app.trigger_loop_iteration(&runner()).await.unwrap();
+            let reported = app.sweep_trigger_reports_before(soon()).await.unwrap();
+            assert_eq!(reported, 1, "{case}");
+            app.trigger_loop_iteration(&runner()).await.unwrap();
+            assert_eq!(app.sweep_trigger_reports_before(soon()).await.unwrap(), 0);
+            assert!(open_reports(&app).await.is_empty(), "{case}");
+            assert_exactly_once(&app, &case).await;
+        }
+    }
+}
+
+/// Fails if a refused status change leaves a note, or fires.
+#[tokio::test]
+async fn refused_status_change_reports_nothing() {
+    let _serial = SERIAL.lock().await;
+    let trigger = TriggerBuilder::new().on_status(&source(), &[InvocationStatus::Success]);
+    let (app, id) = app_with_source(false, trigger).await;
+    // The run was never started.
+    app.set_invocation_status(&id, InvocationStatus::Success, &runner())
+        .await
+        .unwrap_err();
+    assert!(open_reports(&app).await.is_empty());
+    let created = app.trigger_loop_iteration(&runner()).await.unwrap();
+    assert!(created.is_empty());
+}
+
+async fn trigger_run_count(app: &RustvelloApp) -> usize {
+    app.trigger_manager()
+        .unwrap()
+        .store()
+        .get_trigger_runs(&TriggerRunQuery::default())
+        .await
+        .unwrap()
+        .len()
+}
+
+/// Fails if a time slot recorded again after it was used pairs with a newer event.
+#[tokio::test]
+async fn repeated_cron_slot_does_not_fire_an_and_trigger_again() {
+    let _serial = SERIAL.lock().await;
+    for sequential_claims in [false, true] {
+        let app = app_with_and_trigger(
+            sequential_claims,
+            TriggerBuilder::new()
+                .on_cron(&Utc::now().format("%-S %-M %-H * * *").to_string())
+                .unwrap()
+                .on_event("paired"),
+        )
+        .await;
+        let manager = app.trigger_manager().unwrap().clone();
+        let event = serde_json::json!({});
+        failpoints::arm_error(Some("trigger.cron.recorded"));
+        let failed = app.trigger_loop_iteration(&runner()).await;
+        failpoints::arm_error(None);
+        assert!(failed.is_err(), "failpoint was not reached");
+        let slot = manager.store().get_valid_conditions().await.unwrap();
+        assert_eq!(slot.len(), 1);
+
+        manager.emit_event("paired", event.clone()).await.unwrap();
+        let created = app.trigger_loop_iteration(&runner()).await.unwrap();
+        assert_eq!(created.len(), 1);
+
+        // A slower runner records the slot it saw before the others used it.
+        manager
+            .store()
+            .record_valid_condition(&slot[0])
+            .await
+            .unwrap();
+        manager.emit_event("paired", event).await.unwrap();
+        let created = app.trigger_loop_iteration(&runner()).await.unwrap();
+        assert!(created.is_empty(), "the slot fired twice");
+        assert_eq!(trigger_run_count(&app).await, 1);
+    }
+}
+
+/// Fails if a condition used by a claim that was cut short pairs with a newer one.
+#[tokio::test]
+async fn interrupted_and_claim_does_not_reuse_its_conditions() {
+    let _serial = SERIAL.lock().await;
+    let app = app_with_and_trigger(
+        true,
+        TriggerBuilder::new().on_event("left").on_event("right"),
+    )
+    .await;
+    let manager = app.trigger_manager().unwrap().clone();
+    let event = serde_json::json!({});
+    manager.emit_event("left", event.clone()).await.unwrap();
+    manager.emit_event("right", event.clone()).await.unwrap();
+    failpoints::arm_error(Some("trigger.claim.recorded"));
+    let failed = app.trigger_loop_iteration(&runner()).await;
+    failpoints::arm_error(None);
+    assert!(failed.is_err(), "failpoint was not reached");
+
+    manager.emit_event("right", event).await.unwrap();
+    let created = app.trigger_loop_iteration(&runner()).await.unwrap();
+    assert_eq!(created.len(), 1);
+    let created = app.trigger_loop_iteration(&runner()).await.unwrap();
+    assert!(created.is_empty());
+    assert_eq!(trigger_run_count(&app).await, 1);
+}
+
+async fn app_with_and_trigger(sequential_claims: bool, trigger: TriggerBuilder) -> RustvelloApp {
+    let mut app = app_without_triggers(sequential_claims).await;
+    register_target(&mut app);
+    let manager = app.trigger_manager().unwrap().clone();
+    trigger
+        .with_logic(TriggerLogic::And)
+        .build_and_register(&target(), manager.store())
+        .await
+        .unwrap();
+    app
 }

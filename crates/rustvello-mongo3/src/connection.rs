@@ -265,6 +265,22 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         )
         .await?;
 
+    // Conditions still to use, and old used ones; notes of reports by age
+    for (collection, keys) in [
+        (
+            "trg_valid_conditions",
+            mongodb::bson::doc! { "consumed_at": 1 },
+        ),
+        (
+            "trg_report_notes",
+            mongodb::bson::doc! { "noted_at": 1, "_id": 1 },
+        ),
+    ] {
+        db.collection::<mongodb::bson::Document>(collection)
+            .create_index(IndexModel::builder().keys(keys).build(), None)
+            .await?;
+    }
+
     // What a run waits for, and the runs somebody waits for
     db.collection::<mongodb::bson::Document>("orch_waiters")
         .create_index(

@@ -391,6 +391,7 @@ const COLLECTIONS: &[&str] = &[
     "trg_cron_executions",
     "trg_definitions",
     "trg_event_records",
+    "trg_report_notes",
     "trg_runs",
     "trg_trigger_run_records",
     "trg_valid_conditions",
@@ -475,6 +476,9 @@ fn indexes() -> Vec<(&'static str, Vec<Document>)> {
                 doc! { "triggered_invocation_id": 1 },
             ],
         ),
+        // Conditions still to use, and old used ones; notes of reports by age.
+        ("trg_valid_conditions", vec![doc! { "consumed_at": 1 }]),
+        ("trg_report_notes", vec![doc! { "noted_at": 1, "_id": 1 }]),
         // History by runner, by time range and by invocation.
         (
             "state_history",
