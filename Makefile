@@ -88,11 +88,12 @@ test-fault-postgres: ## Run the PostgreSQL suites and process kills (needs RUSTV
 MONGO_TEST_RUN = docker run -d --rm -p 127.0.0.1::27017 mongo:7 --wiredTigerCacheSizeGB 0.5 --wiredTigerEngineConfigString "file_manager=(close_idle_time=15,close_scan_interval=5,close_handle_minimum=100)"
 
 .PHONY: test-fault-mongo
-test-fault-mongo: ## Run the MongoDB suites (replica set and standalone) and process kills (needs Docker, starts its own servers)
+test-fault-mongo: ## Run the MongoDB suites (replica set and standalone) and process kills, also on MongoDB 3.6 and with RabbitMQ (needs Docker, starts its own servers)
 	@set -e; ids=""; \
 	trap 'docker stop -t 2 $$ids >/dev/null || true' EXIT; trap 'exit 130' INT TERM; \
 	replica_set=$$($(MONGO_TEST_RUN) --replSet rs --oplogSize 990 --setParameter transactionLifetimeLimitSeconds=3); ids="$$replica_set"; \
 	standalone=$$($(MONGO_TEST_RUN)); ids="$$ids $$standalone"; \
+	mongo36=$$(docker run -d --rm -p 127.0.0.1::27017 mongo:3.6); ids="$$ids $$mongo36"; \
 	rabbitmq=$$(docker run -d --rm -p 127.0.0.1::5672 rabbitmq:3.13.7-alpine); ids="$$ids $$rabbitmq"; \
 	ready() { \
 		tries=0; \
@@ -104,9 +105,11 @@ test-fault-mongo: ## Run the MongoDB suites (replica set and standalone) and pro
 	}; \
 	ready docker exec $$replica_set mongosh --quiet --eval 'try { rs.initiate({_id: "rs", members: [{_id: 0, host: "localhost:27017"}]}) } catch (e) {}; quit(db.hello().isWritablePrimary ? 0 : 1)'; \
 	ready docker exec $$standalone mongosh --quiet --eval 'db.hello()'; \
+	ready docker exec $$mongo36 mongo --quiet --eval 'db.isMaster()'; \
 	ready docker exec $$rabbitmq rabbitmq-diagnostics -q check_port_connectivity; \
 	export RUSTVELLO_MONGODB_URI="mongodb://$$(docker port $$replica_set 27017)/?directConnection=true"; \
 	export RUSTVELLO_MONGODB_STANDALONE_URI="mongodb://$$(docker port $$standalone 27017)/?directConnection=true"; \
+	export RUSTVELLO_MONGODB3_URI="mongodb://$$(docker port $$mongo36 27017)/"; \
 	export RUSTVELLO_RABBITMQ_URI="amqp://guest:guest@$$(docker port $$rabbitmq 5672)/%2f"; \
 	echo "🚀 Testing Rust: MongoDB process kills, races and an abandoned transaction"; \
 	cargo test -p rustvello-mongo --features fault-injection --lib -- --include-ignored --test-threads=4; \
@@ -118,7 +121,22 @@ test-fault-mongo: ## Run the MongoDB suites (replica set and standalone) and pro
 	cargo test -p rustvello --features sqlite,rabbitmq,mongodb-fault-injection \
 		--test trigger_crash_acceptance --test durable_retry_kill --test step_kill \
 		--test wait_kill --test limit_kill --test rate_limit_kill --test saved_steps \
-		-- --include-ignored --test-threads=3 mongodb_
+		-- --include-ignored --test-threads=3 mongodb_; \
+	echo "🚀 Testing Rust: no lost run without transactions (MongoDB standalone and 3.6, with and without RabbitMQ)"; \
+	cargo test -p rustvello --features redis,rabbitmq,mongodb3,mongodb-fault-injection \
+		--test lost_run_kill -- --include-ignored --test-threads=2 mongodb_
+
+.PHONY: test-fault-redis
+test-fault-redis: ## Run the Redis suites and process kills (needs Docker and openssl, starts its own server)
+	@set -e; redis=$$(docker run -d --rm -p 127.0.0.1::6379 redis:7.4.1-alpine); \
+	trap 'docker stop -t 2 $$redis >/dev/null || true' EXIT; trap 'exit 130' INT TERM; \
+	export RUSTVELLO_REDIS_URI="redis://$$(docker port $$redis 6379)/"; \
+	echo "🚀 Testing Rust: Redis suites"; \
+	cargo test -p rustvello-redis --features fault-injection -- --include-ignored --test-threads=1; \
+	echo "🚀 Testing Rust: Redis delayed-retry, saved-step, sleep, signal and delivery process kills"; \
+	cargo test -p rustvello --features sqlite,rabbitmq,mongodb3,mongodb-fault-injection,redis-fault-injection \
+		--test wait_kill --test step_kill --test durable_retry_kill --test lost_run_kill \
+		-- --include-ignored --test-threads=3 redis_
 
 .PHONY: test
 test: test-rust test-fault test-python ## Run all tests (Rust + fault suites + Python)

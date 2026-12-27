@@ -6,13 +6,15 @@
 //! submits the child of a workflow. Another worker must finish the run.
 //!
 //! Runs in `make test-fault-mongo`, on disposable servers: a standalone MongoDB,
-//! MongoDB 3.6, and RabbitMQ as the queue of each. It takes over a minute: a run
-//! handed to a worker that died before it took it comes back after 60 s.
+//! MongoDB 3.6, and RabbitMQ as the queue of each. `make test-fault-redis` runs the
+//! part that Redis does not do in one script: a worker that dies between getting a
+//! run and starting it. It takes over a minute: such a run comes back after 60 s.
 #![cfg(all(
     feature = "fault-injection",
     feature = "mongodb",
     feature = "mongodb3",
-    feature = "rabbitmq"
+    feature = "rabbitmq",
+    feature = "redis"
 ))]
 
 use std::io::Write;
@@ -23,18 +25,36 @@ use std::time::{Duration, Instant};
 
 use rustvello::app::RustvelloApp;
 use rustvello::prelude::*;
+use rustvello_core::call::params_to_serialized_arguments;
 
 const DEADLINE: Duration = Duration::from_secs(150);
 const DELAY_MS: i64 = 2_000;
 
 /// Cases at a time; the processes of one mostly wait.
-const AT_ONCE: usize = 24;
+const AT_ONCE: usize = 12;
 
 /// From the note of a run to its queue entry.
 const QUEUEING: &[&str] = &["queue.noted", "queue.status", "queue.queued"];
 
+/// From the end of a run to the run after it.
+const JOINING: &[&str] = &[
+    "join.member_final",
+    "join.complete.before_claim",
+    "join.complete.claimed",
+    "join.callback.registered",
+    "join.callback.stored",
+    "join.complete.submitted",
+];
+
 /// What the killed process does, and where it is killed.
-const ROLES: &[(&str, &[&str])] = &[
+type Roles = &'static [(&'static str, &'static [&'static str])];
+
+const TAKING: Roles = &[
+    ("take", &["take.delivered", "take.pending"]),
+    ("refuse", &["take.refused"]),
+];
+
+const ALL: Roles = &[
     ("submit", QUEUEING),
     ("take", &["take.delivered", "take.pending"]),
     ("refuse", &["take.refused"]),
@@ -43,6 +63,9 @@ const ROLES: &[(&str, &[&str])] = &[
     ("recover", QUEUEING),
     ("sleep", QUEUEING),
     ("child", QUEUEING),
+    ("then", JOINING),
+    ("submit limited", QUEUEING),
+    ("take limited", &["take.delivered", "take.pending"]),
 ];
 
 /// The app of a child process, for bodies that submit.
@@ -88,12 +111,34 @@ async fn once() -> RustvelloResult<()> {
     Ok(())
 }
 
+/// Runs after `once`.
+#[rustvello::task(module = "lost_run")]
+async fn after(before: serde_json::Value) -> RustvelloResult<()> {
+    assert!(before.is_null());
+    Ok(())
+}
+
+#[rustvello::task(
+    module = "lost_run",
+    registration_concurrency = "task",
+    rate_limit = "2/s"
+)]
+async fn limited() -> RustvelloResult<()> {
+    log("start");
+    Ok(())
+}
+
 #[rustvello::task(module = "lost_run", max_retries = 1)]
 async fn retried() -> RustvelloResult<()> {
     fail_once()
 }
 
-#[rustvello::task(module = "lost_run", max_retries = 1, retry_delay_ms = 2_000)]
+#[rustvello::task(
+    module = "lost_run",
+    max_retries = 1,
+    retry_delay_ms = 2_000,
+    retry_jitter = "none"
+)]
 async fn delayed() -> RustvelloResult<()> {
     fail_once()
 }
@@ -142,7 +187,7 @@ async fn parent() -> RustvelloResult<()> {
 /// The servers of a case: where the statuses are, and the queue if it is elsewhere.
 #[derive(Clone)]
 struct Servers {
-    mongo: &'static str,
+    backend: &'static str,
     uri: String,
     rabbitmq: Option<String>,
 }
@@ -155,17 +200,21 @@ async fn app(servers: &Servers, app_id: &str) -> RustvelloApp {
         .heartbeat_interval(1)
         .runner_dead_after_seconds(3)
         .recovery_check_interval(1);
-    builder = match servers.mongo {
+    builder = match servers.backend {
         "mongodb" => builder.mongodb(&servers.uri, "rvtest", app_id),
         "mongo3" => builder.mongo3(&servers.uri, "rvtest", app_id),
+        "redis" => builder.redis(&servers.uri, app_id),
         other => panic!("unsupported backend {other}"),
     };
     if let Some(rabbitmq) = &servers.rabbitmq {
         builder = builder.rabbitmq(rabbitmq, app_id);
     }
     let app = builder.build().await.unwrap();
-    // With transactions the test would prove nothing new.
-    assert!(app.require_crash_consistent_publication().is_err());
+    // With transactions the points between the status and the queue do not exist.
+    assert_eq!(
+        app.require_crash_consistent_publication().is_ok(),
+        servers.backend == "redis"
+    );
     app
 }
 
@@ -176,7 +225,7 @@ impl Process {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", "lost_run_child", "--nocapture"])
-            .env("LOST_RUN_MONGO", servers.mongo)
+            .env("LOST_RUN_BACKEND", servers.backend)
             .env("LOST_RUN_URI", &servers.uri)
             .env("LOST_RUN_APP", app_id)
             .env("LOST_RUN_DIR", dir)
@@ -228,7 +277,34 @@ async fn submit(client: &RustvelloApp, role: &str) -> InvocationId {
         };
     }
     match role {
-        "submit" | "take" => id!(OnceTask::new(), ()),
+        // With `registration_concurrency`: the run that is there, if there is one.
+        "submit" => client
+            .submit_with_cc(
+                Task::task_id(&OnceTask::new()),
+                params_to_serialized_arguments(&()).unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        "submit limited" => client
+            .submit_with_cc(
+                Task::task_id(&LimitedTask::new()),
+                params_to_serialized_arguments(&()).unwrap(),
+                None,
+            )
+            .await
+            .unwrap(),
+        "take" => id!(OnceTask::new(), ()),
+        "take limited" => id!(LimitedTask::new(), ()),
+        "then" => {
+            let run = id!(OnceTask::new(), ());
+            let step = client
+                .then(run, Task::task_id(&AfterTask::new()))
+                .submit()
+                .await
+                .unwrap();
+            step.invocation_id().clone()
+        }
         "refuse" => id!(AloneTask::new(), ()),
         "retry" => id!(RetriedTask::new(), ()),
         "delayed" => id!(DelayedTask::new(), ()),
@@ -246,7 +322,7 @@ async fn kill_at(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpo
     let spawn = |role: &str, failpoint: &str| Process::spawn(servers, app_id, dir, role, failpoint);
 
     let mut runs = Vec::new();
-    if role != "submit" {
+    if !role.starts_with("submit") {
         runs.push(submit(&client, role).await);
     }
     if role == "refuse" {
@@ -258,11 +334,19 @@ async fn kill_at(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpo
         drop(dead);
         std::fs::write(dir.join("unstuck"), "").unwrap();
     }
-    let victim = spawn(if role == "submit" { role } else { "work" }, failpoint);
+    let victim = spawn(
+        if role.starts_with("submit") {
+            role
+        } else {
+            "work"
+        },
+        failpoint,
+    );
     until(&what, async || barrier.exists()).await;
     drop(victim);
-    if role == "submit" {
-        // The caller tries again, and may get the run of the dead process.
+    if role.starts_with("submit") {
+        // The caller tries again. It gets the run of the dead process, unless that
+        // died before the run had a status.
         runs.push(submit(&client, role).await);
     }
 
@@ -279,8 +363,11 @@ async fn kill_at(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpo
     let starts = starts(dir);
     match role {
         // None of these was running when the process died.
-        "submit" | "take" | "child" => assert_eq!(starts.len(), 1, "{what}"),
-        "refuse" => assert_eq!(starts.len(), 2, "{what}"),
+        "submit" | "submit limited" | "take" | "take limited" | "child" | "then" => {
+            assert_eq!(starts.len(), 1, "{what}")
+        }
+        // The dead worker may have been running the other one.
+        "refuse" => assert!((2..=3).contains(&starts.len()), "{what}: {starts:?}"),
         // Before the status is written the attempt has not failed yet: recovery runs
         // it again.
         "delayed" if failpoint != "queue.noted" => {
@@ -292,12 +379,12 @@ async fn kill_at(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpo
     }
 }
 
-async fn kill_at_every_point(name: &str, servers: Servers) {
+async fn kill_at_every_point(name: &str, servers: Servers, roles: Roles) {
     let dir = tempfile::tempdir().unwrap();
     let room = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     let local = tokio::task::LocalSet::new();
     let mut cases = tokio::task::JoinSet::new();
-    let points = ROLES
+    let points = roles
         .iter()
         .flat_map(|(role, points)| points.iter().map(move |point| (*role, *point)));
     for (index, (role, point)) in points.enumerate() {
@@ -329,7 +416,7 @@ fn uri(name: &str) -> String {
 
 fn standalone() -> Servers {
     Servers {
-        mongo: "mongodb",
+        backend: "mongodb",
         uri: uri("RUSTVELLO_MONGODB_STANDALONE_URI"),
         rabbitmq: None,
     }
@@ -337,7 +424,7 @@ fn standalone() -> Servers {
 
 fn mongo3() -> Servers {
     Servers {
-        mongo: "mongo3",
+        backend: "mongo3",
         uri: uri("RUSTVELLO_MONGODB3_URI"),
         rabbitmq: None,
     }
@@ -353,46 +440,58 @@ fn with_rabbitmq(servers: Servers) -> Servers {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs RUSTVELLO_MONGODB_STANDALONE_URI (disposable server)"]
 async fn mongodb_standalone_loses_no_run_at_any_point() {
-    kill_at_every_point("a", standalone()).await;
+    kill_at_every_point("a", standalone(), ALL).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs RUSTVELLO_MONGODB3_URI (disposable server)"]
 async fn mongodb_36_loses_no_run_at_any_point() {
-    kill_at_every_point("b", mongo3()).await;
+    kill_at_every_point("b", mongo3(), ALL).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs RUSTVELLO_MONGODB_STANDALONE_URI and RUSTVELLO_RABBITMQ_URI (disposable servers)"]
 async fn mongodb_with_rabbitmq_loses_no_run_at_any_point() {
-    kill_at_every_point("c", with_rabbitmq(standalone())).await;
+    kill_at_every_point("c", with_rabbitmq(standalone()), ALL).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs RUSTVELLO_MONGODB3_URI and RUSTVELLO_RABBITMQ_URI (disposable servers)"]
 async fn mongodb_36_with_rabbitmq_loses_no_run_at_any_point() {
-    kill_at_every_point("d", with_rabbitmq(mongo3())).await;
+    kill_at_every_point("d", with_rabbitmq(mongo3()), ALL).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs RUSTVELLO_REDIS_URI (disposable server)"]
+async fn redis_loses_no_run_that_a_worker_got() {
+    let servers = Servers {
+        backend: "redis",
+        uri: uri("RUSTVELLO_REDIS_URI"),
+        rabbitmq: None,
+    };
+    kill_at_every_point("e", servers, TAKING).await;
 }
 
 /// Child process body; a no-op unless spawned by the tests above.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_run_child() {
-    let Ok(mongo) = std::env::var("LOST_RUN_MONGO") else {
+    let Ok(backend) = std::env::var("LOST_RUN_BACKEND") else {
         return;
     };
     let servers = Servers {
-        mongo: if mongo == "mongo3" {
-            "mongo3"
-        } else {
-            "mongodb"
+        backend: match backend.as_str() {
+            "mongodb" => "mongodb",
+            "mongo3" => "mongo3",
+            _ => "redis",
         },
         uri: std::env::var("LOST_RUN_URI").unwrap(),
         rabbitmq: std::env::var("LOST_RUN_RABBITMQ").ok(),
     };
     let app_id = std::env::var("LOST_RUN_APP").unwrap();
     let client = app(&servers, &app_id).await;
-    if std::env::var("LOST_RUN_ROLE").unwrap() == "submit" {
-        submit(&client, "submit").await;
+    let role = std::env::var("LOST_RUN_ROLE").unwrap();
+    if role.starts_with("submit") {
+        submit(&client, &role).await;
         return;
     }
     assert!(APP.set(Arc::new(client)).is_ok());
