@@ -170,17 +170,19 @@ model …:step:4
 ## See what happened
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/pynenc/rustvello/main/docs/_static/img/dashboard-timeline.png" alt="Rustvello dashboard: a timeline with one lane per worker, two striped bars where a worker was killed, and other workers carrying on" width="900">
+  <img src="https://raw.githubusercontent.com/pynenc/rustvello/main/docs/_static/img/dashboard-timeline.png" alt="Rustvello monitor: a timeline with three workers; the second was killed and its bars end in stripes. One of its runs is open at the right, and a line follows it to the workers that finished it" width="900">
 </p>
 
 ```bash
 python -m rustvello.monitor shop:app --read-only
 ```
 
-The dashboard comes with the package. This timeline shows three workers; the
-striped bars are the two tasks that were running when the first worker was
-killed. The same data is available as JSON and through
-[OpenTelemetry](docs/monitoring/index.md).
+The monitor comes with the package. Here the second of three workers was
+stopped with `kill -9`: the striped runs were on it. One of them is open at the
+right. After four seconds of silence another worker took it back, and it went
+on until it succeeded. Other pages say [what is wrong now, what waits and
+why](docs/monitoring/index.md). The same data is available as JSON and through
+[OpenTelemetry](docs/monitoring/index.md#opentelemetry-export).
 
 ## What you get
 

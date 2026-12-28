@@ -77,6 +77,8 @@ The first page answers four questions, and refreshes itself:
 - **What runs?** The runs of this moment, longest first, beside the usual time of their task.
 - **Who works?** Each worker with its slots, and when it was last heard of.
 
+![Overview: dead workers and failed runs, what waits and why, and what runs](../_static/img/monitor-overview.webp)
+
 ### Runs
 
 Runs that need a look stand first: they failed, or their worker died. Then come the running, the
@@ -85,6 +87,8 @@ waiting and the finished ones. Many runs of one task that wait for the same thin
 Each line has the arguments, the life of the run as a bar, the number of attempts, the worker,
 and the error or the reason to wait. Click a line to open the run at the right of the list, with
 its history, arguments and result.
+
+![Runs: a chart of the submitted runs, and the failed runs first in the table](../_static/img/monitor-runs.webp)
 
 ### One run
 
@@ -95,6 +99,8 @@ result, the parent and the children, and the options of the task.
 
 A large argument or result shows its size and a preview. The full value is read only when you ask
 for it; see [Payloads](../payloads.md).
+
+![One run: its worker died, another one took it back and finished it](../_static/img/monitor-run.webp)
 
 "Why" uses notes in the history that Rustvello writes since 0.20. Older runs show less there.
 The options need `task_configs`, see [Running the Dashboard](#running-the-dashboard).
@@ -170,6 +176,8 @@ The timeline has one row per slot, grouped by worker. A bar is an attempt: green
 still runs, red failed, purple failed and is tried again, dark green sleeps or waits and goes on
 later. A light bar with red and blue stripes was cut off because its worker died. The slots a
 worker lends to waiting tasks stand below its own.
+
+![Timeline: three workers with their slots, and a run open at the right](../_static/img/monitor-timeline.webp)
 
 **Points and lines.** Each point is a change of status, in the colour of that status. Lines join
 the changes of one run from row to row, so you can follow it: submitted outside or by its parent,

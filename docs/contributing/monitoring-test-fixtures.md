@@ -41,6 +41,14 @@ on the main pages:
 cargo test -p rustvello-monitoring --test monitoring_demo
 ```
 
+Two checks and the pictures of the docs use this shop:
+
+```bash
+make monitoring-layout URL=http://127.0.0.1:8765    # cut or overlapping text, at six window widths
+make monitoring-smoke URL=http://127.0.0.1:8765     # every page answers
+make monitoring-pictures URL=http://127.0.0.1:8765  # retake docs/_static/img/monitor-*.webp
+```
+
 ## Workflow Comparison Fixture
 
 Seed 32 completed runs with different durations, task counts, and worker counts:
@@ -66,6 +74,8 @@ PLAYWRIGHT_MODULE=/tmp/rustvello-browser/node_modules/playwright \
 The script checks selection, pagination, empty selection after reload, chart
 rendering, mobile page overflow, and main navigation. Screenshots are written to
 `/tmp/rustvello-workflows-desktop.png` and `/tmp/rustvello-workflows-mobile.png`.
+
+With `PLAYWRIGHT_CHANNEL=chrome` it uses the Chrome that is installed.
 
 ## Rate Limits Fixture
 

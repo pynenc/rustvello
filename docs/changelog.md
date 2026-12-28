@@ -2,7 +2,7 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
-## 0.20.0 - unreleased
+## 0.20.0 - 2026-12-28
 
 A new monitor: it says what is wrong, what waits and why, on pages that show much more at once.
 No stored data has to be migrated.

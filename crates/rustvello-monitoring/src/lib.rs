@@ -1,7 +1,7 @@
 //! Web-based monitoring dashboard for Rustvello.
 //!
 //! Provides a browser-based UI for inspecting invocations, runners,
-//! workflows, and task execution timelines. Built with Axum + Askama + HTMX.
+//! workflows, and task execution timelines. Built with Axum + Askama.
 
 pub mod data;
 pub mod family_tree;

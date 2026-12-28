@@ -223,6 +223,11 @@ monitoring-layout: ## Look for cut or overlapping text on all pages of a live mo
 	@test -n "$(URL)" || (echo "Usage: make monitoring-layout URL=http://127.0.0.1:PORT" >&2; exit 2)
 	@uv run --script scripts/monitoring_layout.py "$(URL)" $(ARGS)
 
+.PHONY: monitoring-pictures
+monitoring-pictures: ## Retake the pictures of docs/monitoring from the monitor of the demo; pass URL=http://127.0.0.1:PORT
+	@test -n "$(URL)" || (echo "Usage: make monitoring-pictures URL=http://127.0.0.1:PORT" >&2; exit 2)
+	@uv run --script scripts/monitoring_pictures.py "$(URL)"
+
 .PHONY: fuzz
 fuzz: ## Run fuzz targets for a short duration (CI-friendly, requires nightly)
 	@echo "🚀 Running fuzz targets (30s each)"

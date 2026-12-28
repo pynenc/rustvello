@@ -310,4 +310,4 @@ dashboard to confirm visual layout.
 After a change to a page, a style or a script of the monitor, run `make monitor-demo` and, beside
 it, `make monitoring-layout URL=http://127.0.0.1:8765`. It opens all pages in Chrome at six window
 widths and fails on cut, spilling or overlapping text. `ARGS="--shots DIR"` keeps the pictures:
-look at them too.
+look at them too. `make monitoring-pictures URL=...` retakes the pictures of the docs.
