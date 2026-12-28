@@ -342,7 +342,7 @@
   }
 }
 .tk-runs {
-  min-width: 900px;
+  min-width: 780px;
 }
 /* Inline, so that a long state ends in dots */
 .tk-runs .st {
@@ -359,7 +359,7 @@
   width: 116px;
 }
 .tk-runs .c-submitted {
-  width: 156px;
+  width: 140px;
 }
 .tk-runs .c-ran {
   width: 92px;
@@ -372,4 +372,9 @@
 }
 .tk-runs .c-link {
   width: 80px;
+}
+@media (max-width: 640px) {
+  .tk-runs {
+    min-width: 900px;
+  }
 }

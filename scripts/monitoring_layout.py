@@ -2,14 +2,15 @@
 # requires-python = ">=3.11"
 # dependencies = ["playwright>=1.49"]
 # ///
-"""Look for layout faults on every page of a running monitor, at five window widths.
+"""Look for layout faults on every page of a running monitor, at six window widths.
 
     uv run --script scripts/monitoring_layout.py URL [--shots DIR] [WIDTH ...]
 
 It opens the pages in Chrome, which must be installed, and lists: text that spills out
 of its box, text cut without dots or without its full words on hover, texts on top of
-each other, a page wider than the window, a heading away from its content, text under
-11 px, script errors and requests to other machines. It exits 1 when it finds one.
+each other, a page wider than the window, a table wider than its box, a heading away
+from its content, text under 11 px, script errors and requests to other machines. It
+exits 1 when it finds one.
 Pictures are kept only with --shots.
 """
 
@@ -50,7 +51,7 @@ DETAILS = {
     "/rate-limits": 'a[href^="/rate-limits/"]',
     "/atomic-service": 'a[href^="/atomic-service/"]',
 }
-SIZES = {1920: 1080, 1512: 860, 1280: 800, 1024: 768, 390: 844}
+SIZES = {1920: 1080, 1512: 860, 1440: 900, 1280: 800, 1024: 768, 390: 844}
 
 # Without the semicolon that the formatter puts at the end: Chrome gets an expression.
 FIND_FAULTS = (
@@ -140,7 +141,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("url", help="address of a running monitor")
     parser.add_argument(
-        "widths", nargs="*", type=int, help="window widths; all five by default"
+        "widths", nargs="*", type=int, help="window widths; all six by default"
     )
     parser.add_argument(
         "--shots", type=Path, help="keep a picture of every page in this directory"

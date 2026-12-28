@@ -1067,7 +1067,7 @@ textarea {
 }
 /* The widths of the columns; a phone scrolls the table and not the page. */
 .ov-wrong {
-  min-width: 820px;
+  min-width: 780px;
 }
 .ov-wrong col:nth-child(1) {
   width: 132px;
@@ -1082,13 +1082,13 @@ textarea {
   width: 108px;
 }
 .ov-waits {
-  min-width: 860px;
+  min-width: 780px;
 }
 .ov-waits col:nth-child(1) {
   width: 108px;
 }
 .ov-waits col:nth-child(2) {
-  width: 190px;
+  width: 170px;
 }
 .ov-waits col:nth-child(3) {
   width: 56px;
@@ -1097,7 +1097,7 @@ textarea {
   width: 92px;
 }
 .ov-waits col:nth-child(5) {
-  width: 140px;
+  width: 110px;
 }
 .ov-strip {
   background: var(--line-soft);

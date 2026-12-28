@@ -82,7 +82,7 @@
 
 /* --- Workflows -------------------------------------------------------------- */
 .wf-types {
-  min-width: 1000px;
+  min-width: 930px;
 }
 .wf-types .c-name {
   width: 210px;
@@ -119,7 +119,7 @@
   margin-right: 16px;
 }
 .wf-runs {
-  min-width: 1050px;
+  min-width: 930px;
 }
 .wf-runs .c-id {
   width: 120px;
@@ -189,7 +189,7 @@
   overflow: auto;
 }
 .wf-pick {
-  min-width: 940px;
+  min-width: 930px;
 }
 .wf-pick thead th {
   position: sticky;
@@ -205,7 +205,7 @@
   width: 116px;
 }
 .wf-pick .c-state {
-  width: 152px;
+  width: 140px;
 }
 .wf-pick .c-time {
   width: 124px;
@@ -214,7 +214,7 @@
   width: 84px;
 }
 .wf-pick .c-bar {
-  width: 148px;
+  width: 128px;
 }
 .wf-pick .c-num {
   width: 60px;
@@ -385,7 +385,7 @@
   flex-basis: min(1012px, 100%);
 }
 .qu-table {
-  min-width: 1010px;
+  min-width: 930px;
 }
 .qu-table .c-name {
   width: 140px;
@@ -511,7 +511,7 @@
   text-decoration: none;
 }
 .evt-table {
-  min-width: 1050px;
+  min-width: 930px;
 }
 .evt-table .c-id {
   width: 120px;
@@ -558,7 +558,7 @@
   background: var(--quiet);
 }
 .evt-triggers {
-  min-width: 820px;
+  min-width: 780px;
 }
 .evt-triggers .c-id {
   width: 124px;
@@ -597,5 +597,32 @@
   .wf-tools,
   .wf-grid {
     transition: opacity 0.12s;
+  }
+}
+
+/* A tablet: the bar and the sentence keep room, the names give some. The links at the
+   end go, because a click on the line opens it */
+@media (min-width: 641px) and (max-width: 1100px) {
+  :is(.wf-runs, .evt-table) .c-act,
+  :is(.wf-runs, .evt-table) tr > :last-child {
+    display: none;
+  }
+  .wf-types .c-bar {
+    width: 110px;
+  }
+  .qu-table .c-bar {
+    width: 70px;
+  }
+  .qu-table .c-order {
+    width: 130px;
+  }
+  .qu-table .c-tasks {
+    width: 150px;
+  }
+}
+/* A phone scrolls the table, so the columns can be wide */
+@media (max-width: 640px) {
+  :is(.wf-types, .wf-runs, .wf-pick, .qu-table, .evt-table) {
+    min-width: 1050px;
   }
 }

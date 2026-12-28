@@ -29,6 +29,15 @@
   const over = document.documentElement.scrollWidth - width;
   if (over > 1) add("page-wider-than-window", document.body, over);
 
+  // A table that has to be scrolled sideways on a computer.
+  if (width >= 1024)
+    for (const e of document.querySelectorAll(".app-shell *")) {
+      if (e.closest("pre, textarea") || !/auto|scroll/.test(style(e).overflowX))
+        continue;
+      const more = e.scrollWidth - e.clientWidth;
+      if (shown(e) && more > 1) add("wider-than-its-box", e, more);
+    }
+
   const texts = [];
   for (const e of document.querySelectorAll("body *")) {
     if (!shown(e) || e.closest(".visually-hidden")) continue;

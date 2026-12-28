@@ -81,7 +81,7 @@ class TestMonitorServer:
             assert isinstance(server, MonitorServer)
             assert server.url == f"http://{server.address}"
             assert not server.read_only
-            for path in ("/static/css/rustvello.css", "/static/js/monitoring.js", "/static/logo.png"):
+            for path in ("/static/css/dense.css", "/static/js/monitoring.js", "/static/logo.png"):
                 status, _ = _get(server.url + path)
                 assert status == 200, path
             status, body = _get(server.url + "/health")
