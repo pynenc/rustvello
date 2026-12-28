@@ -1,44 +1,52 @@
-{% extends "base.html" %} {% block title %}Tasks — Rustvello Monitor{% endblock
-%} {% block content %}
-<div class="pynmon-container">
-  <div class="row pynmon-row-compact">
-    <div class="col-12">
-      <div class="card pynmon-card">
-        <div
-          class="card-header pynmon-card-header d-flex justify-content-between align-items-center"
-        >
-          <span class="compact-header">
-            <span
-              class="material-icons align-middle me-1"
-              style="font-size: 20px"
-              >task_alt</span
-            >
-            Tasks ({{ total_tasks }})
-          </span>
-          <button
-            class="btn btn-sm btn-outline-primary"
-            hx-get="/tasks/refresh?{{ pagination_query }}&page={{ pagination.page }}"
-            hx-target="#tasks-content"
-            hx-swap="innerHTML"
-          >
-            <span class="material-icons align-middle" style="font-size: 16px"
-              >refresh</span
-            >
-            Refresh
-          </button>
-        </div>
-        <div class="card-body pynmon-card-body">
-          <div
-            id="tasks-content"
-            hx-get="/tasks/refresh?{{ pagination_query }}&page={{ pagination.page }}"
-            hx-trigger="every 10s"
-            hx-swap="innerHTML"
-          >
-            {% include "tasks/partials/list_content.html" %}
-          </div>
-        </div>
+{% extends "base.html" %}
+{% block title %}Tasks · Rustvello{% endblock %}
+{% block range %}{% include "components/range.html" %}{% endblock %}
+{% block content %}
+<div class="dn" id="tasks-list"{% if live %} data-refresh="5"{% endif %}>
+  <div class="hd">
+    <h1>Tasks</h1>
+    <span class="f">{{ fact }}</span>
+  </div>
+  {% for note in notes %}<p class="note">{{ note }}</p>{% endfor %}
+  {% if !no_runs.is_empty() %}<p class="note">{{ no_runs }}{% if !larger.is_empty() %} Look at {% for choice in larger %}{% if !loop.first %} · {% endif %}<a href="{{ choice.url }}">{{ choice.words }}</a>{% endfor %}{% endif %}</p>{% endif %}
+  <div class="vw">
+    <section class="cd">
+      {% if lines.is_empty() %}
+      <p class="empty">This app registers no task, and none had a run in this time range. <a href="/settings">See the settings of this app</a></p>
+      {% else %}
+      <h2>What each task did
+        <span class="sp"></span>
+        <span class="tk-legend tk-of-states"><span><i class="b-fail"></i>failed</span><span><i class="b-wait-now"></i>waiting</span><span><i class="b-run"></i>running</span><span><i class="b-done"></i>done</span></span>
+        <span class="tk-legend tk-of-spans"><span><i class="b-run tk-thin"></i>one attempt, p50 to p95</span><span><i class="tk-longest"></i>longest</span></span>
+      </h2>
+      <div class="tw">
+        <table class="t tk-table{% if dated %} dated{% endif %}">
+          <colgroup><col class="c-task"><col class="c-options"><col class="c-count"><col class="c-count"><col class="c-count"><col class="c-count"><col class="c-count"><col class="c-states"><col class="c-span"><col class="c-time"><col class="c-time"><col class="c-time"><col class="c-time"><col class="c-last"></colgroup>
+          <thead><tr>
+            <th>Task</th><th class="c-options">Options</th><th class="r">Runs</th><th class="r">Failed</th><th class="r">Waiting</th><th class="r">Running</th><th class="r">Done</th><th class="c-states">States</th>
+            <th class="c-span tk-axis" aria-label="Duration of one attempt"><div class="tk-ticks">{% for (left, word) in ticks %}<span style="left:{{ left }}%">{{ word }}</span>{% endfor %}</div></th>
+            <th class="r" title="Half of the attempts took less than this">p50</th><th class="r" title="95 of 100 attempts took less than this">p95</th><th class="r" title="The longest attempt">Longest</th><th class="r" title="95 of 100 starts waited less than this. Counts everything before a start: queue, limit, place, sleep and pauses">Wait p95</th><th class="r" title="Last start, UTC">Last run</th>
+          </tr></thead>
+          <tbody style="--tk-grid:{{ grid }}">
+            {% for line in lines %}
+            {% if let Some(heading) = line.heading %}<tr class="gr"><td colspan="11">{{ heading }}</td><td class="c-options"></td><td class="c-states"></td><td class="c-span"></td></tr>{% endif %}
+            <tr data-href="{{ line.url }}"{% if line.idle %} class="tk-idle"{% endif %}>
+              <td title="{{ line.row.task_id }}{% if let Some(options) = line.row.options %}: {{ options }}{% endif %}"><a href="{{ line.url }}"><b>{{ line.row.name }}</b></a><span class="tk-under">{% if show_language && !line.row.language.is_empty() %}<span class="lang {{ line.row.language }}">{{ line.row.language }}</span> {% endif %}{% if let Some(options) = line.row.options %}{{ options }}{% else %}options not known here{% endif %}</span></td>
+              {% if let Some(options) = line.row.options %}<td class="q c-options" title="{{ options }}">{% if show_language && !line.row.language.is_empty() %}<span class="lang {{ line.row.language }}">{{ line.row.language }}</span> {% endif %}{{ options }}</td>{% else %}<td class="q c-options" title="The app did not give the options to the monitor">{% if show_language && !line.row.language.is_empty() %}<span class="lang {{ line.row.language }}">{{ line.row.language }}</span> {% endif %}not known here</td>{% endif %}
+              {% for link in line.counts %}<td class="r n">{% if link.count == 0 %}<span class="q">0</span>{% else %}<a href="{{ link.url }}" title="Show the runs: {{ link.word }}"{% if link.word == "failed" %} class="bad"{% endif %}>{{ link.count }}</a>{% endif %}</td>{% endfor %}
+              <td class="c-states" title="{{ line.row.states_title }}"><div class="tk-states">{% for (class, left, width) in line.row.states %}<i class="{{ class }}" style="left:{{ left }}%;width:{{ width }}%"></i>{% endfor %}</div></td>
+              <td class="c-span tk-cell"><div class="tk-span"{% if line.row.span.is_some() %} title="p50 {{ line.row.p50 }}, p95 {{ line.row.p95 }}, longest {{ line.row.longest }}"{% endif %}>{% if let Some((left, width, longest)) = line.row.span %}<i class="b-run" style="left:{{ left }}%;width:{{ width }}%"></i><i class="tk-longest" style="left:{{ longest }}%"></i>{% endif %}</div></td>
+              <td class="r n" title="{{ line.row.p50 }}">{{ line.row.p50 }}</td><td class="r n" title="{{ line.row.p95 }}">{{ line.row.p95 }}</td><td class="r n" title="{{ line.row.longest }}">{{ line.row.longest }}</td><td class="r n" title="{{ line.row.wait_p95 }}">{{ line.row.wait_p95 }}</td><td class="r n" title="{{ line.row.last }}">{{ line.row.last }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
       </div>
-    </div>
+      {% if previous_url.is_some() || next_url.is_some() %}
+      <div class="vw-foot"><span class="q n">{{ page_words }}</span>{% if let Some(url) = previous_url %}<a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %}<a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
+      {% endif %}
+      {% endif %}
+    </section>
   </div>
 </div>
 {% endblock %}

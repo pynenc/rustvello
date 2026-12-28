@@ -1,0 +1,16 @@
+{# The time range of a page, in the menu bar. Needs `range: TimeRange`. Every other
+   query parameter of the address is kept (monitoring.js fills the links). #}
+<details class="mn" data-range>
+  <summary title="Time range of this page, UTC">{{ range.label() }}</summary>
+  <div>
+    {% for (value, words) in crate::runs::PRESETS %}
+    <a href="?time_range={{ value }}" data-range-value="{{ value }}"{% if range.preset.as_deref() == Some(*value) %} class="on"{% endif %}>{{ words }}</a>
+    {% endfor %}
+    <form method="get" data-range-form>
+      <input type="hidden" name="time_range" value="custom">
+      <label>From, UTC <input type="datetime-local" name="start_date" step="0.001" value="{{ range.input_start() }}"></label>
+      <label>To, UTC <input type="datetime-local" name="end_date" step="0.001" value="{{ range.input_end() }}"></label>
+      <button class="bt" type="submit">Show</button>
+    </form>
+  </div>
+</details>

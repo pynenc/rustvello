@@ -1,0 +1,257 @@
+/* The list of runs (invocations/list.html). Its panel is in panel.css. */
+
+/* The menus of the bar must be able to leave the card. */
+.rn-card {
+  overflow: visible;
+  container: runs / inline-size;
+}
+.rn-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.rn-bar .mn form {
+  width: 300px;
+  max-width: calc(100vw - 40px);
+  border-top: 0;
+}
+.rn-tabs {
+  display: flex;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  gap: 0 2px;
+  min-width: 0;
+}
+.rn-tabs a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--r-s);
+  color: var(--ink);
+  white-space: nowrap;
+}
+.dn .rn-tabs a:hover {
+  background: var(--band);
+  text-decoration: none;
+}
+.rn-tabs a.on {
+  background: var(--pick);
+  font-weight: 500;
+}
+@container runs (max-width: 719px) {
+  .rn-tabs {
+    order: 1;
+    flex-basis: 100%;
+  }
+  .rn-bar > .mn.right {
+    margin-left: auto;
+  }
+}
+
+/* The filters in use */
+.rn-words {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.rn-word {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 0 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--band);
+  line-height: 24px;
+  overflow-wrap: anywhere;
+}
+.rn-word a {
+  display: inline-block;
+  min-width: 24px;
+  text-align: center;
+}
+
+/* When the runs came */
+.rn-graph {
+  padding: 8px 12px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.rn-plot {
+  position: relative;
+  height: 56px;
+  border-bottom: 1px solid var(--edge);
+}
+.rn-col {
+  position: absolute;
+  top: 16px;
+  bottom: 0;
+}
+.rn-col:hover {
+  background: var(--band);
+}
+.rn-col i {
+  position: absolute;
+  left: 0;
+  right: 1px;
+  bottom: 0;
+  min-width: 1px;
+  border-radius: 2px 2px 0 0;
+  background: var(--reg);
+}
+.rn-col i.b-fail {
+  background: var(--fail);
+}
+.rn-peak {
+  position: absolute;
+  top: 0;
+  padding: 0 4px;
+  font-size: var(--fs-s);
+  line-height: 16px;
+  white-space: nowrap;
+}
+.rn-ticks {
+  position: relative;
+  height: 16px;
+  color: var(--quiet);
+  font-size: 11px;
+  line-height: 16px;
+}
+.rn-ticks span {
+  position: absolute;
+  white-space: nowrap;
+}
+@container runs (max-width: 619px) {
+  .rn-ticks span:nth-child(even) {
+    display: none;
+  }
+}
+.rn-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  margin: 2px 0 0;
+  font-size: var(--fs-s);
+  line-height: 16px;
+}
+.rn-key span::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 2px;
+  background: var(--reg);
+}
+.rn-key .rn-failed::before {
+  background: var(--fail);
+}
+
+/* The rows share the columns of the table: a column is as wide as its widest word, and
+   the less useful ones go when there is no place. The panel has everything. */
+.rn-table {
+  display: grid;
+  grid-template-columns:
+    max-content fit-content(180px) minmax(80px, 1fr) max-content
+    minmax(140px, 1.3fr) max-content max-content fit-content(150px)
+    minmax(140px, 1.6fr);
+}
+.rn-table :is(thead, tbody, tr) {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+.rn-table :is(th, td) {
+  min-width: 0;
+  line-height: 27px;
+}
+.rn-table th {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rn-table td:nth-child(5) {
+  display: flex;
+  align-items: center;
+}
+.rn-table .trk {
+  flex: 1;
+}
+.rn-table tr.gr td {
+  grid-column: 1 / -1;
+  height: auto;
+  min-height: 24px;
+  padding-block: 3px;
+  line-height: 18px;
+  white-space: normal;
+}
+.rn-table .rn-group td {
+  background: var(--wait-soft);
+}
+.rn-table .rn-member {
+  padding-left: 24px;
+}
+.rn-table tr:has(:focus-visible) td {
+  background: var(--pick);
+}
+@container runs (max-width: 1079px) {
+  .rn-table {
+    grid-template-columns:
+      max-content fit-content(180px) minmax(80px, 1fr) max-content
+      max-content max-content fit-content(150px) minmax(120px, 1.4fr);
+  }
+  .rn-table tr:not(.gr) > :nth-child(5) {
+    display: none;
+  }
+}
+@container runs (max-width: 799px) {
+  .rn-table {
+    grid-template-columns:
+      max-content fit-content(160px) minmax(72px, 1fr) max-content
+      max-content minmax(96px, 1.2fr);
+  }
+  .rn-table tr:not(.gr) > :is(:nth-child(7), :nth-child(8)) {
+    display: none;
+  }
+}
+@container runs (max-width: 599px) {
+  .rn-table {
+    grid-template-columns:
+      max-content fit-content(130px) minmax(64px, 1fr)
+      max-content;
+  }
+  .rn-table tr:not(.gr) > :is(:nth-child(4), :nth-child(9)) {
+    display: none;
+  }
+}
+
+.rn-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 36px;
+  padding: 4px 12px;
+  border-top: 1px solid var(--line-soft);
+}
+.rn-foot .sp {
+  flex: 1;
+}
+.rn-foot kbd {
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--band);
+  color: var(--quiet);
+  font: inherit;
+  font-size: var(--fs-s);
+}
+@container runs (max-width: 799px) {
+  .rn-keys {
+    display: none;
+  }
+}

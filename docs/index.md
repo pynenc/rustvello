@@ -146,13 +146,13 @@ promises are weaker; {doc}`guarantees` lists each backend and the test behind ea
 ## See what happened
 
 :::{image} \_static/img/dashboard-timeline.png
-:alt: Dashboard timeline with one lane per worker and two striped bars where a worker was killed
+:alt: Timeline of the monitor with three workers, one of them killed; one of its runs is open at the right and a line follows it to the workers that finished it
 :width: 100%
 :::
 
-`python -m rustvello.monitor shop:app --read-only` serves the dashboard. The
-striped bars are the tasks that were running when a worker was killed.
-See {doc}`monitoring/index`.
+`python -m rustvello.monitor shop:app --read-only` serves the monitor. The striped runs were
+on a worker that was stopped with `kill -9`; the one at the right was taken back and finished by
+other workers. Other pages say what is wrong now, what waits and why: {doc}`monitoring/index`.
 
 ## What you get
 

@@ -1,118 +1,61 @@
-{% extends "base.html" %} {% block title %}Atomic Service Timeline — Rustvello
-Monitor{% endblock %} {% block content %}
-<div class="container-fluid">
-  <!-- Page Header -->
-  <div class="d-flex justify-content-between align-items-center mb-4">
-    <div>
-      <h2 class="h4 mb-0 text-primary">Atomic Service Timeline</h2>
-      <small class="text-muted"
-        >Execution history of atomic service across runners</small
-      >
-    </div>
-    <a href="/runners" class="btn btn-sm btn-outline-secondary">
-      <span class="material-icons align-middle" style="font-size: 14px"
-        >arrow_back</span
-      >
-      Back to Runners
-    </a>
+{% extends "base.html" %}
+{% block title %}Atomic service · Rustvello{% endblock %}
+{% block content %}
+<div class="dn" id="atomic-service"{% if pages.page == 1 %} data-refresh="5"{% endif %}>
+  <div class="hd">
+    <h1>Atomic service</h1>
+    <span class="f">One worker at a time does the shared work: it starts what triggers ask for and deletes old runs.</span>
+    <span class="sp"></span>
+    {% if pages.page == 1 %}<span class="q">updates every 5 s</span>{% endif %}
+    <a class="bt" href="/runners">Workers</a>
   </div>
 
-  <!-- Configuration Info -->
-  <div class="metric-card mb-4">
-    <h6 class="section-title">Service Configuration</h6>
-    <div class="metric-grid">
-      <div class="metric-item">
-        <span class="metric-label">Service Interval</span>
-        <span class="badge bg-info"
-          >{{ service_interval_minutes }} minutes</span
-        >
-      </div>
-      <div class="metric-item">
-        <span class="metric-label">Spread Margin</span>
-        <span class="badge bg-info">{{ spread_margin_minutes }} minutes</span>
-      </div>
-      <div class="metric-item">
-        <span class="metric-label">Check Interval</span>
-        <span class="badge bg-info">{{ check_interval_minutes }} minutes</span>
-      </div>
-      <div class="metric-item">
-        <span class="metric-label">Executions Recorded</span>
-        <span class="badge bg-primary">{{ total_executions }}</span>
-      </div>
-    </div>
+  <div class="tiles sys-tiles">
+    {% for tile in tiles %}
+    <div class="tile"><div class="k" title="{{ tile.label }}">{{ tile.label }}</div><div class="v">{{ tile.value }}</div><div class="d" title="{{ tile.detail }}">{{ tile.detail }}</div></div>
+    {% endfor %}
   </div>
 
-  <!-- Execution Stats -->
-  {% if total_executions > 0 %}
-  <div class="row g-3 mb-4">
-    <div class="col-md-4">
-      <div class="metric-card">
-        <h6 class="section-title">Total Executions</h6>
-        <p class="h3 mb-0 text-primary">{{ total_executions }}</p>
+  <section class="cd" aria-label="Rounds">
+    <h2>Rounds <span class="q">{% if rounds.is_empty() %}none yet{% else %}newest first, times in UTC{% endif %}</span></h2>
+    {% if rounds.is_empty() %}
+    <p class="empty">No worker had a turn yet. The first one comes a moment after a <a href="/runners">worker</a> starts.</p>
+    {% else %}
+    <div class="sys-strip">
+      {% for lane in strip.lanes %}
+      <div class="sys-lane">
+        <a href="/runners/{{ lane.runner_id }}" title="{{ lane.worker }}, {{ lane.runner_id }}">{{ lane.worker }}</a>
+        <div class="sys-track">{% for mark in lane.marks %}<i style="left:{{ mark.left }}%;width:{{ mark.width }}%" title="{{ mark.title }}"></i>{% endfor %}</div>
+        <span class="q n">{{ lane.rounds }}</span>
       </div>
+      {% endfor %}
+      <div class="sys-lane" aria-hidden="true"><span></span><div class="sys-axis">{% for (left, label) in strip.ticks %}<span style="left:{{ left }}%">{{ label }}</span>{% endfor %}</div><span></span></div>
     </div>
-    <div class="col-md-4">
-      <div class="metric-card">
-        <h6 class="section-title">Avg Duration</h6>
-        <p class="h3 mb-0 text-info">{{ avg_duration_secs }}s</p>
-      </div>
+    <div class="tw">
+      <table class="t sys-rounds">
+        <colgroup><col class="c-worker"><col class="c-at"><col class="c-at"><col class="c-took"><col><col class="c-links"></colgroup>
+        <thead><tr><th>Worker</th><th class="r">Started</th><th class="r">Ended</th><th class="r">Took</th><th title="Against the longest round of this page">Against the longest</th><th><span class="visually-hidden">Links</span></th></tr></thead>
+        <tbody>
+          {% for round in rounds %}
+          <tr data-href="{{ round.detail_url }}">
+            <td title="{{ round.worker }}, {{ round.runner_id }}"><a href="/runners/{{ round.runner_id }}">{{ round.worker }}</a></td>
+            <td class="r n" title="{{ round.start_title }}">{{ round.start }}</td>
+            <td class="r n" title="{{ round.end_title }}">{{ round.end }}</td>
+            <td class="r n">{{ round.took }}</td>
+            <td><div class="sys-took"><div class="trk atomic-run-track"><i class="b-run" style="left:0;width:{{ round.width }}%"></i></div>{% if round.overlaps %}<span class="st s-pend" title="Another worker had a round at the same time"><i></i>Not alone</span>{% endif %}</div></td>
+            <td><a href="{{ round.detail_url }}" title="What this round did">Details</a> <a href="{{ round.timeline_url }}" title="This moment on the timeline">Timeline</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
     </div>
-    <div class="col-md-4">
-      <div class="metric-card">
-        <h6 class="section-title">Max Duration</h6>
-        <p class="h3 mb-0 text-warning">{{ max_duration_secs }}s</p>
-      </div>
-    </div>
-  </div>
-  {% endif %}
+    {% include "runners/partials/pages.html" %}
+    {% endif %}
+  </section>
 
-  <!-- Execution Timeline Table -->
-  <div class="card">
-    <div class="card-header">
-      <h6 class="mb-0">Execution Timeline</h6>
-    </div>
-    <div class="card-body p-0">
-      {% if !rows.is_empty() %}
-      <div class="table-responsive">
-        <table class="table table-sm table-hover mb-0">
-          <thead>
-            <tr>
-              <th>Runner ID</th>
-              <th>Start (UTC)</th>
-              <th>End (UTC)</th>
-              <th>Duration</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for row in rows %}
-            <tr class="monitor-temporal-row atomic-run-track{% if row.overlaps %} monitor-temporal-row-overlap{% endif %}" style="--time-left: {{ row.left_percent }}%; --time-width: {{ row.width_percent }}%">
-              <td>
-                <a
-                  href="/runners/{{ row.runner_id }}"
-                  class="text-decoration-none"
-                >
-                  <code class="small text-primary">{{ row.short_id }}</code>
-                </a>
-              </td>
-              <td><small class="text-muted">{{ row.start }}</small></td>
-              <td><small class="text-muted">{{ row.end }}</small></td>
-              <td>
-                <span class="badge bg-info">{{ row.duration_secs }}s</span>
-              </td>
-              <td class="text-nowrap"><a href="{{ row.timeline_url }}" class="btn btn-sm btn-outline-primary" title="Zoom invocation timeline to this atomic-service execution"><span class="material-icons align-middle" style="font-size:14px">zoom_in</span></a><a href="{{ row.detail_url }}" class="btn btn-sm btn-outline-secondary" title="View atomic-service execution details"><span class="material-icons align-middle" style="font-size:14px">list_alt</span></a></td>
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-      {% include "components/pagination.html" %}
-      {% else %}
-      <div class="text-center py-4">
-        <p class="text-muted mb-0">No atomic service executions recorded yet</p>
-      </div>
-      {% endif %}
-    </div>
-  </div>
+  <section class="cd" aria-label="Settings of the atomic service">
+    <h2>Settings <span class="q">as this monitor was started</span><span class="sp"></span><a href="/settings">All settings</a></h2>
+    {% include "runners/partials/facts.html" %}
+  </section>
 </div>
 {% endblock %}

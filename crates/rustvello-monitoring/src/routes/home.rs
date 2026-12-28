@@ -1,161 +1,361 @@
-//! Dashboard home page.
+//! The first page: what is wrong, what waits and why, what runs.
+//!
+//! It reads; [`crate::runs::overview`] decides what to say.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use axum::Router;
+use chrono::Utc;
+use futures_util::{stream, StreamExt};
+use rustvello_core::rate::RateKey;
+use rustvello_proto::config::TaskConfig;
+use rustvello_proto::identifiers::{CallId, InvocationId};
 
+use crate::health::{health_report, HealthReport};
+use crate::routes::settings::retention_words;
+use crate::runs::overview::{
+    self, in_range, larger_ranges, length, refused_rows, Facts, Overview, RateLine, RefusedStore,
+    StoredError, Wrong, RUNNING_ROWS, RUNNING_STATUSES, WAITING_STATUSES, WAIT_ROWS,
+};
+use crate::runs::{self, words, RangeParams, RunWindow, TimeRange, WaitReason};
 use crate::state::AppState;
-use crate::util::status_colors;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
+use crate::AppInstance;
 
-use rustvello_proto::status::InvocationStatus;
+/// Reads at the same time.
+const PARALLEL: usize = 32;
 
-/// A component card for the dashboard architecture section.
-struct ComponentCard {
-    label: &'static str,
-    type_name: String,
-    icon: &'static str,
-    href: &'static str,
+/// The card about the system, with a link to all settings.
+struct SystemCard {
+    database: String,
+    refuses: bool,
+    finished_runs: String,
+    dead_worker: String,
+}
+
+/// What to say when no run is in the range.
+struct NoRuns {
+    range: String,
+    larger: Vec<(&'static str, &'static str)>,
+    /// How many runs are stored from other times.
+    stored: String,
+    /// None at all: say how to send the first one.
+    never: bool,
+}
+
+impl NoRuns {
+    /// `stored`: all runs of the app; `None` when they could not be counted.
+    fn new(range: &TimeRange, stored: Option<usize>) -> Self {
+        Self {
+            range: in_range(range),
+            larger: larger_ranges(range),
+            stored: match stored {
+                None => "How many runs are stored could not be read.".to_owned(),
+                Some(0) => "This app has no stored run.".to_owned(),
+                Some(count) => format!(
+                    "{} stored from other times.",
+                    words::count(count, "run is", "runs are")
+                ),
+            },
+            never: stored == Some(0),
+        }
+    }
 }
 
 #[derive(Template)]
 #[template(path = "index.html")]
-#[allow(dead_code)]
 struct IndexTemplate {
     app_id: String,
     app_ids: Vec<String>,
     nav_path: &'static str,
-    invocation_counts: Vec<(String, usize, String)>,
-    task_count: usize,
-    broker_pending: usize,
-    runner_count: usize,
-    total_invocations: usize,
-    components: Vec<ComponentCard>,
-    dev_mode: bool,
-    logging_level: String,
-    log_format: String,
-    arg_print_mode: String,
-    compact_logs: bool,
-    broker_type: String,
-    orchestrator_type: String,
-    state_backend_type: String,
-    scheduler_enabled: bool,
-    blocking_control: bool,
-    auto_purge_hours: f64,
-    read_only: bool,
-    atomic_svc_interval: f64,
-    runner_dead_after_minutes: f64,
-    max_pending_seconds: u64,
+    range: TimeRange,
+    as_of: String,
+    /// `None` when the runs could not be read.
+    page: Option<Overview>,
+    wrong: Wrong,
+    no_runs: Option<NoRuns>,
+    system: SystemCard,
 }
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/", axum::routing::get(index))
 }
 
-async fn index(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+async fn index(
+    State(state): State<AppState>,
+    Query(params): Query<RangeParams>,
+) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
-    let app_id = app.app_id.clone();
-    let app_ids = state.app_ids().unwrap_or_default();
-    let task_count = app.task_ids.len();
+    let now = Utc::now();
+    let range = TimeRange::parse(&params, now);
+    let (window, health) = tokio::join!(runs::load(&state, &app, &range), health_report(&app));
+    let mut refused = refused_stores(&health);
 
-    let statuses = [
-        InvocationStatus::Running,
-        InvocationStatus::Pending,
-        InvocationStatus::Success,
-        InvocationStatus::Failed,
-        InvocationStatus::Retry,
-        InvocationStatus::ConcurrencyControlled,
-    ];
-
-    let mut invocation_counts = Vec::new();
-    let total_invocations = app
-        .orchestrator
-        .count_invocations(None, None)
-        .await
-        .unwrap_or(0);
-    let runner_count = app
-        .orchestrator
-        .get_active_runners(app.config.runner_dead_after_seconds, None)
-        .await
-        .unwrap_or_default()
-        .len();
-    for status in &statuses {
-        let count = app
-            .orchestrator
-            .count_invocations(None, Some(std::slice::from_ref(status)))
-            .await
-            .unwrap_or(0);
-        let color = status_colors::hex_color(status);
-        invocation_counts.push((format!("{status:?}"), count, color.to_owned()));
-    }
-
-    let broker_pending = app.broker.count_invocations(None).await.unwrap_or(0);
-    let config = &app.config;
-
-    let components = vec![
-        ComponentCard {
-            label: "Broker",
-            type_name: app.broker.backend_name().to_owned(),
-            icon: "queue",
-            href: "/broker",
+    let (page, no_runs) = match window {
+        Ok(window) => {
+            let facts = read_facts(&app, &window, refused.clone()).await;
+            let no_runs = if window.runs.is_empty() {
+                let stored = app.orchestrator.count_invocations(None, None).await;
+                Some(NoRuns::new(&range, stored.ok()))
+            } else {
+                None
+            };
+            (Some(overview::overview(&window, &facts)), no_runs)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the runs for the first page");
+            refused.push(RefusedStore {
+                parts: "runs of this time range".to_owned(),
+                implementation: app.state_backend.backend_name().to_owned(),
+                error: error.to_string(),
+            });
+            (None, None)
+        }
+    };
+    let wrong = page.as_ref().map_or_else(
+        || Wrong {
+            rows: refused_rows(&refused, range.end),
+            ..Wrong::default()
         },
-        ComponentCard {
-            label: "Orchestrator",
-            type_name: app.orchestrator.backend_name().to_owned(),
-            icon: "settings",
-            href: "/orchestrator",
-        },
-        ComponentCard {
-            label: "Runners",
-            type_name: "Task execution".to_owned(),
-            icon: "devices",
-            href: "/runners",
-        },
-        ComponentCard {
-            label: "State Backend",
-            type_name: app.state_backend.backend_name().to_owned(),
-            icon: "storage",
-            href: "/state-backend",
-        },
-        ComponentCard {
-            label: "Payloads",
-            type_name: app.payloads.backend_name().to_owned(),
-            icon: "inventory_2",
-            href: "/payloads",
-        },
-        ComponentCard {
-            label: "Tasks",
-            type_name: "Registered tasks".to_owned(),
-            icon: "task",
-            href: "/tasks",
-        },
-    ];
+        |page| page.wrong.clone(),
+    );
 
     Ok(HtmlTemplate(IndexTemplate {
-        app_id,
-        app_ids,
+        app_id: app.app_id.clone(),
+        app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "dashboard",
-        invocation_counts,
-        task_count,
-        broker_pending,
-        runner_count,
-        total_invocations,
-        components,
-        dev_mode: config.dev_mode_force_sync,
-        logging_level: config.logging_level.clone(),
-        log_format: format!("{:?}", config.log_format),
-        arg_print_mode: format!("{:?}", config.argument_print_mode),
-        compact_logs: config.compact_log_context,
-        broker_type: "Active".to_owned(),
-        orchestrator_type: "Active".to_owned(),
-        state_backend_type: "Active".to_owned(),
-        scheduler_enabled: config.enable_scheduler,
-        blocking_control: config.blocking_control,
-        auto_purge_hours: config.auto_final_invocation_purge_hours,
-        read_only: state.read_only(),
-        atomic_svc_interval: config.atomic_service_interval_minutes,
-        runner_dead_after_minutes: config.runner_dead_after_seconds as f64 / 60.0,
-        max_pending_seconds: config.max_pending_seconds,
+        as_of: words::clock(range.end, now),
+        range,
+        page,
+        wrong,
+        no_runs,
+        system: system_card(&app, &health, &refused),
     }))
+}
+
+/// The parts that refuse reads, those with the same error in one entry.
+fn refused_stores(health: &HealthReport) -> Vec<RefusedStore> {
+    let mut by_error: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
+    for (part, component) in &health.components {
+        if let Some(error) = &component.error {
+            by_error
+                .entry((component.implementation.as_str(), error.as_str()))
+                .or_default()
+                .push(part.replace('_', " "));
+        }
+    }
+    by_error
+        .into_iter()
+        .map(|((implementation, error), parts)| RefusedStore {
+            parts: parts.join(", "),
+            implementation: implementation.to_owned(),
+            error: error.to_owned(),
+        })
+        .collect()
+}
+
+fn system_card(app: &AppInstance, health: &HealthReport, refused: &[RefusedStore]) -> SystemCard {
+    let mut names = vec![
+        app.state_backend.backend_name(),
+        app.orchestrator.backend_name(),
+        app.broker.backend_name(),
+        app.payloads.backend_name(),
+    ];
+    let mut seen = HashSet::new();
+    names.retain(|name| seen.insert(*name));
+    let names = names.join(", ");
+    SystemCard {
+        database: if refused.is_empty() {
+            format!("{names}, answers")
+        } else {
+            format!("{names}, refuses reads")
+        },
+        refuses: !refused.is_empty(),
+        finished_runs: retention_words(health.retention.purge_hours),
+        dead_worker: format!(
+            "after {} of silence",
+            length(app.config.runner_dead_after_seconds as f64)
+        ),
+    }
+}
+
+/// What the window does not hold, only for the rows that are shown.
+async fn read_facts(app: &AppInstance, window: &RunWindow, refused: Vec<RefusedStore>) -> Facts {
+    let ids = |run: &runs::Run| (run.id.clone(), run.identity.call_id.clone());
+    let failed: Vec<(String, String)> = overview::failures_to_read(window)
+        .into_iter()
+        .map(ids)
+        .collect();
+    let mut calls = failed.clone();
+    calls.extend(
+        overview::running_runs(window)
+            .into_iter()
+            .take(RUNNING_ROWS)
+            .map(ids),
+    );
+
+    let mut keys: Vec<RateKey> = Vec::new();
+    let mut configs: HashMap<String, TaskConfig> = HashMap::new();
+    for group in overview::wait_groups(window).into_iter().take(WAIT_ROWS) {
+        if let Some(wait) = group.runs.iter().find_map(|run| run.rate_wait.as_ref()) {
+            keys.push(wait.key.clone());
+        }
+        if *group.reason == WaitReason::Place {
+            for run in &group.runs {
+                let task_id = run.task_id();
+                if configs.contains_key(task_id) {
+                    continue;
+                }
+                if let Some(config) = app.task_config(task_id) {
+                    configs.insert(task_id.to_owned(), config.clone());
+                }
+            }
+        }
+    }
+
+    let failed: Vec<String> = failed.into_iter().map(|(id, _)| id).collect();
+    let (errors, arguments, rates, totals) = tokio::join!(
+        read_errors(app, failed),
+        read_arguments(app, calls),
+        read_rates(app, keys),
+        read_totals(app, window.more_open > 0),
+    );
+    Facts {
+        refused,
+        errors,
+        arguments,
+        rates,
+        configs,
+        waiting_total: totals.0,
+        running_total: totals.1,
+    }
+}
+
+async fn read_errors(app: &AppInstance, ids: Vec<String>) -> HashMap<String, StoredError> {
+    let store = &app.state_backend;
+    stream::iter(ids.into_iter().map(|id| async move {
+        let error = match store.get_error(&InvocationId::from(id.as_str())).await {
+            Ok(Some(error)) => StoredError::Is {
+                kind: error.error_type,
+                message: error.message,
+            },
+            Ok(None) => StoredError::Missing,
+            Err(_) => StoredError::Unreadable,
+        };
+        (id, error)
+    }))
+    .buffer_unordered(PARALLEL)
+    .collect()
+    .await
+}
+
+/// The arguments of `(run id, call id)`. A run whose call cannot be read is left out.
+async fn read_arguments(
+    app: &AppInstance,
+    calls: Vec<(String, String)>,
+) -> HashMap<String, overview::Arguments> {
+    let store = &app.state_backend;
+    let mode = app.config.argument_print_mode;
+    let length = app.config.truncate_arguments_length;
+    stream::iter(calls.into_iter().map(|(id, call_id)| async move {
+        let call_id = call_id.parse::<CallId>().ok()?;
+        let call = store.get_call(&call_id).await.ok()?;
+        Some((
+            id,
+            overview::arguments(&call.serialized_arguments, mode, length),
+        ))
+    }))
+    .buffer_unordered(PARALLEL)
+    .filter_map(|found| async move { found })
+    .collect()
+    .await
+}
+
+/// The lines of these keys. One that cannot be read is left out.
+async fn read_rates(app: &AppInstance, keys: Vec<RateKey>) -> HashMap<(String, String), RateLine> {
+    let Some(store) = app.orchestrator.rate_limits() else {
+        return HashMap::new();
+    };
+    stream::iter(keys.into_iter().map(|key| {
+        let store = Arc::clone(&store);
+        async move {
+            let view = match store.get_rate_limit(&key).await {
+                Ok(view) => view?,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the line of a rate limit");
+                    return None;
+                }
+            };
+            Some((
+                (key.task_id.to_string(), key.key),
+                RateLine {
+                    limit: view.limit,
+                    next: view.next_start,
+                    last: view.last_start,
+                },
+            ))
+        }
+    }))
+    .buffer_unordered(PARALLEL)
+    .filter_map(|found| async move { found })
+    .collect()
+    .await
+}
+
+/// All waiting and all running runs, asked only when the window does not hold them.
+async fn read_totals(app: &AppInstance, needed: bool) -> (Option<usize>, Option<usize>) {
+    if !needed {
+        return (None, None);
+    }
+    let (waiting, running) = tokio::join!(
+        app.orchestrator
+            .count_invocations(None, Some(WAITING_STATUSES)),
+        app.orchestrator
+            .count_invocations(None, Some(RUNNING_STATUSES)),
+    );
+    (waiting.ok(), running.ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::health::{ComponentHealth, Retention, RunnerSummary};
+    use rustvello_proto::config::AppConfig;
+
+    #[test]
+    fn parts_with_the_same_error_are_one_thing() {
+        let component = |error: Option<&str>| ComponentHealth {
+            status: if error.is_some() { "error" } else { "ok" },
+            implementation: "PostgreSQL".to_owned(),
+            error: error.map(str::to_owned),
+        };
+        let health = HealthReport {
+            status: "error",
+            app_id: "shop".to_owned(),
+            components: BTreeMap::from([
+                ("broker", component(Some("permission denied"))),
+                ("orchestrator", component(None)),
+                ("state_backend", component(Some("permission denied"))),
+            ]),
+            runners: RunnerSummary {
+                active: 0,
+                dead_after_seconds: 16,
+            },
+            queues: BTreeMap::new(),
+            retention: Retention::from_config(&AppConfig::new("shop")),
+            problems: Vec::new(),
+        };
+        assert_eq!(
+            refused_stores(&health),
+            [RefusedStore {
+                parts: "broker, state backend".to_owned(),
+                implementation: "PostgreSQL".to_owned(),
+                error: "permission denied".to_owned(),
+            }]
+        );
+    }
 }

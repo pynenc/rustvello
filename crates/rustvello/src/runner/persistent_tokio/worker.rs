@@ -111,11 +111,8 @@ impl PersistentTokioRunner {
             let worker = self.clone();
             let w_cancel = cancel.clone();
             let w_lender = lender.clone();
-            let worker_span = tracing::info_span!(
-                "worker",
-                worker_id = %worker_runner_id,
-                worker_idx = worker_idx,
-            );
+            let worker_span = crate::logging::worker_span(&worker_runner_id);
+            worker_span.record("worker_idx", worker_idx);
             worker_handles.spawn(
                 async move {
                     worker

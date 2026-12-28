@@ -875,6 +875,7 @@ async fn publication_delayed_retry_commits_status_counter_and_delayed_entry() {
                     priority: 0.0,
                 },
                 delay: SHORT_DELAY,
+                error: None,
             },
             false,
         )
@@ -1031,6 +1032,7 @@ async fn a_delayed_retry_takes_no_start_before_its_time() {
     let retry = PublicationChange::DelayedRetry {
         route: limit.route.clone(),
         delay: std::time::Duration::from_secs(60),
+        error: None,
     };
     limited.change(&id, retry).await;
     let two_hours = std::time::Duration::from_secs(7_200);

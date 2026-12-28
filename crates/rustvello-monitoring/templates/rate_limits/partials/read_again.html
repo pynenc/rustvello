@@ -1,0 +1,41 @@
+<script>
+  (function () {
+    "use strict";
+    var KEPT = "rate-windows";
+    var top = 0;
+
+    // The button reads its part of the page now, not in a few seconds.
+    document.addEventListener("click", async function (event) {
+      var button = event.target.closest("[data-read-again]");
+      if (!button) return;
+      var id = button.dataset.readAgain;
+      button.disabled = true;
+      try {
+        var response = await fetch(button.dataset.url);
+        if (!response.ok) throw new Error("status " + response.status);
+        var html = await response.text();
+        var part = document.getElementById(id);
+        part.innerHTML = html;
+        document.body.classList.remove("stale");
+        document.dispatchEvent(new Event("rustvello:refreshed"));
+        part.querySelector("[data-read-again]").focus({ preventScroll: true });
+      } catch (error) {
+        document.body.classList.add("stale");
+        button.disabled = false;
+      }
+    });
+
+    // The table of windows stays where the reader scrolled it.
+    document.addEventListener(
+      "scroll",
+      function (event) {
+        if (event.target.id === KEPT) top = event.target.scrollTop;
+      },
+      true,
+    );
+    document.addEventListener("rustvello:refreshed", function () {
+      var kept = document.getElementById(KEPT);
+      if (kept) kept.scrollTop = top;
+    });
+  })();
+</script>

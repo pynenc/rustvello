@@ -1,5 +1,6 @@
 //! Lane group construction and element population.
 
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
 use rustvello_proto::invocation::InvocationHistory;
@@ -140,8 +141,7 @@ impl TimelineDataBuilder {
                 let num_lanes = max_lane + 1;
 
                 // Parent-runner transitions are control-plane work, not an
-                // invented worker. They occupy the runner header alongside
-                // atomic-service windows.
+                // invented worker. They occupy the runner header.
                 if is_parent_control_plane {
                     let control_plane = group.control_plane.get_or_insert_with(RunnerLane::new);
                     for chain in worker_chains.iter() {
@@ -162,8 +162,8 @@ impl TimelineDataBuilder {
                                 &chain.invocation_id,
                                 &task_id,
                                 &entries,
+                                chain.taken_over_at,
                                 bounds,
-                                true,
                             );
                         }
                     }
@@ -209,8 +209,8 @@ impl TimelineDataBuilder {
                             &chain.invocation_id,
                             &task_id,
                             &entries,
+                            chain.taken_over_at,
                             bounds,
-                            false,
                         );
                     }
                 }
@@ -231,8 +231,8 @@ impl TimelineDataBuilder {
         inv_id: &str,
         task_id: &str,
         entries: &[InvocationHistory],
+        taken_over_at: Option<DateTime<Utc>>,
         bounds: &TimelineBounds,
-        control_plane: bool,
     ) {
         let y_center = self.config.lane_height / 2.0; // center within the lane row
         let segment_statuses = status_colors::SEGMENT_STATUSES;
@@ -248,7 +248,7 @@ impl TimelineDataBuilder {
                 .map(std::string::ToString::to_string);
 
             // Always create a point for every status
-            let mut point = elements::create_status_point(
+            let point = elements::create_status_point(
                 inv_id,
                 task_id,
                 &status,
@@ -258,20 +258,6 @@ impl TimelineDataBuilder {
                 &self.config,
                 y_center,
             );
-            if control_plane
-                && status == InvocationStatus::Registered
-                && runner_id.as_ref().is_some_and(|runner_id| {
-                    self.atomic_service_executions.iter().any(|execution| {
-                        execution.runner_id == *runner_id
-                            && execution.start <= timestamp
-                            && timestamp <= execution.end
-                    })
-                })
-            {
-                point
-                    .tooltip
-                    .push_str("\nOrigin: atomic service trigger evaluation");
-            }
 
             if let Some(px) = prev_x {
                 lane.lines.push(StatusLine {
@@ -291,7 +277,9 @@ impl TimelineDataBuilder {
             // If this status should also be a segment (has a duration), create it
             let is_segment = segment_statuses.contains(&status);
             let next_entry = entries.get(i + 1);
-            let next_timestamp = next_entry.map(|e| e.status_record.timestamp);
+            let next_timestamp = next_entry
+                .map(|e| e.status_record.timestamp)
+                .or(taken_over_at);
 
             if is_segment {
                 if let Some(end_t) = next_timestamp {

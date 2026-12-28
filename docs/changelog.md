@@ -2,6 +2,82 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
+## 0.20.0 - 2026-12-28
+
+A new monitor: it says what is wrong, what waits and why, on pages that show much more at once.
+No stored data has to be migrated.
+
+### The monitor
+
+- **Overview** shows what is wrong now, what waits and why, what runs, and which workers answer.
+- **Runs** lists the runs that need a look first: failed ones, and those whose worker died. Click
+  a line to open the run beside the list.
+- **The page of a run** shows its whole life as one bar, and says for each state how long it
+  stayed, on which worker and why.
+- **Timeline** shows every change of status as a point, and lines that follow a run from worker to
+  worker, from a parent to its children, and from an event or a trigger to the runs it started.
+  Click a bar or a point to open the run in a panel at the right or below, with its history,
+  arguments and family tree; the rest turns pale. A click on an event opens the event. J and K go
+  from run to run. A line **Waiting** shows how
+  many runs waited at each moment. Open it to see one line per reason: each rate limit and key,
+  each queue, places, sleeps, signals and next attempts.
+- **Logs** links more: ids on their own in a message, lists of ids, events, JSON lines and lines of
+  older versions. Beside each run stand its status and its task, and a click opens the run in the
+  page.
+- **Tasks** shows, for each task, its runs by state, the usual and the longest time of an
+  attempt, and how long runs wait.
+- **Task occupancy** has the time axis of the timeline above it, and each task keeps its colour.
+- **One time range** for these pages, at the top right. It stays when you change the page.
+- **The menu** stands at the left and shows all pages, with a new page **Settings**. It can shrink to
+  icons.
+- **All pages have one look**, made for many rows on a screen: the same tables, names, colours of a
+  status and sizes everywhere. Nothing is cut without its full text on hover.
+- **It works without internet.** Styles, scripts and icons come from the monitor itself; before,
+  three libraries came from other servers.
+- Addresses and JSON routes from before still work.
+
+See [Monitoring](monitoring/index.md), or try it with `make monitor-demo` in the repository.
+
+### New words
+
+Only the words on the pages change. The JSON and the API keep their names, and each status has
+the name that is stored.
+
+| Before      | Now     |
+| ----------- | ------- |
+| Invocations | Runs    |
+| Runners     | Workers |
+| Broker      | Queues  |
+
+### Notes in the history
+
+- **The history says why a run waited.** It keeps the queue when it is not the default one, the
+  key of the rate limit, the name of a sleep or a signal, and the time of the next attempt with
+  the error of the last one. Before, a past sleep looked like a retry.
+- Runs from before this version have no notes. The monitor shows less for them. A note is never
+  needed to run anything.
+
+### Fixed
+
+- **Warnings and errors in the log name their app, worker and run** also when only warnings or
+  errors are logged. Before, those lines lost all three.
+- A JSON log line has the values of its event in `text`. Colour codes no longer get into a log that
+  does not go to a terminal.
+- The family tree shows how long a run took. Before, it was always 0.
+- **MongoDB 3.6: a slow server could let one run too many pass a concurrency limit.** When the
+  server needed more than five seconds to give a worker its place, a second worker could get the
+  same place, and both ran at once. Now the first worker notices it, and tries again. Only the
+  backend for MongoDB 3.6 had this.
+
+### Changed for Rust
+
+- **`AppInstance` has a new field, `task_configs`**: the options of the tasks, which the monitor
+  shows and uses to name queues and limits. Code that builds an `AppInstance` must add it; an
+  empty map works. See [Running the Dashboard](monitoring/index.md#running-the-dashboard). In
+  Python, `App.start_monitor` fills it.
+- **`PublicationChange::Retry` and `DelayedRetry` carry the error** of the attempt, when it is
+  known. Only code that writes its own backend meets them.
+
 ## 0.19.0 - 2026-12-27
 
 An accepted run is not lost when a worker or a client dies, on every database. Before, this

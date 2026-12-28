@@ -15,7 +15,7 @@ use rustvello_core::{
         PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
         SubmissionPublication, SuspendPublication,
     },
-    rate::{waited_message, RateRequest, RatedClaim},
+    rate::{RateRequest, RatedClaim},
     suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY},
 };
 use rustvello_proto::{
@@ -183,7 +183,7 @@ fn change_body() -> String {
 fn operation(change: &PublicationChange) -> String {
     let name = match change {
         PublicationChange::Recover { .. } => "recover",
-        PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => "retry",
+        PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => "retry",
         PublicationChange::Suspend(_) => "suspend",
         PublicationChange::Reroute(_) => "reroute",
         PublicationChange::Park(_) => "park",
@@ -365,7 +365,7 @@ impl RedisPublication {
                     );
                     Some(route)
                 }
-                PublicationChange::Retry(route)
+                PublicationChange::Retry { route, .. }
                 | PublicationChange::Reroute(route)
                 | PublicationChange::DelayedRetry { route, .. }
                 | PublicationChange::Suspend(SuspendPublication { route, .. }) => Some(route),
@@ -373,7 +373,7 @@ impl RedisPublication {
             };
             let target = match change {
                 PublicationChange::Status(status) => *status,
-                PublicationChange::Retry(_)
+                PublicationChange::Retry { .. }
                 | PublicationChange::DelayedRetry { .. }
                 | PublicationChange::Suspend(_) => InvocationStatus::Retry,
                 PublicationChange::Success(_) => InvocationStatus::Success,
@@ -415,7 +415,7 @@ impl RedisPublication {
             let status_json = encode(&final_record, "status record")?;
             let histories = records
                 .iter()
-                .map(|record| history_json(id, record, runner, None))
+                .map(|record| history_json(id, record, runner, change.message()))
                 .collect::<RustvelloResult<Vec<_>>>()?;
             let (payload_mode, payload) = match change {
                 PublicationChange::Success(result) => ("result", result.encode_text()),
@@ -441,7 +441,7 @@ impl RedisPublication {
             };
             let uses_retry = matches!(
                 change,
-                PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. }
+                PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. }
             );
             // A rerouted run keeps its place: it was reserved for it, or it is the
             // one of the attempt that died, which the next attempt takes over.
@@ -634,7 +634,7 @@ impl RuntimePublication for RedisPublication {
             invocation.status = record.status;
             invocation.updated_at = record.timestamp;
             let line = line.unwrap_or_default();
-            let message = joined_at(&line, &key).map(waited_message);
+            let message = joined_at(&line, &key).map(|since| rate.waited_message(since));
 
             let answer: Vec<String> = SCRIPT
                 .key(format!("{prefix}orch:status:{}", id.as_str()))
@@ -780,7 +780,7 @@ impl RuntimePublication for RedisPublication {
             timestamp: Utc::now(),
         };
         let status_json = encode(&status, "status record")?;
-        let history = history_json(&inv.invocation_id, &status, &s.runner_id, None)?;
+        let history = history_json(&inv.invocation_id, &status, &s.runner_id, s.message())?;
         let workflow_id = inv
             .workflow
             .as_ref()

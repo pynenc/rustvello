@@ -310,12 +310,8 @@ impl Runner for RayonRunner {
     }
 
     async fn run(&self) -> RustvelloResult<()> {
-        let runner_span = tracing::info_span!(
-            "runner",
-            runner_id = %self.runner_id,
-            cls = "RR",
-            app_id = %self.control_plane.app_id,
-        );
+        let runner_span =
+            crate::logging::runner_span(&self.runner_id, "RR", &self.control_plane.app_id);
 
         async {
             tracing::info!(
@@ -441,10 +437,7 @@ impl Runner for RayonRunner {
 
                 // The execute_invocation method handles the rayon dispatch internally.
                 // We spawn a tokio task to manage the async orchestration around it.
-                let worker_span = tracing::info_span!(
-                    "worker",
-                    worker_id = %worker_runner_id,
-                );
+                let worker_span = crate::logging::worker_span(&worker_runner_id);
                 handles.spawn(
                     async move {
                         // Dropped after the lease, so who gets the permit finds a slot.

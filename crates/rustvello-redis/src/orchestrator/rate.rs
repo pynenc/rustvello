@@ -432,12 +432,13 @@ local p, waits = ARGV[1], {}
 for n = 2, #ARGV do
     local run = read_run(p, ARGV[n])
     if run then
-        local limit = redis.call('HMGET', of_key(p, 'key', run.key), 'limit', 'burst')
+        local limit = redis.call('HMGET', of_key(p, 'key', run.key), 'limit', 'burst', 'label')
         local score = redis.call('ZSCORE', of_key(p, 'called', run.key), run.member)
         local due = ''
         if score then due = whole(0 - tonumber(score)) end
         if limit[1] then
-            table.insert(waits, {ARGV[n], run.key, run.since, limit[1], limit[2], due})
+            table.insert(waits, {ARGV[n], run.key, run.since, limit[1], limit[2], due,
+                limit[3] or ''})
         end
     end
 end
@@ -571,7 +572,8 @@ fn read_wait(row: &[String]) -> RustvelloResult<RateWait> {
         read_policy(row, 3)?,
         time(number(row, 2)?),
         due,
-    ))
+    )
+    .with_label(text(row, 6)?))
 }
 
 /// Remove the runs in the lines of one task, or of all, from their queues.

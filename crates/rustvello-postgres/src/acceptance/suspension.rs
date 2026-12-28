@@ -189,6 +189,7 @@ async fn a_signal_does_not_shorten_the_backoff_of_a_retry() {
     f.change(PublicationChange::DelayedRetry {
         route: route(),
         delay: HOUR,
+        error: None,
     })
     .await;
     assert_eq!(f.signal("approval", "1").await, SignalOutcome::Accepted);

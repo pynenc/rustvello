@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::history_note::HistoryNote;
 use rustvello_core::publication::{PublicationChange, PublicationRoute, SuspendPublication};
 use rustvello_core::steps::{validate_name, Suspended};
 use rustvello_core::suspension::{
@@ -134,7 +135,8 @@ impl Orchestrator {
                 .invocation_control
                 .set_invocation_status(invocation_id, InvocationStatus::Retry, Some(runner_id))
                 .await?;
-            let history = InvocationHistory::new(invocation_id.clone(), record, None)
+            let note = HistoryNote::suspended(&waiting).to_string();
+            let history = InvocationHistory::new(invocation_id.clone(), record, Some(note))
                 .with_runner(runner_id.clone());
             self.backends.state_backend.add_history(&history).await?;
         }

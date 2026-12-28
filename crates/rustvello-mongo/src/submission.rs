@@ -274,7 +274,7 @@ impl Block {
             history.push(history_document(&InvocationHistory::new(
                 run.invocation_id.clone(),
                 record,
-                None,
+                item.message(),
             ))?);
             // Their ids are made here, in the order of the block: first submitted,
             // first served.

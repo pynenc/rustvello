@@ -58,13 +58,14 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::rate::RatePolicy;
 use rustvello_proto::status::InvocationStatusRecord;
 use serde::Serialize;
 
 use crate::error::{RustvelloError, RustvelloResult};
+use crate::history_note::{cut, one_line, HistoryNote};
 use crate::publication::PublicationRoute;
 
 /// Queue name of waiting runs. No user queue can have it:
@@ -224,6 +225,54 @@ impl RateKey {
             key: key.into(),
         }
     }
+
+    /// The key as a person knows it, from its stored label: `customer 42` for
+    /// `{customer_id: 42}`; `None` for a limit on the whole task.
+    ///
+    /// The history and the monitor both use it, so a wait has the same name while it
+    /// lasts and after it. A label that hides or cuts the values does not tell two
+    /// keys apart, so it gets the first characters of the key.
+    pub fn words(&self, label: &str) -> Option<String> {
+        if self.key.is_empty() {
+            return None;
+        }
+        let digest: String = self.key.chars().take(8).collect();
+        let arguments = label
+            .strip_prefix('{')
+            .and_then(|label| label.strip_suffix('}'));
+        let words = match arguments {
+            None | Some("") => format!("key {digest}"),
+            Some(names) if !names.contains(": ") => {
+                let names: Vec<&str> = names.split(", ").map(without_id).collect();
+                format!("{} {digest}", names.join(", "))
+            }
+            Some(arguments) => {
+                let words: Vec<String> = arguments.split(", ").map(argument_words).collect();
+                let words = words.join(", ");
+                if arguments.contains("...") {
+                    format!("{words} {digest}")
+                } else {
+                    words
+                }
+            }
+        };
+        Some(cut(&one_line(&words)))
+    }
+}
+
+/// `customer` for `customer_id`.
+fn without_id(name: &str) -> &str {
+    name.strip_suffix("_id")
+        .filter(|name| !name.is_empty())
+        .unwrap_or(name)
+}
+
+/// `customer 42` for `customer_id: 42`. Any other text is a part of a value.
+fn argument_words(argument: &str) -> String {
+    argument.split_once(": ").map_or_else(
+        || argument.trim_matches('"').to_owned(),
+        |(name, value)| format!("{} {}", without_id(name), value.trim_matches('"')),
+    )
 }
 
 /// The rate limit of one run, resolved from the task's configuration.
@@ -256,6 +305,13 @@ impl RateRequest {
             policy,
             route,
         }
+    }
+
+    /// Message of the `Pending` history entry of a run that waited for this limit,
+    /// so that the monitor can show the wait after it is over.
+    pub fn waited_message(&self, since: DateTime<Utc>) -> String {
+        let key = self.key.words(&self.label);
+        HistoryNote::Rated { since, key }.to_string()
     }
 }
 
@@ -330,23 +386,18 @@ pub enum RateAnswer {
     Wait { calls: Vec<RateCall> },
 }
 
-/// Message of the `Pending` history entry of a run that waited for its rate, so
-/// that the timeline can show the wait after it is over.
+/// [`RateRequest::waited_message`] without the key.
 pub fn waited_message(since: DateTime<Utc>) -> String {
-    format!(
-        "{WAITED_PREFIX}{}",
-        since.to_rfc3339_opts(SecondsFormat::Micros, true)
-    )
+    HistoryNote::Rated { since, key: None }.to_string()
 }
 
-const WAITED_PREFIX: &str = "waited for its rate limit since ";
-
-/// The time in a [`waited_message`]; `None` for any other message.
+/// The time in a [`waited_message`], with a key or without; `None` for any other
+/// message.
 pub fn waited_since(message: &str) -> Option<DateTime<Utc>> {
-    message
-        .strip_prefix(WAITED_PREFIX)?
-        .parse::<DateTime<Utc>>()
-        .ok()
+    match HistoryNote::parse(message)? {
+        HistoryNote::Rated { since, .. } => Some(since),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +681,8 @@ impl RateLimitView {
 pub struct RateWait {
     pub invocation_id: InvocationId,
     pub key: RateKey,
+    /// The key for people, as in [`RateLimitView::label`]; empty when not known.
+    pub label: String,
     pub policy: RatePolicy,
     /// When it joined the line.
     pub since: DateTime<Utc>,
@@ -648,10 +701,22 @@ impl RateWait {
         Self {
             invocation_id,
             key,
+            label: String::new(),
             policy,
             since,
             due,
         }
+    }
+
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// See [`RateKey::words`].
+    pub fn key_words(&self) -> Option<String> {
+        self.key.words(&self.label)
     }
 }
 
@@ -924,9 +989,42 @@ mod tests {
     #[test]
     fn the_wait_can_be_read_back_from_the_history() {
         let since = time(T0 + 123_456);
-        assert_eq!(waited_since(&waited_message(since)), Some(since));
+        let request = |key: &str, label: &str| {
+            let route = PublicationRoute {
+                queue: "default".into(),
+                priority: 0.0,
+            };
+            let key = RateKey::new(TaskId::new("shop", "sync"), key);
+            RateRequest::new(key, label, policy("10/m", 1), route)
+        };
+        let whole_task = request("", "").waited_message(since);
+        assert_eq!(waited_since(&whole_task), Some(since));
+        let keyed = request("0a1b2c3d4e", "{customer_id: 42}").waited_message(since);
+        assert_eq!(waited_since(&keyed), Some(since));
+        assert!(keyed.ends_with(", key: customer 42"), "{keyed}");
         assert_eq!(waited_since("retried"), None);
         assert_eq!(waited_since("waited for its rate limit since noon"), None);
+    }
+
+    #[test]
+    fn a_key_has_words_that_tell_it_from_others() {
+        let key = RateKey::new(TaskId::new("shop", "sync"), "0a1b2c3d4e");
+        for (label, words) in [
+            ("{customer_id: 42}", "customer 42"),
+            ("{customer: \"acme\"}", "customer acme"),
+            (
+                "{customer_id: 42, region: \"eu\"}",
+                "customer 42, region eu",
+            ),
+            ("{name: \"a, b\"}", "name a, b"),
+            ("{text: \"a long te...}", "text a long te... 0a1b2c3d"),
+            ("{customer_id, region}", "customer, region 0a1b2c3d"),
+            ("<arguments hidden>", "key 0a1b2c3d"),
+            ("", "key 0a1b2c3d"),
+        ] {
+            assert_eq!(key.words(label).as_deref(), Some(words), "{label}");
+        }
+        assert_eq!(RateKey::new(key.task_id, "").words("{a: 1}"), None);
     }
 
     #[test]

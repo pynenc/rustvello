@@ -1,0 +1,91 @@
+{# One event in the panel, see event_panel() in routes/events.rs. Styles: panel.css. #}
+<div class="rl-body" data-panel-kind="event" data-panel-id="{{ event_id }}">
+{% if let Some(event) = event %}
+<header class="rl-top">
+  <div class="rl-line">
+    <span class="rl-kind">Event</span>
+    <h2 class="rl-name" tabindex="-1" title="{{ event.code }}">{{ event.code }}</h2>
+    <span class="rl-id"><span class="m" title="{{ event_id }}">{{ short_id }}</span><button class="cp" type="button" data-copy="{{ event_id }}" title="Copy the id" aria-label="Copy the id">⧉</button></span>
+    <span class="rl-tools" data-panel-tools></span>
+    <a class="bt rl-close" href="/events" data-close title="Close (Escape)" aria-label="Close">×</a>
+  </div>
+  <p class="rl-facts n">
+    <span title="{{ event.time_full }}">sent at {{ event.time }} UTC</span>
+    <span>started {{ event.started.len() }} {% if event.started.len() == 1 %}run{% else %}runs{% endif %}</span>
+  </p>
+  <div class="rl-actions">
+    <a class="bt p" href="{{ url }}" data-full>Open full page</a>
+    <a class="bt" href="{{ event.timeline_url }}">Show in timeline</a>
+  </div>
+</header>
+<div class="rl-parts two">
+  <div class="rl-left">
+    <section class="rl-sec">
+      <h3>Sent by</h3>
+      <dl class="rl-values">
+        <div><dt>Run</dt><dd title="{{ event.sender.title }}">{% if let Some(run_url) = event.sender.run_url %}<a href="{{ run_url }}">{{ event.sender.words }}</a>{% else %}none, it came from outside a run{% endif %}</dd></div>
+        {% if let Some((short, id)) = event.worker %}
+        <div><dt>From</dt><dd class="m" title="{{ id }}">{{ short }}</dd></div>
+        {% endif %}
+      </dl>
+    </section>
+    <section class="rl-sec">
+      <h3>Payload</h3>
+      <pre class="js" tabindex="0">{{ event.payload }}</pre>
+    </section>
+  </div>
+  <div class="rl-right">
+    <section class="rl-sec">
+      <h3>Runs that it started <span class="q n">{{ event.started.len() }}</span></h3>
+      {% if event.started.is_empty() %}
+      <p class="rl-none">{% if event.conditions.is_empty() %}None: no trigger waits for this event with this payload.{% else %}None yet.{% endif %}</p>
+      {% else %}
+      <ul class="rl-family">
+        {% for line in event.started %}
+        <li>
+          <span class="st {{ line.class }}" title="{{ line.state }}"><i></i><span class="rl-word">{{ line.state }}</span></span>
+          <span class="rl-cut" title="{{ line.task }} {{ line.id }}"><a href="/invocations/{{ line.id }}">{{ line.task }}</a> <span class="q m">{{ line.short }}</span></span>
+          <span class="q n">{{ line.took }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+    <section class="rl-sec">
+      <h3>Triggers that acted <span class="q n">{{ event.triggers.len() }}</span></h3>
+      {% if event.triggers.is_empty() %}
+      <p class="rl-none">No trigger acted on it.</p>
+      {% else %}
+      <dl class="rl-values">
+        {% for trigger in event.triggers %}
+        <div><dt><a class="m" href="{{ trigger.url }}" title="{{ trigger.trigger_run_id }}">{{ trigger.short_id }}</a></dt><dd title="{{ trigger.task_id }}">for {{ trigger.task }}{% if let Some((id, short)) = trigger.started %}, started <a class="m" href="/invocations/{{ id }}" title="{{ id }}">{{ short }}</a>{% else %}, <span class="q">{{ trigger.started_title }}</span>{% endif %}</dd></div>
+        {% endfor %}
+      </dl>
+      {% endif %}
+    </section>
+    <section class="rl-sec">
+      <h3>Conditions that it met <span class="q n">{{ event.conditions.len() }}</span></h3>
+      {% if event.conditions.is_empty() %}
+      <p class="rl-none">None.</p>
+      {% else %}
+      <ul class="rl-list">
+        {% for (id, words) in event.conditions %}
+        <li>{% if words.is_empty() %}<span class="m">{{ id }}</span>{% else %}<span title="{{ id }}">{{ words }}</span>{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% else %}
+<header class="rl-top">
+  <div class="rl-line">
+    <h2 class="rl-name" tabindex="-1">Event</h2>
+    <span class="rl-tools" data-panel-tools></span>
+    <a class="bt rl-close" href="/events" data-close title="Close (Escape)" aria-label="Close">×</a>
+  </div>
+</header>
+<p class="rl-none">{{ problem }} <a href="{{ url }}" data-full>Open full page</a></p>
+<p class="rl-none m rl-wrap" title="{{ short_id }}">{{ event_id }}</p>
+{% endif %}
+</div>

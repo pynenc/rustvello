@@ -28,8 +28,9 @@
 use std::fmt::Write as _;
 use std::io;
 
-use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Subscriber};
+use rustvello_proto::identifiers::{InvocationId, RunnerId};
+use tracing::field::{Empty, Field, Visit};
+use tracing::{Event, Level, Span, Subscriber};
 use tracing_subscriber::fmt::fmt as fmt_subscriber;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{self, FmtContext, FormatEvent, FormatFields};
@@ -209,6 +210,45 @@ fn parse_span_fields(fields_str: &str) -> std::collections::HashMap<&str, &str> 
     map
 }
 
+// ── Spans of the runners ──────────────────────────────────────────────────────
+
+// The three spans that put the app, the worker and the run into every log line of a
+// runner. They have the level `error`: a filter drops a span like a line, and with
+// `info` a runner that logs from `warn` up wrote errors that named no run.
+// The target is fixed, so a filter for `rustvello::runner` keeps all three.
+
+/// The context of a runner: `[PTR(a86ab1f8)…]` and the app before it.
+pub(crate) fn runner_span(runner_id: &RunnerId, cls: &str, app_id: &str) -> Span {
+    tracing::error_span!(
+        target: "rustvello::runner",
+        "runner",
+        runner_id = %runner_id,
+        cls,
+        app_id = %app_id,
+    )
+}
+
+/// The context of a worker: `.W(d1241003)`. `worker_idx` and `lent` may be recorded.
+pub(crate) fn worker_span(worker_id: &RunnerId) -> Span {
+    tracing::error_span!(
+        target: "rustvello::runner",
+        "worker",
+        worker_id = %worker_id,
+        worker_idx = Empty,
+        lent = Empty,
+    )
+}
+
+/// The context of a run. `task_id` is recorded once the run is loaded.
+pub(crate) fn invocation_span(invocation_id: &InvocationId) -> Span {
+    tracing::error_span!(
+        target: "rustvello::runner",
+        "invocation",
+        invocation_id = %invocation_id,
+        task_id = Empty,
+    )
+}
+
 // ── Shared span context extraction ────────────────────────────────────────────
 
 /// Raw (untruncated) context fields extracted from tracing spans.
@@ -300,19 +340,28 @@ fn format_bracket(sc: &SpanContext, compact: bool) -> String {
 
 // ── JSON formatter ────────────────────────────────────────────────────────────
 
-/// Visitor that captures the first `message` field from a tracing event.
-struct MessageVisitor(String);
+/// Visitor that captures the `message` of a tracing event, and its other fields as
+/// ` name=value`, the way the text format writes them after the message.
+#[derive(Default)]
+struct MessageVisitor {
+    message: String,
+    fields: String,
+}
 
 impl Visit for MessageVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
-            write!(self.0, "{value:?}").ok();
+            write!(self.message, "{value:?}").ok();
+        } else {
+            write!(self.fields, " {}={value:?}", field.name()).ok();
         }
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
-            self.0.push_str(value);
+            self.message.push_str(value);
+        } else {
+            self.record_debug(field, &value);
         }
     }
 }
@@ -353,9 +402,9 @@ where
         let target = event.metadata().target();
 
         // Capture the message from the event fields.
-        let mut visitor = MessageVisitor(String::new());
+        let mut visitor = MessageVisitor::default();
         event.record(&mut visitor);
-        let message = visitor.0;
+        let MessageVisitor { message, fields } = visitor;
 
         // Timestamp
         let now = chrono::Utc::now();
@@ -386,7 +435,8 @@ where
         } else {
             format!(" [{bracket}]")
         };
-        let text = format!("{ts} {level_display} [R]{app_part}{bracket_part} {target} {message}");
+        let text =
+            format!("{ts} {level_display} [R]{app_part}{bracket_part} {target} {message}{fields}");
 
         // Build JSON object — include context fields only when present
         let mut obj = serde_json::Map::new();
@@ -462,6 +512,7 @@ pub fn init_logging(config: &LogConfig) {
                         .with_writer(io::stdout)
                         .with_env_filter(env_filter)
                         .with_target(false)
+                        .with_ansi(false)
                         .event_format(formatter)
                         .try_init();
                 }
@@ -470,6 +521,7 @@ pub fn init_logging(config: &LogConfig) {
                         .with_writer(io::stderr)
                         .with_env_filter(env_filter)
                         .with_target(false)
+                        .with_ansi(false)
                         .event_format(formatter)
                         .try_init();
                 }
@@ -488,6 +540,7 @@ pub fn init_logging(config: &LogConfig) {
                         .with_writer(io::stdout)
                         .with_env_filter(env_filter)
                         .with_target(false)
+                        .with_ansi(use_colors)
                         .event_format(formatter)
                         .try_init();
                 }
@@ -496,6 +549,7 @@ pub fn init_logging(config: &LogConfig) {
                         .with_writer(io::stderr)
                         .with_env_filter(env_filter)
                         .with_target(false)
+                        .with_ansi(use_colors)
                         .event_format(formatter)
                         .try_init();
                 }
@@ -616,6 +670,56 @@ mod tests {
             output.contains("Hello from test"),
             "Should contain message. Got: {output}"
         );
+    }
+
+    /// Runs `log` inside the spans the runners use, with the log level `filter`.
+    fn logged_in_runner_spans(filter: &str, log: impl FnOnce()) -> String {
+        let buf = BufWriter(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_env_filter(EnvFilter::new(filter))
+            .with_target(false)
+            .event_format(RustvelloFormatter {
+                use_colors: false,
+                compact_context: true,
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let runner = runner_span(
+            &RunnerId::from("aaaa1111-2222-3333-4444-555566667777"),
+            "PTR",
+            "my_app",
+        );
+        let _runner = runner.enter();
+        let worker = worker_span(&RunnerId::from("dddd1111-2222-3333-4444-555566667777"));
+        worker.record("worker_idx", 3_usize);
+        let _worker = worker.enter();
+        let run = invocation_span(&InvocationId::from("bbbb1111-2222-3333-4444-555566667777"));
+        let _run = run.enter();
+        Span::current().record("task_id", tracing::field::display("rust::test.my_task"));
+        log();
+        captured_string(&buf)
+    }
+
+    /// Production often logs from `warn` or `error` up: those lines need the run too.
+    #[test]
+    fn a_line_names_its_run_at_every_log_level() {
+        const CONTEXT: &str = "[R] my_app [PTR(aaaa1111).W(dddd1111)\
+             bbbb1111-2222-3333-4444-555566667777:rust::test.my_task]";
+        for filter in ["info", "warn", "error", "rustvello=warn"] {
+            let output = logged_in_runner_spans(filter, || {
+                tracing::info!(target: "rustvello::runner", "started");
+                tracing::error!(target: "rustvello::runner", "failed for good");
+            });
+            assert_eq!(output.contains("started"), filter == "info", "{output}");
+            let line = output
+                .lines()
+                .find(|line| line.contains("failed for good"))
+                .unwrap_or_else(|| panic!("no error line with {filter}: {output}"));
+            assert!(line.contains(CONTEXT), "{filter}: {line}");
+        }
     }
 
     #[test]
@@ -958,6 +1062,35 @@ mod tests {
         assert!(
             text.contains("Context JSON test"),
             "text should contain message. Got: {text}"
+        );
+    }
+
+    /// Many messages name their run in a field: the `text` must not lose it.
+    #[test]
+    fn json_text_has_the_fields_of_the_message() {
+        let buf = BufWriter(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt::fmt()
+            .with_writer(buf.clone())
+            .with_env_filter(EnvFilter::new("info"))
+            .event_format(RustvelloJsonFormatter {
+                compact_context: true,
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let invocation_id = InvocationId::from("bbbb1111-2222-3333-4444-555566667777");
+        tracing::warn!(%invocation_id, reason = "late", "queue entry not removed");
+
+        let output = captured_string(&buf);
+        let line: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(line["message"], "queue entry not removed");
+        let text = line["text"].as_str().unwrap();
+        assert!(
+            text.ends_with(
+                "queue entry not removed \
+                 invocation_id=bbbb1111-2222-3333-4444-555566667777 reason=\"late\""
+            ),
+            "{text}"
         );
     }
 

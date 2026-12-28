@@ -5,7 +5,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 (async () => {
   const base = process.argv[2];
   assert(base, "Pass the fixture base URL");
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({
+    channel: process.env.PLAYWRIGHT_CHANNEL,
+  });
   try {
     const page = await browser.newPage({
       viewport: { width: 1700, height: 1100 },
@@ -24,21 +26,22 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     }
     const rows = page.locator("[data-workflow-id]");
     assert.equal(await rows.count(), 10);
-    await rows.nth(0).locator("td").nth(1).click();
+    await rows.nth(0).locator("td").nth(2).click();
     await settled();
-    await rows.nth(1).locator("td").nth(1).click();
+    await rows.nth(1).locator("td").nth(2).click();
     await settled();
     assert.equal(await page.locator(".workflow-comparison-run").count(), 2);
     assert.equal(await page.locator('[aria-selected="true"]').count(), 2);
-    assert.equal(await page.locator(".histogram-worker-line").count(), 2);
-    await page.locator(".histogram-bucket").first().focus();
     assert.equal(
       await page
-        .locator(".histogram-legend-time")
-        .filter({ hasText: "+" })
+        .locator(".hg-plot .histogram-worker-line:not(.hg-halo)")
         .count(),
       2,
     );
+    // The arrows walk through the bars and a tip tells the numbers
+    await page.locator(".hg-plot").first().focus();
+    await page.keyboard.press("ArrowRight");
+    assert(await page.locator(".hg-cursor").first().isVisible());
     await page.getByRole("link", { name: "Next page", exact: true }).click();
     await settled();
     assert.equal(await page.locator(".workflow-comparison-run").count(), 2);

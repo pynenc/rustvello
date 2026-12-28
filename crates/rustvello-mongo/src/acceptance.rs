@@ -474,7 +474,10 @@ async fn a_replaced_worker_can_change_nothing() {
     for change in [
         PublicationChange::Success("\"stale\"".into()),
         PublicationChange::Failure(failure()),
-        PublicationChange::Retry(f.route()),
+        PublicationChange::Retry {
+            route: f.route(),
+            error: None,
+        },
     ] {
         let late = publication.change(&f.id, &stale, change, true).await;
         assert!(

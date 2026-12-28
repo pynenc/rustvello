@@ -1,0 +1,426 @@
+/* The pages about the system: workers (.wk-), atomic service, orchestrator, state
+   backend and payloads (.sys-). Colours and sizes come from dense.css. */
+
+/* --- Facts in a line: a small name above each value -------------------------- */
+.sys-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr));
+  gap: 8px 16px;
+  margin: 0;
+  padding: 8px 12px 12px;
+}
+.sys-facts > div {
+  min-width: 0;
+}
+.sys-facts dt {
+  color: var(--quiet);
+  font-size: var(--fs-s);
+  font-weight: 400;
+  line-height: 18px;
+}
+.sys-facts dd {
+  margin: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.sys-facts dd :is(.q, .m),
+.sys-facts dd.m {
+  font-weight: 400;
+}
+@media (min-width: 641px) {
+  .sys-facts > .wide {
+    grid-column: span 2;
+  }
+}
+
+/* Names and values in a narrow card: both may take two lines */
+.sys-kv {
+  grid-template-columns: minmax(0, 11fr) minmax(0, 10fr);
+}
+.sys-kv :is(dt, dd) {
+  padding: 2px 0;
+  line-height: 20px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.sys-more {
+  margin: 0;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line-soft);
+  color: var(--quiet);
+}
+.sys-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
+/* An action with what it does */
+.sys-act {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 12px;
+}
+.sys-act p {
+  flex: 1 1 280px;
+  max-width: 88ch;
+  margin: 0;
+}
+.sys-act form {
+  margin: 0;
+}
+.sys-danger > summary {
+  min-height: 36px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.sys-danger > summary .q {
+  margin-left: 4px;
+  font-weight: 400;
+}
+.sys-danger > summary:hover {
+  background: var(--band);
+}
+.dn .sys-danger > summary:focus-visible {
+  outline-offset: -2px;
+}
+.sys-danger[open] > summary {
+  border-bottom: 1px solid var(--line-soft);
+}
+.dn .sys-danger .bt.danger:hover {
+  background: var(--fail-soft);
+  border-color: var(--fail);
+}
+
+/* Many small counts stay in one line on a wide window */
+.tiles.sys-small {
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+}
+
+/* --- Workers ----------------------------------------------------------------- */
+.wk-table {
+  min-width: 900px;
+}
+.wk-table .c-name {
+  width: 156px;
+}
+.wk-table .c-state {
+  width: 98px;
+}
+.wk-table .c-lang {
+  width: 108px;
+}
+.wk-table col.c-kind {
+  width: 176px;
+}
+.wk-table .c-runs {
+  width: 56px;
+}
+.wk-table .c-seen {
+  width: 112px;
+}
+.wk-table .c-started {
+  width: 116px;
+}
+.wk-table .c-service {
+  width: 148px;
+}
+.wk-table .c-link {
+  width: 76px;
+}
+/* What goes first when it gets narrow is still in the titles of the row. */
+@media (max-width: 1480px) {
+  .wk-table .c-kind {
+    display: none;
+  }
+}
+@media (max-width: 1100px) {
+  .wk-table .c-started,
+  .wk-runs .c-call {
+    display: none;
+  }
+}
+.wk-table tbody:not(:last-child) > tr:last-child > td {
+  border-bottom: 1px solid var(--line-soft);
+}
+.wk-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.t .wk-name a {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wk-name > :not(a) {
+  flex: none;
+}
+.wk-table td:first-child:has(.wk-fold) {
+  padding-left: 6px;
+  font-weight: 500;
+}
+.dn .wk-fold {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-s);
+  background: none;
+  color: var(--quiet);
+}
+.dn button.wk-fold {
+  cursor: pointer;
+}
+.dn button.wk-fold:hover {
+  background: var(--line);
+  color: var(--ink);
+}
+.wk-fold svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.6;
+}
+.wk-fold[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+/* A slot hangs from its worker */
+.wk-branch {
+  align-self: stretch;
+  width: 10px;
+  height: 14px;
+  margin: -4px 4px 0 10px;
+  border: solid var(--edge);
+  border-width: 0 0 1px 1px;
+}
+.wk-slots {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wk-slots > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wk-squares {
+  flex: none;
+  display: inline-flex;
+  gap: 2px;
+}
+.wk-squares i {
+  width: 14px;
+  height: 10px;
+  border-radius: 2px;
+}
+.wk-busy {
+  background: var(--run);
+}
+.wk-free {
+  background: var(--line);
+}
+.wk-gone {
+  border: 1px dashed var(--fail);
+}
+
+/* One worker */
+.wk-children {
+  min-width: 620px;
+}
+.wk-children .c-id {
+  width: 112px;
+}
+.wk-children .c-state {
+  width: 128px;
+}
+.wk-children .c-executor {
+  width: 84px;
+}
+.wk-children .c-process {
+  width: 132px;
+}
+.wk-children .c-seen {
+  width: 118px;
+}
+.wk-rounds .c-at {
+  width: 124px;
+}
+.wk-rounds .c-took {
+  width: 80px;
+}
+.wk-runs {
+  min-width: 900px;
+}
+.wk-runs .c-status {
+  width: 186px;
+}
+.wk-runs .c-id {
+  width: 104px;
+}
+.wk-runs .c-call {
+  width: 100px;
+}
+.wk-runs .c-at {
+  width: 120px;
+}
+.wk-runs .c-took {
+  width: 84px;
+}
+.wk-runs .c-tries {
+  width: 72px;
+}
+.wk-runs .c-slot {
+  width: 80px;
+}
+.wk-runs .c-link {
+  width: 76px;
+}
+
+/* --- Atomic service ---------------------------------------------------------- */
+.sys-strip {
+  padding: 8px 12px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.sys-lane {
+  display: grid;
+  grid-template-columns: 136px minmax(0, 1fr) 32px;
+  gap: 12px;
+  align-items: center;
+  min-height: 24px;
+}
+.sys-lane > a {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sys-lane > .n {
+  text-align: right;
+}
+.sys-track {
+  position: relative;
+  height: 14px;
+  border-radius: 3px;
+  background: var(--band);
+}
+.sys-track i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 3px;
+  border-radius: 1px;
+  background: var(--run);
+  /* The last round ends at the edge: its mark stays inside. */
+  transform: translateX(-1px);
+}
+.sys-axis {
+  position: relative;
+  height: 18px;
+}
+.sys-axis span {
+  position: absolute;
+  transform: translateX(-50%);
+  color: var(--quiet);
+  font-size: 11px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sys-rounds {
+  min-width: 720px;
+}
+.sys-rounds .c-worker {
+  width: 176px;
+}
+.sys-rounds .c-at,
+.sys-triggered .c-at {
+  width: 92px;
+}
+.sys-rounds .c-took {
+  width: 88px;
+}
+.sys-rounds .c-links {
+  width: 140px;
+}
+.sys-rounds td:last-child a + a {
+  margin-left: 8px;
+}
+.sys-took {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.sys-took .trk {
+  flex: 1;
+}
+.sys-triggered {
+  min-width: 560px;
+}
+.sys-triggered .c-run {
+  width: 320px;
+}
+
+/* --- Orchestrator ------------------------------------------------------------ */
+.sys-tiles .k {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dn .sys-tiles .k a {
+  color: inherit;
+}
+.sys-bar {
+  display: flex;
+  gap: 1px;
+  height: 14px;
+  margin: 12px 12px 8px;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.sys-bar i {
+  flex: 0 1 0;
+  min-width: 4px;
+  background: var(--s);
+}
+.sys-solid {
+  background: var(--s);
+}
+.sys-statuses {
+  min-width: 460px;
+}
+.sys-statuses .c-status {
+  width: 256px;
+}
+.sys-statuses .c-number {
+  width: 88px;
+}
+.sys-waited {
+  min-width: 440px;
+}
+.sys-waited .c-status {
+  width: 186px;
+}
+.sys-waited .c-id {
+  width: 120px;
+}
+
+@media (max-width: 640px) {
+  .sys-lane {
+    grid-template-columns: 96px minmax(0, 1fr) 24px;
+    gap: 8px;
+  }
+  .sys-axis span:nth-child(even) {
+    display: none;
+  }
+}

@@ -1,0 +1,676 @@
+/* The open run or event beside a page: where the panel stands, and what is in it.
+   Templates: invocations/partials/run_panel.html and event_panel.html; tools: panel.js.
+   Colours and sizes are the tokens of dense.css. */
+
+/* ===== Its place ===== */
+
+/* The panel pushes the main part, it never lies over it. */
+.wp {
+  display: flex;
+  align-items: flex-start;
+}
+.wp-main {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.rl-panel {
+  container: panel / inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+}
+.rl-panel[hidden] {
+  display: none;
+}
+.rl-panel[aria-busy] .rl-body {
+  opacity: 0.6;
+}
+.wp > .rl-panel {
+  position: sticky;
+  top: 8px;
+  flex: 0 0 clamp(360px, var(--panel-w, 440px), 50%);
+  max-height: calc(100vh - 16px);
+  margin-left: 12px;
+}
+.wp > .rl-handle + .rl-panel {
+  margin-left: 0;
+}
+/* On a page without a place for it the panel floats at the right. */
+:not(.wp) > .rl-panel {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 70;
+  width: min(440px, 100vw);
+  border-width: 0 0 0 1px;
+  border-radius: 0;
+  box-shadow: var(--shadow);
+}
+
+/* The handle fills the gap between the two parts. */
+.rl-handle {
+  flex: 0 0 12px;
+  align-self: stretch;
+  position: relative;
+  cursor: col-resize;
+  touch-action: none;
+}
+.wp:has(> .rl-panel[hidden]) > .rl-handle {
+  display: none;
+}
+.rl-handle::before {
+  content: "";
+  position: sticky;
+  top: calc(50vh - 20px);
+  display: block;
+  width: 4px;
+  height: 40px;
+  margin: 0 auto;
+  border-radius: 2px;
+  background: var(--edge);
+}
+.rl-handle:hover::before,
+.rl-handle.drag::before {
+  background: var(--sel);
+}
+.rl-handle:focus-visible {
+  outline: 2px solid var(--sel);
+  outline-offset: -3px;
+  border-radius: var(--r-s);
+}
+.resizing,
+.resizing * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* Docked at the bottom (panel.js sets .split), both parts share the window and scroll on
+   their own, so the panel lies over nothing. */
+.wp.split {
+  flex-direction: column;
+  align-items: stretch;
+  height: calc(100vh - var(--wp-top, 64px) - 8px);
+  min-height: 480px;
+}
+.wp.split > .wp-main {
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+.wp.split > .rl-panel {
+  position: static;
+  flex: 0 0 clamp(200px, var(--panel-h, 46vh), 75%);
+  max-height: none;
+  margin: 0;
+}
+.wp.split > .rl-handle {
+  cursor: row-resize;
+}
+.wp.split > .rl-handle::before {
+  position: absolute;
+  inset: 4px auto auto calc(50% - 20px);
+  width: 40px;
+  height: 4px;
+}
+
+/* On a phone it is a sheet over the whole page. */
+@media (max-width: 640px) {
+  .wp > .rl-panel:not([hidden]) {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    max-height: none;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    visibility: visible;
+  }
+  .wp > .rl-handle {
+    display: none;
+  }
+  html:has(.wp > .rl-panel:not([hidden])) {
+    overflow: hidden;
+  }
+  body:has(.wp > .rl-panel:not([hidden])) .shell {
+    visibility: hidden;
+  }
+}
+
+/* ===== Head: what it is, the numbers, the ways out ===== */
+
+.rl-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+.rl-top {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 8px 12px 10px;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+}
+.rl-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.rl-name {
+  flex: 1 1 0;
+  min-width: 120px;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-l);
+  font-weight: 600;
+  line-height: 24px;
+}
+.rl-name:focus {
+  outline: none;
+}
+.rl-kind {
+  color: var(--quiet);
+}
+.rl-id {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.rl-panel .m {
+  font-family: var(--mono);
+  font-size: var(--fs-s);
+}
+.rl-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rl-tools:empty {
+  display: none;
+}
+.dn .rl-tools .bt,
+.dn .rl-close.bt {
+  width: 28px;
+  padding: 0;
+}
+.dn .rl-close.bt {
+  font-size: var(--fs-l);
+}
+.rl-tools svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.5;
+}
+.rl-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  margin: 4px 0 8px;
+  color: var(--quiet);
+}
+.rl-facts > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rl-facts > span + span::before {
+  content: "· ";
+}
+.rl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+/* Little width: the name gets a line of its own. */
+@container panel (max-width: 519px) {
+  .rl-line > .pill,
+  .rl-line > .rl-kind {
+    margin-right: auto;
+  }
+  /* The word leaves room for the two buttons only. */
+  .rl-line > .rl-kind {
+    flex: 1 0 calc(100% - 80px);
+  }
+  .rl-line > .rl-name {
+    order: 1;
+    flex-basis: calc(100% - 140px);
+  }
+  .rl-line > .rl-id {
+    order: 2;
+  }
+}
+/* Much width: the ways out stand beside the numbers. */
+@container panel (min-width: 900px) {
+  .rl-top:has(.rl-actions) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 16px;
+    align-items: center;
+  }
+  .rl-top > .rl-line {
+    grid-column: 1 / -1;
+  }
+  .rl-top > .rl-facts {
+    margin: 0;
+  }
+}
+
+/* ===== The parts ===== */
+
+/* One column in the order of the reading; the two halves only exist in a wide panel. */
+.rl-parts {
+  display: flex;
+  flex-direction: column;
+}
+.rl-left,
+.rl-right {
+  display: contents;
+}
+.rl-life {
+  order: 0;
+}
+.rl-a {
+  order: 1;
+}
+.rl-states {
+  order: 2;
+}
+.rl-c {
+  order: 3;
+}
+.rl-tree {
+  order: 4;
+}
+.rl-sec {
+  min-width: 0;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--line-soft);
+}
+.rl-life {
+  border-top: 0;
+}
+.rl-parts.two .rl-left > .rl-sec:first-child {
+  border-top: 0;
+}
+.rl-sec h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+  margin: 0 0 4px;
+  font-size: var(--fs);
+  font-weight: 600;
+  line-height: 20px;
+}
+.rl-sec h3 > :is(.q, .bad) {
+  min-width: 0;
+  font-size: var(--fs-s);
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.rl-panel .q {
+  color: var(--quiet);
+}
+.rl-panel .bad {
+  color: var(--fail-ink);
+}
+@container panel (min-width: 720px) {
+  .rl-parts {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+  }
+  .rl-life {
+    grid-column: 1 / -1;
+  }
+  .rl-left,
+  .rl-right {
+    display: block;
+    min-width: 0;
+  }
+  .rl-right {
+    border-left: 1px solid var(--line-soft);
+  }
+  .rl-parts.two .rl-right > .rl-sec:first-child {
+    border-top: 0;
+  }
+}
+/* Three columns: values, where it comes from, what happened. */
+@container panel (min-width: 1160px) {
+  .rl-parts:not(.two) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.5fr);
+  }
+  .rl-parts:not(.two) > .rl-left {
+    display: contents;
+  }
+  .rl-left > .rl-c {
+    min-width: 0;
+    border-left: 1px solid var(--line-soft);
+  }
+  .rl-parts:not(.two) > .rl-life,
+  .rl-parts:not(.two) :is(.rl-a, .rl-c),
+  .rl-parts:not(.two) > .rl-right {
+    order: 0;
+  }
+}
+
+/* Life */
+.rl-ends {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  color: var(--quiet);
+  font-size: var(--fs-s);
+  line-height: 16px;
+}
+
+/* Values */
+.rl-panel .js {
+  max-height: 200px;
+  padding: 6px 8px;
+  overflow-y: auto;
+  border-radius: var(--r-s);
+  background: var(--band);
+}
+.rl-panel .js.rl-error {
+  /* Six lines, then it scrolls */
+  max-height: 120px;
+  background: var(--fail-soft);
+  color: var(--fail-ink);
+}
+.rl-panel .js:focus-visible,
+.rl-draw:focus-visible {
+  outline: 2px solid var(--sel);
+  outline-offset: 0;
+}
+.rl-values {
+  margin: 0;
+}
+.rl-values > div {
+  display: grid;
+  grid-template-columns: minmax(76px, 28%) minmax(0, 1fr);
+  gap: 0 12px;
+  padding: 2px 0;
+}
+.rl-values dt,
+.rl-values dd {
+  min-width: 0;
+  margin: 0;
+  font-weight: 400;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.rl-values dt {
+  color: var(--quiet);
+}
+.rl-values dd {
+  max-height: 200px;
+  overflow-y: auto;
+}
+.rl-a .rl-values dd {
+  font-family: var(--mono);
+  font-size: var(--fs-s);
+  white-space: pre-wrap;
+}
+.rl-none {
+  margin: 0;
+  color: var(--quiet);
+}
+.rl-panel > .rl-none,
+.rl-body > .rl-none {
+  padding: 12px;
+}
+.rl-wrap {
+  overflow-wrap: anywhere;
+}
+.rl-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+.rl-more > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-height: 24px;
+  cursor: pointer;
+  list-style: none;
+}
+.rl-more > summary::-webkit-details-marker {
+  display: none;
+}
+.rl-more > summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: solid var(--quiet);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(-45deg);
+}
+.rl-more[open] > summary::before {
+  transform: translateY(-3px) rotate(45deg);
+}
+.rl-more > summary h3 {
+  min-width: 0;
+}
+
+/* ===== Status history =====
+   The rows share the columns of the table, so a column is as wide as its widest word.
+   What does not fit goes under the row; a status is never cut. */
+.rl-states {
+  container: states / inline-size;
+}
+.rl-history {
+  display: grid;
+  grid-template-columns: fit-content(172px) max-content max-content minmax(
+      0,
+      1fr
+    );
+  column-gap: 10px;
+  width: 100%;
+}
+.rl-history :is(thead, tbody, tr) {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+.rl-history tr {
+  align-items: center;
+  margin: 0 -12px;
+  padding: 2px 12px;
+}
+.rl-history :is(th, td) {
+  min-width: 0;
+  padding: 0;
+  text-align: left;
+  font-weight: 400;
+  line-height: 20px;
+}
+.rl-history th {
+  color: var(--quiet);
+  font-size: var(--fs-s);
+}
+/* Named places: the bar lies in the cell of the duration, and what has no place of its
+   own would go around it to the next line. */
+.rl-history tr > :nth-child(1) {
+  grid-area: 1 / 1;
+}
+.rl-history tr > :nth-child(2) {
+  grid-area: 1 / 2;
+  white-space: nowrap;
+}
+.rl-history tr > :nth-child(3) {
+  grid-area: 1 / 3;
+  white-space: nowrap;
+}
+.rl-history .r {
+  text-align: right;
+}
+.rl-history .st {
+  align-items: baseline;
+  white-space: normal;
+}
+.rl-history tbody tr:is(:hover, .lit) {
+  background: var(--band);
+}
+.rl-history .rl-worker {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rl-history .rl-worker a {
+  color: var(--ink);
+}
+.rl-history .rl-worker a:hover {
+  color: var(--link);
+}
+.rl-history .ms {
+  display: none;
+  color: var(--quiet);
+}
+.rl-history thead :is(.rl-bar-cell, .rl-why) {
+  display: none;
+}
+/* A thin line under the duration: how long, beside the others */
+.rl-history .rl-bar-cell {
+  grid-area: 1 / 3;
+  align-self: end;
+  display: flex;
+  justify-content: flex-end;
+  height: 2px;
+}
+.rl-history .rl-bar-cell i {
+  height: 100%;
+  border-radius: 1px;
+  background: var(--s);
+}
+.rl-history .rl-worker {
+  grid-area: 1 / 4;
+}
+.rl-history .rl-why {
+  grid-area: 2 / 1 / auto / -1;
+  padding-left: 14px;
+  color: var(--quiet);
+  font-size: var(--fs-s);
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.rl-history .plain .rl-why,
+.rl-history .rl-why:empty {
+  display: none;
+}
+@container states (max-width: 379px) {
+  .rl-history .rl-bar-cell {
+    display: none;
+  }
+}
+@container states (min-width: 500px) {
+  .rl-history {
+    grid-template-columns:
+      fit-content(200px) max-content max-content minmax(32px, 88px)
+      minmax(0, 1fr);
+  }
+  .rl-history .rl-bar-cell {
+    grid-area: 1 / 4;
+    align-self: center;
+    justify-content: flex-start;
+    height: 6px;
+  }
+  .rl-history thead .rl-bar-cell {
+    display: block;
+    height: auto;
+  }
+  .rl-history .rl-bar-cell i {
+    border-radius: 3px;
+  }
+  .rl-history .rl-worker {
+    grid-area: 1 / 5;
+  }
+  .rl-history .ms {
+    display: inline;
+  }
+}
+@container states (min-width: 760px) {
+  .rl-history {
+    grid-template-columns:
+      fit-content(200px) max-content max-content minmax(32px, 88px)
+      fit-content(160px) minmax(0, 1fr);
+  }
+  .rl-history .rl-why,
+  .rl-history .plain .rl-why,
+  .rl-history thead .rl-why {
+    display: block;
+    grid-area: 1 / 6;
+    padding: 0;
+  }
+}
+
+/* ===== Family ===== */
+.rl-family {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  gap: 0 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.rl-family > li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  min-height: 24px;
+}
+.rl-family .rl-cut {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rl-family .d1 .rl-cut {
+  padding-left: 12px;
+}
+.rl-family .d2 .rl-cut {
+  padding-left: 24px;
+}
+.rl-family .this {
+  margin: 0 -12px;
+  padding: 0 12px;
+  background: var(--pick);
+}
+.rl-family .n {
+  text-align: right;
+}
+
+/* ===== Family tree =====
+   The drawing keeps its real size; it scrolls, drags and zooms. */
+.rl-draw {
+  max-height: 420px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.rl-draw:has(> svg) {
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-s);
+  background: var(--bg);
+  cursor: grab;
+}
+.rl-draw.drag {
+  cursor: grabbing;
+}
+.rl-draw > svg {
+  display: block;
+}
+.rl-tree h3 > .rl-tools {
+  margin-left: auto;
+}

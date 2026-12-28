@@ -187,7 +187,7 @@ async fn test_page_of_one_limit() {
     let body = get_text(&server, &format!("/rate-limits/key{path}")).await;
     assert_eq!(body.matches("class=\"rate-window\"").count(), 60);
     assert!(body.contains("rate-column-current"));
-    assert!(body.contains(">quota 10</text>"));
+    assert!(body.contains(">quota 10</span>"));
     assert!(body.contains("5 runs in line now. If no run joins"));
     assert!(body.contains("Holds back work"));
     let part = get_text(&server, &format!("/rate-limits/key/refresh{path}")).await;
@@ -309,13 +309,19 @@ async fn test_run_page_and_timeline_show_the_wait() {
     let api = get_json(&server, &format!("/invocations/{started}/api")).await;
     assert!(api["rate_wait"].is_null());
     let body = get_text(&server, &format!("/invocations/{started}")).await;
-    assert!(body.contains("Waited 1m 30s for its rate limit"));
+    assert!(body.contains("waited 1 min 30 s for its rate limit"));
 
     let timeline = get_text(&server, "/invocations/timeline?time_range=5m").await;
-    assert_eq!(timeline.matches("class=\"rate-wait\"").count(), 5);
-    assert!(timeline.contains("Waiting for a rate limit"));
-    assert!(timeline.contains("Waited for its rate limit"));
-    assert!(timeline.contains(">Rate wait</text>"), "legend entry");
+    assert_eq!(
+        timeline.matches("data-wait-kind=\"Rate limit\"").count(),
+        1,
+        "one row for the limit, not one per run"
+    );
+    assert!(
+        timeline.contains("<b class=\"now n\">4</b>"),
+        "the four that wait now"
+    );
+    assert!(timeline.contains(" of 10/d</span>"), "in use, of limit");
     finish(server).await;
 }
 

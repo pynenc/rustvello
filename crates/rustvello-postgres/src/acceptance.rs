@@ -61,6 +61,13 @@ fn route() -> PublicationRoute {
         priority: 7.0,
     }
 }
+/// The attempt failed; the next one comes at once.
+fn retry() -> PublicationChange {
+    PublicationChange::Retry {
+        route: route(),
+        error: None,
+    }
+}
 fn runner() -> RunnerId {
     RunnerId::from_string("owner-a")
 }
@@ -244,7 +251,19 @@ async fn publication_replay_lineage_admission_and_tombstone() {
 #[tokio::test]
 #[ignore = "isolated network gate"]
 async fn leases_competing_recovery_completion_fencing_and_identity() {
-    let f = Fixture::new().await;
+    // Long enough that two queries of a slow server lie within it.
+    let lease = Duration::from_secs(2);
+    let with_lease = PostgresOptions {
+        delivery_lease_ms: lease.as_millis() as u64,
+        ..options()
+    };
+    // An app keeps the lease it was created with, so this one is made here.
+    let app = format!("n_{}", RunnerId::new());
+    let f = Fixture {
+        db: connect(&dsn(), &app, with_lease).await,
+        app,
+        id: InvocationId::new(),
+    };
     let control = PostgresOrchestrator::new(Arc::clone(&f.db));
     control.register_heartbeat(&runner(), false).await.unwrap();
     let manager = RunnerId::from_string("manager");
@@ -275,7 +294,7 @@ async fn leases_competing_recovery_completion_fencing_and_identity() {
         .await
         .unwrap()
         .is_none());
-    tokio::time::sleep(Duration::from_millis(240)).await;
+    tokio::time::sleep(lease + Duration::from_millis(40)).await;
     assert_eq!(
         f.broker()
             .retrieve_invocation_from_queue("critical", None)
@@ -413,6 +432,7 @@ async fn a_late_claim_does_not_start_the_retry_before_its_delay() {
     f.change(PublicationChange::DelayedRetry {
         route: route(),
         delay,
+        error: None,
     })
     .await;
 
@@ -468,7 +488,7 @@ async fn a_full_queue_refuses_new_submits_but_never_accepted_work() {
     // An identical replay is not a new submit.
     assert!(!f.publication().submit(submission(&f.id)).await.unwrap());
     // The running task's retry goes above the limit.
-    f.change(PublicationChange::Retry(route())).await;
+    f.change(retry()).await;
     assert_eq!(f.count("broker_queue").await, 3);
     // Room made by another process counts at once: no refusal on an old count.
     let other = limited(&f.app, 2).await;
@@ -783,7 +803,7 @@ fn publication_child() {
                 }))
                 .await
             }
-            "retry" => f.change(PublicationChange::Retry(route())).await,
+            "retry" => f.change(retry()).await,
             "suspend" => {
                 let wait = suspension::wait_for(WaitKind::Signal, "approval", 0);
                 f.change(PublicationChange::Suspend(wait)).await

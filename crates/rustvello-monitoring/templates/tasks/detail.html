@@ -1,106 +1,77 @@
-{% extends "base.html" %} {% block title %}Task: {{ task_id }} — Rustvello
-Monitor{% endblock %} {% block content %}
-<div class="pynmon-container">
-  <div class="col-12">
-    <div class="card pynmon-card">
-      <div
-        class="card-header pynmon-card-header d-flex justify-content-between align-items-center compact-header"
-      >
-        <span>
-          <span class="material-icons align-middle me-1" style="font-size: 20px"
-            >task_alt</span
-          >
-          {{ task_id }}
-        </span>
-        <a href="/tasks" class="btn btn-sm btn-outline-secondary">
-          <span class="material-icons align-middle" style="font-size: 16px"
-            >arrow_back</span
-          >
-          Back to Tasks
-        </a>
-      </div>
-      <div class="card-body pynmon-card-body">
-        <div class="row pynmon-row-compact">
-          <div class="col-md-6">
-            <div class="card pynmon-card">
-              <div class="card-header compact-header">Basic Information</div>
-              <div class="card-body">
-                <table class="table pynmon-table">
-                  <tbody>
-                    <tr>
-                      <th>Task ID:</th>
-                      <td><strong>{{ task_id }}</strong></td>
-                    </tr>
-                    {% if !language.is_empty() %}
-                    <tr>
-                      <th>Language:</th>
-                      <td><span class="badge language-badge language-{{ language }}">{{ language }}</span></td>
-                    </tr>
-                    <tr>
-                      <th>Module:</th>
-                      <td><code>{{ module }}</code></td>
-                    </tr>
-                    <tr>
-                      <th>Function:</th>
-                      <td><code>{{ function }}</code></td>
-                    </tr>
-                    {% endif %}
-                    <tr>
-                      <th>Application:</th>
-                      <td><span class="badge bg-info">{{ app_id }}</span></td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-          <div class="col-md-6">
-            <div class="card pynmon-card">
-              <div class="card-header compact-header">Quick Actions</div>
-              <div class="card-body">
-                <div class="d-flex gap-2 flex-wrap">
-                  <a href="{{ invocations_url }}" class="btn btn-sm btn-outline-primary">
-                    <span
-                      class="material-icons align-middle me-1"
-                      style="font-size: 16px"
-                      >list_alt</span
-                    >
-                    All Invocations
-                  </a>
-                  <a
-                    href="{{ timeline_url }}"
-                    class="btn btn-sm btn-outline-secondary"
-                  >
-                    <span
-                      class="material-icons align-middle me-1"
-                      style="font-size: 16px"
-                      >timeline</span
-                    >
-                    Timeline
-                  </a>
-                </div>
-              </div>
-            </div>
-          </div>
+{% extends "base.html" %}
+{% block title %}{{ name }} · Rustvello{% endblock %}
+{% block range %}{% include "components/range.html" %}{% endblock %}
+{% block content %}
+<div class="dn">
+  <div class="hd">
+    <h1 title="{{ task_id }}">{{ name }}</h1>
+    <span class="tk-id"><span class="f m">{{ task_id }}</span><button class="cp" type="button" data-copy="{{ task_id }}" title="Copy the id" aria-label="Copy the id">⧉</button></span>
+    <span class="sp"></span>
+    <a class="bt" href="{{ list_url }}">All tasks</a>
+    <a class="bt" href="{{ invocations_url }}">Runs in this time range</a>
+    <a class="bt" href="{{ timeline_url }}">Show in timeline</a>
+  </div>
+  {% for note in notes %}<p class="note">{{ note }}</p>{% endfor %}
+  {% if let Some(numbers) = numbers %}
+  <div class="tiles vw-tiles">
+    <div class="tile"><div class="k">Runs in this time range</div><div class="v">{{ numbers.runs }}</div><div class="d" title="{{ numbers.states }}">{{ numbers.states }}</div></div>
+    <div class="tile"><div class="k">Failed</div><div class="v">{% if numbers.failed > 0 %}<a class="bad" href="{{ numbers.failed_url }}">{{ numbers.failed }}</a>{% else %}0{% endif %}</div><div class="d">of the runs in this time range</div></div>
+    <div class="tile"><div class="k">One attempt, p50</div><div class="v">{{ numbers.p50 }}</div><div class="d" title="{{ numbers.attempts }}">{{ numbers.attempts }}</div></div>
+    <div class="tile"><div class="k">Wait before a start, p95</div><div class="v">{{ numbers.wait_p95 }}</div><div class="d" title="Queue, limit, place, sleep and pauses">queue, limit, place, sleep and pauses</div></div>
+    <div class="tile"><div class="k">Last start, UTC</div><div class="v">{{ numbers.last }}</div><div class="d">in this time range</div></div>
+  </div>
+  {% endif %}
+  <div class="vw">
+    <div class="tk-parts">
+      <section class="cd">
+        <h2>Recent runs <span class="q">{{ stored_count }} stored, whenever they ran</span></h2>
+        {% if stored.is_empty() %}
+        <p class="empty">No stored run of this task on this page. <a href="{{ list_url }}">See the other tasks</a></p>
+        {% else %}
+        <div class="tw">
+          <table class="t tk-runs">
+            <colgroup><col class="c-state"><col class="c-id"><col class="c-submitted"><col class="c-ran"><col class="c-tries"><col class="c-worker"><col><col class="c-link"></colgroup>
+            <thead><tr><th>State</th><th>Run</th><th title="UTC">Submitted</th><th class="r" title="Seconds in the task body, all attempts together">Ran</th><th class="r" title="Times a worker started it">Tries</th><th title="Process number of the worker">Worker</th><th>Error, or why it waits</th><th></th></tr></thead>
+            <tbody>
+              {% for run in stored %}
+              <tr data-href="/invocations/{{ run.row.id }}">
+                <td title="{{ run.row.state }}"><span class="st {{ run.row.class }}"><i></i>{{ run.row.state }}</span>{% if run.row.recovered %} <span title="Recovered from a dead worker">↻</span>{% endif %}</td>
+                <td title="{{ run.row.id }}"><a class="m" href="/invocations/{{ run.row.id }}">{{ run.short }}</a><button class="cp" type="button" data-copy="{{ run.row.id }}" title="Copy {{ run.row.id }}" aria-label="Copy the id">⧉</button></td>
+                <td class="n" title="{{ run.row.submitted_full }}">{{ run.row.submitted }}</td>
+                <td class="r n" title="{{ run.row.ran }}">{{ run.row.ran }}</td>
+                <td class="r n">{{ run.row.tries }}</td>
+                <td class="n" title="{{ run.row.worker_full }}">{{ run.row.worker }}</td>
+                <td title="{{ run.row.remark.full }}"{% if run.row.remark.bad %} class="bad"{% endif %}>{{ run.row.remark.text }}</td>
+                <td class="r"><a class="act view-in-timeline-link" href="{{ run.timeline_url }}" title="Show this run in the timeline">Timeline</a></td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
         </div>
-
-        <div class="row pynmon-row-compact">
-          <div class="col-12">
-            <div class="card pynmon-card">
-              <div class="card-header compact-header">
-                Invocations ({{ invocation_count }})
-              </div>
-              <div class="card-body">
-                {% if !invocations.is_empty() %}
-                {% include "components/invocation_table.html" %}
-                {% include "components/pagination.html" %}
-                {% else %}
-                <p class="text-muted">No invocations for this task.</p>
-                {% endif %}
-              </div>
-            </div>
-          </div>
-        </div>
+        {% endif %}
+        {% if previous_url.is_some() || next_url.is_some() %}
+        <div class="vw-foot"><span class="q n">Page {{ page }} of the stored runs</span>{% if let Some(url) = previous_url %}<a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %}<a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
+        {% endif %}
+      </section>
+      <div class="tk-about">
+        <section class="cd">
+          <h2>Task options</h2>
+          {% if let Some(options) = options %}
+          <dl class="kv vw-whole">{% for (name, value) in options %}<dt>{{ name }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+          {% else %}
+          <p class="empty">Not known here: the app did not give them to the monitor.</p>
+          {% endif %}
+        </section>
+        {% if let Some(parts) = parts %}
+        <section class="cd">
+          <h2>Where it is</h2>
+          <dl class="kv vw-whole">
+            <dt>Language</dt><dd><span class="lang {{ parts.language }}">{{ parts.language }}</span></dd>
+            <dt>Module</dt><dd class="m">{{ parts.module }}</dd>
+            <dt>Function</dt><dd class="m">{{ parts.function }}</dd>
+          </dl>
+        </section>
+        {% endif %}
       </div>
     </div>
   </div>

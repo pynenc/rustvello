@@ -17,7 +17,7 @@ use rustvello_proto::trigger::{ConditionContext, TriggerRunRecord};
 
 use crate::task_catalog::TaskCatalog;
 
-use super::Orchestrator;
+use super::{queue_note, Orchestrator};
 
 /// Pending trigger runs published per iteration; the rest wait for the next one.
 const PENDING_TRIGGER_RUN_BATCH: usize = 1000;
@@ -499,7 +499,8 @@ impl Orchestrator {
                 .invocation_control
                 .get_invocation_status(invocation_id)
                 .await?;
-            let history = InvocationHistory::new(invocation_id.clone(), record, None)
+            let note = queue_note(&route.queue);
+            let history = InvocationHistory::new(invocation_id.clone(), record, note)
                 .with_runner(runner_id.clone());
             self.backends.state_backend.add_history(&history).await?;
         }

@@ -22,6 +22,19 @@ pub fn short_id(id: &str) -> String {
     }
 }
 
+/// A count with separators: `1234567` as `1,234,567`.
+pub fn thousands(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
 /// Format a duration in seconds to a human-readable string.
 pub fn format_duration_secs(seconds: f64) -> String {
     if seconds < 0.001 {
@@ -79,6 +92,19 @@ mod tests {
         assert_eq!(short_id(""), "");
         // char-safe: multi-byte chars don't panic
         assert_eq!(short_id("αβγδεζηθικ"), "αβγδεζηθ…");
+    }
+
+    #[test]
+    fn test_thousands() {
+        for (number, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (10_407, "10,407"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(thousands(number), text);
+        }
     }
 
     #[test]

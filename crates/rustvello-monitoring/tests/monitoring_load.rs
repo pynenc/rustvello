@@ -620,10 +620,6 @@ async fn monitoring_cross_language_load_fixture() {
         timeline.contains("atomic-service-window"),
         "recorded atomic service executions should be visible"
     );
-    assert!(
-        timeline.contains("Origin: atomic service trigger evaluation"),
-        "triggered registrations should remain on their atomic-service control-plane row"
-    );
     let atomic_service = reqwest::get(format!("{}/atomic-service", server.url))
         .await
         .expect("atomic service request")
@@ -635,9 +631,8 @@ async fn monitoring_cross_language_load_fixture() {
         "atomic service history should render a proportional execution track"
     );
     assert!(
-        atomic_service.contains("monitor-temporal-row")
-            && !atomic_service.contains("Execution position"),
-        "atomic service should use the shared temporal row background, not a position column"
+        atomic_service.contains("sys-lane") && !atomic_service.contains("monitor-temporal-row"),
+        "atomic service should draw one strip with a lane per worker"
     );
     assert!(
         atomic_service.contains("/atomic-service/execution?"),
@@ -662,7 +657,7 @@ async fn monitoring_cross_language_load_fixture() {
     .await
     .expect("atomic execution detail body");
     assert!(
-        atomic_detail.contains("Triggered Invocations"),
+        atomic_detail.contains("Triggered runs"),
         "atomic execution detail should account for trigger work when available"
     );
     assert!(

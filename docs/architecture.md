@@ -79,7 +79,7 @@ rustvello                     Application layer — RustvelloApp, RustvelloBuild
     │                         TaskRunner, TriggerBuilder, TaskRegistry,
     │                         auto-discover via inventory::collect!
     │
-    ├── rustvello-monitoring  Web dashboard (Axum + Askama + HTMX + SVG)
+    ├── rustvello-monitoring  Web dashboard (Axum + Askama + SVG)
     ├── rustvello-otel        OTLP lifecycle EventEmitter adapter
     ├── rustvello-test-suite  Macro-generated backend compliance tests
     │
@@ -632,12 +632,14 @@ missing. On a standalone server it writes in separate, ordered steps. The
 
 ### `rustvello-monitoring`
 
-Axum web server with Askama HTML templates and HTMX for live updates. Features:
+Axum web server with Askama HTML templates, plain CSS and plain JavaScript. All of it is compiled
+in, and the pages load nothing from other servers. Features:
 
-- **SVG timeline** — visualizes invocation schedules across runners and workers
-- **Log explorer** — full-text log search with cross-entity highlighting
-- **Invocation tables** — filterable by status, task, runner, time range
-- **Workflow view** — parent/child invocation trees
+- **Overview** — what is wrong now, what waits and why, what runs, which workers answer
+- **Timeline** — every change of status of every run, on the worker that made it
+- **Runs** — filterable by status, task, worker and time range, those that need a look first
+- **Logs** — turns the ids in pasted log lines into links
+- **Workflows** — runs of a workflow side by side, with their children
 - **Trigger evidence** — event list/detail and trigger-run participants
 - **OTLP correlation** — timeline identities link to exported task-attempt records
 

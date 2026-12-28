@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use rustvello::app::RustvelloApp;
 use rustvello::prelude::*;
+use rustvello_core::history_note::HistoryNote;
 use rustvello_core::suspension::{get_waiting, SignalOutcome, WaitKind, Waiting};
 use rustvello_proto::call::SerializedArguments;
 
@@ -64,6 +65,15 @@ impl Bench {
             .iter()
             .filter(|entry| entry.status_record.status == InvocationStatus::Retry)
             .count()
+    }
+
+    async fn notes(&self, id: &InvocationId) -> Vec<HistoryNote> {
+        let state = self.client.state_backend();
+        let history = state.get_history(id).await.unwrap();
+        history
+            .iter()
+            .filter_map(|entry| HistoryNote::parse(entry.message.as_deref()?))
+            .collect()
     }
 
     async fn submit<T: Task>(&self, task: &T, params: T::Params) -> InvocationId {
@@ -131,6 +141,7 @@ both!(
     a_swallowed_wait_still_waits,
     a_wait_beside_a_step_is_refused,
     a_failure_after_a_sleep_is_an_ordinary_retry,
+    the_history_says_why,
     a_waking_workflow_is_never_skipped,
     a_sleeping_workflow_can_be_cancelled,
     signals_that_cannot_be_received,
@@ -297,6 +308,33 @@ async fn a_failure_after_a_sleep_is_an_ordinary_retry(bench: Bench) {
     assert_eq!(bench.status(&id).await, InvocationStatus::Retry);
     assert_eq!(bench.waiting(&id).await, None);
     assert_eq!(bench.finish(&id).await, "1");
+}
+
+#[rustvello::workflow(queue = "media")]
+async fn resize() -> RustvelloResult<()> {
+    Ok(())
+}
+
+async fn the_history_says_why(bench: Bench) {
+    let queued = bench.submit(&ResizeTask::new(), ()).await;
+    let queue = HistoryNote::Queue("media".into());
+    assert_eq!(bench.notes(&queued).await, [queue]);
+
+    let id = bench.submit(&FailsAfterASleepTask::new(), ()).await;
+    assert_eq!(bench.finish(&id).await, "1");
+    let notes = bench.notes(&id).await;
+    assert!(
+        matches!(notes.first(), Some(HistoryNote::Sleep { name, .. }) if name == "nap"),
+        "{notes:?}"
+    );
+    let Some(HistoryNote::NextAttempt {
+        at: Some(_),
+        error: Some(error),
+    }) = notes.last()
+    else {
+        panic!("{notes:?}");
+    };
+    assert!(error.contains("after the sleep"), "{error}");
 }
 
 #[rustvello::workflow(concurrency = "task")]

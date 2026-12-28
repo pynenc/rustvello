@@ -350,12 +350,8 @@ impl Runner for PersistentTokioRunner {
     }
 
     async fn run(&self) -> RustvelloResult<()> {
-        let runner_span = tracing::info_span!(
-            "runner",
-            runner_id = %self.runner_id,
-            cls = "PTR",
-            app_id = %self.control_plane.app_id,
-        );
+        let runner_span =
+            crate::logging::runner_span(&self.runner_id, "PTR", &self.control_plane.app_id);
         self.run_impl().instrument(runner_span).await
     }
 

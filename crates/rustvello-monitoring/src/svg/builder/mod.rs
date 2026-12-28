@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use rustvello_core::orchestrator::AtomicServiceExecution;
-use rustvello_core::rate::{waited_since, RateWait};
+use rustvello_core::rate::waited_since;
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::status::InvocationStatus;
@@ -13,10 +12,8 @@ use super::bounds::TimelineBounds;
 use super::color::ColorScheme;
 use super::config::TimelineConfig;
 use super::data::TimelineData;
-use super::lane::LaneGroup;
 use super::lane_assign::{self, ElementChain};
 use super::rate_waits::{RateWaitBand, RateWaitSpan};
-use super::runner_info::RunnerInfo;
 
 mod global_lines;
 mod lanes;
@@ -39,9 +36,6 @@ pub struct TimelineDataBuilder {
     /// Explicit time bounds (if set, overrides computed bounds).
     pub(crate) explicit_start: Option<DateTime<Utc>>,
     pub(crate) explicit_end: Option<DateTime<Utc>>,
-    pub(crate) atomic_service_executions: Vec<AtomicServiceExecution>,
-    /// Runs that wait for their rate limit now, by invocation id.
-    rate_waits: HashMap<String, RateWait>,
 }
 
 impl TimelineDataBuilder {
@@ -55,8 +49,6 @@ impl TimelineDataBuilder {
             worker_lane_offsets: HashMap::new(),
             explicit_start: None,
             explicit_end: None,
-            atomic_service_executions: Vec::new(),
-            rate_waits: HashMap::new(),
         }
     }
 
@@ -69,20 +61,6 @@ impl TimelineDataBuilder {
     /// Set runner contexts for enriching runner labels with hostname/PID.
     pub fn set_runner_contexts(&mut self, contexts: HashMap<String, StoredRunnerContext>) {
         self.runner_contexts = contexts;
-    }
-
-    /// Add recorded atomic-service executions for correlation with task activity.
-    pub fn set_atomic_service_executions(&mut self, executions: Vec<AtomicServiceExecution>) {
-        self.atomic_service_executions = executions;
-    }
-
-    /// The runs that wait for their rate limit now. Waits that are over are read
-    /// from the history.
-    pub fn set_rate_waits(&mut self, waits: Vec<RateWait>) {
-        self.rate_waits = waits
-            .into_iter()
-            .map(|wait| (wait.invocation_id.to_string(), wait))
-            .collect();
     }
 
     /// Add a batch of history entries with their associated task ID.
@@ -132,14 +110,7 @@ impl TimelineDataBuilder {
             let bounds =
                 TimelineBounds::new(s, e, self.config.left_margin, self.config.drawable_width());
             let band = RateWaitBand::new(rate_waits, &bounds, &self.config);
-            let mut data = TimelineData::with_rate_waits(
-                self.config.clone(),
-                bounds,
-                self.atomic_lane_groups(),
-                band,
-            );
-            data.atomic_service_executions = self.atomic_service_executions;
-            return data;
+            return TimelineData::with_rate_waits(self.config, bounds, Vec::new(), band);
         }
 
         // Sort each invocation's history by timestamp
@@ -163,90 +134,34 @@ impl TimelineDataBuilder {
         lane_assign::assign_lanes(&mut chains);
 
         // Build lane groups from assigned chains
-        let mut groups = self.build_lane_groups(&chains, &bounds);
-        self.add_missing_atomic_lane_groups(&mut groups);
+        let groups = self.build_lane_groups(&chains, &bounds);
 
         let band = RateWaitBand::new(rate_waits, &bounds, &self.config);
         let mut data = TimelineData::with_rate_waits(self.config.clone(), bounds, groups, band);
 
         // Generate cross-lane connecting lines for invocations spanning multiple runners
         self.build_global_lines(&chains, &mut data);
-        data.atomic_service_executions = self.atomic_service_executions;
 
         data
     }
 
-    /// Every wait for a rate limit in the collected histories, and the open ones.
+    /// Every wait for a rate limit in the collected histories that is over.
     fn rate_wait_spans(&self) -> Vec<RateWaitSpan> {
-        let now = Utc::now();
         let mut spans = Vec::new();
         for (inv_id, entries) in &self.histories {
-            let span = |start, end, open| RateWaitSpan {
-                invocation_id: inv_id.clone(),
-                task_id: self.task_ids.get(inv_id).cloned().unwrap_or_default(),
-                start,
-                end,
-                open,
-            };
             for entry in entries {
                 let since = entry.message.as_deref().and_then(waited_since);
-                if let Some(since) = since {
-                    spans.push(span(since, entry.status_record.timestamp, None));
+                if let Some(start) = since {
+                    spans.push(RateWaitSpan {
+                        invocation_id: inv_id.clone(),
+                        task_id: self.task_ids.get(inv_id).cloned().unwrap_or_default(),
+                        start,
+                        end: entry.status_record.timestamp,
+                    });
                 }
-            }
-            if let Some(wait) = self.rate_waits.get(inv_id) {
-                spans.push(span(wait.since, now, Some(wait.clone())));
             }
         }
         spans
-    }
-
-    fn atomic_lane_groups(&self) -> Vec<LaneGroup> {
-        let mut runner_ids = self
-            .atomic_service_executions
-            .iter()
-            .map(|execution| execution.runner_id.clone())
-            .collect::<Vec<_>>();
-        runner_ids.sort();
-        runner_ids.dedup();
-        runner_ids
-            .into_iter()
-            .map(|runner_id| {
-                let runner_info = self
-                    .runner_contexts
-                    .get(&runner_id)
-                    .map_or_else(|| RunnerInfo::from_id(&runner_id), RunnerInfo::from_context);
-                let mut group = LaneGroup::new(runner_info);
-                group.control_plane = Some(super::lane::RunnerLane::new());
-                group
-            })
-            .collect()
-    }
-
-    fn add_missing_atomic_lane_groups(&self, groups: &mut Vec<LaneGroup>) {
-        let mut present = groups
-            .iter()
-            .map(|group| group.runner_info.runner_id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        let mut missing = self
-            .atomic_service_executions
-            .iter()
-            .filter_map(|execution| {
-                (!present.contains(&execution.runner_id)).then_some(execution.runner_id.clone())
-            })
-            .collect::<Vec<_>>();
-        missing.sort();
-        missing.dedup();
-        for runner_id in missing {
-            present.insert(runner_id.clone());
-            let runner_info = self
-                .runner_contexts
-                .get(&runner_id)
-                .map_or_else(|| RunnerInfo::from_id(&runner_id), RunnerInfo::from_context);
-            let mut group = LaneGroup::new(runner_info);
-            group.control_plane = Some(super::lane::RunnerLane::new());
-            groups.push(group);
-        }
     }
 
     /// Compute the global time bounds across all history entries.
@@ -323,6 +238,7 @@ impl TimelineDataBuilder {
                         ElementChain::new(inv_id, &effective[group_start], start, end, deferred);
                     chain.entry_start = group_start;
                     chain.entry_end = i;
+                    chain.taken_over_at = entries.get(i).map(|next| next.status_record.timestamp);
                     chains.push(chain);
                     group_start = i;
                 }

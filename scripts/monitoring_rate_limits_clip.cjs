@@ -21,11 +21,18 @@ const FRAME_MS = 1000;
   const [base, out] = process.argv.slice(2);
   assert(base && out, "Pass the fixture base URL and an output directory");
   const frames = fs.mkdtempSync(path.join(os.tmpdir(), "rate-limits-clip-"));
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({
+    channel: process.env.PLAYWRIGHT_CHANNEL,
+  });
   try {
     const page = await browser.newPage({
       viewport: { width: 1280, height: 620 },
     });
+    // Without the menu, and only as high as the two limits need
+    await page.addInitScript(() =>
+      localStorage.setItem("rustvello-menu", "small"),
+    );
+    const clip = { x: 52, y: 0, width: 1228, height: 340 };
     await page.goto(`${base}/rate-limits`);
     let sawLine = false;
     for (let index = 0; index < FRAMES; index += 1) {
@@ -36,7 +43,7 @@ const FRAME_MS = 1000;
       await page.waitForLoadState("networkidle");
       sawLine ||= (await page.locator(".rate-state-holds").count()) > 0;
       const name = `${String(index).padStart(3, "0")}.png`;
-      await page.screenshot({ path: path.join(frames, name) });
+      await page.screenshot({ path: path.join(frames, name), clip });
       await page.waitForTimeout(Math.max(0, FRAME_MS - (Date.now() - started)));
     }
     assert(sawLine, "no limit held work back during the recording");

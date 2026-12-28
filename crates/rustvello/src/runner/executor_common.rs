@@ -102,11 +102,7 @@ pub(crate) async fn execute_invocation_common(
     executor: &dyn TaskExecutor,
     outer: Option<&Arc<WaitingBody>>,
 ) -> RustvelloResult<()> {
-    let span = tracing::info_span!(
-        "invocation",
-        invocation_id = %candidate.invocation_id,
-        task_id = tracing::field::Empty,
-    );
+    let span = crate::logging::invocation_span(&candidate.invocation_id);
     async {
         let mut slot = None;
         // The orchestrator describes the observing worker in workflow events
@@ -588,6 +584,11 @@ async fn execute_invocation_scoped(
                     .await?;
                 }
                 let delay = planned.delay;
+                // A body that asks for a retry did not fail, unless it says with what.
+                let error = match &err {
+                    RustvelloError::Retry(request) => request.failure.clone(),
+                    _ => Some(task_error),
+                };
                 let written = deps
                     .lifecycle
                     .set_invocation_retry_after_with_context(
@@ -598,6 +599,7 @@ async fn execute_invocation_scoped(
                         &resolved_task_config.queue,
                         resolved_task_config.priority,
                         delay,
+                        error,
                     )
                     .await;
                 if let Some(reason) =

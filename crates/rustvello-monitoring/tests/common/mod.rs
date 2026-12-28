@@ -194,8 +194,28 @@ pub async fn start_test_server(setup: TestAppSetup) -> TestServer {
 
 /// `start_test_server` with the monitor's read-only switch.
 pub async fn start_test_server_with(setup: TestAppSetup, read_only: bool) -> TestServer {
+    // Bind to port 0 — the OS picks a free port
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind to free port");
+    start_test_server_on(setup, read_only, listener).await
+}
+
+/// `start_test_server_with` on a port of the caller's choice.
+pub async fn start_test_server_on(
+    setup: TestAppSetup,
+    read_only: bool,
+    listener: tokio::net::TcpListener,
+) -> TestServer {
     init_tracing();
+    let registry = setup.app.task_registry();
+    let task_configs = setup
+        .task_ids
+        .iter()
+        .filter_map(|id| Some((id.clone(), registry.get_dyn(id)?.config().clone())))
+        .collect();
     let instance = AppInstance {
+        task_configs,
         app_id: setup.config.app_id.clone(),
         config: setup.config.clone(),
         broker: setup.broker,
@@ -215,10 +235,6 @@ pub async fn start_test_server_with(setup: TestAppSetup, read_only: bool) -> Tes
         .with_read_only(read_only);
     let router = rustvello_monitoring::server::build_router(state);
 
-    // Bind to port 0 — the OS picks a free port
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind to free port");
     let addr: SocketAddr = listener.local_addr().expect("local addr");
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();

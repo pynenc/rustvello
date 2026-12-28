@@ -15,10 +15,11 @@ use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::error::{RustvelloError, RustvelloResult, TaskError};
+use crate::history_note::HistoryNote;
 use crate::orchestrator::ParkedInvocation;
 use crate::rate::{RateRequest, RatedClaim};
 use crate::state_backend::StoredRunnerContext;
-use crate::suspension::SignalOutcome;
+use crate::suspension::{SignalOutcome, Waiting};
 
 /// An identity shared only by ports backed by the same transaction manager.
 pub type PublicationDomain = Arc<str>;
@@ -51,6 +52,13 @@ pub struct SubmissionPublication {
     pub rate: Option<RateRequest>,
 }
 
+impl SubmissionPublication {
+    /// The message of its `Registered` history entry.
+    pub fn message(&self) -> Option<String> {
+        HistoryNote::queue(&self.route.queue).map(|note| note.to_string())
+    }
+}
+
 /// End the attempt of a waiting workflow, in one transaction: the status becomes
 /// `Retry` (with its history entry) and the concurrency place is released as for
 /// a retry, but the retry counter stays as it is; `waiting` is stored under
@@ -70,13 +78,19 @@ pub struct SuspendPublication {
 #[derive(Clone)]
 pub enum PublicationChange {
     Status(InvocationStatus),
-    Retry(PublicationRoute),
+    /// `error` ended the attempt, as far as the caller knows it. It goes into the
+    /// history entry only ([`Self::message`]).
+    Retry {
+        route: PublicationRoute,
+        error: Option<TaskError>,
+    },
     /// Like [`Self::Retry`], but the queued entry must not be delivered
     /// before `delay` elapses. Only sent to publications that return
     /// `true` from [`RuntimePublication::supports_delayed_retry`].
     DelayedRetry {
         route: PublicationRoute,
         delay: std::time::Duration,
+        error: Option<TaskError>,
     },
     /// The attempt ends and the workflow waits ([`crate::suspension`]).
     /// Only sent to publications that return `true` from
@@ -96,6 +110,38 @@ pub enum PublicationChange {
     /// The sealed result (a reference when large).
     Success(Payload),
     Failure(TaskError),
+}
+
+impl PublicationChange {
+    /// Why the run gets its new status, for people; `None` when the status says it
+    /// all, and for a wait that cannot be read.
+    pub fn note(&self) -> Option<HistoryNote> {
+        match self {
+            Self::Retry { error, .. } => Some(HistoryNote::next_attempt(None, error.as_ref())),
+            Self::DelayedRetry { delay, error, .. } => {
+                let at = chrono::Duration::from_std(*delay)
+                    .ok()
+                    .and_then(|delay| chrono::Utc::now().checked_add_signed(delay));
+                Some(HistoryNote::next_attempt(at, error.as_ref()))
+            }
+            Self::Suspend(suspend) => {
+                let waiting = suspend.waiting.as_inline()?;
+                let waiting: Waiting = serde_json::from_str(waiting).ok()?;
+                Some(HistoryNote::suspended(&waiting))
+            }
+            Self::Status(_)
+            | Self::Reroute(_)
+            | Self::Park(_)
+            | Self::Recover { .. }
+            | Self::Success(_)
+            | Self::Failure(_) => None,
+        }
+    }
+
+    /// The message of the history entry this change writes for its last status.
+    pub fn message(&self) -> Option<String> {
+        self.note().map(|note| note.to_string())
+    }
 }
 
 /// Most submissions one [`RuntimePublication::submit_block`] receives.
@@ -226,7 +272,7 @@ pub trait RuntimePublication: Send + Sync {
     ///    step** on the key's row
     ///    ([`RateState::decide`](crate::rate::RateState::decide)).
     /// 3. Start: set `Pending` with its history entry
-    ///    ([`waited_message`](crate::rate::waited_message) if it was in the line),
+    ///    ([`waited_message`](RateRequest::waited_message) if it was in the line),
     ///    delete the queue entry, and count the start in its period.
     ///    Refused: status, history and concurrency place stay as they are; the
     ///    entry keeps its id and joins the line, or gets a new not-before time if
@@ -260,6 +306,7 @@ pub trait RuntimePublication: Send + Sync {
 
     /// Commit the entire submission, or verify an identical existing submission.
     /// Returns false on a replay; never resets an existing invocation's state.
+    /// The history entry has [`SubmissionPublication::message`].
     async fn submit(&self, submission: SubmissionPublication) -> RustvelloResult<bool>;
 
     /// Whether [`Self::submit_block`] commits all its submissions or none.
@@ -280,7 +327,8 @@ pub trait RuntimePublication: Send + Sync {
         Ok(created)
     }
 
-    /// Commit status, history, retry count, payload and queue effects together.
+    /// Commit status, history (with [`PublicationChange::message`]), retry count,
+    /// payload and queue effects together.
     /// A raced/non-stale recovery returns None without mutation.
     ///
     /// For [`PublicationChange::Status`] with `Pending`, the promises of

@@ -146,7 +146,10 @@ async fn test_invocations_pagination_disjoint_pages() {
     // Collect IDs from page 1 and page 2
     let mut page1_ids = std::collections::HashSet::new();
     let resp = client
-        .get(format!("{}/invocations?limit=3&page=1", server.url))
+        .get(format!(
+            "{}/invocations?order=new&limit=3&page=1",
+            server.url
+        ))
         .send()
         .await
         .expect("page 1");
@@ -158,7 +161,10 @@ async fn test_invocations_pagination_disjoint_pages() {
 
     let mut page2_ids = std::collections::HashSet::new();
     let resp = client
-        .get(format!("{}/invocations?limit=3&page=2", server.url))
+        .get(format!(
+            "{}/invocations?order=new&limit=3&page=2",
+            server.url
+        ))
         .send()
         .await
         .expect("page 2");
@@ -228,10 +234,8 @@ async fn test_log_explorer_analyze_structured() {
         "analysis should render a histogram for the resolved invocation scope"
     );
     assert!(
-        body.contains("data-timeline-left=\"420.0\"")
-            && body.contains("data-histogram-left=\"420\"")
-            && body.contains("data-histogram-right=\"1956\""),
-        "log timeline and histogram should share the same plot bounds"
+        body.contains("lx-times") && body.contains("--hg-label"),
+        "the chart should get the label column of the drawing above it"
     );
 
     handle_keep_alive(server).await;
@@ -475,7 +479,7 @@ async fn test_workflows_detail_by_type() {
         "detail page should show the workflow type"
     );
     assert!(
-        body.contains("Selected Run Comparison") && body.contains("data-histogram-panel"),
+        body.contains("Compared runs") && body.contains("data-histogram-panel"),
         "workflow detail should render selected run histograms"
     );
 
@@ -504,7 +508,7 @@ async fn test_workflows_all_runs() {
         .expect("all runs");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
-    assert!(body.contains("Workflow Runs"), "should have heading");
+    assert!(body.contains("Workflow runs"), "should have heading");
     // There are 5 grandparent families, each is a workflow root
     assert!(
         body.contains("grandparent_task"),
@@ -664,7 +668,7 @@ async fn test_tasks_detail_nonexistent() {
     handle_keep_alive(server).await;
 }
 
-/// Nonexistent invocation ID on /invocations/{bad_id} should not crash.
+/// A run that does not exist is a page that says so.
 #[tokio::test]
 async fn test_invocations_detail_nonexistent() {
     let setup = create_test_app("test-inv-missing");
@@ -679,11 +683,9 @@ async fn test_invocations_detail_nonexistent() {
         .send()
         .await
         .expect("invocation detail request");
-    assert!(
-        resp.status().as_u16() < 500,
-        "nonexistent invocation should not cause 500, got {}",
-        resp.status()
-    );
+    assert_eq!(resp.status(), 404);
+    let body = resp.text().await.expect("body");
+    assert!(body.contains("There is no run 00000000-0000-0000-0000-000000000000"));
 
     handle_keep_alive(server).await;
 }
@@ -829,7 +831,7 @@ async fn test_invocations_timeline_multi_runner() {
     let body = resp.text().await.expect("body");
 
     assert!(
-        body.contains("Invocation Timeline"),
+        body.contains("<h1>Timeline</h1>"),
         "should have timeline heading"
     );
     assert!(
@@ -967,14 +969,8 @@ async fn test_waiting_for_a_signal_api_and_pages() {
             .is_match(&detail),
         "the history entry reads as a wait"
     );
-    assert_eq!(
-        regex::Regex::new(r">\s*Retry\s*</span")
-            .unwrap()
-            .find_iter(&detail)
-            .count(),
-        1,
-        "only the stored status says Retry"
-    );
+    assert!(!detail.contains("Will retry"), "nothing failed");
+    assert!(detail.contains("title=\"Retry\""), "the stored status");
 
     handle_keep_alive(server).await;
 }
@@ -1082,7 +1078,12 @@ async fn test_run_page_shows_the_runs_it_waits_for() {
     for run in &expected {
         assert!(body.contains(&format!("href=\"/invocations/{run}\"")));
     }
-    assert!(!body.contains(&format!("href=\"/invocations/{}\"", other[0])));
+    // The list of children has all of them, "waits now" only those it waits for.
+    let waits = body.split("id=\"waits-now\"").nth(1).unwrap();
+    let waits = waits.split("<h2>").nth(1).unwrap();
+    assert!(waits.contains(&format!("href=\"/invocations/{}\"", expected[0])));
+    assert!(!waits.contains(&format!("href=\"/invocations/{}\"", other[0])));
+    assert!(body.contains(&format!("href=\"/invocations/{}\"", other[0])));
 
     let child = get_json(&server, &format!("/invocations/{}/api", waited[0])).await;
     assert!(child["waits_for"].is_null());
@@ -1137,7 +1138,7 @@ async fn test_run_page_shows_the_steps_around_it() {
 
     let page = get_text(&server, &format!("/invocations/{}", runs[0])).await;
     assert!(page.contains("not started, waits for 1 other run too"));
-    assert!(!page.contains("Started after:"));
+    assert!(!page.contains("Started after"));
     let steps = get_json(&server, &format!("/invocations/{}/investigation", runs[1])).await
         ["steps"]
         .clone();
@@ -1146,7 +1147,7 @@ async fn test_run_page_shows_the_steps_around_it() {
 
     let url = format!("/invocations/{first}");
     let page = get_text(&server, &url).await;
-    assert!(page.contains("Starts after:") && page.contains(">Pending</span"));
+    assert!(page.contains("Starts after") && page.contains("Not started</span"));
     assert!(page.contains("process_order") && !page.contains("/rerun"));
     let step = get_json(&server, &format!("{url}/investigation")).await;
     assert_eq!(step["invocation"]["status"], "Pending");
@@ -1154,7 +1155,7 @@ async fn test_run_page_shows_the_steps_around_it() {
 
     finish(&runs[1]).await;
     let page = get_text(&server, &url).await;
-    assert!(page.contains("Started after:"));
+    assert!(page.contains("Started after"));
     for run in &runs {
         assert!(page.contains(&format!("href=\"/invocations/{run}\"")));
     }

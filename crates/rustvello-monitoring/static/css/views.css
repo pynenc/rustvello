@@ -1,0 +1,380 @@
+/* Settings and tasks, and what they share with the rate limits.
+   Colours, cards, tables and pills come from dense.css. */
+
+/* A part of a page whose layout follows its own width, not the width of the window */
+.vw {
+  container: view / inline-size;
+}
+.vw-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line-soft);
+}
+.vw-more {
+  margin: 0;
+  padding: 0 12px 8px;
+  color: var(--quiet);
+}
+/* A long name in the head, and all words of a tile */
+.hd h1 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.vw-tiles .tile .d {
+  display: block;
+}
+/* Values that wrap and are never cut */
+.kv.vw-whole :is(dt, dd) {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.kv.vw-whole {
+  grid-template-columns: minmax(80px, 104px) minmax(0, 1fr);
+}
+
+/* --- Settings --------------------------------------------------------------- */
+/* Two columns of cards. The last card of the shorter one takes the rest of its height. */
+.set-sides {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.set-side {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.set-side > .cd {
+  margin: 0;
+}
+.set-side > .cd:last-child {
+  flex: 1;
+}
+.set-list {
+  margin: 0;
+}
+.set-row {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) 288px;
+  gap: 0 12px;
+  align-items: center;
+  min-height: 28px;
+  padding: 3px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.set-row:last-child {
+  border-bottom: 0;
+}
+.set-row > * {
+  margin: 0;
+  min-width: 0;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.set-parts .set-row {
+  grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(0, 288px);
+}
+.set-facts .set-row {
+  grid-template-columns: minmax(80px, 1fr) minmax(0, 3fr);
+}
+.set-row dd:not(.m, .set-state) {
+  font-variant-numeric: tabular-nums;
+}
+.set-row .st {
+  white-space: normal;
+}
+.set-row:hover {
+  background: var(--band);
+}
+/* The option goes under its words */
+@container view (max-width: 1500px) {
+  .set-list:not(.set-parts, .set-facts) .set-row {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  }
+  .set-list:not(.set-parts, .set-facts) .set-row {
+    grid-template-rows: auto 1fr;
+  }
+  .set-row .m {
+    grid-area: 2 / 1;
+    align-self: start;
+    line-height: 16px;
+  }
+  .set-list:not(.set-parts, .set-facts) dd:not(.m) {
+    grid-area: 1 / 2 / span 2;
+  }
+  .set-parts .set-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@container view (max-width: 760px) {
+  .set-sides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* --- Tasks ------------------------------------------------------------------ */
+.tk-legend {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  color: var(--quiet);
+  font-size: var(--fs-s);
+  font-weight: 400;
+}
+.tk-legend + .tk-legend {
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+}
+.tk-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.tk-legend i {
+  width: 12px;
+  height: 10px;
+  border-radius: 2px;
+}
+.tk-legend i.tk-thin {
+  height: 6px;
+}
+.tk-legend i.tk-longest {
+  width: 2px;
+  height: 12px;
+}
+.tk-longest {
+  background: var(--ink);
+}
+:is(.tk-legend, .tk-states) .b-wait-now {
+  background: var(--wait);
+}
+
+.tk-table {
+  min-width: 900px;
+}
+.tk-table .c-task {
+  width: 16%;
+}
+.tk-table col.c-options {
+  width: 17%;
+}
+.tk-table .c-count {
+  width: 64px;
+}
+.tk-table col.c-states {
+  width: 104px;
+}
+.tk-table .c-time {
+  width: 90px;
+}
+.tk-table .c-last {
+  width: 84px;
+}
+.tk-table.dated .c-last {
+  width: 124px;
+}
+.tk-under {
+  display: none;
+}
+.tk-ticks {
+  container: ticks / inline-size;
+  position: relative;
+  height: 20px;
+}
+.tk-ticks span {
+  position: absolute;
+  font-size: 11px;
+  transform: translateX(-50%);
+}
+.tk-states {
+  position: relative;
+  height: 10px;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.tk-states i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 2px;
+}
+/* One axis for all rows: the lines of its ticks go through the whole table */
+.t .tk-cell {
+  padding-block: 0;
+}
+.tk-span {
+  position: relative;
+  height: 27px;
+  background: var(--tk-grid);
+}
+.tk-span::before {
+  content: "";
+  position: absolute;
+  inset: 50% 0 auto;
+  height: 1px;
+  background: var(--line);
+}
+.tk-span i,
+.tk-span i.b-run {
+  position: absolute;
+  top: calc(50% - 4px);
+  height: 9px;
+  min-width: 3px;
+  border-radius: 3px;
+}
+.tk-span i.tk-longest {
+  top: calc(50% - 6px);
+  width: 2px;
+  min-width: 2px;
+  height: 13px;
+  border-radius: 1px;
+}
+.tk-idle td,
+.dn .tk-idle td a {
+  color: var(--quiet);
+}
+.tk-idle b {
+  font-weight: 400;
+}
+.tk-idle .tk-span::before {
+  display: none;
+}
+@container ticks (max-width: 260px) {
+  .tk-ticks span:nth-child(even) {
+    display: none;
+  }
+}
+/* The options go under the name, so that the durations keep their room. The bars of
+   the states and then the axis leave: the numbers beside them say the same. */
+@container view (max-width: 1600px) {
+  .tk-table .c-task {
+    width: 20%;
+  }
+  .tk-table .c-options {
+    display: none;
+  }
+  .tk-under {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--quiet);
+    font-size: var(--fs-s);
+    line-height: 16px;
+  }
+  .tk-under .lang {
+    height: 14px;
+    line-height: 14px;
+  }
+  .tk-table tbody tr:not(.gr) td {
+    height: 42px;
+  }
+  .tk-span {
+    height: 41px;
+  }
+}
+@container view (max-width: 1400px) {
+  .tk-table .c-states,
+  .tk-of-states {
+    display: none;
+  }
+  .tk-legend + .tk-of-spans {
+    padding-left: 0;
+    border-left: 0;
+  }
+}
+@container view (max-width: 1160px) {
+  .tk-table .c-task {
+    width: auto;
+  }
+  .tk-table .c-span,
+  .tk-of-spans {
+    display: none;
+  }
+}
+@container view (max-width: 1000px) {
+  .tk-table .c-count {
+    width: 62px;
+  }
+  .tk-table .c-time {
+    width: 88px;
+  }
+}
+
+/* One task */
+.tk-id {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.tk-id .f {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tk-parts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 12px;
+  align-items: start;
+}
+.tk-parts > .cd {
+  min-width: 0;
+}
+.tk-about {
+  min-width: 0;
+}
+@container view (max-width: 1160px) {
+  .tk-parts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .tk-about {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+    gap: 0 12px;
+  }
+}
+.tk-runs {
+  min-width: 780px;
+}
+/* Inline, so that a long state ends in dots */
+.tk-runs .st {
+  display: inline;
+}
+.tk-runs .st i {
+  display: inline-block;
+  margin-right: 6px;
+}
+.tk-runs .c-state {
+  width: 128px;
+}
+.tk-runs .c-id {
+  width: 116px;
+}
+.tk-runs .c-submitted {
+  width: 140px;
+}
+.tk-runs .c-ran {
+  width: 92px;
+}
+.tk-runs .c-tries {
+  width: 52px;
+}
+.tk-runs .c-worker {
+  width: 112px;
+}
+.tk-runs .c-link {
+  width: 80px;
+}
+@media (max-width: 640px) {
+  .tk-runs {
+    min-width: 900px;
+  }
+}

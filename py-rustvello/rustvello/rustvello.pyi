@@ -208,6 +208,7 @@ class TaskConfig:
         rate_limit_burst: int | None = None,
         key_arguments: list[str] | None = None,
         concurrency_control: str | None = None,
+        on_concurrency_limit: str | None = None,
     ) -> TaskConfig:
         """A copy with a rate limit, checked with ``key_arguments`` and ``concurrency_control``."""
 
@@ -394,6 +395,9 @@ class Rustvello:
         replace: bool = False,
     ) -> None: ...
     def has_task(self, language: str, module: str, name: str) -> bool: ...
+    def task_config(self, language: str, module: str, name: str) -> TaskConfig | None:
+        """Options of a registered task, with this process's environment overrides applied."""
+
     def submit(
         self,
         module: str,
@@ -2202,6 +2206,7 @@ def start_monitor(
     config: AppConfig | None = None,
     read_only: bool = False,
     check_backends: bool = True,
+    task_configs: list[tuple[str, str, str, TaskConfig]] = ...,
 ) -> MonitorServer: ...
 def backend_health(
     app_id: str,

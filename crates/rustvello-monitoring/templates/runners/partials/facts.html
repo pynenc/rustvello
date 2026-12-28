@@ -1,0 +1,5 @@
+<dl class="sys-facts">
+  {% for (name, value, option) in facts %}
+  <div title="{{ option }}"><dt>{{ name }}</dt><dd>{{ value }}</dd></div>
+  {% endfor %}
+</dl>

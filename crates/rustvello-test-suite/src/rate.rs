@@ -17,6 +17,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rustvello_core::broker::{Broker, Delivery};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::history_note::HistoryNote;
 use rustvello_core::orchestrator::{InvocationControlBackend, ParkedInvocation};
 use rustvello_core::publication::{
     PublicationChange, PublicationRoute, RuntimePublication, SubmissionPublication,
@@ -357,7 +358,10 @@ impl Line {
     async fn retry(&self, id: &InvocationId) {
         self.set_status(id, InvocationStatus::Running).await;
         if let Some(publication) = &self.publication {
-            let retry = PublicationChange::Retry(self.request_of(id).route);
+            let retry = PublicationChange::Retry {
+                route: self.request_of(id).route,
+                error: None,
+            };
             self.change(publication.as_ref(), id, retry).await;
         } else {
             self.set_status(id, InvocationStatus::Retry).await;
@@ -997,7 +1001,7 @@ pub async fn test_forget_idle_keys(line: Arc<Line>) {
 /// A refusal leaves status, history and concurrency place as they are; the start
 /// writes how long the run waited.
 pub async fn test_a_refusal_writes_no_status(line: Arc<Line>) {
-    let limit = request("refusal", "", "1/h", 1);
+    let limit = request("refusal", "k0", "1/h", 1);
     let ids = line.submit(&limit, 3).await;
     assert_eq!(line.run_due().await, ids[..1]);
     let id = &ids[1];
@@ -1043,7 +1047,8 @@ pub async fn test_a_refusal_writes_no_status(line: Arc<Line>) {
     );
 
     line.age(&limit, GAP).await;
-    let since = line.waits(std::slice::from_ref(id)).await[0].since;
+    let wait = line.waits(std::slice::from_ref(id)).await.remove(0);
+    assert_eq!(wait.key_words().as_deref(), Some("customer k0"));
     let (delivery, _) = line.deliver().await.expect("the run is due");
     assert_eq!(delivery.invocation_id, *id);
     match line.claim(id, delivery.entry).await.unwrap() {
@@ -1059,10 +1064,13 @@ pub async fn test_a_refusal_writes_no_status(line: Arc<Line>) {
         .iter()
         .find(|entry| entry.status_record.status == InvocationStatus::Pending)
         .expect("the start is in the history");
-    let written = pending.message.as_deref().and_then(waited_since);
-    let written = written.unwrap_or_else(|| panic!("no wait in {pending:?}"));
-    let apart = (written - since).num_milliseconds().abs();
-    assert!(apart <= ROUNDING_MS, "{written} is not {since}");
+    let note = pending.message.as_deref().and_then(HistoryNote::parse);
+    let Some(HistoryNote::Rated { since, key }) = note else {
+        panic!("no wait in {pending:?}");
+    };
+    assert_eq!(key, wait.key_words(), "the wait keeps its name");
+    let apart = (since - wait.since).num_milliseconds().abs();
+    assert!(apart <= ROUNDING_MS, "{since} is not {}", wait.since);
 }
 
 /// A run that never stood in the line starts without a wait.

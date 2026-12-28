@@ -370,12 +370,11 @@ impl Slot {
     async fn serve_as_one_worker(&self, failures: &mut u32) -> RustvelloResult<()> {
         let executor = self.lender.executor.lend()?;
         let mut worker = self.lender.enter().await?;
-        let span = tracing::info_span!(
-            parent: &self.lender.span,
-            "worker",
-            worker_id = %worker.ctx.runner_id,
-            lent = true,
-        );
+        let span = self
+            .lender
+            .span
+            .in_scope(|| crate::logging::worker_span(&worker.ctx.runner_id));
+        span.record("lent", true);
         self.work(&worker.ctx, executor.as_ref(), failures)
             .instrument(span)
             .await?;

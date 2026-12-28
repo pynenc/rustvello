@@ -1,0 +1,2 @@
+{# The colours and numbers of one strip. Needs `strip`: a `timeline::StripRow`. #}
+<div class="p strip" title="{{ strip.title }}">{% for piece in strip.pieces %}<i class="{{ piece.class }}" style="{{ piece.style() }}" title="{{ piece.title }}"></i>{% endfor %}{% for number in strip.numbers %}<span class="num {{ number.class }}{% if number.value == strip.peak %} top{% endif %}" style="{{ number.style() }}">{{ number.value }}</span>{% endfor %}</div>

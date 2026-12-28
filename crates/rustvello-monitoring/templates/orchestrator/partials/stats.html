@@ -1,68 +1,79 @@
-<div class="metric-card">
-  <h6 class="section-title">Invocation Status</h6>
-  <div class="d-flex flex-wrap gap-2 mb-3">
-    {% for entry in status_counts %}
-    <div class="badge-item d-flex align-items-center">
-      <span class="status-badge" style="background-color: {{ entry.2 }}"
-        >{{ entry.0 }}</span
-      >
-      <span class="fw-semibold ms-2" style="font-size: 14px"
-        >{{ entry.1 }}</span
-      >
-    </div>
-    {% endfor %}
+<div class="tiles sys-tiles">
+  {% for tile in view.tiles %}
+  <div class="tile">
+    <div class="k" title="{{ tile.label }}">{% if let Some(href) = tile.href %}<a href="{{ href }}">{{ tile.label }}</a>{% else %}{{ tile.label }}{% endif %}</div>
+    <div class="v{% if tile.bad %} bad{% endif %}">{{ tile.value }}</div>
+    <div class="d" title="{{ tile.detail }}">{{ tile.detail }}</div>
   </div>
-  <div class="border-top pt-2">
-    <small class="text-muted"
-      >Total: <span class="fw-bold">{{ total_invocations }}</span></small
-    >
-  </div>
+  {% endfor %}
 </div>
 
-{% if blocking_invocations.is_empty() %}
-<div class="info-card mt-3 text-center">
-  <div class="text-success">
-    <span class="material-icons" style="font-size: 24px">check_circle</span>
-  </div>
-  <small class="text-muted">No waited-for runs without a worker</small>
-</div>
-{% else %}
-<div class="metric-card mt-3">
-  <h6 class="section-title">Waited-for Runs without a Worker</h6>
-  <div class="table-responsive">
-    <table class="table table-sm table-borderless mb-0">
-      <thead>
-        <tr>
-          <th style="font-size: 12px; color: var(--text-secondary)">ID</th>
-          <th style="font-size: 12px; color: var(--text-secondary)">Task</th>
-          <th style="font-size: 12px; color: var(--text-secondary)">Status</th>
-        </tr>
-      </thead>
+{% if !view.waited_for.is_empty() %}
+<section class="cd" id="waited-for" aria-label="Waited for, without a worker">
+  <h2>Waited for, without a worker <span class="q">other runs go on when these are done</span></h2>
+  <div class="tw">
+    <table class="t sys-waited">
+      <colgroup><col class="c-status"><col><col class="c-id"></colgroup>
+      <thead><tr><th>Status</th><th>Task</th><th>Run</th></tr></thead>
       <tbody>
-        {% for inv in blocking_invocations %}
-        <tr>
-          <td>
-            <a
-              href="/invocations/{{ inv.invocation_id }}"
-              class="text-decoration-none"
-            >
-              <code class="clickable-code" style="font-size: 11px"
-                >{{ inv.short_id }}</code
-              >
-            </a>
-          </td>
-          <td style="font-size: 12px">{{ inv.task_id }}</td>
-          <td>
-            <span
-              class="status-badge"
-              style="background-color: {{ inv.status_color }}; font-size: 10px"
-              >{{ inv.status }}</span
-            >
-          </td>
+        {% for run in view.waited_for %}
+        <tr data-href="/invocations/{{ run.id }}">
+          <td title="{{ run.word }}"><span class="pill {{ run.class }}"><i></i>{{ run.word }}</span></td>
+          <td title="{{ run.task_id }}">{{ run.task }}</td>
+          <td title="{{ run.id }}"><a class="m" href="/invocations/{{ run.id }}">{{ run.short }}</a></td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
-</div>
+</section>
 {% endif %}
+
+<div class="cols">
+  <div class="main">
+    <section class="cd" aria-label="Runs by status">
+      <h2>Runs by status <span class="q">all that are stored</span></h2>
+      {% if view.total == 0 %}
+      <p class="empty">No run is stored. Call a task from your code to send the first one.</p>
+      {% else %}
+      <div class="sys-bar" aria-hidden="true">{% for line in view.statuses %}{% if line.count > 0 %}<i class="{{ line.class }}" style="flex-grow:{{ line.count }}" title="{{ line.word }}: {{ line.number }}"></i>{% endif %}{% endfor %}</div>
+      <div class="tw">
+        <table class="t sys-statuses">
+          <colgroup><col class="c-status"><col class="c-number"><col class="c-number"><col></colgroup>
+          <thead><tr><th>Status</th><th class="r">Runs</th><th class="r">Share</th><th><span class="visually-hidden">As a bar</span></th></tr></thead>
+          <tbody>
+            {% for line in view.statuses %}
+            {% if line.count > 0 %}
+            <tr data-href="{{ line.href }}">
+              <td><span class="pill {{ line.class }}"><i></i>{{ line.word }}</span></td>
+              <td class="r n"><a href="{{ line.href }}" title="The runs of the last week with this status">{{ line.number }}</a></td>
+              <td class="r n">{{ line.share }}</td>
+              <td><div class="trk"><i class="sys-solid {{ line.class }}" style="left:0;width:{{ line.width }}%"></i></div></td>
+            </tr>
+            {% else %}
+            <tr><td><span class="st s-off q"><i></i>{{ line.word }}</span></td><td class="r n q">0</td><td class="r n q">–</td><td></td></tr>
+            {% endif %}
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+    </section>
+  </div>
+  <div class="aside">
+    <section class="cd" aria-label="Settings">
+      <h2>Settings<span class="sp"></span><a href="/settings">All settings</a></h2>
+      <dl class="kv sys-kv">
+        {% for (name, value, option) in view.facts %}<dt title="{{ option }}">{{ name }}</dt><dd title="{{ option }}">{{ value }}</dd>{% endfor %}
+      </dl>
+    </section>
+    {% if !view.storage.is_empty() %}
+    <section class="cd" aria-label="What it keeps">
+      <h2>What it keeps</h2>
+      <dl class="kv sys-kv">
+        {% for (name, value) in view.storage %}<dt>{{ name }}</dt><dd class="n">{{ value }}</dd>{% endfor %}
+      </dl>
+    </section>
+    {% endif %}
+  </div>
+</div>

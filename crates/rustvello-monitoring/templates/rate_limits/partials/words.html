@@ -1,30 +1,21 @@
-<div class="info-card">
-  <h6 class="section-title">What the words mean</h6>
-  <dl class="rate-words">
+<details class="cd rate-words">
+  <summary>What the words mean</summary>
+  <dl>
     <div>
       <dt>Quota</dt>
       <dd>Starts allowed in one window, counted over all workers.</dd>
     </div>
     <div>
       <dt>Window</dt>
-      <dd>
-        The period of the limit: a second, minute, hour or day. Right after a
-        quiet time it can see up to burst − 1 starts more than the quota.
-      </dd>
+      <dd>The period of the limit: a second, minute, hour or day. Right after a quiet time it can see up to burst − 1 starts more than the quota.</dd>
     </div>
     <div>
       <dt>Partition key</dt>
-      <dd>
-        The key arguments that share one limit, for example one customer.
-        Without it, all runs of the task share the limit.
-      </dd>
+      <dd>The key arguments that share one limit, for example one customer. Without it, all runs of the task share the limit.</dd>
     </div>
     <div>
       <dt>Remaining</dt>
-      <dd>
-        Starts allowed at this moment, at most the burst. Starts are spread over
-        the window, so it can be 0 before the quota is used.
-      </dd>
+      <dd>Starts allowed at this moment, at most the burst. Starts are spread over the window, so it can be 0 before the quota is used.</dd>
     </div>
     <div>
       <dt>Reset</dt>
@@ -35,4 +26,4 @@
       <dd>When the last run in line starts, if no other run joins it.</dd>
     </div>
   </dl>
-</div>
+</details>

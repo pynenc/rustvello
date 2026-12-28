@@ -5,16 +5,24 @@
 //! lifecycle: register → route → retrieve → execute → store result.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::{DateTime, TimeDelta, Utc};
 use rustvello_core::broker::Broker;
 use rustvello_core::error::TaskError;
+use rustvello_core::history_note::HistoryNote;
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::publication::{
+    PublicationChange, PublicationRoute, RuntimePublication, SubmissionPublication,
+    SuspendPublication,
+};
 use rustvello_core::state_backend::StateBackend;
+use rustvello_core::suspension::{WaitKind, Waiting};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
-use rustvello_proto::identifiers::RunnerId;
-use rustvello_proto::invocation::InvocationDTO;
+use rustvello_proto::identifiers::{InvocationId, RunnerId};
+use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
 use rustvello_proto::payload::Payload;
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::helpers::test_task_id;
 
@@ -235,6 +243,132 @@ pub async fn test_broker_orchestrator_consistency(b: &BackendTriple) {
     );
 }
 
+/// The notes in the history of a run, for the monitor ([`HistoryNote`]).
+async fn notes(b: &BackendTriple, id: &InvocationId) -> Vec<HistoryNote> {
+    let history = b.state_backend.get_history(id).await.unwrap();
+    history
+        .iter()
+        .filter_map(|entry| HistoryNote::parse(entry.message.as_deref()?))
+        .collect()
+}
+
+async fn submit_to(publication: &dyn RuntimePublication, queue: &str) -> InvocationId {
+    let call = CallDTO::new(test_task_id("noted"), SerializedArguments::new());
+    let id = InvocationId::new();
+    let submission = SubmissionPublication {
+        invocation: InvocationDTO::new(id.clone(), call.task_id.clone(), call.call_id.clone()),
+        call,
+        runner_id: RunnerId::from_string("client"),
+        runner_context: None,
+        workflow_root: false,
+        cc_arguments: None,
+        rate: None,
+        route: route_to(queue),
+    };
+    assert!(publication.submit(submission).await.unwrap());
+    id
+}
+
+fn route_to(queue: &str) -> PublicationRoute {
+    PublicationRoute {
+        queue: queue.to_owned(),
+        priority: 0.0,
+    }
+}
+
+/// One attempt, ended by `end`.
+async fn attempt(publication: &dyn RuntimePublication, id: &InvocationId, end: PublicationChange) {
+    let worker = RunnerId::from_string("worker");
+    for change in [
+        PublicationChange::Status(InvocationStatus::Pending),
+        PublicationChange::Status(InvocationStatus::Running),
+        end,
+    ] {
+        let record = publication.change(id, &worker, change, false).await;
+        assert!(record.unwrap().is_some());
+    }
+}
+
+/// The history says which queue a run waits in, what ended an attempt and what a
+/// workflow waits for. A backend with a publication writes these notes itself; from
+/// the others the engine only needs that they keep the text.
+pub async fn test_history_notes(b: &BackendTriple) {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let until: DateTime<Utc> = "2100-01-01T10:00:00Z".parse().unwrap();
+    let error = Some(TaskError {
+        error_type: "ConnectionError".to_owned(),
+        message: "reset by peer\nsecond line".to_owned(),
+        traceback: None,
+    });
+    let expected = [
+        HistoryNote::Queue("critical".to_owned()),
+        HistoryNote::NextAttempt {
+            at: None,
+            error: Some("ConnectionError: reset by peer".to_owned()),
+        },
+        HistoryNote::Sleep {
+            name: "trial".to_owned(),
+            until,
+        },
+    ];
+
+    let Some(publication) = b.orchestrator.runtime_publication() else {
+        let id = InvocationId::new();
+        for (note, status) in expected.iter().zip([
+            InvocationStatus::Registered,
+            InvocationStatus::Retry,
+            InvocationStatus::Retry,
+        ]) {
+            let record = InvocationStatusRecord::new(status, None);
+            let entry = InvocationHistory::new(id.clone(), record, Some(note.to_string()));
+            b.state_backend.add_history(&entry).await.unwrap();
+        }
+        assert_eq!(notes(b, &id).await, expected);
+        return;
+    };
+    let publication = publication.as_ref();
+
+    let id = submit_to(publication, "critical").await;
+    let route = route_to("critical");
+    let retry = PublicationChange::Retry {
+        route: route.clone(),
+        error,
+    };
+    attempt(publication, &id, retry).await;
+    let waiting = Waiting {
+        kind: WaitKind::Sleep,
+        name: "trial".to_owned(),
+        until: Some(until),
+        since: Utc::now(),
+        attempt: 1,
+    };
+    let sleep = PublicationChange::Suspend(SuspendPublication {
+        route,
+        delay: HOUR,
+        waiting: waiting.encode().unwrap(),
+        signal_key: None,
+    });
+    attempt(publication, &id, sleep).await;
+    assert_eq!(notes(b, &id).await, expected);
+
+    // The default queue is not named, and the time of a delayed attempt is.
+    let id = submit_to(publication, "default").await;
+    let earliest = Utc::now() + HOUR - TimeDelta::milliseconds(1);
+    let retry = PublicationChange::DelayedRetry {
+        route: route_to("default"),
+        delay: HOUR,
+        error: None,
+    };
+    attempt(publication, &id, retry).await;
+    match notes(b, &id).await.as_slice() {
+        [HistoryNote::NextAttempt {
+            at: Some(at),
+            error: None,
+        }] => assert!((earliest..=Utc::now() + HOUR).contains(at), "{at}"),
+        other => panic!("one delayed attempt: {other:?}"),
+    }
+}
+
 /// Macro to generate all lifecycle suite tests for a given backend triple setup.
 ///
 /// # Example
@@ -283,6 +417,12 @@ macro_rules! lifecycle_suite {
             let triple = $setup;
             $crate::lifecycle::test_broker_orchestrator_consistency(&triple).await;
         }
+
+        #[tokio::test]
+        async fn suite_lifecycle_history_notes() {
+            let triple = $setup;
+            $crate::lifecycle::test_history_notes(&triple).await;
+        }
     };
 }
 
@@ -326,6 +466,13 @@ macro_rules! async_lifecycle_suite {
         async fn suite_lifecycle_broker_orchestrator_consistency() {
             let (_c, triple) = $setup.await;
             $crate::lifecycle::test_broker_orchestrator_consistency(&triple).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Docker"]
+        async fn suite_lifecycle_history_notes() {
+            let (_c, triple) = $setup.await;
+            $crate::lifecycle::test_history_notes(&triple).await;
         }
     };
 }

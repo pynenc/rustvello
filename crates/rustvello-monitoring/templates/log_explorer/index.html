@@ -1,650 +1,315 @@
-{% extends "base.html" %} {% block title %}Log Explorer — {{ app_id }}{%
-endblock %} {% block extra_css %}
-<link rel="stylesheet" href="/static/css/log_explorer.css" />
-{% endblock %} {% block content %}
-<div class="container-fluid">
-  <div class="d-flex justify-content-between align-items-center mb-4">
-    <h2 class="h4 mb-0 text-primary">
-      <span class="material-icons align-middle me-2" style="font-size: 28px"
-        >manage_search</span
-      >
-      Log Explorer
-    </h2>
+{% extends "base.html" %}
+{% block title %}Logs · Rustvello{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="/static/css/log_explorer.css" />{% endblock %}
+{% block content %}
+<div class="dn lx" id="log-page">
+  <div class="hd">
+    <h1>Logs</h1>
+    <span class="f">{% if let Some(analysis) = analysis.as_ref() %}{{ analysis.fact }}{% else %}Paste log lines to see the runs, workers and tasks behind them{% endif %}</span>
   </div>
 
-  {# ── Paste form ─────────────────────────────────────────────────── #}
-  <div class="row mb-3">
-    <div class="col-12">
-      <div class="card pynmon-card">
-        <div class="card-header pynmon-card-header compact-header">
-          <span class="material-icons align-middle me-1" style="font-size: 18px"
-            >content_paste</span
-          >
-          Log Explorer — Analyse Rustvello Log Lines
-        </div>
-        <div class="card-body pynmon-card-body">
-          <form method="POST" action="/log-explorer/analyze" id="log-form">
-            <div class="mb-3">
-              <label for="log_text" class="form-label metadata-text"
-                >Paste one or more log lines</label
-              >
-              <textarea
-                class="form-control font-monospace"
-                id="log_text"
-                name="log_text"
-                rows="6"
-                style="font-size: 11.5px; line-height: 1.5"
-                placeholder="2026-03-21T15:39:09.107782Z  INFO runner{runner_id=5719fe43-33fb-4979-a024-7b092f0fff6f app_id=test-hierarchical pid=70112}:invocation{invocation_id=69bec730-...  task_id=rust::test.child_task}: rustvello::runner: Invocation completed successfully
-2026-03-05 00:13:51.125+01:00 INFO  rustvello.app [TR(a86ab1f8)] task:core_tasks.recover invocation:cc6c0e34-… REGISTERED"
-              >
-{{ log_text }}</textarea
-              >
-              <div class="form-text" style="font-size: 11px">
-                Paste any rustvello log block. Supports both tracing span format
-                (<code>runner{...}:invocation{...}:</code>) and compact bracket
-                format (<code>[R(id)UUID:task]</code>). Entity references like
-                <code>invocation:UUID</code>, <code>task:key</code>,
-                <code>runner:ID</code> become clickable links.
-              </div>
-            </div>
-            <div class="d-flex gap-2">
-              <button
-                type="submit"
-                class="btn btn-sm btn-primary pynmon-action-btn"
-              >
-                <span
-                  class="material-icons"
-                  style="font-size: 14px; vertical-align: middle"
-                  >search</span
-                >
-                Analyse
-              </button>
-              {% if has_input %}
-              <a
-                href="/log-explorer"
-                class="btn btn-sm btn-outline-secondary pynmon-action-btn"
-                id="clear-btn"
-                >Clear</a
-              >
-              {% endif %}
-            </div>
-          </form>
-        </div>
-      </div>
+  <form class="cd lx-form" id="log-form" method="post" action="/log-explorer/analyze">
+    <label for="log_text"><b>Log lines</b> <span class="q">of Rustvello or pynenc, as text or JSON. A traceback stays with the line before it.</span></label>
+    <textarea id="log_text" name="log" class="m" rows="{% if analysis.is_some() %}4{% else %}10{% endif %}" spellcheck="false" autocomplete="off" placeholder="2026-12-28T14:18:21.089Z ERROR [R] shop [PTR(a86ab1f8).W(d1241003)cc6c0e34-5678-4abc-9ef0-123456789abc:rust::shop.pay] rustvello::runner Invocation status:failed permanently">
+{{ log_text }}</textarea>
+    <div class="lx-actions">
+      <button type="submit" class="bt p">Analyse</button>
+      {% if analysis.is_some() %}<a class="bt" href="/log-explorer" id="log-clear">Clear</a>{% endif %}
+      <span class="q">Ids become links. Times without a zone count as UTC.</span>
     </div>
-  </div>
+  </form>
 
-  {# ── Analysis results ──────────────────────────────────────────── #} {% if
-  let Some(analysis) = analysis.as_ref() %} {% if !analysis.has_valid %}
-  <div class="alert alert-warning" style="font-size: 13px">
-    Could not extract context from the pasted text. Make sure each line starts
-    with a timestamp and log level, and contains tracing span context
-    (<code>runner{runner_id=...}:invocation{...}:</code>) or structured entity
-    references like <code>invocation:UUID</code>.
-  </div>
-  {% else %} {# ── Per-line log display ────────────────────────────────────────
-  #}
-  <div class="row mb-3">
-    <div class="col-12">
-      <div class="card" style="background: #fff; border: 1px solid #dee2e6">
-        <div class="card-body py-3 px-3">
-          <div class="d-flex justify-content-between align-items-center mb-2">
-            <h6
-              class="text-muted fw-semibold text-uppercase mb-0"
-              style="font-size: 11px; letter-spacing: 0.05em"
-            >
-              Parsed Log Lines
-              <span class="badge bg-secondary ms-1" style="font-size: 10px"
-                >{{ analysis.lines.len() }}</span
-              >
-            </h6>
-          </div>
+  {% if analysis.is_none() %}
+  <section class="cd">
+    <h2>Lines it understands</h2>
+    <dl class="lx-forms">
+      <div><dt>Rustvello, text</dt><dd class="m">2026-12-28T14:18:21.089Z INFO  [R] shop <b>[PTR(a86ab1f8).W(d1241003)cc6c0e34-…:rust::shop.pay]</b> rustvello::runner Invocation completed</dd></div>
+      <div><dt>Rustvello, JSON</dt><dd class="m">{"timestamp":"2026-12-28T14:18:21.089Z","severity":"INFO","message":"Invocation completed",<b>"worker_id":"d1241003-…","invocation_id":"cc6c0e34-…"</b>}</dd></div>
+      <div><dt>Spans of tracing</dt><dd class="m">2026-12-28T14:18:21.089Z  INFO worker{<b>worker_id=d1241003-…</b>}:invocation{<b>invocation_id=cc6c0e34-…</b>}: rustvello::runner: Invocation completed</dd></div>
+      <div><dt>Any other log</dt><dd class="m">2026-12-28 14:18:21,089 INFO shop - Paid <b>invocation:cc6c0e34-…</b> on <b>worker:d1241003-…</b></dd></div>
+    </dl>
+    <p class="lx-foot q">The parts in bold become links to the run, the worker and the task. An id on its own is looked up as well.</p>
+  </section>
+  {% endif %}
 
-          {% for la in &analysis.lines %} {# ── Line card
-          ─────────────────────────────────────────── #}
-          <div class="card pynmon-card log-line-card {{ la.level_class }}">
-            <div class="log-line-columns">
-              {# ── Left column: metadata & bracket refs ── #}
-              <div class="log-col-left">
-                <span class="line-meta">
-                  {% if let Some(ts) = la.parsed.timestamp.as_ref() %}
-                  <span class="meta-ts">{{ ts }}</span>
-                  {% endif %} {% if let Some(level) = la.parsed.level.as_ref()
-                  %}
-                  <span class="meta-level meta-level-{{ level.to_lowercase() }}"
-                    >{{ level }}</span
-                  >
-                  {% endif %} {% if let Some(module) = la.parsed.module.as_ref()
-                  %}
-                  <span class="meta-module" title="{{ module }}"
-                    >{{ module }}</span
-                  >
-                  {% endif %}
-                </span>
-                {% if la.parsed.is_valid %}
-                <span class="line-refs">
-                  {# Bracket runners #} {% for runner in &la.parsed.runners %}
-                  <a
-                    href="/runners/{{ runner.partial_id }}"
-                    class="ref-chip chip-runner"
-                    data-runner-id="{{ runner.partial_id }}"
-                    title="Runner {{ runner.partial_id }}"
-                  >
-                    <span class="material-icons">memory</span>
-                    {{ runner.cls_abbr }}({{ runner.partial_id }})
-                  </a>
-                  {% endfor %} {# Worker from span context #} {% if let
-                  Some(wid) = la.parsed.worker_id.as_ref() %}
-                  <a
-                    href="/runners/{{ wid }}"
-                    class="ref-chip chip-worker"
-                    data-runner-id="{{ wid }}"
-                    title="Worker {{ wid }}"
-                  >
-                    <span class="material-icons">engineering</span>
-                    {% if let Some(short) = la.parsed.short_worker_id() %} W({{
-                    short }}) {% endif %}
-                  </a>
-                  {% endif %} {# Bracket invocation #} {% if let Some(inv_id) =
-                  la.parsed.invocation_id.as_ref() %}
-                  <span class="inv-chip-group">
-                    <a
-                      href="/invocations/{{ inv_id }}"
-                      class="ref-chip chip-invocation"
-                      data-invocation-id="{{ inv_id }}"
-                      title="Invocation: {{ inv_id }}"
-                    >
-                      <span class="material-icons">info</span>
-                      {{ inv_id }}
-                    </a>
-                    <a
-                      href="{% if let Some(timeline_url) = la.invocation_timeline_url %}{{ timeline_url }}{% endif %}"
-                      class="ref-chip chip-invocation chip-timeline"
-                      data-invocation-id="{{ inv_id }}"
-                      title="Timeline zoom"
-                    >
-                      <span class="material-icons">timeline</span>
-                    </a>
-                  </span>
-                  {% endif %} {# Bracket task #} {% if let Some(task) =
-                  la.parsed.task_key.as_ref() %}
-                  <a
-                    href="/tasks/{{ task }}"
-                    class="ref-chip chip-task"
-                    data-task-key="{{ task }}"
-                    title="Task page"
-                  >
-                    <span class="material-icons">task</span>
-                    {{ task }}
-                  </a>
-                  {% endif %}
-                </span>
-                {% endif %}
-              </div>
+  {% if let Some(analysis) = analysis.as_ref() %}
+  {% for note in &analysis.notes %}<p class="note">{{ note }}</p>{% endfor %}
 
-              {# ── Right column: message + entity badges ── #}
-              <div class="log-col-right">
-                {% if !la.message_html.is_empty() %}
-                <div class="log-msg-text">{{ la.message_html|safe }}</div>
-                {% endif %} {% if !la.extra_entity_refs.is_empty() %}
-                <div class="line-refs msg-refs">
-                  {% for eref in &la.extra_entity_refs %} {% if eref.kind ==
-                  "invocation" || eref.kind == "parent-invocation" || eref.kind
-                  == "child-invocation" || eref.kind == "new-invocation" %}
-                  <span class="inv-chip-group">
-                    <a
-                      href="/invocations/{{ eref.value }}"
-                      class="ref-chip chip-invocation"
-                      data-invocation-id="{{ eref.value }}"
-                      title="{{ eref.kind }}: {{ eref.value }}"
-                    >
-                      <span class="material-icons">info</span>
-                      {{ eref.value }}
-                    </a>
-                    {% if let Some(timeline_url) = eref.timeline_url %}<a
-                      href="{{ timeline_url }}"
-                      class="ref-chip chip-invocation chip-timeline"
-                      data-invocation-id="{{ eref.value }}"
-                      title="Timeline zoom"
-                    >
-                      <span class="material-icons">timeline</span>
-                    </a>{% endif %}
-                  </span>
-                  {% else if eref.kind == "runner" || eref.kind == "worker" %}
-                  <a
-                    href="/runners/{{ eref.value }}"
-                    class="ref-chip chip-runner"
-                    data-runner-id="{{ eref.value }}"
-                    title="{{ eref.kind }}: {{ eref.value }}"
-                  >
-                    <span class="material-icons">memory</span>
-                    {{ eref.value }}
-                  </a>
-                  {% else if eref.kind == "task" %}
-                  <a
-                    href="/tasks/{{ eref.value }}"
-                    class="ref-chip chip-task"
-                    data-task-key="{{ eref.value }}"
-                    title="Task: {{ eref.value }}"
-                  >
-                    <span class="material-icons">task</span>
-                    {{ eref.value }}
-                  </a>
-                  {% else if eref.kind == "workflow" || eref.kind ==
-                  "sub-workflow" || eref.kind == "parent-workflow" %}
-                  <a
-                    href="/workflows/runs"
-                    class="ref-chip chip-workflow"
-                    title="{{ eref.kind }}: {{ eref.value }}"
-                  >
-                    <span class="material-icons">account_tree</span>
-                    {{ eref.kind }}: {{ eref.value }}
-                  </a>
-                  {% else %}
-                  <span
-                    class="ref-chip"
-                    title="{{ eref.kind }}: {{ eref.value }}"
-                  >
-                    {{ eref.kind }}: {{ eref.value }}
-                  </span>
-                  {% endif %} {% endfor %}
-                </div>
-                {% endif %}
-              </div>
-            </div>
-          </div>
+  <section class="cd lx-card">
+    <h2>Lines <span class="q">{{ analysis.lines.len() }}</span></h2>
+    <div class="lx-line lx-head{% if analysis.dated %} dated{% endif %}" aria-hidden="true"><span>Time, UTC</span><span>Level</span><span>Worker</span><span>Run and task</span><span>Message</span></div>
+    <ol class="lx-lines{% if analysis.dated %} dated{% endif %}">
+      {% for line in &analysis.lines %}
+      <li class="lx-line {{ line.level_class }}{% if line.plain %} lx-plain{% endif %}">
+        {% if !line.plain %}
+        <span class="lx-time n" title="{{ line.time_title }}">{{ line.time }}</span>
+        <span class="lx-level"><span>{{ line.level }}</span></span>
+        <span class="lx-workers">
+          {% for worker in &line.workers %}<span class="lx-mark" data-runner-id="{{ worker.id }}" title="{{ worker.title }}">{{ worker.label }} {% if let Some(url) = worker.url.as_ref() %}<a class="m" href="{{ url }}">{{ worker.short }}</a>{% else %}<span class="m">{{ worker.short }}</span>{% endif %}</span>{% if loop.last && !worker.host.is_empty() %} <span class="q" title="{{ worker.title }}">{{ worker.host }}</span>{% endif %}{% endfor %}
+        </span>
+        <span class="lx-run">
+          {% if let Some(run) = line.run.as_ref() %}
+          <span class="lx-mark" data-invocation-id="{{ run.id }}" title="{{ run.title }}">{% if let Some(url) = run.url.as_ref() %}<a class="m lx-open" data-invocation-id="{{ run.id }}" href="{{ url }}">{{ run.short }}</a>{% else %}<span class="m lx-none">{{ run.short }}</span>{% endif %}{% if let Some(status) = run.status.as_ref() %} <span class="st {{ crate::log_explorer::render::status_class(status.0) }}"><i></i>{{ status.0 }}</span>{% endif %}{% if !run.note.is_empty() %} <span class="lx-tag">{{ run.note }}</span>{% endif %}</span>
+          {% if let Some(task) = run.task.as_ref() %}<a class="lx-task" data-task-key="{{ task.id }}" href="{{ task.url }}" title="{{ task.id }}">{{ task.name }}</a>{% endif %}
+          {% endif %}
+          {% if let Some(task) = line.task.as_ref() %}<a class="lx-task" data-task-key="{{ task.id }}" href="{{ task.url }}" title="{{ task.id }}">{{ task.name }}</a>{% endif %}
+          {% if line.unlinked %}<span class="lx-tag">no run or worker</span>{% endif %}
+        </span>
+        {% endif %}
+        <div class="lx-message m" title="{{ line.origin }}">{{ line.message_html|safe }}{% if line.more_lines > 0 %}<details{% if line.more_open %} open{% endif %}><summary>{{ line.more_lines }} more {% if line.more_lines == 1 %}line{% else %}lines{% endif %}</summary><div>{{ line.more_html|safe }}</div></details>{% endif %}</div>
+      </li>
+      {% endfor %}
+    </ol>
+  </section>
+
+  {% if let Some(picture) = analysis.picture.as_ref() %}
+  <section class="cd">
+    <h2>Timeline of these runs <span class="q">{{ picture.fact }}</span><span class="sp"></span><a class="log-svg-timeline-link" href="{{ picture.timeline_url }}" title="The same runs and time on the timeline page">Open in the timeline</a></h2>
+    <ul class="lx-legend" aria-label="Statuses in the drawing">{% for status in &picture.legend %}<li class="st {{ status.1 }}"><i></i>{{ status.0 }}</li>{% endfor %}</ul>
+    <div class="tw">
+      <div class="lx-wide">
+        <div class="lx-times" aria-hidden="true">{% for time in &picture.times %}<span class="n" style="left:{{ time.left }}%">{{ time.label }}</span>{% endfor %}</div>
+        <div class="log-svg-container" id="log-svg-container">{{ picture.svg|safe }}
+          {% for label in &picture.labels %}
+          <div class="lx-label{% if label.inner %} lx-inner{% endif %}" data-runner-id="{{ label.id }}" title="{{ label.title }}" style="top:{{ label.top }}%;height:{{ label.height }}%"><span class="lx-cut">{{ label.class }}{% if let Some(url) = label.url.as_ref() %} <a class="m" href="{{ url }}">{{ label.short }}</a>{% else if !label.short.is_empty() %} <span class="m">{{ label.short }}</span>{% endif %}{% if !label.host.is_empty() %} <span class="q">{{ label.host }}</span>{% endif %}{% if !label.rows.is_empty() %} <span class="q">{{ label.rows }}</span>{% endif %}</span>{% if !label.language.is_empty() %}<span class="lang {{ label.language }}">{{ label.language }}</span>{% endif %}</div>
           {% endfor %}
         </div>
+        {% let histogram = picture.histogram %}
+        {% include "partials/histogram.html" %}
       </div>
     </div>
-  </div>
+  </section>
+  {% endif %}
 
-  {# ── SVG mini-timeline ──────────────────────────────────────────── #} {% if
-  !analysis.svg_content.is_empty() %}
-  <div class="row mb-3">
-    <div class="col-12">
-      <h6
-        class="text-muted fw-semibold text-uppercase mb-2"
-        style="font-size: 11px; letter-spacing: 0.05em"
-      >
-        Invocation Timeline
-        <a
-          href="{{ analysis.timeline_url }}"
-          class="ms-2 log-svg-timeline-link"
-          style="font-size: 10px; text-transform: none; letter-spacing: 0"
-          title="Open full timeline"
-        >
-          open full &rarr;
-        </a>
-      </h6>
-      <div
-        class="log-svg-container"
-        id="log-svg-container"
-        style="
-          overflow-x: auto;
-          border: 1px solid #dee2e6;
-          border-radius: 6px;
-          background: #fff;
-        "
-      >
-        {{ analysis.svg_content|safe }}
+  {% if !analysis.runs.is_empty() || !analysis.workers.is_empty() || !analysis.tasks.is_empty() || !analysis.names.is_empty() %}
+  <div class="lx-references">
+    {% if !analysis.runs.is_empty() %}
+    <section class="cd">
+      <h2>Runs <span class="q">{{ analysis.runs.len() }}</span></h2>
+      <div class="tw">
+        <table class="t">
+          <colgroup><col class="c-id"><col class="c-status"><col><col class="c-link"></colgroup>
+          <thead><tr><th>Id</th><th>Status now</th><th>Task</th><th></th></tr></thead>
+          <tbody>
+            {% for run in &analysis.runs %}
+            <tr data-invocation-id="{{ run.id }}">
+              <td title="{{ run.title }}">{% if let Some(url) = run.url.as_ref() %}<a class="m lx-open" data-invocation-id="{{ run.id }}" href="{{ url }}">{{ run.short }}</a>{% else %}<span class="m lx-none">{{ run.short }}</span>{% endif %}<button type="button" class="cp" data-copy="{{ run.id }}" title="Copy {{ run.id }}" aria-label="Copy the id">⧉</button></td>
+              <td{% if let Some(status) = run.status.as_ref() %} title="{{ status.0 }}"><span class="st {{ crate::log_explorer::render::status_class(status.0) }}"><i></i>{{ status.0 }}</span>{% else %} title="{{ run.note }}"><span class="q">{{ run.note }}</span>{% endif %}</td>
+              <td{% if let Some(task) = run.task.as_ref() %} title="{{ task.id }}"><a data-task-key="{{ task.id }}" href="{{ task.url }}">{{ task.name }}</a>{% else %}>{% endif %}</td>
+              <td class="r">{% if run.url.is_some() %}<a class="act" href="{{ run.timeline_url }}" title="Show this run in the timeline">Timeline</a>{% endif %}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
       </div>
-      {% let histogram = analysis.histogram %}
-      {% include "partials/histogram.html" %}
-      {# ── Invocation detail panel (click on SVG element) ── #}
-      <div id="log-inv-detail" class="log-inv-detail">
-        <div class="d-flex justify-content-between align-items-center mb-2">
-          <span class="fw-semibold" style="font-size: 12px"
-            >Invocation Detail</span
-          >
-          <button
-            type="button"
-            class="btn-close detail-close"
-            style="font-size: 10px"
-          ></button>
-        </div>
-        <div style="font-size: 11px">
-          <div>
-            <strong>ID:</strong>
-            <span class="detail-inv-id font-monospace"></span>
-          </div>
-          <div>
-            <strong>Status:</strong> <span class="detail-status"></span>
-          </div>
-          <div><strong>Task:</strong> <span class="detail-task"></span></div>
-          <div class="mt-2">
-            <a href="#" class="detail-link me-2" style="font-size: 11px"
-              >View detail &rarr;</a
-            >
-            <a href="#" class="detail-timeline-link" data-timeline-template="{{ timeline_url_template }}" style="font-size: 11px"
-              >Timeline &rarr;</a
-            >
-          </div>
-        </div>
+    </section>
+    {% endif %}
+    {% if !analysis.workers.is_empty() %}
+    <section class="cd">
+      <h2>Workers <span class="q">{{ analysis.workers.len() }}</span></h2>
+      <div class="tw">
+        <table class="t">
+          <colgroup><col class="c-id"><col><col class="c-host"><col class="c-process"></colgroup>
+          <thead><tr><th>Id</th><th>Class</th><th>Host</th><th class="r">Process</th></tr></thead>
+          <tbody>
+            {% for worker in &analysis.workers %}
+            <tr data-runner-id="{{ worker.id }}">
+              <td title="{{ worker.title }}">{% if let Some(url) = worker.url.as_ref() %}<a class="m" href="{{ url }}">{{ worker.short }}</a>{% else %}<span class="m lx-none">{{ worker.short }}</span>{% endif %}<button type="button" class="cp" data-copy="{{ worker.id }}" title="Copy {{ worker.id }}" aria-label="Copy the id">⧉</button></td>
+              {% if worker.class.is_empty() %}<td class="q" title="{{ worker.note }}">{{ worker.note }}</td>{% else %}<td title="{{ worker.class }}">{{ worker.class }}</td>{% endif %}
+              <td title="{{ worker.host }}">{{ worker.host }}</td>
+              <td class="r n">{{ worker.process }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
       </div>
-    </div>
+    </section>
+    {% endif %}
+    {% if !analysis.tasks.is_empty() %}
+    <section class="cd">
+      <h2>Tasks <span class="q">{{ analysis.tasks.len() }}</span></h2>
+      <ul class="lx-list">{% for task in &analysis.tasks %}<li><a class="m" data-task-key="{{ task.id }}" href="{{ task.url }}">{{ task.id }}</a></li>{% endfor %}</ul>
+    </section>
+    {% endif %}
+    {% if !analysis.names.is_empty() %}
+    <section class="cd">
+      <h2>Events, triggers and workflows <span class="q">{{ analysis.names.len() }}</span></h2>
+      <ul class="lx-list">{% for name in &analysis.names %}<li><span class="q">{{ name.kind }}</span> {% if let Some(url) = name.url.as_ref() %}<a class="m" href="{{ url }}">{{ name.id }}</a>{% else %}<span class="m">{{ name.id }}</span>{% endif %} <span class="q">{{ name.about }}</span></li>{% endfor %}</ul>
+    </section>
+    {% endif %}
   </div>
-  {% endif %} {# ── References panel
-  ──────────────────────────────────────────── #} {% if
-  !analysis.all_entity_refs.is_empty() %}
-  <div class="row mb-3">
-    <div class="col-12">
-      <h6
-        class="text-muted fw-semibold text-uppercase mb-2"
-        style="font-size: 11px; letter-spacing: 0.05em"
-      >
-        References
-        <span class="badge bg-secondary ms-1" style="font-size: 10px"
-          >{{ analysis.all_entity_refs.len() }}</span
-        >
-      </h6>
-      <div class="card pynmon-card all-refs-panel">
-        <div class="card-body py-2 px-3">
-          {# Invocations #} {% if analysis.inv_ref_count > 0 %}
-          <div class="refs-section mb-2">
-            <div class="refs-section-title">
-              <span class="material-icons">info</span>
-              Invocations ({{ analysis.inv_ref_count }})
-            </div>
-            <div class="refs-card-grid">
-              {% for eref in &analysis.all_entity_refs %} {% if eref.kind ==
-              "invocation" || eref.kind == "parent-invocation" || eref.kind ==
-              "child-invocation" || eref.kind == "new-invocation" %}
-              <div
-                class="ref-entity-card ref-card-inv"
-                data-invocation-id="{{ eref.value }}"
-              >
-                <div class="ref-card-header">
-                  <a
-                    href="/invocations/{{ eref.value }}"
-                    class="ref-card-id-link"
-                    title="{{ eref.value }}"
-                  >
-                    {{ eref.value }}
-                  </a>
-                </div>
-              </div>
-              {% endif %} {% endfor %}
-            </div>
-          </div>
-          {% endif %} {# Runners #} {% if analysis.runner_ref_count > 0 %}
-          <div class="refs-section mb-2">
-            <div class="refs-section-title">
-              <span class="material-icons">memory</span>
-              Runners ({{ analysis.runner_ref_count }})
-            </div>
-            <div class="refs-card-grid">
-              {% for eref in &analysis.all_entity_refs %} {% if eref.kind ==
-              "runner" || eref.kind == "worker" %}
-              <div
-                class="ref-entity-card ref-card-runner"
-                data-runner-id="{{ eref.value }}"
-              >
-                <div class="ref-card-header">
-                  <a
-                    href="/runners/{{ eref.value }}"
-                    class="ref-card-id-link"
-                    title="{{ eref.value }}"
-                  >
-                    {{ eref.value }}
-                  </a>
-                </div>
-              </div>
-              {% endif %} {% endfor %}
-            </div>
-          </div>
-          {% endif %} {# Tasks #} {% if analysis.task_ref_count > 0 %}
-          <div class="refs-section mb-2">
-            <div class="refs-section-title">
-              <span class="material-icons">task</span>
-              Tasks ({{ analysis.task_ref_count }})
-            </div>
-            <div class="refs-card-grid">
-              {% for eref in &analysis.all_entity_refs %} {% if eref.kind ==
-              "task" %}
-              <div
-                class="ref-entity-card"
-                style="background: #fef3e0; border-color: #f0d9a8"
-                data-task-key="{{ eref.value }}"
-              >
-                <div class="ref-card-header">
-                  <a
-                    href="/tasks/{{ eref.value }}"
-                    class="ref-card-id-link"
-                    style="color: #8a5a00"
-                    title="{{ eref.value }}"
-                  >
-                    {{ eref.value }}
-                  </a>
-                </div>
-              </div>
-              {% endif %} {% endfor %}
-            </div>
-          </div>
-          {% endif %}
-        </div>
-      </div>
-    </div>
-  </div>
-  {% endif %} {% endif %}{# has_valid #} {% endif %}{# analysis #}
+  {% endif %}
+  {% endif %}
+
+  <aside class="rl-panel" id="log-run" tabindex="-1" aria-label="The open run" hidden></aside>
 </div>
 
-{# ── Session persistence ─────────────────────────────────────────── #}
 <script>
   (function () {
-    const STORAGE_KEY = "rustvello_log_explorer_last";
-    const textarea = document.getElementById("log_text");
-    const form = document.getElementById("log-form");
-    const clearBtn = document.getElementById("clear-btn");
+    "use strict";
+    var KEY = "rustvello_log_explorer_last";
+    var page = document.getElementById("log-page");
+    var form = document.getElementById("log-form");
+    var text = document.getElementById("log_text");
+    var clear = document.getElementById("log-clear");
 
-    if (textarea && !textarea.value.trim()) {
-      const saved = sessionStorage.getItem(STORAGE_KEY);
-      if (saved) textarea.value = saved;
+    // The browser may refuse the storage; the page works without it.
+    function stored(change) {
+      try {
+        return change(window.sessionStorage);
+      } catch (error) {
+        return null;
+      }
     }
-    if (form) {
-      form.addEventListener("submit", function () {
-        if (textarea) sessionStorage.setItem(STORAGE_KEY, textarea.value);
+
+    if (!text.value.trim()) {
+      text.value =
+        stored(function (storage) {
+          return storage.getItem(KEY);
+        }) || "";
+    }
+    form.addEventListener("submit", function () {
+      stored(function (storage) {
+        storage.setItem(KEY, text.value);
+      });
+    });
+    if (clear) {
+      clear.addEventListener("click", function () {
+        stored(function (storage) {
+          storage.removeItem(KEY);
+        });
       });
     }
-    if (clearBtn) {
-      clearBtn.addEventListener("click", function () {
-        sessionStorage.removeItem(STORAGE_KEY);
+
+    // The same run, worker or task is marked in the lines, the timeline and the lists.
+    var KINDS = [
+      ["data-invocation-id", "invocation-highlight"],
+      ["data-runner-id", "runner-highlight"],
+      ["data-task-key", "invocation-highlight"],
+    ];
+    var marked = [];
+
+    function unmark() {
+      marked.forEach(function (node) {
+        node.classList.remove(
+          "cross-highlight",
+          "invocation-highlight",
+          "runner-highlight",
+        );
       });
+      marked = [];
+      page.classList.remove("marking");
     }
+
+    function mark(target) {
+      unmark();
+      if (!target || !target.closest || target.closest("#log-run")) return;
+      var kind = KINDS.find(function (kind) {
+        return target.closest("[" + kind[0] + "]");
+      });
+      if (!kind) return;
+      var id = target.closest("[" + kind[0] + "]").getAttribute(kind[0]);
+      if (!id) return;
+      marked = Array.from(
+        page.querySelectorAll("[" + kind[0] + '="' + CSS.escape(id) + '"]'),
+      );
+      marked.forEach(function (node) {
+        node.classList.add(
+          node.ownerSVGElement ? kind[1] : "cross-highlight",
+        );
+      });
+      var drawn = marked.some(function (node) {
+        return node.ownerSVGElement;
+      });
+      page.classList.toggle("marking", drawn && kind[0] !== "data-runner-id");
+    }
+
+    page.addEventListener("mouseover", function (event) {
+      mark(event.target);
+    });
+    page.addEventListener("mouseleave", unmark);
+    page.addEventListener("focusin", function (event) {
+      mark(event.target);
+    });
+    page.addEventListener("focusout", unmark);
+
+    // A run opens in the column at the right, as in the list of runs.
+    var panel = document.getElementById("log-run");
+    var asked = 0;
+    var from = null;
+
+    function say(id, words) {
+      var note = document.createElement("p");
+      note.className = "rl-none q";
+      note.textContent = words + " ";
+      var link = document.createElement("a");
+      link.href = "/invocations/" + encodeURIComponent(id);
+      link.textContent = "Open full page";
+      note.appendChild(link);
+      panel.replaceChildren(note);
+    }
+
+    async function open(id, opener) {
+      var number = ++asked;
+      from = opener;
+      if (panel.hidden) say(id, "Reading the run.");
+      panel.hidden = false;
+      panel.setAttribute("aria-busy", "true");
+      try {
+        var response = await fetch(
+          "/invocations/" + encodeURIComponent(id) + "/panel",
+        );
+        // A run that does not exist has a column that says so.
+        if (!response.ok && response.status !== 404)
+          throw new Error("status " + response.status);
+        var html = await response.text();
+        if (number !== asked) return;
+        panel.innerHTML = html;
+        panel.scrollTop = 0;
+        document.dispatchEvent(
+          new CustomEvent("rustvello:panel", { detail: { id: id, kind: "run" } }),
+        );
+      } catch (error) {
+        if (number !== asked) return;
+        say(id, "The monitor did not answer.");
+      }
+      panel.removeAttribute("aria-busy");
+      panel.focus({ preventScroll: true });
+    }
+
+    function close() {
+      asked += 1;
+      panel.hidden = true;
+      panel.removeAttribute("aria-busy");
+      panel.replaceChildren();
+      if (from && from.focus) from.focus({ preventScroll: true });
+      from = null;
+    }
+
+    page.addEventListener("click", function (event) {
+      if (
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      )
+        return;
+      if (event.target.closest("#log-run [data-close]")) {
+        event.preventDefault();
+        close();
+        return;
+      }
+      var run = event.target.closest(
+        "a.lx-open, #log-svg-container [data-invocation-id]",
+      );
+      if (!run) return;
+      event.preventDefault();
+      open(run.getAttribute("data-invocation-id"), run);
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && !panel.hidden) close();
+    });
   })();
 </script>
-
-{# ── Cross-highlighting scripts ──────────────────────────────────── #} {% if
-let Some(analysis) = analysis.as_ref() %} {% if analysis.has_valid %}
-<script>
-  window.__invTaskMap = {
-    {% for (inv_id, task_key) in &analysis.inv_task_map %}
-    "{{ inv_id }}": "{{ task_key }}",
-    {% endfor %}
-  };
-</script>
-<script>
-  (function () {
-    var svgContainer = document.getElementById("log-svg-container");
-    var detailPanel = document.getElementById("log-inv-detail");
-    if (!svgContainer) return;
-
-    // ── SVG click → show invocation detail ────────────────────────────
-    svgContainer.addEventListener("click", function (e) {
-      var el = e.target.closest("[data-invocation-id]");
-      if (!el) return;
-      var invId = el.dataset.invocationId;
-      if (invId) showInvocationDetail(invId);
-    });
-
-    // ── SVG hover → highlight matching elements ──────────────────────
-    svgContainer.addEventListener("mouseover", function (e) {
-      var el = e.target.closest("[data-invocation-id]");
-      if (el) highlightInvocation(el.dataset.invocationId, true);
-      var rl = e.target.closest(".runner-label[data-runner-id]");
-      if (rl) highlightRunner(rl.getAttribute("data-runner-id"), true);
-      var tl = e.target.closest("[data-task-key]");
-      if (tl) highlightTask(tl.getAttribute("data-task-key"), true);
-    });
-    svgContainer.addEventListener("mouseout", function (e) {
-      var el = e.target.closest("[data-invocation-id]");
-      if (el) highlightInvocation(el.dataset.invocationId, false);
-      var rl = e.target.closest(".runner-label[data-runner-id]");
-      if (rl) highlightRunner(rl.getAttribute("data-runner-id"), false);
-      var tl = e.target.closest("[data-task-key]");
-      if (tl) highlightTask(tl.getAttribute("data-task-key"), false);
-    });
-
-    // ── Cross-highlight: ref chips (outside SVG) ↔ SVG ───────────────
-    document.querySelectorAll("[data-invocation-id]").forEach(function (chip) {
-      if (svgContainer.contains(chip)) return;
-      chip.addEventListener("mouseenter", function () {
-        highlightInvocation(chip.dataset.invocationId, true);
-      });
-      chip.addEventListener("mouseleave", function () {
-        highlightInvocation(chip.dataset.invocationId, false);
-      });
-    });
-
-    document.querySelectorAll("[data-runner-id]").forEach(function (chip) {
-      if (svgContainer.contains(chip)) return;
-      chip.addEventListener("mouseenter", function () {
-        highlightRunner(chip.dataset.runnerId, true);
-      });
-      chip.addEventListener("mouseleave", function () {
-        highlightRunner(chip.dataset.runnerId, false);
-      });
-    });
-
-    document.querySelectorAll("[data-task-key]").forEach(function (chip) {
-      if (svgContainer.contains(chip)) return;
-      chip.addEventListener("mouseenter", function () {
-        highlightTask(chip.dataset.taskKey, true);
-      });
-      chip.addEventListener("mouseleave", function () {
-        highlightTask(chip.dataset.taskKey, false);
-      });
-    });
-
-    // ── Highlight helpers ─────────────────────────────────────────────
-    function highlightInvocation(invId, on) {
-      if (!invId) return;
-      // Highlight SVG elements
-      svgContainer
-        .querySelectorAll('[data-invocation-id="' + invId + '"]')
-        .forEach(function (el) {
-          on
-            ? el.classList.add("invocation-highlight")
-            : el.classList.remove("invocation-highlight");
-        });
-      // Highlight all chips/cards with this invocation outside SVG
-      document
-        .querySelectorAll('[data-invocation-id="' + invId + '"]')
-        .forEach(function (el) {
-          if (svgContainer.contains(el)) return;
-          on
-            ? el.classList.add("cross-highlight")
-            : el.classList.remove("cross-highlight");
-        });
-    }
-
-    function highlightRunner(runnerId, on) {
-      if (!runnerId) return;
-      // Highlight SVG lane backgrounds and labels
-      svgContainer
-        .querySelectorAll('[data-runner-id="' + runnerId + '"]')
-        .forEach(function (el) {
-          on
-            ? el.classList.add("runner-highlight")
-            : el.classList.remove("runner-highlight");
-        });
-      // Highlight all chips with this runner_id outside SVG
-      document
-        .querySelectorAll('[data-runner-id="' + runnerId + '"]')
-        .forEach(function (el) {
-          if (svgContainer.contains(el)) return;
-          on
-            ? el.classList.add("cross-highlight")
-            : el.classList.remove("cross-highlight");
-        });
-    }
-
-    function highlightTask(taskKey, on) {
-      if (!taskKey) return;
-      var taskMap = window.__invTaskMap || {};
-      // Highlight SVG elements whose invocation maps to this task
-      svgContainer
-        .querySelectorAll("[data-invocation-id]")
-        .forEach(function (el) {
-          var elInvId =
-            el.dataset.invocationId || el.getAttribute("data-invocation-id");
-          if (taskMap[elInvId] === taskKey) {
-            on
-              ? el.classList.add("invocation-highlight")
-              : el.classList.remove("invocation-highlight");
-          }
-        });
-      // Highlight SVG elements with matching task-key directly
-      svgContainer
-        .querySelectorAll('[data-task-key="' + taskKey + '"]')
-        .forEach(function (el) {
-          on
-            ? el.classList.add("invocation-highlight")
-            : el.classList.remove("invocation-highlight");
-        });
-      // Highlight all chips/links with this task-key outside SVG
-      document
-        .querySelectorAll('[data-task-key="' + taskKey + '"]')
-        .forEach(function (el) {
-          if (svgContainer.contains(el)) return;
-          on
-            ? el.classList.add("cross-highlight")
-            : el.classList.remove("cross-highlight");
-        });
-    }
-
-    // ── Invocation detail panel ───────────────────────────────────────
-    function showInvocationDetail(invId) {
-      if (!detailPanel) return;
-      detailPanel.classList.add("visible");
-      detailPanel.querySelector(".detail-inv-id").textContent = invId;
-
-      var detailLink = detailPanel.querySelector(".detail-link");
-      detailLink.href = "/invocations/" + invId;
-
-      var timelineLink = detailPanel.querySelector(".detail-timeline-link");
-      timelineLink.href = timelineLink.dataset.timelineTemplate.replace("__INVOCATION_ID__", encodeURIComponent(invId));
-
-      // Fetch basic info via API
-      var statusEl = detailPanel.querySelector(".detail-status");
-      var taskEl = detailPanel.querySelector(".detail-task");
-      statusEl.textContent = "loading\u2026";
-      taskEl.textContent = "";
-
-      fetch("/invocations/" + invId + "/api")
-        .then(function (r) {
-          return r.ok ? r.json() : null;
-        })
-        .then(function (data) {
-          if (!data) {
-            statusEl.textContent = "not found";
-            return;
-          }
-          statusEl.textContent = data.status || "unknown";
-          taskEl.textContent = data.task_id_key || "";
-        })
-        .catch(function () {
-          statusEl.textContent = "error";
-        });
-    }
-
-    if (detailPanel) {
-      detailPanel
-        .querySelector(".detail-close")
-        .addEventListener("click", function () {
-          detailPanel.classList.remove("visible");
-        });
-    }
-  })();
-</script>
-{% endif %} {% endif %} {% endblock %}
+{% endblock %}

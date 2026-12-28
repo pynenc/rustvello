@@ -41,9 +41,8 @@ use chrono::{DateTime, Utc};
 use rustvello_core::error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{claim_refused, require_not_started};
 use rustvello_core::rate::{
-    waited_message, RateCall, RateKey, RateLimitPage, RateLimitQuery, RateLimitStore,
-    RateLimitView, RateRequest, RateRow, RateState, RateWait, RatedClaim, RATE_MAINTENANCE_BATCH,
-    RATE_WINDOWS,
+    RateCall, RateKey, RateLimitPage, RateLimitQuery, RateLimitStore, RateLimitView, RateRequest,
+    RateRow, RateState, RateWait, RatedClaim, RATE_MAINTENANCE_BATCH, RATE_WINDOWS,
 };
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::rate::{RateLimit, RatePolicy};
@@ -515,7 +514,7 @@ pub(crate) async fn claim(
     let task = request.key.task_id.to_string();
     let (limit, burst) = (policy.limit().to_string(), policy.burst() as i32);
     let (gap, window) = (policy.gap_us(), policy.window_us());
-    let message = since.map(|since| waited_message(time(since)));
+    let message = since.map(|since| request.waited_message(time(since)));
     let kept = RATE_WINDOWS as i64 + 1;
     let claim: [Param<'_>; 15] = [
         &run,
@@ -710,7 +709,7 @@ const ONE: &str = rows!("WHERE task_id=$1 AND rate_key=$2", "59");
 // `+ 0`: the primary key must not serve the order, or the server reads along it.
 pub(crate) const WAITS: &str = "SELECT q.invocation_id, q.task_id, q.rate_key, r.rate_limit, r.burst, q.rate_since, \
        CASE WHEN q.queue_name<>'~rate' \
-         THEN (EXTRACT(EPOCH FROM COALESCE(q.reserved_until,now())) * 1000000)::bigint END \
+         THEN (EXTRACT(EPOCH FROM COALESCE(q.reserved_until,now())) * 1000000)::bigint END, r.label \
      FROM unnest($1::text[]) AS w(id) CROSS JOIN LATERAL (\
        SELECT * FROM broker_queue b WHERE b.invocation_id=w.id AND b.rate_key IS NOT NULL ORDER BY b.id + 0 LIMIT 1) q \
      JOIN rate_limits r ON r.task_id=q.task_id AND r.rate_key=q.rate_key";
@@ -873,7 +872,8 @@ impl RateLimitStore for PostgresRateLimits {
                     read_policy(row.get(3), row.get(4))?,
                     time(row.get(5)),
                     row.get::<_, Option<i64>>(6).map(time),
-                ))
+                )
+                .with_label(row.get::<_, String>(7)))
             })
             .collect()
     }

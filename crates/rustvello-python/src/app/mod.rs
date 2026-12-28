@@ -244,6 +244,26 @@ impl PyRustvello {
         })
     }
 
+    /// The options of a registered task with the environment overrides of this
+    /// process applied, or `None` when the task is not registered here.
+    fn task_config(
+        &self,
+        py: Python<'_>,
+        language: &str,
+        module: &str,
+        name: &str,
+    ) -> PyResult<Option<PyTaskConfig>> {
+        let task_id = parse_task_id(language, module, name)?;
+        py.detach(|| {
+            shared_runtime()?.block_on(async {
+                let app = self.inner.lock().await;
+                Ok(app.get_task(&task_id).map(|task| PyTaskConfig {
+                    inner: app.resolve_task_config(&task_id, task.config()),
+                }))
+            })
+        })
+    }
+
     /// Submit a task for asynchronous execution.
     #[pyo3(signature = (module, name, kwargs=None, traceparent=None, tracestate=None))]
     fn submit(

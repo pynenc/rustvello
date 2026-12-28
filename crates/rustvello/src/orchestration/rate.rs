@@ -20,8 +20,8 @@ use rustvello_core::observability::{RateLimitEvent, WorkerTelemetryContext};
 use rustvello_core::orchestrator::{claim_refused, require_not_started};
 use rustvello_core::publication::{PublicationRoute, RuntimePublication};
 use rustvello_core::rate::{
-    waited_message, RateAnswer, RateCall, RateKey, RateLimitStore, RateRequest, RatedClaim,
-    RATE_IDLE, RATE_MAINTENANCE_BATCH,
+    RateAnswer, RateCall, RateKey, RateLimitStore, RateRequest, RatedClaim, RATE_IDLE,
+    RATE_MAINTENANCE_BATCH,
 };
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::{AppConfig, ArgumentPrintMode, TaskConfig};
@@ -286,7 +286,7 @@ impl Orchestrator {
         };
         let message = waited
             .and_then(|waited| chrono::Duration::from_std(waited).ok())
-            .map(|waited| waited_message(Utc::now() - waited));
+            .map(|waited| rate.waited_message(Utc::now() - waited));
         let arguments = if self.backends.trigger_manager.is_some() {
             self.get_invocation_arguments(id).await
         } else {

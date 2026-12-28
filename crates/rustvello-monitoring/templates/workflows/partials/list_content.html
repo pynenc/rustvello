@@ -1,108 +1,62 @@
-{% if !workflow_types.is_empty() %}
-<div class="table-responsive">
-  <table class="table table-hover pynmon-table mb-0">
-    <thead>
-      <tr>
-        <th>Workflow Type</th>
-        <th>Runs</th>
-        <th>Actions</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for wt in workflow_types %}
-      <tr>
-        <td>
-          <a
-            href="/workflows/{{ wt.workflow_type }}"
-            class="text-decoration-none"
-          >
-            <strong>{{ wt.workflow_type }}</strong>
-          </a>
-        </td>
-        <td><span class="badge bg-primary">{{ wt.run_count }}</span></td>
-        <td>
-          <a
-            href="/workflows/{{ wt.workflow_type }}"
-            class="btn btn-sm btn-outline-primary"
-            >View Details</a
-          >
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-</div>
-{% else %}
-<div class="alert alert-info mb-0">
-  <h6>No workflows found</h6>
-  <p class="mb-0">No workflow executions have been registered yet.</p>
-</div>
-{% endif %}
-
-<!-- Workflow Runs Section -->
-<div class="mt-4">
-  <h6 class="section-title">
-    All Workflow Runs
-    <span class="badge bg-primary ms-2">{{ total_workflow_runs }}</span>
-  </h6>
-  {% if !workflow_runs.is_empty() %}
-  <div class="table-responsive">
-    <table class="table table-hover pynmon-table mb-0">
-      <thead>
-        <tr>
-          <th>Invocation ID</th>
-          <th>Task</th>
-          <th>Status</th>
-          <th>Members</th>
-          <th>Actions</th>
-        </tr>
-      </thead>
+<section class="cd" aria-label="Workflows">
+  <h2>By workflow{% if !workflow_types.is_empty() %} <span class="q">times are of the runs listed below</span>{% endif %}</h2>
+  {% if workflow_types.is_empty() %}
+  <p class="empty">No workflows found. A workflow is a task that starts other runs and waits for them; it appears here after its first run. <a href="/tasks">See the tasks</a></p>
+  {% else %}
+  <div class="tw">
+    <table class="t wf-types">
+      <colgroup><col class="c-name"><col class="c-num"><col class="c-bar"><col><col class="c-took"><col class="c-took"><col class="c-time"><col class="c-act"></colgroup>
+      <thead><tr><th>Workflow</th><th class="r">Runs</th><th aria-label="Share of each status"></th><th>Status now</th><th class="r" title="Half of the ended runs took less time">Typical</th><th class="r" title="The longest of the ended runs">Longest</th><th title="UTC">Last started</th><th class="r" aria-label="Links"></th></tr></thead>
       <tbody>
-        {% for run in workflow_runs %}
-        <tr>
-          <td>
-            <a
-              href="/invocations/{{ run.invocation_id }}"
-              class="text-decoration-none"
-            >
-              <code class="text-primary" title="{{ run.invocation_id }}"
-                >{{ run.invocation_id }}</code
-              >
-            </a>
-          </td>
-          <td>
-            <a href="/tasks/{{ run.task_id }}" class="text-decoration-none"
-              >{{ run.task_id }}</a
-            >
-          </td>
-          <td>
-            <span class="badge {{ run.status_class }}">{{ run.status }}</span>
-          </td>
-          <td>
-            {{ run.member_count }}
-          </td>
-          <td>
-            <a
-              href="/workflows/{{ run.task_id }}/{{ run.invocation_id }}"
-              class="btn btn-sm btn-outline-primary"
-              >View</a
-            >
-            <a
-              href="{{ run.invocations_url }}"
-              class="btn btn-sm btn-outline-info"
-              >Invocations</a
-            >
-            <a href="{{ run.timeline_url }}" class="btn btn-sm btn-outline-success" title="Workflow timeline" aria-label="Workflow timeline"><span class="material-icons" style="font-size:16px">timeline</span></a>
-          </td>
+        {% for row in workflow_types %}
+        <tr data-href="/workflows/{{ row.workflow_type }}">
+          <td title="{{ row.workflow_type }}"><a href="/workflows/{{ row.workflow_type }}">{{ row.name }}</a></td>
+          <td class="r n">{{ row.run_count }}</td>
+          <td title="{{ row.statuses_title }}"><div class="wf-bar">{% for status in row.statuses %}<span class="{{ status.class }}" style="flex:{{ status.count }}"></span>{% endfor %}</div></td>
+          <td title="{{ row.statuses_title }}">{% for status in row.statuses %}<a class="st {{ status.class }} wf-count" href="{{ status.url }}"><i></i>{{ status.word }} <span class="n">{{ status.count }}</span></a>{% endfor %}{% if row.statuses.is_empty() %}<span class="q">not stored</span>{% endif %}</td>
+          <td class="r n">{{ row.middle }}</td>
+          <td class="r n">{{ row.longest }}</td>
+          <td class="n" title="{{ row.last_full }}">{{ row.last }}</td>
+          <td class="r"><a class="wf-act" href="/tasks/{{ row.workflow_type }}">Task</a></td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
-  {% include "components/pagination.html" %}
-  {% else %}
-  <p class="text-muted small mb-0">
-    No workflow runs recorded.
-  </p>
   {% endif %}
-</div>
+</section>
+{% if total_workflow_runs > 0 %}
+<section class="cd" aria-label="Workflow runs">
+  <h2>Workflow runs <span class="q n">{{ total_workflow_runs }}, {{ order_words }}</span><span class="sp"></span><span class="wf-legend"><span class="lg"><i class="b-wait"></i>waits</span><span class="lg"><i class="b-run"></i>runs</span><span class="lg"><i class="b-part"></i>ran a part</span><span class="lg"><i class="b-done"></i>success</span><span class="lg"><i class="b-fail"></i>failed</span></span></h2>
+  {% if workflow_runs.is_empty() %}
+  <p class="empty">This page of the list is empty. <a href="/workflows">See the first page</a></p>
+  {% else %}
+  <div class="tw">
+    <table class="t wf-runs">
+      <colgroup><col class="c-id"><col class="c-state"><col class="c-name"><col class="c-time"><col><col class="c-took"><col class="c-num"><col class="c-why"><col class="c-act"></colgroup>
+      <thead><tr>
+        <th>Run</th><th>Status</th><th>Workflow</th><th title="UTC">Started</th>
+        <th title="From its start, on one time scale for all runs of this page"><div class="evt-ends"><span>Life, from 0</span><span class="n">{{ scale }}</span></div></th>
+        <th class="r">Duration</th><th class="r" title="Runs that belong to it, itself included">Runs</th><th>Error, or what it waits for</th><th class="r" aria-label="Links"></th>
+      </tr></thead>
+      <tbody>
+        {% for run in workflow_runs %}
+        <tr data-href="{{ run.url }}">
+          <td title="{{ run.invocation_id }}"><a class="m" href="{{ run.url }}">{{ run.short_id }}</a><button type="button" class="cp" data-copy="{{ run.invocation_id }}" title="Copy {{ run.invocation_id }}" aria-label="Copy the id">⧉</button></td>
+          <td{% if run.recovered %} title="{{ run.status }}, recovered from a dead worker"{% endif %}><span class="st {{ run.status_class }}"><i></i>{{ run.status }}</span></td>
+          <td title="{{ run.task_id }}">{{ run.task }}</td>
+          <td class="n" title="{{ run.started_full }}">{{ run.started }}</td>
+          <td><div class="trk{% if run.cut %} wf-cut{% endif %}"{% if run.cut %} title="It lasted longer than this scale: {{ run.duration }}"{% endif %}>{% for bar in run.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div></td>
+          <td class="r n">{{ run.duration }}</td>
+          <td class="r n"><a href="{{ run.invocations_url }}" title="Show its runs">{{ run.member_count }}</a></td>
+          <td title="{{ run.remark.full }}"{% if run.remark.bad %} class="bad"{% endif %}>{{ run.remark.text }}</td>
+          <td class="r"><a class="wf-act" href="/invocations/{{ run.invocation_id }}" title="The page of its first run">Run</a> <a class="wf-act" href="{{ run.timeline_url }}" title="Its runs in the timeline">Timeline</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% include "components/pager.html" %}
+</section>
+{% endif %}

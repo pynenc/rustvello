@@ -8,13 +8,14 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use rustvello_monitoring::health::health_report;
 use rustvello_monitoring::{serve_with_options, AppInstance, MonitorOptions};
-use rustvello_proto::config::AppConfig;
+use rustvello_proto::config::{AppConfig, TaskConfig};
+use rustvello_proto::identifiers::TaskId;
 
 use crate::backend_extract::{
     extract_broker, extract_orchestrator, extract_payloads, extract_state_backend,
     extract_trigger_manager,
 };
-use crate::config::PyAppConfig;
+use crate::config::{PyAppConfig, PyTaskConfig};
 use crate::runtime::shared_runtime;
 use crate::utils::parse_task_id;
 
@@ -77,6 +78,7 @@ fn build_instance(
     state_backend: &Bound<'_, PyAny>,
     trigger: Option<&Bound<'_, PyAny>>,
     task_ids: &[(String, String)],
+    task_configs: HashMap<TaskId, TaskConfig>,
     config: Option<PyAppConfig>,
 ) -> PyResult<AppInstance> {
     let mut app_config = config.map_or_else(AppConfig::default, |config| config.inner);
@@ -97,6 +99,7 @@ fn build_instance(
             .iter()
             .map(|(module, name)| parse_task_id("python", module, name))
             .collect::<PyResult<Vec<_>>>()?,
+        task_configs,
     })
 }
 
@@ -107,8 +110,10 @@ fn build_instance(
 /// refused read raises `RuntimeError` naming the backend and its error.
 /// Large values are read from the state backend's payload store;
 /// `client_data_store` is accepted for compatibility and not used.
+/// `task_configs` holds `(language, module, name, options)` per task; a task
+/// that is not in it is shown without its options.
 #[pyfunction]
-#[pyo3(signature = (app_id, broker, orchestrator, state_backend, client_data_store=None, trigger=None, task_ids=vec![], host="127.0.0.1", port=8000, log_level="info", config=None, read_only=false, check_backends=true))]
+#[pyo3(signature = (app_id, broker, orchestrator, state_backend, client_data_store=None, trigger=None, task_ids=vec![], host="127.0.0.1", port=8000, log_level="info", config=None, read_only=false, check_backends=true, task_configs=vec![]))]
 #[allow(clippy::too_many_arguments)]
 pub fn start_monitor(
     app_id: &str,
@@ -124,6 +129,7 @@ pub fn start_monitor(
     config: Option<PyAppConfig>,
     read_only: bool,
     check_backends: bool,
+    task_configs: Vec<(String, String, String, PyTaskConfig)>,
 ) -> PyResult<PyMonitorServer> {
     // Logging is configured process-wide (`init_logging`); kept for compatibility.
     let _ = (log_level, client_data_store);
@@ -132,6 +138,12 @@ pub fn start_monitor(
             "invalid bind address {host}:{port}: {error}"
         ))
     })?;
+    let task_configs = task_configs
+        .into_iter()
+        .map(|(language, module, name, config)| {
+            parse_task_id(&language, &module, &name).map(|task_id| (task_id, config.inner))
+        })
+        .collect::<PyResult<HashMap<_, _>>>()?;
     let instance = build_instance(
         app_id,
         broker,
@@ -139,6 +151,7 @@ pub fn start_monitor(
         state_backend,
         trigger,
         &task_ids,
+        task_configs,
         config,
     )?;
     let mut apps = HashMap::new();
@@ -200,6 +213,7 @@ pub fn backend_health(
         state_backend,
         trigger,
         &[],
+        HashMap::new(),
         config,
     )?;
     let report =

@@ -1,261 +1,439 @@
-.histogram-panel {
-  --histogram-label-rail: 21%;
-  background: #fff;
-  border: 1px solid #dfe4ea;
-  border-radius: 6px;
-  margin-top: 0.45rem;
-  padding: 0.45rem 0 0.5rem;
+/* "Task occupancy" (partials/histogram.html). The left column is as wide as the one
+   of the timeline above (--label, --right), so both share one time axis. The drawing
+   is stretched to its place and has no text; all words are HTML. */
+:root {
+  /* Tasks, in the order of the stack: neighbours are easy to tell apart, also for
+     colour-blind readers. None looks like a status. */
+  --t1: #4f5bd5;
+  --t2: #e0a02c;
+  --t3: #35b8d0;
+  --t4: #b8478f;
+  --t5: #f28b6b;
+  --t6: #00829b;
+  --t7: #a796f2;
+  --t8: #8aa845;
+  --t-other: #b9b7c0;
 }
-.histogram-toolbar {
-  align-items: center;
-  display: flex;
-  gap: 0.75rem;
-  justify-content: space-between;
-  min-height: 24px;
-  padding-inline: 0.65rem;
+.hg {
+  --hg-label: var(--label, 264px);
+  --hg-right: var(--right, 20px);
+  --hg-height: 132px;
+  container: hg / inline-size;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--card);
+  color: var(--ink);
+  font-size: var(--fs-s);
+  line-height: 16px;
 }
-.histogram-title {
-  color: #343a40;
-  font-size: 12px;
-  font-weight: 700;
+.hg-low {
+  --hg-height: 84px;
 }
-.histogram-status-selector {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem 0.65rem;
+/* Charts side by side: no left column, only room for the numbers */
+.hg-bare {
+  --hg-label: 28px;
+  --hg-right: 12px;
 }
-.histogram-status-option {
-  align-items: center;
-  color: #495057;
-  cursor: pointer;
-  display: inline-flex;
-  font-size: 11px;
-  gap: 0.2rem;
+/* Already inside of a card */
+.cd .hg,
+.workflow-comparison-run .hg {
+  border: 0;
+  background: none;
 }
-.histogram-status-option input {
-  height: 13px;
-  margin: 0;
-  width: 13px;
+.hg [hidden] {
+  display: none !important;
 }
-.histogram-svg-container {
-  line-height: 0;
-  overflow-x: auto;
-  width: 100%;
+.hg-t1 {
+  --c: var(--t1);
 }
-.histogram-svg-container svg {
-  display: block;
-  min-width: 1600px;
+.hg-t2 {
+  --c: var(--t2);
 }
-.histogram-layout {
-  min-height: 0;
-  min-width: 0;
-  position: relative;
+.hg-t3 {
+  --c: var(--t3);
 }
-.histogram-bucket {
-  cursor: pointer;
-  outline: none;
+.hg-t4 {
+  --c: var(--t4);
 }
-.histogram-bucket rect.histogram-task-segment {
-  opacity: 0.9;
-  shape-rendering: crispEdges;
+.hg-t5 {
+  --c: var(--t5);
 }
-.histogram-bucket:hover rect.histogram-task-segment,
-.histogram-bucket:focus rect.histogram-task-segment,
-.histogram-bucket.invocation-highlight rect.histogram-task-segment,
-.histogram-bucket.histogram-hovered rect.histogram-task-segment {
-  filter: brightness(0.9);
-  opacity: 1;
-  stroke: #212529;
-  stroke-width: 0.8px;
+.hg-t6 {
+  --c: var(--t6);
 }
-.histogram-task-segment.histogram-series-muted {
-  opacity: 0.12;
+.hg-t7 {
+  --c: var(--t7);
 }
-.histogram-worker-line {
-  pointer-events: none;
+.hg-t8 {
+  --c: var(--t8);
 }
-.histogram-empty {
-  color: #6c757d;
-  font-size: 11px;
-  min-height: 44px;
-  padding: 0.8rem 0.25rem;
-}
-.histogram-panel-compact .histogram-toolbar {
-  min-height: 24px;
-}
-.histogram-legend {
-  background: rgba(255, 255, 255, 0.98);
-  border-right: 1px solid #dfe4ea;
-  bottom: 0;
-  left: 0;
-  overflow: auto;
-  padding: 0.15rem 0.55rem 0;
-  position: absolute;
-  top: 0;
-  width: var(--histogram-label-rail);
-  z-index: 2;
-}
-.histogram-legend-head {
-  align-items: center;
-  color: #6c757d;
-  display: flex;
-  font-size: 10px;
-  gap: 0.5rem;
-  line-height: 1.25;
-  margin: 0.1rem 0 0.25rem;
-}
-.histogram-legend-time {
-  color: #212529;
-  font-size: 11px;
-  font-weight: 700;
-  margin-left: auto;
-}
-.histogram-legend-table {
-  border-collapse: collapse;
-  font-size: 10px;
-  table-layout: auto;
-  width: 100%;
-}
-.histogram-legend-table th,
-.histogram-legend-table td {
-  border-bottom: 1px solid #f1f3f5;
-  padding: 0.16rem 0.22rem;
-  text-align: right;
-  vertical-align: middle;
-}
-.histogram-legend-table th {
-  background: #f8f9fa;
-  border-bottom-color: #dee2e6;
-  color: #495057;
-  font-weight: 700;
-}
-.histogram-legend-table .histogram-swatch-col {
-  width: 16px;
-}
-.histogram-legend-table .histogram-task-col {
-  text-align: left;
-  overflow-wrap: anywhere;
-  width: 100%;
-}
-.histogram-task-row {
-  cursor: pointer;
-}
-.histogram-task-row.histogram-row-hidden td {
-  opacity: 0.38;
-}
-.histogram-swatch {
-  border-radius: 2px;
-  display: inline-block;
-  height: 10px;
-  width: 10px;
-}
-.histogram-runtime-marker {
-  border-radius: 1px;
-  display: inline-block;
-  height: 2px;
-  margin-right: 0.25rem;
-  vertical-align: middle;
-  width: 14px;
-}
-.histogram-worker-badge {
-  background: #e9ecef;
-  border: 1px solid #dee2e6;
-  border-radius: 3px;
-  color: #495057;
-  display: inline-block;
-  font-size: 9px;
-  font-weight: 700;
-  margin-left: 0.25rem;
-  min-width: 1.25rem;
-  padding: 0.02rem 0.25rem;
-  text-align: center;
-}
-.histogram-worker-badge.histogram-hot {
-  background: #212529;
-  border-color: #212529;
-  color: #fff;
-}
-.histogram-count.histogram-hot {
-  color: #212529;
-  font-weight: 700;
-}
-.histogram-muted {
-  color: #adb5bd;
-}
-.histogram-footer-row td {
-  background: #f8f9fa;
-  border-top: 1px solid #dee2e6;
-  font-weight: 700;
-}
-.histogram-tooltip {
-  background: rgba(33, 37, 41, 0.96);
-  border-radius: 4px;
-  color: #fff;
-  display: none;
-  font-size: 11px;
-  line-height: 1.35;
-  max-width: 430px;
-  padding: 0.35rem 0.5rem;
-  pointer-events: none;
-  position: fixed;
-  white-space: pre-line;
-  z-index: 1090;
+.hg-other {
+  --c: var(--t-other);
 }
 
-.workflow-heading,
-.workflow-summary,
-.workflow-toolbar,
-.workflow-chart-header {
+/* The left column and the plot */
+.hg-body {
+  display: grid;
+  grid-template-columns: var(--hg-label) minmax(0, 1fr) var(--hg-right);
+  padding-top: 12px;
+}
+.hg-side {
+  min-width: 0;
+  /* The numbers of the axis stand in the room at the right */
+  padding: 0 36px 4px 12px;
+}
+.hg-title {
+  font-size: var(--fs);
+  font-weight: 600;
+  line-height: 18px;
+}
+.hg-sub {
+  margin: 2px 0 8px;
+  color: var(--quiet);
+}
+.hg-chips {
   display: flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: 0.65rem;
+  gap: 4px;
 }
-.workflow-heading {
-  justify-content: space-between;
-}
-.workflow-heading h2 {
-  overflow-wrap: anywhere;
-  margin: 0.25rem 0;
-}
-.workflow-summary {
-  border-bottom: 1px solid #dfe4ea;
-  padding: 0.7rem 0;
-  gap: 1.5rem;
-  color: #59636c;
-}
-.workflow-toolbar {
-  padding: 0.7rem 0;
-}
-.workflow-toolbar h3 {
-  margin-right: auto;
-}
-.workflow-toolbar select {
-  background: white;
-  border: 1px solid #cdd4db;
-  border-radius: 4px;
-  padding: 0.2rem;
-}
-.workflow-run-list {
-  max-height: 310px;
-}
-.workflow-run-list thead {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: #f8f9fa;
-}
-.workflow-run-row {
+.hg-chip {
+  position: relative;
+  margin: 0;
   cursor: pointer;
 }
-.workflow-run-row:focus-visible {
-  outline: 2px solid #13875b;
-  outline-offset: -2px;
+.hg-chip input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
 }
-.workflow-detail-page .material-icons {
-  font-size: 16px;
-  vertical-align: middle;
+.hg-chip span {
+  display: block;
+  padding: 0 6px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r-s);
+  background: var(--card);
+  color: var(--quiet);
+  line-height: 22px;
+  white-space: nowrap;
 }
+.hg-chip:hover span {
+  background: var(--band);
+}
+.hg-chip input:checked + span {
+  border-color: var(--sel);
+  background: var(--pick);
+  color: var(--ink);
+  font-weight: 500;
+}
+.hg-chip input:focus-visible + span {
+  outline: 2px solid var(--sel);
+  box-shadow: var(--halo);
+}
+.hg-main {
+  grid-column: 2;
+  min-width: 0;
+  container: hg-main / inline-size;
+}
+.hg-plot {
+  position: relative;
+  height: var(--hg-height);
+  outline-offset: 2px;
+}
+.hg-plot:focus-visible {
+  outline: 2px solid var(--sel);
+}
+.hg-plot svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.hg-h,
+.hg-v,
+.hg-cursor,
+.hg-n,
+.histogram-bucket {
+  position: absolute;
+}
+.hg-h {
+  left: 0;
+  right: 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+/* The baseline */
+.hg-v + .hg-h {
+  border-color: var(--edge);
+}
+.hg-v {
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--line-soft);
+}
+.hg-n {
+  right: calc(100% + 8px);
+  transform: translateY(50%);
+  color: var(--quiet);
+  font-size: 11px;
+  line-height: 12px;
+}
+.hg-bare .hg-n {
+  right: calc(100% + 5px);
+}
+.histogram-bucket {
+  top: 0;
+  bottom: 0;
+}
+.hg-cursor {
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  margin-left: -0.5px;
+  border-left: 1px solid var(--ink);
+  pointer-events: none;
+}
+
+/* Marks. The stroke in the colour of the card is the gap between two fills. */
+.histogram-task-segment {
+  fill: var(--c);
+  stroke: var(--card);
+  stroke-width: 1px;
+  vector-effect: non-scaling-stroke;
+}
+@container hg-main (max-width: 900px) {
+  .histogram-task-segment {
+    stroke-width: 0.5px;
+  }
+}
+@container hg-main (max-width: 480px) {
+  .histogram-task-segment {
+    stroke-width: 0;
+  }
+}
+.histogram-worker-line {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2px;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.histogram-worker-line.hg-halo {
+  stroke: var(--card);
+  stroke-width: 4px;
+}
+.histogram-worker-line.hg-l2 {
+  stroke-dasharray: 6 3;
+}
+.histogram-worker-line.hg-l3 {
+  stroke-dasharray: 2 2;
+}
+.histogram-task-segment,
+.histogram-worker-line {
+  transition: opacity 0.12s;
+}
+.hg-fade .hg-plot path:not(.hg-on) {
+  opacity: 0.25;
+}
+
+/* The times under the plot: the same as in the head of the timeline */
+.hg-times {
+  position: relative;
+  height: 20px;
+  color: var(--quiet);
+  font-size: 11px;
+  line-height: 20px;
+}
+.hg-times span {
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.hg-times .first {
+  transform: none;
+}
+.hg-times .last {
+  transform: translateX(-100%);
+}
+@container hg-main (max-width: 660px) {
+  .hg-times span:nth-child(even) {
+    display: none;
+  }
+}
+@container hg-main (max-width: 330px) {
+  .hg-times span:not(:nth-child(4n + 1)) {
+    display: none;
+  }
+}
+
+/* The legend: as high as its words need */
+.hg-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 4px;
+  padding: 4px 6px 8px;
+}
+.hg-lead {
+  padding: 0 4px 0 6px;
+  color: var(--quiet);
+}
+.hg-key,
+.hg-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-s);
+  background: none;
+  color: var(--ink);
+  font: inherit;
+}
+button.hg-key,
+.hg-more {
+  cursor: pointer;
+}
+button.hg-key:hover,
+.hg-more:hover {
+  background: var(--band);
+}
+.hg-key:focus-visible,
+.hg-more:focus-visible {
+  outline: 2px solid var(--sel);
+}
+.hg-more {
+  color: var(--link);
+}
+.hg-key i,
+.hg-tip-row i {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--c, transparent);
+}
+.hg-key svg,
+.hg-tip-row svg {
+  flex: none;
+  width: 20px;
+  height: 4px;
+  overflow: visible;
+}
+.hg-key span {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hg-key b {
+  color: var(--quiet);
+  font-weight: 500;
+}
+.hg-key[aria-pressed="false"] {
+  color: var(--quiet);
+  text-decoration: line-through;
+}
+.hg-key[aria-pressed="false"] i,
+.hg-key[aria-pressed="false"] svg {
+  opacity: 0.3;
+}
+
+/* The tip, a child of the body */
+.hg-tip {
+  position: fixed;
+  z-index: 1090;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--card);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  font-size: var(--fs-s);
+  line-height: 20px;
+  pointer-events: none;
+}
+.hg-tip-time {
+  font-weight: 600;
+}
+.hg-tip-row {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.hg-tip-row i {
+  justify-self: center;
+}
+.hg-tip-row span {
+  overflow: hidden;
+  color: var(--quiet);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hg-tip-row b {
+  font-weight: 600;
+  text-align: right;
+}
+.hg-tip hr {
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  opacity: 1;
+}
+.hg-tip-help {
+  margin-top: 4px;
+  color: var(--quiet);
+}
+
+/* Words above the plot: no left column, a narrow place, or nothing to draw */
+.hg-bare .hg-side,
+.hg-none .hg-side {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 0 12px 10px;
+}
+.hg-bare .hg-sub,
+.hg-none .hg-sub {
+  flex: 1 1 auto;
+  margin: 0;
+}
+.hg-bare .hg-title {
+  display: none;
+}
+@container hg (max-width: 700px) {
+  .hg-side {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    padding: 0 12px 12px;
+  }
+  .hg-sub {
+    flex: 1 1 auto;
+    margin: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .histogram-task-segment,
+  .histogram-worker-line {
+    transition: none;
+  }
+}
+
+/* ===== The page of one workflow ===== */
 .workflow-comparison-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -266,66 +444,15 @@
 }
 .workflow-comparison-run {
   min-width: 0;
-  border: 1px solid #dfe4ea;
+  border: 1px solid var(--line);
   border-radius: 6px;
-  background: white;
+  background: var(--card);
 }
-.workflow-chart-header {
-  padding: 0.5rem 0.65rem;
-  border-bottom: 1px solid #edf0f3;
-  font-size: 12px;
-}
-.workflow-chart-header > span {
-  margin-right: auto;
-}
-.workflow-chart-header code {
-  overflow-wrap: anywhere;
-}
-.workflow-run-list .pynmon-table td {
-  padding-block: 0.3rem;
-}
-.workflow-run-list .btn {
-  padding-block: 0.15rem;
-}
-.workflow-run-list td:first-child {
-  min-width: 280px;
-  white-space: nowrap;
-}
-.workflow-run-list td:first-child code {
-  white-space: nowrap;
-}
-.workflow-comparison-run .histogram-panel {
-  border: 0;
-  border-radius: 0;
-  margin: 0;
-}
-.workflow-comparison-run .histogram-svg-container svg {
-  min-width: 760px;
-}
-.workflow-comparison-run .histogram-legend {
-  position: static;
-  width: 100%;
-  border: 0;
-  max-height: 160px;
-}
-.workflow-comparison-run .histogram-layout {
-  display: flex;
-  flex-direction: column-reverse;
-}
-.workflow-hide-legends .histogram-legend {
+.workflow-hide-legends .hg-legend {
   display: none;
-}
-.workflow-detail-page[aria-busy="true"] .workflow-toolbar {
-  opacity: 0.65;
 }
 @media (max-width: 1200px) {
   .workflow-comparison-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 1100px) {
-  .histogram-panel {
-    --histogram-label-rail: 21%;
   }
 }

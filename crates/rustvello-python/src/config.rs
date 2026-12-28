@@ -274,9 +274,9 @@ impl PyTaskConfig {
     /// Return a copy with a rate limit, for example ``"10/m"``.
     ///
     /// ``key_arguments`` make the key of ``rate_limit_by="keys"``. They and
-    /// ``concurrency_control`` are checked with the limit; ``None`` keeps the
-    /// value the config has.
-    #[pyo3(signature = (*, rate_limit=None, rate_limit_by="task", rate_limit_burst=None, key_arguments=None, concurrency_control=None))]
+    /// ``concurrency_control`` are checked with the limit. For these two and
+    /// ``on_concurrency_limit``, ``None`` keeps the value the config has.
+    #[pyo3(signature = (*, rate_limit=None, rate_limit_by="task", rate_limit_burst=None, key_arguments=None, concurrency_control=None, on_concurrency_limit=None))]
     fn with_rate_limit(
         &self,
         rate_limit: Option<&Bound<'_, PyAny>>,
@@ -284,8 +284,14 @@ impl PyTaskConfig {
         rate_limit_burst: Option<i64>,
         key_arguments: Option<Vec<String>>,
         concurrency_control: Option<&str>,
+        on_concurrency_limit: Option<&str>,
     ) -> PyResult<Self> {
         let mut inner = self.inner.clone();
+        if let Some(mode) = on_concurrency_limit {
+            inner.on_concurrency_limit = mode
+                .parse::<rustvello_proto::config::OnConcurrencyLimit>()
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        }
         if let Some(key_arguments) = key_arguments {
             inner.key_arguments = key_arguments;
         }

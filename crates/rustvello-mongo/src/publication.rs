@@ -35,7 +35,7 @@ use rustvello_core::publication::{
     PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
     SubmissionPublication, SuspendPublication,
 };
-use rustvello_core::rate::{waited_message, RateRequest, RatedClaim};
+use rustvello_core::rate::{RateRequest, RatedClaim};
 use rustvello_core::suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY};
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::{
@@ -239,6 +239,7 @@ pub(crate) async fn upsert(
 }
 
 /// Change the status and write its history entry.
+#[allow(clippy::too_many_arguments)]
 async fn transition(
     db: &Database,
     session: &mut ClientSession,
@@ -247,6 +248,7 @@ async fn transition(
     old: &InvocationStatusRecord,
     status: InvocationStatus,
     at: DateTime<Utc>,
+    message: Option<String>,
 ) -> Result<InvocationStatusRecord, TxError> {
     let mut record = status_record_transition(Some(old), status, Some(runner))
         .map_err(|e| status_machine_error_to_rustvello(e, id, old.status))?;
@@ -259,7 +261,7 @@ async fn transition(
         .session(&mut *session)
         .await?;
     db.collection::<Document>(HISTORY_COL)
-        .insert_one(history_entry(id, &record, runner, None)?)
+        .insert_one(history_entry(id, &record, runner, message)?)
         .session(&mut *session)
         .await?;
     Ok(record)
@@ -544,7 +546,7 @@ impl MongoPublication {
         }
 
         let since = own.as_ref().and_then(|own| own.since(&line));
-        let message = since.map(|since| waited_message(rate::time(since)));
+        let message = since.map(|since| request.waited_message(rate::time(since)));
         let used = own.into_iter().map(|own| own.named).chain(more).collect();
         let (record, leaving) = self.take(&db, id, runner, offer, used, message).await?;
         join(
@@ -642,7 +644,7 @@ struct Changed {
 fn operation(change: &PublicationChange) -> String {
     match change {
         PublicationChange::Recover { .. } => "recover".into(),
-        PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => "retry".into(),
+        PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => "retry".into(),
         PublicationChange::Suspend(_) => "suspend".into(),
         PublicationChange::Reroute(_) => "reroute".into(),
         PublicationChange::Park(_) => "park".into(),
@@ -655,7 +657,7 @@ fn operation(change: &PublicationChange) -> String {
 fn new_status(change: &PublicationChange) -> InvocationStatus {
     match change {
         PublicationChange::Status(status) => *status,
-        PublicationChange::Retry(_)
+        PublicationChange::Retry { .. }
         | PublicationChange::DelayedRetry { .. }
         | PublicationChange::Suspend(_) => InvocationStatus::Retry,
         PublicationChange::Success(_) => InvocationStatus::Success,
@@ -669,7 +671,7 @@ fn new_status(change: &PublicationChange) -> InvocationStatus {
 
 fn new_route(change: &PublicationChange) -> Option<&PublicationRoute> {
     match change {
-        PublicationChange::Retry(route)
+        PublicationChange::Retry { route, .. }
         | PublicationChange::Reroute(route)
         | PublicationChange::DelayedRetry { route, .. }
         | PublicationChange::Recover { route, .. }
@@ -722,6 +724,7 @@ impl Change {
                 &locked.record,
                 *recovery,
                 locked.at,
+                None,
             )
             .await?;
             self.boundary("recovery_status").await?;
@@ -735,7 +738,17 @@ impl Change {
         if ends && !locked.is_run_by(runner) {
             return Err(self.not_the_owner(&locked.record, status).into());
         }
-        let record = transition(db, session, id, runner, &locked.record, status, locked.at).await?;
+        let record = transition(
+            db,
+            session,
+            id,
+            runner,
+            &locked.record,
+            status,
+            locked.at,
+            self.change.message(),
+        )
+        .await?;
         self.boundary("status_history").await?;
 
         let delay = self.store_details(session, &mut leaving).await?;
@@ -847,7 +860,7 @@ impl Change {
                 self.boundary("waiting").await?;
                 Ok((!arrived).then_some(suspend.delay))
             }
-            PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => {
+            PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => {
                 db.collection::<Document>(MongoOrchestrator::RETRIES_COL)
                     .update_one(doc! { "_id": id }, doc! { "$inc": { "count": 1 } })
                     .upsert(true)

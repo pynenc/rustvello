@@ -60,8 +60,9 @@ const RUNNER_CONTEXT: &str =
     "INSERT INTO runner_contexts (runner_id,runner_cls,runner_language,executor_kind,pid,\
     hostname,thread_id,started_at,parent_runner_id,parent_runner_cls) \
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (runner_id) DO NOTHING";
-const HISTORY: &str = "INSERT INTO history (invocation_id,status,runner_id,timestamp,history_timestamp) \
-    SELECT i,'REGISTERED',r,$3,$3 FROM unnest($1::text[],$2::text[]) WITH ORDINALITY AS n(i,r,o) ORDER BY o";
+const HISTORY: &str = "INSERT INTO history (invocation_id,status,runner_id,timestamp,history_timestamp,message) \
+    SELECT i,'REGISTERED',r,$3,$3,m FROM unnest($1::text[],$2::text[],$4::text[]) WITH ORDINALITY AS n(i,r,m,o) \
+    ORDER BY o";
 const CC_PAIRS: &str = "INSERT INTO cc_arg_pairs (invocation_id,task_id,arg_key,arg_value) \
     SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::text[])";
 const UNQUEUE: &str = "DELETE FROM broker_queue WHERE invocation_id = ANY($1::text[])";
@@ -294,6 +295,7 @@ async fn write(
     let traceparents = optional(&|s| s.invocation.trace_context.traceparent.clone());
     let tracestates = optional(&|s| s.invocation.trace_context.tracestate.clone());
     let runners = column(&|s| s.runner_id.to_string());
+    let messages = optional(&SubmissionPublication::message);
     let arguments = items
         .iter()
         .map(|s| serde_json::to_string(&s.call.serialized_arguments.0))
@@ -379,6 +381,7 @@ async fn write(
         &workflow_parents,
     ];
     let records: [&(dyn ToSql + Sync); 3] = [&ids, &runners, &timestamp];
+    let history: [&(dyn ToSql + Sync); 4] = [&ids, &runners, &timestamp, &messages];
     let call_rows: [&(dyn ToSql + Sync); 3] = [&calls, &tasks, &arguments];
     let runs: [&(dyn ToSql + Sync); 4] = [&root_ids, &root_types, &root_parents, &root_depths];
     let cc_rows: [&(dyn ToSql + Sync); 4] = [&cc[0], &cc[1], &cc[2], &cc[3]];
@@ -427,7 +430,7 @@ async fn write(
     }
     steps.push(Step {
         sql: HISTORY,
-        params: &records,
+        params: &history,
     });
     stops.push(("submit.history", steps.len()));
     if !cc[0].is_empty() {

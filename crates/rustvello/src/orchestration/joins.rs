@@ -41,7 +41,7 @@ use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIden
 use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinState, JoinStep};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
-use super::Orchestrator;
+use super::{queue_note, Orchestrator};
 
 /// A claim older than this (seconds) belongs to a dead process when the
 /// claim is retried outside the sweep; the sweep uses `runner_dead_after_seconds`.
@@ -433,7 +433,7 @@ impl Orchestrator {
             self.backends
                 .state_backend
                 .add_history(
-                    &InvocationHistory::new(invocation_id.clone(), record, None)
+                    &InvocationHistory::new(invocation_id.clone(), record, queue_note(&step.queue))
                         .with_runner(runner_id.clone()),
                 )
                 .await?;

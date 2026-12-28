@@ -86,6 +86,14 @@ fn route() -> PublicationRoute {
     }
 }
 
+/// The attempt failed; the next one comes at once.
+fn retry() -> PublicationChange {
+    PublicationChange::Retry {
+        route: route(),
+        error: None,
+    }
+}
+
 /// A run without arguments: all of them share one call.
 fn submission(id: &InvocationId) -> SubmissionPublication {
     let call = CallDTO::new(task(), SerializedArguments::new());
@@ -320,7 +328,7 @@ async fn a_retry_is_only_taken_with_its_current_entry() {
     assert_eq!(app.count(QUEUE_COL).await, 0);
 
     app.set(&id, InvocationStatus::Running).await;
-    app.change(&id, PublicationChange::Retry(route())).await;
+    app.change(&id, retry()).await;
     let new = app.deliver().await.entry.unwrap();
     let late = claim(old).await.unwrap_err();
     assert!(matches!(
@@ -416,7 +424,7 @@ async fn the_end_of_an_attempt_frees_its_place_but_a_wake_keeps_the_new_one() {
     app.change(&second, PublicationChange::Park(parked)).await;
     assert_eq!(app.count(PARKED_COL).await, 1);
 
-    app.change(&first, PublicationChange::Retry(route())).await;
+    app.change(&first, retry()).await;
     assert!(place_of(&pool, &first).await.unwrap().is_none());
     let woken = app.control.wake_next_parked(&task, "").await.unwrap();
     assert_eq!(woken.unwrap().invocation_id, second);

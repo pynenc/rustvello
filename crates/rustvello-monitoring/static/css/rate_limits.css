@@ -1,234 +1,391 @@
-/* ===== RATE LIMITS ===== */
+/* The rate limit pages. Colours, cards, tables and pills come from dense.css. */
 
-:root {
-  --rate-start: #16809a;
-  --rate-track: #dcebef;
-  /* The same as RATE_WAIT_COLOR in util/status_colors.rs. */
-  --rate-wait: #3d4db7;
-  --rate-wait-track: #e3e5f5;
-}
-
-/* Runs that wait for a rate limit: always this colour with these dots. */
+/* Runs that wait for a rate limit: always this colour with these dots */
 .rate-swatch,
-.rate-line-fill {
-  background-color: var(--rate-wait);
+.rate-track i {
+  background-color: var(--wait);
   background-image: radial-gradient(
     circle,
-    rgba(255, 255, 255, 0.8) 1.1px,
-    transparent 1.3px
+    rgb(255 255 255 / 0.75) 1px,
+    transparent 1.2px
   );
-  background-size: 6px 6px;
+  background-size: 5px 5px;
 }
 .rate-swatch {
-  border-radius: 2px;
   display: inline-block;
-  height: 12px;
-  vertical-align: -1px;
-  width: 12px;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
 }
-
 .rate-number {
+  text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.rate-figure {
-  color: var(--text-primary);
-  font-size: 22px;
-  font-weight: 600;
-  line-height: 1.3;
-}
-.rate-figure small {
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 400;
-}
 
-/* State: an icon and words, so the colour only helps. */
-.rate-state {
-  align-items: center;
-  border: 1px solid transparent;
-  border-radius: 4px;
-  display: inline-flex;
-  font-size: 12px;
-  font-weight: 600;
-  gap: 0.3rem;
-  padding: 0.15rem 0.45rem;
-  white-space: nowrap;
-}
-.rate-state .material-icons {
-  font-size: 15px;
-}
-.rate-state-holds {
-  background: var(--rate-wait);
-  color: #fff;
-}
-.rate-state-ready {
-  background: var(--rate-wait-track);
-  border-color: var(--rate-wait);
-  color: #26317a;
-}
-.rate-state-limit {
-  background: #fff3cd;
-  border-color: #ffecb5;
-  color: #664d03;
-}
-.rate-state-free {
-  color: #0f5132;
-  padding-left: 0;
-}
-
-/* Starts used of the quota. */
+/* A bar for runs in line, a bar for used starts */
+.rate-track,
 .rate-meter {
-  background: var(--rate-track);
-  border-radius: 4px;
+  display: block;
+  min-width: 0;
   height: 8px;
+  border-radius: 3px;
   overflow: hidden;
 }
-.rate-meter-fill {
-  background: var(--rate-start);
-  height: 100%;
+.rate-track {
+  background: var(--wait-soft);
 }
-.rate-meter-full {
-  background-image: repeating-linear-gradient(
+.rate-meter {
+  background: var(--run-soft);
+}
+.rate-track i,
+.rate-meter i {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+}
+.rate-meter i {
+  background: var(--run);
+}
+/* The quota is used: stripes, so that the colour is not alone */
+.rate-meter i.full {
+  background: repeating-linear-gradient(
     45deg,
-    rgba(255, 255, 255, 0.45) 0 3px,
-    transparent 3px 7px
+    var(--pend) 0 4px,
+    var(--pend-soft) 4px 7px
   );
 }
-.rate-meter-cell {
-  min-width: 150px;
-}
 
-/* Runs in line, compared with the longest one. */
-.rate-line-track {
-  background: var(--rate-wait-track);
-  border-radius: 3px;
-  display: block;
-  height: 8px;
+/* The task that the page is limited to */
+.rate-only {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  height: 24px;
+  padding-left: 8px;
+  border-radius: var(--r-s);
+  background: var(--line-soft);
+}
+.rate-only > span {
+  min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.rate-line-fill {
-  display: block;
-  height: 100%;
-}
-.rate-line-cell {
-  min-width: 130px;
+.rate-only > a {
+  flex: none;
+  width: 24px;
+  line-height: 24px;
+  text-align: center;
 }
 
-.rate-summary {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1rem 2.5rem;
-  height: auto;
-}
+/* Runs in line by task */
 .rate-tasks {
-  flex: 1 1 420px;
-  max-width: 900px;
-}
-.rate-task {
-  align-items: center;
-  color: inherit;
   display: grid;
-  font-size: 12px;
-  gap: 0.75rem;
-  grid-template-columns: minmax(120px, 2fr) 3fr minmax(60px, auto);
-  padding: 0.15rem 0;
-  text-decoration: none;
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
+  gap: 0 24px;
+  padding: 6px 12px 8px;
 }
-.rate-task:hover .rate-task-name,
-.rate-task:focus .rate-task-name {
-  text-decoration: underline;
+.dn .rate-task {
+  display: grid;
+  grid-template-columns: minmax(0, 160px) minmax(40px, 1fr) minmax(48px, auto);
+  align-items: center;
+  gap: 12px;
+  height: 28px;
+  color: inherit;
+}
+.dn .rate-task:hover {
+  color: var(--link);
+  text-decoration: none;
 }
 .rate-task-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 500;
 }
-.rate-task .rate-number {
+.rate-task .n {
   text-align: right;
 }
 
-.rate-tiles {
+/* The table of limits */
+.rate-table {
+  min-width: 900px;
+}
+.rate-table .c-state {
+  width: 164px;
+}
+.rate-table col.c-quota {
+  width: 128px;
+}
+.rate-table .c-used {
+  width: 15%;
+}
+.rate-table .c-left {
+  width: 124px;
+}
+.rate-table .c-moment {
+  width: 100px;
+}
+.rate-table .c-last {
+  width: 116px;
+}
+.rate-table .c-line {
+  width: 11%;
+}
+.rate-under {
+  display: none;
+}
+/* The quota and the key go under the name */
+@container view (max-width: 1240px) {
+  .rate-table .c-quota,
+  .rate-key {
+    display: none;
+  }
+  .rate-under {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--quiet);
+    font-size: var(--fs-s);
+    line-height: 16px;
+  }
+  .rate-table tbody td {
+    height: 42px;
+  }
+}
+@container view (max-width: 1000px) {
+  .rate-table .c-used {
+    width: 160px;
+  }
+  .rate-table .c-left {
+    width: 104px;
+  }
+  .rate-table .c-line {
+    width: 96px;
+  }
+  .rate-table .c-moment {
+    width: 88px;
+  }
+  .rate-table .c-last {
+    width: 108px;
+  }
+}
+.rate-pair {
   display: grid;
-  gap: 1rem 1.5rem;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: minmax(24px, 1fr) minmax(56px, auto);
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+}
+.rate-pair.line {
+  grid-template-columns: minmax(20px, auto) minmax(24px, 1fr);
 }
 
-.rate-words {
-  display: grid;
-  font-size: 12px;
-  gap: 0.5rem 1.5rem;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  margin: 0;
+/* One limit: the numbers */
+.rate-tiles .v small {
+  font-size: var(--fs);
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--quiet);
 }
-.rate-words dt {
-  color: var(--text-primary);
-}
-.rate-words dd {
-  color: var(--text-secondary);
-  margin: 0;
+.rate-tile-meter {
+  padding: 6px 0;
 }
 
-/* Charts of one limit. */
-.rate-chart-box {
-  overflow-x: auto;
+/* One limit: two charts, and the windows as a table beside them */
+.rate-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 264px;
+  grid-template-rows: auto 1fr;
+  gap: 12px;
+  margin-bottom: 12px;
 }
+.rate-charts > .cd {
+  margin: 0;
+  min-width: 0;
+}
+.rate-windows {
+  grid-area: 1 / 2 / 3 / 3;
+  display: flex;
+  flex-direction: column;
+}
+/* It fills the height of the charts and scrolls in it */
+.rate-windows-table {
+  flex: 1 1 0;
+  min-height: 240px;
+  overflow-y: auto;
+}
+.rate-windows-table:focus-visible {
+  outline: 2px solid var(--sel);
+  outline-offset: -2px;
+}
+.rate-windows-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--card);
+  box-shadow: inset 0 -1px 0 var(--line);
+}
+.rate-windows-table th:last-child {
+  width: 104px;
+}
+
+/* A chart: counts at the left, the plot, times under it. The words are text of the
+   page, so they keep their size at every width. */
 .rate-chart {
-  display: block;
-  height: auto;
-  max-width: 1200px;
-  min-width: 640px;
-  width: 100%;
-}
-.rate-chart text {
-  fill: var(--text-secondary);
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  grid-template-rows: 180px 22px;
+  padding: 16px 32px 8px 0;
   font-size: 11px;
+  line-height: 14px;
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+/* Room for the name of the quota */
+.rate-chart.starts {
+  padding-right: 88px;
+}
+.rate-counts,
+.rate-plot,
+.rate-times {
+  position: relative;
+}
+.rate-counts span {
+  position: absolute;
+  right: 8px;
+  transform: translateY(50%);
+  white-space: nowrap;
+}
+.rate-times {
+  grid-column: 2;
+}
+.rate-times span {
+  position: absolute;
+  top: 6px;
+  transform: translateX(-50%);
+  white-space: nowrap;
 }
 .rate-grid {
-  stroke: var(--border-color);
-  stroke-width: 1;
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--line-soft);
+}
+.rate-grid:first-child {
+  background: var(--edge);
+}
+.rate-columns {
+  position: absolute;
+  inset: 0;
+  display: flex;
+}
+.rate-window {
+  flex: 1 1 0;
+  display: flex;
+  align-items: flex-end;
+  padding: 0 min(1px, 10%);
+}
+.rate-window:hover {
+  background: var(--band);
 }
 .rate-column {
-  fill: var(--rate-start);
+  flex: 1;
+  min-height: 2px;
+  border-radius: 3px 3px 0 0;
+  background: var(--run);
 }
 .rate-column-current {
-  fill: var(--rate-track);
-  stroke: var(--rate-start);
-  stroke-width: 1.5;
-}
-.rate-window:hover .rate-column {
-  filter: brightness(0.85);
+  border: 1.5px solid var(--run);
+  border-bottom: 0;
+  background: var(--run-soft);
 }
 .rate-quota-line {
-  stroke: var(--text-primary);
-  stroke-dasharray: 6 4;
-  stroke-width: 1.5;
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px dashed var(--ink);
+}
+.rate-quota {
+  position: absolute;
+  left: calc(100% + 8px);
+  transform: translateY(50%);
+  white-space: nowrap;
+  color: var(--ink);
+}
+.rate-plot svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
 .rate-line {
   fill: none;
-  stroke: var(--rate-wait);
-  stroke-linejoin: round;
+  stroke: var(--wait);
   stroke-width: 2;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
 }
 .rate-line-wash {
-  fill: var(--rate-wait);
-  fill-opacity: 0.35;
+  fill: var(--wait-soft);
 }
-.rate-windows-table {
-  max-height: 320px;
-  max-width: 360px;
-  overflow-y: auto;
+
+/* What the words mean: folded, because it is read once */
+.rate-words > summary {
+  padding: 8px 12px;
+  color: var(--quiet);
+  cursor: pointer;
+}
+.rate-words > summary:hover {
+  background: var(--band);
+  color: var(--ink);
+}
+.rate-words dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 12px 24px;
+  margin: 0;
+  padding: 4px 12px 12px;
+}
+.rate-words dt {
+  font-weight: 500;
+}
+.rate-words dd {
+  margin: 0;
+  color: var(--quiet);
+}
+
+@container view (max-width: 860px) {
+  .rate-charts {
+    display: block;
+  }
+  .rate-charts > .cd {
+    margin-bottom: 12px;
+  }
+  .rate-windows-table {
+    flex: none;
+    max-height: 320px;
+  }
+}
+/* No room for all labels: every third time stays */
+@container view (max-width: 640px) {
+  .rate-chart.starts .rate-times span:not(:nth-child(3n + 1)),
+  .rate-chart:not(.starts) .rate-times span:nth-child(even) {
+    display: none;
+  }
 }
 
 @media (forced-colors: active) {
   .rate-meter,
-  .rate-line-track,
-  .rate-state {
+  .rate-track {
     border: 1px solid CanvasText;
   }
-  .rate-meter-fill,
-  .rate-line-fill,
-  .rate-swatch {
+  .rate-meter i,
+  .rate-track i,
+  .rate-swatch,
+  .rate-column {
     background-color: Highlight;
     forced-color-adjust: none;
   }

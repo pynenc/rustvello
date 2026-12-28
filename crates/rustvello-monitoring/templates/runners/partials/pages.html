@@ -1,0 +1,7 @@
+{% if pages.has_prev || pages.has_next %}
+<nav class="sys-foot" aria-label="Pages of the list">
+  <span class="q n">Page {{ pages.page }}{% if let Some(all) = pages.total_pages %} of {{ all }}{% endif %}</span>
+  {% if pages.has_prev %}<a class="bt" href="{{ pages_path }}?limit={{ pages.limit }}&amp;page={{ pages.page - 1 }}" rel="prev">Previous page</a>{% endif %}
+  {% if pages.has_next %}<a class="bt" href="{{ pages_path }}?limit={{ pages.limit }}&amp;page={{ pages.page + 1 }}" rel="next">Next page</a>{% endif %}
+</nav>
+{% endif %}

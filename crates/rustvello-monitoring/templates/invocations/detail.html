@@ -1,567 +1,255 @@
-{% extends "base.html" %} {% block title %}Invocation: {{ invocation_id }} —
-Rustvello Monitor{% endblock %} {% block content %}
-<div class="pynmon-container">
-  <div class="row">
-    <div class="col-12">
-      <div class="card pynmon-card">
-        <div
-          class="card-header pynmon-card-header d-flex justify-content-between align-items-center"
-        >
-          <span class="compact-header">
-            <span
-              class="material-icons align-middle me-1"
-              style="font-size: 20px"
-              >assignment</span
-            >
-            Invocation Details
-          </span>
-          <div class="d-flex gap-2">
-            <a href="/invocations" class="btn btn-sm btn-outline-secondary">
-              <span class="material-icons align-middle" style="font-size: 16px"
-                >arrow_back</span
-              >
-              Back
-            </a>
-            <a
-              href="{{ timeline_url }}"
-              id="view-in-timeline-btn"
-              class="btn btn-sm btn-outline-success"
-              title="Zoom to this invocation in the timeline"
-            >
-              <span class="material-icons align-middle" style="font-size: 16px"
-                >zoom_in</span
-              >
-              Zoom to Timeline
-            </a>
-            <a
-              href="/tasks/{{ task_id }}"
-              class="btn btn-sm btn-outline-primary"
-            >
-              <span class="material-icons align-middle" style="font-size: 16px"
-                >task_alt</span
-              >
-              View Task
-            </a>
-            {% if !not_started %}
-            <form
-              method="post"
-              action="/invocations/{{ invocation_id }}/rerun"
-              class="d-inline"
-            >
-              <button
-                type="submit"
-                class="btn btn-sm btn-outline-warning"
-                onclick="return confirm('Register a new identical call. Continue?')"
-              >
-                <span
-                  class="material-icons align-middle"
-                  style="font-size: 16px"
-                  >replay</span
-                >
-                Re-run
-              </button>
-            </form>
-            {% endif %}
-          </div>
-        </div>
-        <div class="card-body pynmon-card-body">
-          <div class="row pynmon-row-compact">
-            <!-- Invocation Info -->
-            <div class="col-md-6">
-              <div class="card pynmon-card">
-                <div class="card-header pynmon-card-header compact-header">
-                  Invocation Information
-                </div>
-                <div class="card-body pynmon-card-body">
-                  <table class="table pynmon-table">
-                    <tbody>
-                      <tr>
-                        <th>Invocation ID:</th>
-                        <td>
-                          <code style="font-size: 11px; word-break: break-all"
-                            >{{ invocation_id }}</code
-                          >
-                        </td>
-                      </tr>
-                      <tr>
-                        <th>Status:</th>
-                        <td>
-                          <span class="badge {{ status_class }}"
-                            >{{ status }}</span
-                          >
-                          {% if is_workflow_defining %}
-                          <span class="badge bg-info text-dark ms-1">Workflow root</span>
-                          {% endif %}
-                          {% if let Some(w) = waiting %}
-                          <div class="small mt-1">{{ w }}</div>
-                          {% endif %}
-                          {% if let Some(w) = rate_wait %}
-                          <div class="small mt-1">
-                            <span class="rate-swatch" aria-hidden="true"></span>
-                            {{ w.text }}
-                            <a href="{{ w.url }}">See the limit</a>
-                          </div>
-                          {% endif %}
-                          {% if let Some(w) = waits_for %}
-                          <details class="small mt-1">
-                            <summary>{{ w.text() }}</summary>
-                            {% for run in w.runs %}
-                            <div>
-                              <a
-                                href="/invocations/{{ run }}"
-                                class="text-decoration-none"
-                                ><code style="font-size: 11px">{{ run }}</code></a
-                              >
-                            </div>
-                            {% endfor %}
-                          </details>
-                          {% endif %}
-                        </td>
-                      </tr>
-                      {% if !around.before.is_empty() %}
-                      <tr>
-                        <th>{% if not_started %}Starts{% else %}Started{% endif %} after:</th>
-                        <td>
-                          {% for run in around.before %}
-                          <div>
-                            <a
-                              href="/invocations/{{ run }}"
-                              class="text-decoration-none"
-                              ><code style="font-size: 11px">{{ run }}</code></a
-                            >
-                          </div>
-                          {% endfor %}
-                          {% if around.more_before > 0 %}
-                          <div class="small">and {{ around.more_before }} more</div>
-                          {% endif %}
-                        </td>
-                      </tr>
-                      {% endif %}
-                      {% if !around.next.is_empty() %}
-                      <tr>
-                        <th>Next:</th>
-                        <td>
-                          {% for step in around.next %}
-                          <div>
-                            <a
-                              href="/invocations/{{ step.invocation_id }}"
-                              class="text-decoration-none"
-                              ><code style="font-size: 11px"
-                                >{{ step.task_id }}</code
-                              ></a
-                            >
-                            <span class="small">{{ step.note() }}</span>
-                          </div>
-                          {% endfor %}
-                          {% if around.more_next > 0 %}
-                          <div class="small">and {{ around.more_next }} more</div>
-                          {% endif %}
-                        </td>
-                      </tr>
-                      {% endif %}
-                      <tr>
-                        <th>Retries:</th>
-                        <td>{{ num_retries }}</td>
-                      </tr>
-                      <tr>
-                        <th>Parent Invocation:</th>
-                        <td>
-                          {% if let Some(pid) = parent_invocation_id %}
-                          <a
-                            href="/invocations/{{ pid }}"
-                            class="text-decoration-none"
-                          >
-                            <code style="font-size: 11px; word-break: break-all"
-                              >{{ pid }}</code
-                            >
-                          </a>
-                          {% else %}
-                          <span class="text-muted">None</span>
-                          {% endif %}
-                        </td>
-                      </tr>
-                      <tr>
-                        <th>Workflow:</th>
-                        <td>
-                          {% if let Some(wt) = workflow_type %}
-                          <a
-                            href="/workflows/{{ wt }}"
-                            class="text-decoration-none"
-                            title="View workflow type"
-                          >
-                            <span
-                              class="badge bg-info text-dark"
-                              style="font-size: 11px"
-                              >{{ wt }}</span
-                            >
-                          </a>
-                          {% if let Some(wid) = workflow_id %}
-                          <a
-                            href="/workflows/{{ wt }}/{{ wid }}"
-                            class="text-decoration-none ms-1"
-                            title="View workflow run"
-                          >
-                            <code
-                              style="
-                                font-size: 10px;
-                                background: #e9ecef;
-                                padding: 1px 4px;
-                                border-radius: 2px;
-                              "
-                              >{{ wid }}</code
-                            >
-                          </a>
-                          {% if let Some(workflow_timeline) = workflow_timeline_url %}
-                          <a
-                            href="{{ workflow_timeline }}"
-                            class="btn btn-sm btn-outline-success ms-1 py-0 px-1"
-                            title="Open workflow run in timeline"
-                          >
-                            <span class="material-icons align-middle" style="font-size: 13px">timeline</span>
-                          </a>
-                          {% endif %}
-                          {% endif %} {% else %}
-                          <span class="text-muted">None</span>
-                          {% endif %}
-                        </td>
-                      </tr>
-                      {% if let Some(c) = created_at %}
-                      <tr>
-                        <th>Created At:</th>
-                        <td>{{ c }}</td>
-                      </tr>
-                      {% endif %} {% if let Some(c) = completed_at %}
-                      <tr>
-                        <th>Completed At:</th>
-                        <td>{{ c }}</td>
-                      </tr>
-                      {% endif %} {% if let Some(d) = duration %}
-                      <tr>
-                        <th>Duration:</th>
-                        <td>{{ d }}</td>
-                      </tr>
-                      {% endif %}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-
-            <!-- Call & Task Info -->
-            <div class="col-md-6">
-              <div class="card pynmon-card">
-                <div class="card-header pynmon-card-header compact-header">
-                  Call &amp; Task Information
-                </div>
-                <div class="card-body pynmon-card-body">
-                  <table class="table pynmon-table">
-                    <tbody>
-                      <tr>
-                        <th>Call ID:</th>
-                        <td>
-                          <code style="font-size: 11px; word-break: break-all"
-                            >{{ call_id }}</code
-                          >
-                        </td>
-                      </tr>
-                      <tr>
-                        <th>Task:</th>
-                        <td>
-                          <a
-                            href="/tasks/{{ task_id }}"
-                            class="text-decoration-none"
-                            >{{ task_id }}</a
-                          >
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Arguments + Result/Exception -->
-          <div class="row pynmon-row-compact">
-            <div class="col-md-6">
-              <div class="card pynmon-card">
-                <div class="card-header pynmon-card-header compact-header">
-                  Arguments
-                </div>
-                <div class="card-body pynmon-card-body">
-                  {% if !arguments.is_empty() %}
-                  <table class="table pynmon-table">
-                    <tbody>
-                      {% for arg in arguments %}
-                      <tr>
-                        <th>{{ arg.0 }}:</th>
-                        <td>
-                          <code style="font-size: 11px">{{ arg.1.text }}</code>
-                          {% if let Some(link) = arg.1.link %}
-                          <a href="{{ link }}" target="_blank" rel="noopener" class="small ms-1">load full value</a>
-                          {% endif %}
-                        </td>
-                      </tr>
-                      {% endfor %}
-                    </tbody>
-                  </table>
-                  {% else %}
-                  <p class="text-muted mb-0">No arguments provided</p>
-                  {% endif %}
-                </div>
-              </div>
-            </div>
-
-            <div class="col-md-6">
-              <div class="card pynmon-card">
-                <div class="card-header pynmon-card-header compact-header">
-                  Result / Exception
-                </div>
-                <div class="card-body pynmon-card-body">
-                  {% if let Some(r) = result %}
-                  <h6 class="text-success">Result:</h6>
-                  <div class="result-container">
-                    <pre class="result-content mb-0"><code>{{ r.text }}</code></pre>
-                  </div>
-                  {% if let Some(link) = r.link %}
-                  <a href="{{ link }}" target="_blank" rel="noopener" class="small">load full value</a>
-                  {% endif %}
-                  {% endif %} {% if let Some(e) = error %}
-                  <h6 class="text-danger">Exception:</h6>
-                  <div class="result-container">
-                    <pre class="result-content mb-0"><code>{{ e }}</code></pre>
-                  </div>
-                  {% endif %} {% if result.is_none() && error.is_none() %}
-                  <p class="text-muted mb-0">
-                    No result or exception available.
-                  </p>
-                  {% endif %}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Status Timeline -->
-          <div class="row pynmon-row-compact">
-            <div class="col-12">
-              <div class="card pynmon-card">
-                <div class="card-header pynmon-card-header compact-header">
-                  Status Timeline
-                </div>
-                <div class="card-body pynmon-card-body">
-                  {% if !history.is_empty() %}
-                  <div class="timeline compact-timeline">
-                    {% for entry in history %}
-                    <div class="timeline-item compact-timeline-item">
-                      <div
-                        class="timeline-marker {{ entry.status_class }}"
-                      ></div>
-                      <div class="timeline-content compact-timeline-content">
-                        <div class="timeline-title compact-timeline-title">
-                          <span class="badge {{ entry.status_class }}"
-                            >{{ entry.status }}</span
-                          >
-                        </div>
-                        <div class="timeline-date metadata-text">
-                          {{ entry.timestamp }}
-                        </div>
-                        {% if let Some(rid) = entry.runner_id %}
-                        <div
-                          class="timeline-runner-info"
-                          style="
-                            font-size: 11px;
-                            margin-top: 6px;
-                            background: #f8f9fa;
-                            padding: 8px;
-                            border-radius: 4px;
-                            border-left: 3px solid #6c757d;
-                          "
-                        >
-                          <strong style="color: #495057">Runner:</strong>
-                          {% if let Some(rcls) = entry.runner_cls %}
-                          <span
-                            class="badge bg-secondary"
-                            style="font-size: 9px; margin-right: 3px"
-                            >{{ rcls }}</span
-                          >
-                          {% endif %}
-                          {% if let Some(lang) = entry.runner_language %}
-                          <span
-                            class="badge language-badge language-{{ lang }}"
-                            style="font-size: 9px; margin-right: 3px"
-                            >{{ lang }}</span
-                          >
-                          {% endif %}
-                          <a
-                            href="/runners/{{ rid }}"
-                            class="text-decoration-none"
-                            title="View runner details"
-                          >
-                            <code
-                              style="
-                                font-size: 10px;
-                                background: #e9ecef;
-                                padding: 1px 4px;
-                                border-radius: 2px;
-                                color: #0d6efd;
-                              "
-                              >{{ rid }}</code
-                            >
-                          </a>
-                          {% if let Some(host) = entry.hostname %}
-                          <br />
-                          <small style="color: #6c757d">
-                            {{ host }}{% if let Some(p) = entry.pid %}:{{ p }}{%
-                            endif %} {% if let Some(tid) = entry.thread_id %}
-                            thread:{{ tid }}{% endif %}
-                          </small>
-                          {% endif %} {% if let Some(pcls) =
-                          entry.parent_runner_cls %}
-                          <br />
-                          <small style="color: #6c757d"
-                            >↑ {{ pcls }} {% if let Some(prid) =
-                            entry.parent_runner_id %}
-                            <a
-                              href="/runners/{{ prid }}"
-                              class="text-decoration-none"
-                              style="font-size: 10px; color: #0d6efd"
-                              >{{ prid }}</a
-                            >
-                            {% endif %}
-                          </small>
-                          {% endif %}
-                        </div>
-                        {% endif %} {% if let Some(m) = entry.message %}
-                        <div class="timeline-text data-text">{{ m }}</div>
-                        {% endif %}
-                      </div>
-                    </div>
-                    {% endfor %}
-                  </div>
-                  {% else %}
-                  <p class="text-muted">No history available.</p>
-                  {% endif %}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Quick Links -->
-          <div class="row pynmon-row-compact">
-            <div class="col-12">
-              <div class="d-flex gap-2">
-                <a
-                  href="/invocations/{{ invocation_id }}/history"
-                  class="btn btn-sm btn-outline-secondary"
-                >
-                  <span
-                    class="material-icons align-middle me-1"
-                    style="font-size: 16px"
-                    >history</span
-                  >
-                  History JSON
-                </a>
-                <a
-                  href="/invocations/{{ invocation_id }}/api"
-                  class="btn btn-sm btn-outline-secondary"
-                >
-                  <span
-                    class="material-icons align-middle me-1"
-                    style="font-size: 16px"
-                    >api</span
-                  >
-                  API JSON
-                </a>
-              </div>
-            </div>
-          </div>
-
-          <!-- Family Tree -->
-          <div class="row pynmon-row-compact">
-            <div class="col-12">
-              <div class="card pynmon-card">
-                <div class="card-header pynmon-card-header compact-header">
-                  Family Tree
-                </div>
-                <div
-                  class="card-body pynmon-card-body"
-                  id="ft-detail-body"
-                  hx-get="/invocations/{{ invocation_id }}/family-tree"
-                  hx-trigger="load"
-                  hx-swap="innerHTML"
-                >
-                  <p class="text-muted">Loading family tree...</p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+{% extends "base.html" %}
+{% block title %}{% if let Some(run) = run %}{{ run.task }} {{ run.short }}{% else %}Run {{ id }}{% endif %} · Rustvello{% endblock %}
+{% block extra_css %}<link href="/static/css/run_page.css" rel="stylesheet" />{% endblock %}
+{% block extra_head %}<script src="/static/js/run_page.js" defer></script>{% endblock %}
+{% block content %}
+{% if let Some(problem) = problem %}
+<div class="dn">
+  <div class="hd"><a href="/invocations">Runs</a><span class="q">/</span><h1>Run not shown</h1></div>
+  <div class="cd"><p class="empty">{{ problem }} <a href="/invocations">See all runs</a></p></div>
+</div>
+{% endif %}
+{% if let Some(run) = run %}
+<div id="run" class="dn rp"{% if run.is_open %} data-refresh="5"{% endif %}>
+  <div class="hd">
+    <a href="/invocations">Runs</a><span class="q">/</span>
+    <h1><a href="/tasks/{{ run.task_id }}" title="{{ run.task_id }}">{{ run.task }}</a></h1>
+    <span class="pill {{ run.state_class }}" title="{{ run.stored }}"><i></i>{{ run.state }}</span>
+    <span class="rp-id"><span class="m" title="{{ run.id }}">{{ run.short }}</span><button type="button" class="cp" data-copy="{{ run.id }}" title="Copy {{ run.id }}" aria-label="Copy the id">⧉</button></span>
+    <span class="f">{{ run.fact }}</span>
+    <span class="sp"></span>
+    <a class="bt" href="{{ run.timeline_url }}">Show in timeline</a>
+    <a class="bt" href="/log-explorer?log=invocation:{{ run.id }}" title="This run in the log page; paste its log lines there">Logs</a>
+    <details class="mn right">
+      <summary class="bt">JSON</summary>
+      <div>
+        <a href="/invocations/{{ run.id }}/investigation">Everything about this run</a>
+        <a href="/invocations/{{ run.id }}/api">State and ids</a>
+        <a href="/invocations/{{ run.id }}/history">Status history</a>
       </div>
+    </details>
+    {% if run.can_rerun %}
+    <form method="post" action="/invocations/{{ run.id }}/rerun" onsubmit="return confirm('Put this run into the queue again?')">
+      <button class="bt p" type="submit">Run again</button>
+    </form>
+    {% endif %}
+  </div>
+
+  {% for problem in run.problems %}
+  <p class="note">{{ problem }}</p>
+  {% endfor %}
+
+  {% if let Some(life) = run.life %}
+  <section class="cd rp-life" aria-label="The whole life of the run">
+    <div class="marks words">
+      {% for mark in life.labels %}<span class="{{ mark.edge }}" style="left:{{ mark.left }}%">{{ mark.text }}</span>{% endfor %}
+    </div>
+    <div class="trk big" role="img" aria-label="The whole life of the run: {{ run.fact }}">
+      {% for bar in life.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}
+    </div>
+    <div class="marks times n">
+      {% for mark in life.times %}<span class="{{ mark.edge }}" style="left:{{ mark.left }}%">{{ mark.text }}</span>{% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  <div class="cols">
+    <div class="main">
+      {% if let Some(error) = run.error %}
+      <section class="cd">
+        <h2>Error</h2>
+        <div class="js bad rp-error"><b>{{ error.kind }}</b>
+{{ error.message }}</div>
+        {% if let Some(traceback) = error.traceback %}
+        <details class="fold" id="traceback">
+          <summary>Traceback, {{ traceback.0 }}</summary>
+          <pre class="js">{{ traceback.1 }}</pre>
+        </details>
+        {% endif %}
+        <p class="foot q">{{ error.from }}. <a href="{{ error.others_url }}">Failed runs of this task</a></p>
+      </section>
+      {% endif %}
+
+      {% if !run.waits.is_empty() %}
+      <section class="cd" id="waits-now">
+        <h2>Waits now</h2>
+        {% for line in run.waits %}
+        <p class="foot">{{ line.text }}{% if let Some(link) = line.link %} <a href="{{ link.1 }}">{{ link.0 }}</a>{% endif %}</p>
+        {% endfor %}
+        {% if !run.waited.is_empty() %}
+        <p class="foot">
+          {% for link in run.waited %}
+          <a class="one" href="/invocations/{{ link.id }}">{{ link.task }} <span class="m" title="{{ link.id }}">{{ link.short }}</span></a>
+          {% endfor %}
+          {% if run.waited_more > 0 %}<a href="/invocations/{{ run.id }}/api">and {{ run.waited_more }} more, as JSON</a>{% endif %}
+        </p>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      <section class="cd">
+        <h2>Status history <span class="q">{{ run.history_fact }}</span></h2>
+        {% if run.rows.is_empty() %}
+        <p class="empty">No state is stored yet.</p>
+        {% else %}
+        <div class="rp-box">
+          <table class="rp-states">
+            <thead><tr><th class="r">#</th><th>Status</th><th title="UTC">Time</th><th class="r">Stayed</th><th class="bar"><span class="visually-hidden">Share</span></th><th>Worker</th><th class="why">Why</th></tr></thead>
+            <tbody>
+              {% for row in run.rows %}
+              {% if row.gap > 0 %}
+              <tr class="gap"><td>{{ row.gap }} states are left out here. <a href="/invocations/{{ run.id }}/history">All of them as JSON</a></td></tr>
+              {% endif %}
+              <tr{% if row.begins %} class="begins"{% endif %}>
+                <td class="q n r">{{ row.number }}</td>
+                <td><span class="st {{ row.class }}" title="{{ row.stored }}"><i></i>{{ row.word }}</span></td>
+                <td class="n" title="{{ row.time_full }}">{{ row.time }}</td>
+                <td class="n r">{{ row.stayed }}{% if loop.last && run.is_open %} <span class="q">so far</span>{% endif %}</td>
+                <td class="bar">{% if let Some(width) = row.bar %}<i class="{{ row.class }}" style="width:{{ width }}%"></i>{% endif %}</td>
+                <td class="who"{% if let Some(worker) = row.worker %} title="{{ worker.title }}"{% endif %}>{% if let Some(worker) = row.worker %}{% if worker.has_page %}<a href="/runners/{{ worker.id }}">{% if worker.host.is_empty() %}{{ worker.short }}{% else %}{{ worker.host }} {{ worker.place }}{% endif %}</a> <span class="m q" title="{{ worker.slot }}">{{ worker.short }}</span><button type="button" class="cp" data-copy="{{ worker.id }}" title="Copy {{ worker.id }}" aria-label="Copy the id">⧉</button>{% else %}{{ worker.host }} {{ worker.place }}{% endif %}{% else %}<span class="q">–</span>{% endif %}</td>
+                <td class="why" title="{{ row.why_title }}">{{ row.why }}{% if let Some(link) = row.started_by %} <a href="/invocations/{{ link.id }}">{{ link.task }} <span class="m" title="{{ link.id }}">{{ link.short }}</span></a><button type="button" class="cp" data-copy="{{ link.id }}" title="Copy {{ link.id }}" aria-label="Copy the id">⧉</button>{% endif %}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+
+      <section class="cd">
+        <h2>Parent and children <span class="q">{{ run.family.fact }}</span></h2>
+        {% if !run.family.rows.is_empty() %}
+        <div class="rp-box">
+          <table class="rp-family">
+            <thead><tr><th>Run</th><th>State</th><th class="id">Id</th><th class="r">Took</th><th class="life">Life</th></tr></thead>
+            <tbody>
+              {% for row in run.family.rows %}
+              <tr{% if row.is_this %} class="sel" aria-current="true"{% endif %}>
+                <td class="d{{ row.depth }}" title="{{ row.task_id }} {{ row.arguments }}">{% if row.is_this %}<b>{{ row.link.task }}</b>{% else %}<a href="/invocations/{{ row.link.id }}">{{ row.link.task }}</a>{% endif %} <span class="q">{{ row.arguments }}</span></td>
+                <td><span class="st {{ row.state_class }}"><i></i>{{ row.state }}</span></td>
+                <td class="id"><span class="m" title="{{ row.link.id }}">{{ row.link.short }}</span><button type="button" class="cp" data-copy="{{ row.link.id }}" title="Copy {{ row.link.id }}" aria-label="Copy the id">⧉</button></td>
+                <td class="r n">{{ row.took }}</td>
+                <td class="life"><div class="trk">{% for bar in row.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div></td>
+              </tr>
+              {% endfor %}
+              {% if let Some(rest) = run.family.rest %}
+              <tr class="gap"><td><a href="{{ rest.1 }}">{{ rest.0 }}</a></td></tr>
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+    </div>
+
+    <div class="aside">
+      {% if let Some(arguments) = run.arguments %}
+      <section class="cd">
+        <h2>Arguments</h2>
+        {% if arguments.is_empty() %}
+        <p class="empty">none</p>
+        {% else %}
+        <dl class="kv">
+          {% for value in arguments %}
+          <dt title="{{ value.name }}">{{ value.name }}</dt>
+          {% if let Some(full) = value.full %}
+          <dd class="long"><details id="argument-{{ value.name }}"><summary class="m">{{ value.text }}</summary><pre class="js">{{ full }}</pre></details></dd>
+          {% else %}
+          <dd class="m" title="{{ value.text }}">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</dd>
+          {% endif %}
+          {% endfor %}
+        </dl>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      {% if let Some(value) = run.result %}
+      <section class="cd">
+        <h2>Result <span class="q">{{ value.size }}</span></h2>
+        {% if let Some(full) = value.full %}
+        <details class="fold" id="result"><summary class="m">{{ value.text }}</summary><pre class="js">{{ full }}</pre></details>
+        {% else %}
+        <pre class="js">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</pre>
+        {% endif %}
+      </section>
+      {% else if run.state == "Success" %}
+      <section class="cd"><h2>Result</h2><p class="empty">No result is stored.</p></section>
+      {% endif %}
+
+      {% if let Some(value) = run.carry %}
+      <section class="cd">
+        <h2>Kept for the next attempt <span class="q">{{ value.size }}</span></h2>
+        {% if let Some(full) = value.full %}
+        <details class="fold" id="carry"><summary class="m">{{ value.text }}</summary><pre class="js">{{ full }}</pre></details>
+        {% else %}
+        <pre class="js">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</pre>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      {% if !run.steps.before.is_empty() || !run.steps.next.is_empty() %}
+      <section class="cd">
+        <h2>Steps <span class="q">joined with then or when_all</span></h2>
+        {% if !run.steps.before.is_empty() %}
+        <p class="foot"><span class="q">{{ run.steps.before_word }}</span>
+          {% for link in run.steps.before %}
+          <a class="one" href="/invocations/{{ link.id }}"><span class="m" title="{{ link.id }}">{{ link.short }}</span></a>
+          {% endfor %}
+          {% if run.steps.more_before > 0 %}<span class="q">and {{ run.steps.more_before }} more</span>{% endif %}
+        </p>
+        {% endif %}
+        {% if !run.steps.next.is_empty() %}
+        <p class="foot"><span class="q">Next</span>
+          {% for link in run.steps.next %}
+          <span class="one"><a href="/invocations/{{ link.id }}">{{ link.task }} <span class="m" title="{{ link.id }}">{{ link.short }}</span></a> <span class="q">{{ link.note }}</span></span>
+          {% endfor %}
+          {% if run.steps.more_next > 0 %}<span class="q">and {{ run.steps.more_next }} more</span>{% endif %}
+        </p>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      <section class="cd">
+        <h2>Task options</h2>
+        {% if let Some(options) = run.options %}
+        <dl class="kv">
+          {% for option in options %}
+          <dt>{{ option.0 }}</dt><dd title="{{ option.1 }}">{{ option.1 }}</dd>
+          {% endfor %}
+        </dl>
+        {% else %}
+        <p class="empty">not known here: the monitor was started without the options of this task</p>
+        {% endif %}
+      </section>
+
+      <section class="cd">
+        <h2>Ids</h2>
+        <dl class="kv">
+          <dt>Run</dt>
+          <dd><span class="m" title="{{ run.id }}">{{ run.short }}</span><button type="button" class="cp" data-copy="{{ run.id }}" title="Copy {{ run.id }}">⧉</button></dd>
+          {% if let Some(workflow) = run.workflow %}
+          <dt>Workflow</dt>
+          <dd><a class="m" href="/workflows/{{ workflow.task_id }}/{{ workflow.id }}" title="{{ workflow.id }}">{{ workflow.short }}</a><button type="button" class="cp" data-copy="{{ workflow.id }}" title="Copy {{ workflow.id }}">⧉</button> <a href="/workflows/{{ workflow.task_id }}" title="{{ workflow.task_id }}">{{ workflow.task }}</a>{% if workflow.is_root %} <span class="q">this run is its root</span>{% endif %}</dd>
+          <dt></dt>
+          <dd><a href="{{ workflow.timeline_url }}">Workflow in the timeline</a></dd>
+          {% endif %}
+          {% if let Some(call) = run.call %}
+          <dt>Call</dt>
+          <dd><a class="m" href="{{ call.url }}" title="{{ call.id }}">{{ call.short }}</a><button type="button" class="cp" data-copy="{{ call.id }}" title="Copy {{ call.id }}">⧉</button> <span class="q">same task, same arguments</span></dd>
+          {% endif %}
+        </dl>
+      </section>
     </div>
   </div>
 </div>
 
-<script>
-  // --- Family tree interactivity on detail page ---
-  (function () {
-    var ftBody = document.getElementById("ft-detail-body");
-    if (!ftBody) return;
-
-    // Wait for HTMX to load the SVG, then set up event handlers
-    var observer = new MutationObserver(function () {
-      var ftSvg =
-        ftBody.querySelector("#ft-svg") || ftBody.querySelector("svg");
-      if (!ftSvg) return;
-      initDetailFtHover(ftSvg);
-    });
-    observer.observe(ftBody, { childList: true, subtree: true });
-
-    function initDetailFtHover(root) {
-      var group = root.querySelector("#ft-group");
-      if (!group) return;
-
-      root.querySelectorAll(".ft-node").forEach(function (node) {
-        // Hover: highlight direct relations
-        node.addEventListener("mouseenter", function () {
-          var id = node.getAttribute("data-inv-id");
-          if (!id) return;
-          group.classList.add("ft-hover");
-          node.classList.add("ft-related");
-          // Highlight connected edges and their endpoint nodes
-          group.querySelectorAll(".ft-edge").forEach(function (edge) {
-            if (
-              edge.getAttribute("data-parent-id") === id ||
-              edge.getAttribute("data-child-id") === id
-            ) {
-              edge.classList.add("ft-related");
-              var otherId =
-                edge.getAttribute("data-parent-id") === id
-                  ? edge.getAttribute("data-child-id")
-                  : edge.getAttribute("data-parent-id");
-              var other = group.querySelector(
-                '.ft-node[data-inv-id="' + otherId + '"]',
-              );
-              if (other) other.classList.add("ft-related");
-            }
-          });
-        });
-
-        node.addEventListener("mouseleave", function () {
-          group.classList.remove("ft-hover");
-          group.querySelectorAll(".ft-related").forEach(function (el) {
-            el.classList.remove("ft-related");
-          });
-        });
-
-        // Click: navigate to clicked invocation's detail page
-        node.addEventListener("click", function (e) {
-          e.preventDefault();
-          var id = node.getAttribute("data-inv-id");
-          if (id)
-            window.location.href = "/invocations/" + encodeURIComponent(id);
-        });
-      });
-    }
-  })();
-</script>
+{# Not in the part that refreshes: an open drawing stays as it is. panel.js loads it. #}
+<div class="dn rp">
+  <details class="cd rp-tree" id="family-tree">
+    <summary><b>Family tree</b> <span class="q">from the first run of the family, as a drawing</span></summary>
+    <div class="rl-tools" data-tree-tools></div>
+    <div class="rl-draw" data-tree="/invocations/{{ run.id }}/family-tree"><a href="/invocations/{{ run.id }}/family-tree">Open the drawing</a></div>
+  </details>
+</div>
+{% endif %}
 {% endblock %}

@@ -1,59 +1,78 @@
 {% extends "base.html" %}
-{% block title %}Events - Rustvello Monitor{% endblock %}
+{% block title %}Events · Rustvello{% endblock %}
 {% block content %}
-<div class="pynmon-container">
-  <h2 class="h4 mb-2 text-primary"><span class="material-icons align-middle me-2">bolt</span>Events</h2>
-  <section class="list-filter-bar mb-2" aria-label="Event filters">
-    <div class="monitor-filter-header">
-      <button class="list-filter-toggle" type="button" data-bs-toggle="collapse" data-bs-target="#event-filter-fields" aria-expanded="false" aria-controls="event-filter-fields">
-        <span class="d-inline-flex align-items-center gap-2"><span class="material-icons">tune</span><strong>Filters</strong></span>
-        <span class="material-icons list-filter-chevron">expand_more</span>
-      </button>
-      {% include "components/filter_summary.html" %}
+<div class="dn" id="events-list"{% if live %} data-refresh="5"{% endif %}>
+  <div class="hd">
+    <h1>Events</h1>
+    <span class="f n">{{ fact }}</span>
+    <span class="sp"></span>
+    {% if live %}<span class="q">updates every 5 s</span>{% else if monitoring_available %}<a class="bt" href="/events">Newest events</a>{% endif %}
+  </div>
+  <section class="cd evt-card" aria-label="Events">
+    <div class="evt-bar">
+      <details class="mn">
+        <summary class="evt-pick">Filters</summary>
+        <div>
+          <form action="/events" method="get">
+            <label>Code <input type="text" name="event_code" value="{{ event_code }}" placeholder="every code" list="event-codes"></label>
+            <datalist id="event-codes">{% for code in codes %}<option value="{{ code }}"></option>{% endfor %}</datalist>
+            <label>Runs
+              <select name="triggered">
+                <option value="only"{% if triggered_only %} selected{% endif %}>only events that started a run</option>
+                <option value="all"{% if !triggered_only %} selected{% endif %}>every event</option>
+              </select>
+            </label>
+            <label>Conditions
+              <select name="matched">
+                <option value="all"{% if !matched_only %} selected{% endif %}>every event</option>
+                <option value="only"{% if matched_only %} selected{% endif %}>only events that met a condition</option>
+              </select>
+            </label>
+            <label>On one page
+              <select name="limit">
+                {% for size in page_sizes %}<option value="{{ size }}"{% if pagination.limit == *size %} selected{% endif %}>{{ size }} events</option>{% endfor %}
+              </select>
+            </label>
+            <button class="bt p" type="submit">Show</button>
+          </form>
+        </div>
+      </details>
+      <div class="evt-words" aria-label="Filters in use">
+        {% for filter in filter_summary %}<span class="evt-word" title="{{ filter.label }}: {{ filter.value }}"><span class="q">{{ filter.label }}</span><span class="evt-value">{{ filter.value }}</span><a href="{{ filter.remove_url }}" aria-label="Remove the filter {{ filter.label }} {{ filter.value }}" title="Remove this filter">×</a></span>{% endfor %}
+      </div>
     </div>
-    <div class="collapse" id="event-filter-fields">
-      <form method="get" class="list-filter-grid">
-        <div><label class="form-label" for="event_code">Event code</label><input id="event_code" class="form-control form-control-sm" name="event_code" value="{{ event_code }}" placeholder="All event codes"></div>
-        <div><label class="form-label" for="event_triggered">Triggered</label><select id="event_triggered" class="form-select form-select-sm" name="triggered"><option value="only" {% if triggered_filter == "only" %}selected{% endif %}>Only triggered</option><option value="all" {% if triggered_filter == "all" %}selected{% endif %}>All events</option></select></div>
-        <div><label class="form-label" for="event_matched">Matched</label><select id="event_matched" class="form-select form-select-sm" name="matched"><option value="all" {% if matched_filter == "all" %}selected{% endif %}>All events</option><option value="only" {% if matched_filter == "only" %}selected{% endif %}>Only matched</option></select></div>
-        <div><label class="form-label" for="event_limit">Page size</label><select id="event_limit" class="form-select form-select-sm" name="limit"><option value="25" {% if pagination.limit == 25 %}selected{% endif %}>25</option><option value="50" {% if pagination.limit == 50 %}selected{% endif %}>50</option><option value="100" {% if pagination.limit == 100 %}selected{% endif %}>100</option><option value="200" {% if pagination.limit == 200 %}selected{% endif %}>200</option></select></div>
-        <button class="btn btn-sm btn-primary monitor-filter-submit" type="submit">Apply</button>
-      </form>
+    {% if !monitoring_available %}
+    <p class="empty">This app keeps no events that the monitor can read: it has no trigger store, or the store did not answer. <a href="/settings">See the settings</a></p>
+    {% else if events.is_empty() %}
+    <p class="empty">{% if has_filter %}No stored event fits these filters. <a href="{{ all_url }}">Show every event</a>{% else %}No event is stored. An event appears here when your code sends one. <a href="/tasks">See the tasks</a>{% endif %}</p>
+    {% else %}
+    <div class="tw">
+      <table class="t evt-table">
+        <colgroup><col class="c-id"><col class="c-code"><col class="c-time"><col><col class="c-num"><col class="c-num"><col class="c-sender"><col class="c-act"></colgroup>
+        <thead><tr>
+          <th>Event</th><th>Code</th><th title="UTC">Time</th>
+          <th title="The place of each event between the first and the last one of this page"><div class="evt-ends"><span class="n">{{ first }}</span><span class="n">{{ last }}</span></div></th>
+          <th class="r" title="Conditions that it met">Matched</th><th class="r" title="Runs that it started">Started</th><th>Sent by</th><th class="r" aria-label="Links"></th>
+        </tr></thead>
+        <tbody>
+          {% for event in events %}
+          <tr data-href="{{ event.url }}">
+            <td title="{{ event.event_id }}"><a class="m" href="{{ event.url }}">{{ event.short_id }}</a><button type="button" class="cp" data-copy="{{ event.event_id }}" title="Copy {{ event.event_id }}" aria-label="Copy the id">⧉</button></td>
+            <td title="{{ event.event_code }}">{{ event.event_code }}</td>
+            <td class="n" title="{{ event.time_full }}">{{ event.time }}</td>
+            <td title="{{ event.time_full }}"><div class="evt-line"><i class="evt-at" style="left:{{ event.left }}%"></i></div></td>
+            <td class="r n{% if event.matched_count == 0 %} q{% endif %}" title="{{ event.matched_title }}">{{ event.matched_count }}</td>
+            <td class="r n" title="{{ event.started_title }}">{% if let Some(url) = event.started_url %}<a href="{{ url }}">{{ event.started_count }}</a>{% else %}<span class="q">0</span>{% endif %}</td>
+            <td title="{{ event.sender.title }}">{% if let Some(url) = event.sender.run_url %}<a class="wf-ink" href="{{ url }}">{{ event.sender.words }}</a>{% else %}<span class="q">{{ event.sender.words }}</span>{% endif %}</td>
+            <td class="r"><a class="wf-act" href="{{ event.timeline_url }}" title="Show the event and its runs in the timeline">Timeline</a> <a class="wf-act" href="{{ event.url }}/trace" title="Where it came from and what it started, as JSON">Trace</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
     </div>
+    <p class="qu-more n">{{ page_words }}</p>
+    {% endif %}
+    {% include "components/pager.html" %}
   </section>
-  {% if !monitoring_available %}
-  <div class="alert alert-secondary">Event monitoring is not supported by this trigger store.</div>
-  {% else if events.is_empty() %}
-  <p class="text-muted">No events found.</p>
-  {% else %}
-  <div class="monitor-stats-row mb-2" aria-label="Events on this page">
-    <span><strong>{{ stats.rendered }}</strong> shown</span>
-    <span><strong>{{ stats.matched }}</strong> matched</span>
-    <span><strong>{{ stats.triggered }}</strong> triggered</span>
-    <span><strong>{{ stats.external }}</strong> external</span>
-  </div>
-  <div class="table-responsive">
-    <table class="table table-hover pynmon-table">
-      <thead><tr><th>Event</th><th>Code</th><th>Time</th><th>Matched</th><th>Triggered</th><th>Emitter</th><th>Actions</th></tr></thead>
-      <tbody>
-      {% for event in events %}
-            <tr class="monitor-temporal-row" style="--time-left: {{ event.left_percent }}%; --time-width: {{ event.width_percent }}%">
-          <td><a href="/events/{{ event.event_id }}"><code>{{ event.event_id }}</code></a></td>
-          <td>{{ event.event_code }}</td>
-          <td>{{ event.timestamp }}</td>
-          <td>{% if event.matched %}<span class="badge bg-info text-dark">{{ event.matched_count }} matched</span>{% else %}<span class="text-muted">No</span>{% endif %}</td>
-          <td>{% if event.triggered %}<span class="badge bg-success">{{ event.triggered_count }} triggered</span>{% else %}<span class="text-muted">No</span>{% endif %}</td>
-          <td>{% if let Some(id) = event.emitted_by_invocation_id %}<a href="/invocations/{{ id }}"><code>{{ id }}</code></a>{% else %}<span class="text-muted">External</span>{% endif %}</td>
-          <td class="monitor-actions">
-            <a class="btn btn-sm btn-outline-success" href="{{ event.timeline_url }}" title="Open event context in timeline"><span class="material-icons">timeline</span></a>
-            <a class="btn btn-sm btn-outline-secondary" href="/events/{{ event.event_id }}/trace" title="Open event trace JSON"><span class="material-icons">account_tree</span></a>
-          </td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% include "components/pagination.html" %}
-  {% endif %}
 </div>
 {% endblock %}

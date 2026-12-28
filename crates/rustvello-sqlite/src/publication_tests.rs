@@ -180,7 +180,10 @@ async fn real_sql_write_errors_rollback_recovery_retry_completion_and_preserve_l
         };
         db.conn.lock().unwrap().execute_batch(sql).unwrap();
         let change = match operation {
-            "retry" => PublicationChange::Retry(s.route.clone()),
+            "retry" => PublicationChange::Retry {
+                route: s.route.clone(),
+                error: None,
+            },
             "recover" => PublicationChange::Recover {
                 status: InvocationStatus::RunningRecovery,
                 stale_after_seconds: 0,
@@ -359,7 +362,11 @@ async fn a_late_claim_does_not_start_the_retry_before_its_delay() {
     let delay = Duration::from_millis(300);
     for change in [
         PublicationChange::Status(InvocationStatus::Running),
-        PublicationChange::DelayedRetry { route, delay },
+        PublicationChange::DelayedRetry {
+            route,
+            delay,
+            error: None,
+        },
     ] {
         publication.change(&id, &fast, change, true).await.unwrap();
     }

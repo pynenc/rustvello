@@ -256,6 +256,7 @@ async fn a_signal_does_not_shorten_the_backoff_of_a_retry() {
     w.change(PublicationChange::DelayedRetry {
         route: submission().route,
         delay: HOUR,
+        error: None,
     })
     .await
     .unwrap();

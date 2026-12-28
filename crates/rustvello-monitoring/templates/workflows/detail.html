@@ -1,67 +1,82 @@
 {% extends "base.html" %}
-{% block title %}Workflow: {{ workflow_type }} - Rustvello Monitor{% endblock %}
+{% block title %}{{ name }} · Workflows · Rustvello{% endblock %}
 {% block content %}
-<div class="container-fluid workflow-detail-page" data-workflow-comparison>
-  <header class="workflow-heading">
-    <div><a href="/workflows" class="small text-secondary">Workflows</a><h2 class="h4 text-primary">{{ workflow_type }}</h2></div>
-    <a href="/tasks/{{ workflow_task_id }}" class="btn btn-sm btn-outline-secondary">Task details</a>
-  </header>
-  <section aria-label="Workflow Details" class="workflow-summary">
-    <span><strong>{{ total_runs }}</strong> recorded runs</span>
-    <span><strong>{{ workflow_histograms.len() }}</strong> selected</span>
-    <span title="Shared occupancy and elapsed-time axes">Elapsed time &middot; shared task and worker scales</span>
-  </section>
-  <form method="get" id="workflow-selection-form">
+<div class="dn wf-page" data-workflow-comparison>
+  <div class="hd">
+    <h1 title="{{ workflow_type }}">{{ name }}</h1>
+    <span class="f n">workflow, {{ fact }}</span>
+    <span class="sp"></span>
+    <a class="bt" href="/workflows">All workflows</a>
+    <a class="bt" href="/tasks/{{ workflow_type }}">Task</a>
+    <a class="bt" href="{{ runs_url }}">Runs</a>
+    <a class="bt" href="{{ timeline_url }}">Timeline</a>
+  </div>
+  <form method="get" id="workflow-selection-form" class="cd">
     <input type="hidden" name="histogram_workflow" id="workflow-selection-input" value="{{ selected_workflow_ids }}">
     <input type="hidden" name="histogram_status" value="{{ histogram_status }}">
     <input type="hidden" name="limit" value="{{ limit }}">
-    <div class="workflow-toolbar">
-      <h3 id="workflow-runs-title" class="h6 mb-0">Workflow Runs</h3>
-      <label class="small">Per page <select data-workflow-page-size aria-label="Runs per page">{% for size in [10, 25, 50, 100] %}<option value="{{ size }}"{% if limit == *size %} selected{% endif %}>{{ size }}</option>{% endfor %}</select></label>
-      <button type="button" class="btn btn-sm btn-outline-secondary" data-workflow-clear>Clear selection</button>
-      <button type="button" class="btn btn-sm btn-outline-secondary" data-workflow-refresh title="Refresh runs" aria-label="Refresh runs"><span class="material-icons">refresh</span></button>
-      <span class="small text-danger" data-workflow-error role="status"></span>
-    </div>
-    <div class="table-responsive workflow-run-list">
-      <table class="table table-hover pynmon-table mb-0" aria-labelledby="workflow-runs-title"><thead><tr><th>Run ID (Main Invocation ID)</th><th>Status</th><th>Started</th><th>Root duration</th><th>Tasks</th><th>Actions</th></tr></thead><tbody>
-      {% for run in runs %}
-        <tr class="workflow-run-row{% if run.histogram_selected %} table-primary{% endif %}" tabindex="0" aria-selected="{{ run.histogram_selected }}" data-workflow-id="{{ run.workflow_id }}" data-selection-url="{{ run.selection_url }}">
-          <td><a href="{{ run.root_invocation_url }}"><code>{{ run.workflow_id }}</code></a></td>
-          <td><span class="badge {{ run.status_class }}">{{ run.status }}</span>{% if let Some(waiting) = run.waiting %}<div class="small mt-1">{{ waiting }}</div>{% endif %}</td>
-          <td class="text-nowrap">{{ run.started }}</td><td>{{ run.duration }}</td><td>{{ run.member_count }}</td>
-          <td class="text-nowrap"><a href="{{ run.invocations_url }}" class="btn btn-sm btn-outline-secondary">Invocations</a> <a href="{{ run.timeline_url }}" class="btn btn-sm btn-outline-success" title="Workflow timeline" aria-label="Workflow timeline"><span class="material-icons">timeline</span></a></td>
+    <h2><span id="workflow-runs-title">Workflow runs</span> <span class="q">click a row to compare it below, at most 10</span><span class="sp"></span>
+      <span class="wf-tools">
+        <span class="bad" data-workflow-error role="status"></span>
+        <label class="q">On one page <select data-workflow-page-size aria-label="Runs on one page">{% for size in [10, 25, 50, 100] %}<option value="{{ size }}"{% if limit == *size %} selected{% endif %}>{{ size }}</option>{% endfor %}</select></label>
+        <button type="button" class="bt" data-workflow-clear>Clear selection</button>
+        <button type="button" class="bt" data-workflow-refresh title="Read the runs again">Refresh</button>
+      </span>
+    </h2>
+    {% if runs.is_empty() %}
+    <p class="empty">No run of this workflow is stored. <a href="/tasks/{{ workflow_type }}">See the task</a></p>
+    {% else %}
+    <div class="tw wf-scroll">
+      <table class="t wf-pick" aria-labelledby="workflow-runs-title">
+        <colgroup><col class="c-tick"><col class="c-id"><col class="c-state"><col class="c-time"><col class="c-took"><col class="c-bar"><col class="c-num"><col><col class="c-act"></colgroup>
+        <thead><tr><th aria-label="Compared"></th><th>Run</th><th>Status</th><th title="UTC">Started</th><th class="r" title="Of its first run, from its start to its end or to now">Duration</th><th aria-label="Compared with the longest"></th><th class="r" title="Runs that belong to it, itself included">Runs</th><th>Waits for</th><th class="r" aria-label="Links"></th></tr></thead>
+        <tbody>
+        {% for run in runs %}
+        <tr class="wf-row{% if run.histogram_selected %} table-primary{% endif %}" tabindex="0" aria-selected="{{ run.histogram_selected }}" data-workflow-id="{{ run.workflow_id }}" data-selection-url="{{ run.selection_url }}">
+          <td><i class="wf-tick" aria-hidden="true"></i></td>
+          <td title="{{ run.workflow_id }}"><a class="m" href="{{ run.root_invocation_url }}">{{ run.short_id }}</a><button type="button" class="cp" data-copy="{{ run.workflow_id }}" title="Copy {{ run.workflow_id }}" aria-label="Copy the id">⧉</button></td>
+          <td title="{{ run.status }}"><span class="st {{ run.status_class }}"><i></i>{{ run.status }}</span></td>
+          <td class="n" title="{{ run.started_full }}">{{ run.started }}</td>
+          <td class="r n">{{ run.duration }}</td>
+          <td><div class="wf-long"><i style="width:{{ run.percent }}%"></i></div></td>
+          <td class="r n">{{ run.member_count }}</td>
+          {% if let Some(waiting) = run.waiting %}<td title="{{ waiting }}">{{ waiting }}</td>{% else %}<td></td>{% endif %}
+          <td class="r"><a class="wf-act" href="{{ run.invocations_url }}">Show runs</a> <a class="wf-act" href="{{ run.timeline_url }}">Timeline</a></td>
         </tr>
-      {% endfor %}
-      </tbody></table>
-      {% if runs.is_empty() %}<p class="text-muted p-3">No workflow runs recorded yet.</p>{% endif %}
+        {% endfor %}
+        </tbody>
+      </table>
     </div>
-    {% include "components/pagination.html" %}
+    {% endif %}
+    <div class="pagination wf-pages">{% include "components/pager.html" %}</div>
   </form>
   <section aria-labelledby="workflow-comparison-title">
-    {% if histogram_selection_capped %}<p class="alert alert-warning small">Comparison is limited to 10 selected runs.</p>{% endif %}
-    <div class="workflow-toolbar">
-      <h3 id="workflow-comparison-title" class="h6 mb-0">Selected Run Comparison</h3>
-      <div class="btn-group btn-group-sm" role="group" aria-label="Charts per row">
-        <button type="button" class="btn btn-outline-secondary" data-workflow-columns="1" aria-pressed="false" title="One chart per row"><span class="material-icons">view_agenda</span></button>
-        <button type="button" class="btn btn-outline-secondary active" data-workflow-columns="2" aria-pressed="true" title="Two charts per row"><span class="material-icons">view_column</span></button>
-      </div>
-      <label class="small"><input type="checkbox" data-workflow-legends checked> Task legends</label>
+    <div class="hd wf-compare">
+      <h2 id="workflow-comparison-title">Compared runs</h2>
+      <span class="f" title="Shared occupancy and elapsed-time axes">time since the start of each run, one scale for all charts</span>
+      <span class="sp"></span>
+      <label class="wf-check"><input type="checkbox" data-workflow-legends checked> Task names</label>
+      <span class="wf-seg" role="group" aria-label="Charts in one row">
+        <button type="button" class="bt" data-workflow-columns="1" aria-pressed="false">1 per row</button><button type="button" class="bt active" data-workflow-columns="2" aria-pressed="true">2 per row</button>
+      </span>
     </div>
-    <div class="workflow-comparison-grid" data-columns="2">
+    {% if histogram_selection_capped %}<p class="note">At most 10 runs are compared. The others were left out.</p>{% endif %}
+    <div class="workflow-comparison-grid wf-grid" data-columns="2">
     {% for workflow_histogram in &workflow_histograms %}
       <article class="workflow-comparison-run">
-        <header class="workflow-chart-header">
-          <a href="/invocations/{{ workflow_histogram.workflow_id }}"><code>{{ workflow_histogram.workflow_id }}</code></a>
-          <span>{{ workflow_histogram.duration }} &middot; {{ workflow_histogram.member_count }} tasks</span>
-          <a href="{{ workflow_histogram.timeline_url }}" class="btn btn-sm btn-outline-success" title="Workflow timeline" aria-label="Workflow timeline"><span class="material-icons">timeline</span></a>
-          <button type="button" class="btn btn-sm btn-outline-secondary" data-workflow-remove="{{ workflow_histogram.workflow_id }}" title="Remove run" aria-label="Remove run"><span class="material-icons">close</span></button>
+        <header class="wf-chart">
+          <a class="m" href="/invocations/{{ workflow_histogram.workflow_id }}" title="{{ workflow_histogram.workflow_id }}">{{ workflow_histogram.short_id }}</a>
+          <span class="q n">{{ workflow_histogram.duration }}, {{ workflow_histogram.member_count }}{% if workflow_histogram.member_count == 1 %} run{% else %} runs{% endif %}</span>
+          <span class="sp"></span>
+          <a class="wf-act" href="{{ workflow_histogram.timeline_url }}">Timeline</a>
+          <button type="button" class="wf-x" data-workflow-remove="{{ workflow_histogram.workflow_id }}" title="Take this run out of the comparison" aria-label="Take the run {{ workflow_histogram.short_id }} out of the comparison">×</button>
         </header>
-        {% if workflow_histogram.truncated %}<p class="alert alert-warning small m-2">Partial comparison: member/history limit reached or data unavailable. Open workflow invocations to inspect all tasks.</p>{% endif %}
+        {% if workflow_histogram.truncated %}<p class="wf-part">Not all of its runs are drawn: it has too many, or some could not be read. “Show runs” in the table above lists all.</p>{% endif %}
         {% let histogram = workflow_histogram.histogram %}{% include "partials/histogram.html" %}
       </article>
     {% endfor %}
     </div>
-    {% if workflow_histograms.is_empty() %}<p class="text-muted py-3">No runs selected.</p>{% endif %}
+    {% if workflow_histograms.is_empty() %}<p class="note">No run is selected. Click a row of the table to see how its tasks shared the time.</p>{% endif %}
   </section>
 </div>
 {% endblock %}

@@ -1,26 +1,78 @@
 {% extends "base.html" %}
-{% block title %}Trigger Run {{ trigger_run_id }} - Rustvello Monitor{% endblock %}
+{% block title %}Trigger run {{ trigger_run_id }} · Rustvello{% endblock %}
 {% block content %}
-<div class="pynmon-container">
-  <div class="d-flex justify-content-between align-items-center mb-3">
-    <h2 class="h4 mb-0 text-primary"><span class="material-icons align-middle me-2">account_tree</span>Trigger Run</h2>
-    <a class="btn btn-sm btn-outline-secondary" href="/events"><span class="material-icons align-middle" style="font-size:16px">arrow_back</span> Events</a>
+<div class="dn">
+  <div class="hd">
+    <h1>Trigger run</h1>
+    <span class="f">{{ fact }}</span>
+    <span class="sp"></span>
+    <a class="bt" href="/events">All events</a>
+    {% if let Some(run) = run %}<a class="bt" href="/tasks/{{ run.task_id }}">Task</a>{% endif %}
   </div>
-  {% if !found %}<div class="alert alert-warning">Trigger run not found.</div>{% else %}
-  <table class="table pynmon-table"><tbody>
-    <tr><th>Run ID</th><td><code>{{ trigger_run_id }}</code></td></tr>
-    <tr><th>Trigger ID</th><td><code>{{ trigger_id }}</code></td></tr>
-    <tr><th>Target task</th><td>{{ task_id }}</td></tr>
-    <tr><th>Logic</th><td>{{ logic }}</td></tr>
-    <tr><th>Claimed</th><td>{{ claimed_at }}</td></tr>
-    <tr><th>Executed</th><td>{% if let Some(value) = executed_at %}{{ value }}{% else %}<span class="text-muted">Pending</span>{% endif %}</td></tr>
-    <tr><th>Invocation</th><td>{% if let Some(id) = triggered_invocation_id %}<a href="/invocations/{{ id }}"><code>{{ id }}</code></a>{% else %}<span class="text-muted">Pending</span>{% endif %}</td></tr>
-  </tbody></table>
-  <h3 class="h6 mt-4">Arguments</h3><pre class="bg-light border p-3"><code>{{ arguments }}</code></pre>
-  <h3 class="h6 mt-4">Participants</h3>
-  <table class="table pynmon-table"><thead><tr><th>Type</th><th>Condition</th><th>Valid condition</th><th>Source</th><th>Summary</th></tr></thead><tbody>
-  {% for participant in participants %}<tr><td>{{ participant.context_type }}</td><td><code>{{ participant.condition_id }}</code></td><td><code>{{ participant.valid_condition_id }}</code></td><td>{% if let Some(id) = participant.event_id %}<a href="/events/{{ id }}">event:<code>{{ id }}</code></a>{% else if let Some(id) = participant.source_invocation_id %}<a href="/invocations/{{ id }}">invocation:<code>{{ id }}</code></a>{% else %}<span class="text-muted">Schedule</span>{% endif %}</td><td>{{ participant.context_summary }}</td></tr>{% endfor %}
-  </tbody></table>
+  {% if let Some(run) = run %}
+  <div class="cols">
+    <div class="main">
+      <section class="cd">
+        <h2>Run that it started</h2>
+        {% if !lines.is_empty() %}
+        {% include "components/run_lines.html" %}
+        {% else if let Some(reason) = run.skipped %}
+        <p class="empty">None, it was skipped: {{ reason }}</p>
+        {% else if let Some(id) = run.planned_id %}
+        <p class="empty">None yet. It will start the run <span class="m">{{ id }}</span>.</p>
+        {% else %}
+        <p class="empty">None.</p>
+        {% endif %}
+      </section>
+      <section class="cd">
+        <h2>Participants <span class="q">what met the conditions</span></h2>
+        {% if run.participants.is_empty() %}
+        <p class="empty">None is stored.</p>
+        {% else %}
+        <div class="tw">
+          <table class="t evt-parts">
+            <colgroup><col class="c-kind"><col class="c-source"><col><col><col></colgroup>
+            <thead><tr><th>Type</th><th>Source</th><th>Summary</th><th>Condition</th><th title="The condition with this very event, run or time">Valid condition</th></tr></thead>
+            <tbody>
+              {% for part in run.participants %}
+              <tr{% if !part.source_url.is_empty() %} data-href="{{ part.source_url }}"{% endif %}>
+                <td title="{{ part.context_type }}">{{ part.context_type }}</td>
+                <td title="{{ part.source_id }}">{% if part.source_url.is_empty() %}<span class="q">schedule</span>{% else %}{{ part.source_kind }} <a class="m" href="{{ part.source_url }}">{{ part.source_short }}</a>{% endif %}</td>
+                <td title="{{ part.context_summary }}">{{ part.context_summary }}</td>
+                <td class="m" title="{{ part.condition_id }}">{{ part.condition_id }}</td>
+                <td class="m" title="{{ part.valid_condition_id }}">{{ part.valid_condition_id }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+      <section class="cd">
+        <h2>Arguments <span class="q">given to the run</span></h2>
+        <pre class="js">{{ run.arguments }}</pre>
+      </section>
+    </div>
+    <section class="cd aside">
+      <h2>Facts</h2>
+      <dl class="kv">
+        <dt>Target task</dt><dd title="{{ run.task_id }}"><a class="m" href="/tasks/{{ run.task_id }}">{{ run.task_id }}</a></dd>
+        <dt>Needs</dt><dd>{{ run.logic }}</dd>
+        <dt>Claimed</dt><dd class="n" title="{{ run.claimed_full }}">{{ run.claimed }}</dd>
+        <dt>Executed</dt>{% if let Some(executed) = run.executed %}<dd class="n" title="{{ run.executed_full }}">{{ executed }}</dd>{% else %}<dd class="q">not yet</dd>{% endif %}
+        {% if let Some(reason) = run.skipped %}<dt>Skipped</dt><dd class="wf-wrap">{{ reason }}</dd>{% endif %}
+        <dt>Trigger</dt><dd class="wf-wrap"><span class="m">{{ run.trigger_id }}</span><button type="button" class="cp" data-copy="{{ run.trigger_id }}" title="Copy the id" aria-label="Copy the id of the trigger">⧉</button></dd>
+        <dt>Trigger run</dt><dd class="wf-wrap"><span class="m">{{ trigger_run_id }}</span><button type="button" class="cp" data-copy="{{ trigger_run_id }}" title="Copy the id" aria-label="Copy the id of the trigger run">⧉</button></dd>
+        {% if let Some(id) = run.service_run_id %}<dt>Service run</dt><dd class="m" title="{{ id }}">{{ id }}</dd>{% endif %}
+        {% if let Some(id) = run.service_worker_id %}<dt>Service worker</dt><dd class="m" title="{{ id }}">{{ id }}</dd>{% endif %}
+      </dl>
+    </section>
+  </div>
+  {% else %}
+  <section class="cd">
+    <h2>Not found</h2>
+    <p class="empty">No trigger run with the id <span class="m wf-wrap">{{ trigger_run_id }}</span> is stored. <a href="/events">See the events that are stored</a></p>
+  </section>
   {% endif %}
 </div>
 {% endblock %}

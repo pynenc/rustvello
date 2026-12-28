@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rustvello_core::broker::Broker;
 use rustvello_core::error::RustvelloError;
+use rustvello_core::history_note::HistoryNote;
 use rustvello_core::observability::{EventEmitter, EventLevel, RateLimitEvent, RateLimitKind};
 use rustvello_core::orchestrator::InvocationControlBackend;
 use rustvello_core::payload::PayloadManager;
@@ -388,7 +389,7 @@ async fn every_key_has_its_own_limit() {
             arguments.insert("customer", customer);
             runs.push(submit_with(&app, arguments).await);
         }
-        drain(&backends.app(config).into_runner()).await;
+        drain(&backends.app(config.clone()).into_runner()).await;
         assert_eq!(backends.status(&runs[0]).await, InvocationStatus::Success);
         assert_eq!(backends.status(&runs[1]).await, InvocationStatus::Success);
         assert_eq!(
@@ -402,6 +403,23 @@ async fn every_key_has_its_own_limit() {
         for view in &page.rate_limits {
             assert!(view.label.contains("customer"), "{}", view.label);
         }
+
+        // The wait has one name, while it lasts and after it.
+        let wait = backends.wait(&runs[2]).await.unwrap();
+        assert_eq!(wait.key_words().as_deref(), Some("customer a"));
+        let store = backends.store();
+        store.age_for_testing(&wait.key, LATER).await.unwrap();
+        maintain(&app, TaskLanguage::Rust).await;
+        drain(&backends.app(config).into_runner()).await;
+        let history = backends.state.get_history(&runs[2]).await.unwrap();
+        let key = history
+            .iter()
+            .filter_map(|entry| HistoryNote::parse(entry.message.as_deref()?))
+            .find_map(|note| match note {
+                HistoryNote::Rated { key, .. } => key,
+                _ => None,
+            });
+        assert_eq!(key, wait.key_words());
     }
 }
 
