@@ -251,7 +251,14 @@ async fn publication_replay_lineage_admission_and_tombstone() {
 #[tokio::test]
 #[ignore = "isolated network gate"]
 async fn leases_competing_recovery_completion_fencing_and_identity() {
-    let f = Fixture::new().await;
+    // Long enough that two queries of a slow server lie within it.
+    let lease = Duration::from_secs(2);
+    let mut f = Fixture::new().await;
+    let with_lease = PostgresOptions {
+        delivery_lease_ms: lease.as_millis() as u64,
+        ..options()
+    };
+    f.db = connect(&dsn(), &f.app, with_lease).await;
     let control = PostgresOrchestrator::new(Arc::clone(&f.db));
     control.register_heartbeat(&runner(), false).await.unwrap();
     let manager = RunnerId::from_string("manager");
@@ -282,7 +289,7 @@ async fn leases_competing_recovery_completion_fencing_and_identity() {
         .await
         .unwrap()
         .is_none());
-    tokio::time::sleep(Duration::from_millis(240)).await;
+    tokio::time::sleep(lease + Duration::from_millis(40)).await;
     assert_eq!(
         f.broker()
             .retrieve_invocation_from_queue("critical", None)
