@@ -135,8 +135,10 @@ impl Look<'_> {
     pub fn one(&self, piece: &Piece<'_>) -> Bar {
         let (run, segment) = (piece.run, piece.segment);
         let mut class = segment.class().to_owned();
-        if goes_on(&segment.activity) {
-            class.push_str(" goes-on");
+        match &segment.activity {
+            Activity::Runs(Outcome::WillRetry) => class.push_str(" again"),
+            Activity::Runs(Outcome::Suspended) => class.push_str(" goes-on"),
+            _ => {}
         }
         let id = Some(run.id.as_str());
         if id == self.scope.selected {
@@ -271,24 +273,16 @@ pub(super) fn zoom_to(start: DateTime<Utc>, end: DateTime<Utc>) -> TimeRange {
     TimeRange::fixed(window.start, window.end)
 }
 
-/// Whether another stretch of the same run is planned after this one.
-fn goes_on(activity: &Activity) -> bool {
-    matches!(
-        activity,
-        Activity::Runs(Outcome::WillRetry | Outcome::Suspended)
-    )
-}
-
 fn word(activity: &Activity) -> &'static str {
     match activity {
         Activity::Waits(_) => "Waiting",
-        Activity::Taken => "Taken",
+        Activity::Taken => "Pending",
         Activity::Silent => "No sign of life",
         Activity::Runs(outcome) => match outcome {
             Outcome::StillRuns => "Running",
-            Outcome::Done => "Done",
+            Outcome::Done => "Success",
             Outcome::Failed => "Failed",
-            Outcome::WillRetry => "Failed, will try again",
+            Outcome::WillRetry => "Failed, retry follows",
             Outcome::Suspended => "Sleeps or waits, goes on later",
             Outcome::CutOff => "Cut off, its worker died",
             Outcome::Cancelled => "Cancelled",

@@ -5,10 +5,6 @@
   --label: 360px;
   --right: 20px;
 }
-.tlp .lgs {
-  display: inline-flex;
-  flex-wrap: wrap;
-}
 .tlp .bt.off {
   color: var(--off);
   cursor: default;
@@ -144,6 +140,247 @@
   background: var(--pick);
 }
 
+/* The rows of one worker share a tint */
+.tl .tint0 {
+  background: #f3f8fc;
+}
+.tl .tint1 {
+  background: #f4f9f3;
+}
+.tl .tint2 {
+  background: #fcf7ee;
+}
+.tl .tint3 {
+  background: #f8f4fb;
+}
+.tl .tint4 {
+  background: #fbf3f2;
+}
+.tl .tint5 {
+  background: #f0f8f7;
+}
+.tl .group .l {
+  background: rgb(44 26 20 / 0.04);
+}
+
+/* Points of the status changes and the lines between them (timeline.js) */
+.tl .ways {
+  position: absolute;
+  top: 0;
+  left: calc(var(--label) - 5px);
+  width: calc(100% - var(--label) - var(--right) + 10px);
+  height: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 4;
+}
+.tl .ways path {
+  fill: none;
+  stroke: none;
+}
+.tl .ways .way {
+  stroke: #6f7d7e;
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  opacity: 0.65;
+}
+.tl .ways .w-event {
+  stroke: var(--link);
+  opacity: 0.85;
+}
+.tl .ways .w-trigger {
+  stroke: #8e4bab;
+  opacity: 0.85;
+}
+.tl .ways .child {
+  stroke: var(--run);
+}
+.tl .ways .way.strong {
+  stroke-width: 1.8;
+  opacity: 1;
+}
+.tl .ways .way.strong:not(.w-event, .w-trigger) {
+  stroke: var(--ink);
+}
+.tl .ways .dot {
+  stroke: #fff;
+  stroke-width: 1;
+}
+.tl .ways .dot.strong {
+  stroke: var(--ink);
+}
+.tl .ways.quiet .everyone {
+  opacity: 0.35;
+}
+.tl .dot.s-reg {
+  fill: #7b8b8c;
+}
+.tl .dot.s-pend {
+  fill: var(--pend);
+}
+.tl .dot.s-run {
+  fill: var(--run);
+}
+.tl .dot.s-done {
+  fill: var(--done);
+}
+.tl .dot.s-fail {
+  fill: var(--fail);
+}
+.tl .dot.s-retry {
+  fill: var(--retry);
+}
+.tl .dot.s-rero {
+  fill: var(--rero);
+}
+.tl .dot.s-paus {
+  fill: var(--paus);
+}
+.tl .dot.s-rec {
+  fill: var(--rec);
+}
+.tl .dot.s-off,
+.tl .dot.s-wait {
+  fill: var(--off);
+}
+.tl.on-dot {
+  cursor: pointer;
+}
+.tl .callers {
+  background: #fff;
+}
+
+/* What the colours and lines mean */
+.tl-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  margin: -6px 0 8px;
+  font-size: 12px;
+}
+.tl-key .sp {
+  flex: 1;
+}
+.tl-key .lg {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+}
+.tl-key .lg i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin: 0;
+}
+.tl-key .lg .box {
+  width: 16px;
+  border: 1px solid;
+  border-radius: 2px;
+}
+.tl-key .lg .way {
+  width: 20px;
+  height: 0;
+  border-radius: 0;
+  border-top: 2px dashed #6f7d7e;
+}
+.tl-key .lg .w-event {
+  border-color: var(--link);
+}
+.tl-key .lg .w-trigger {
+  border-color: #8e4bab;
+}
+.tl-key .s-reg {
+  background: #7b8b8c;
+}
+.tl-key .s-pend {
+  background: var(--pend);
+}
+.tl-key .s-run {
+  background: var(--run);
+}
+.tl-key .s-done {
+  background: var(--done);
+}
+.tl-key .s-fail {
+  background: var(--fail);
+}
+.tl-key .s-retry {
+  background: var(--retry);
+}
+.tl-key .s-rero {
+  background: var(--rero);
+}
+.tl-key .s-paus {
+  background: var(--paus);
+}
+.tl-key .s-rec {
+  background: var(--rec);
+}
+.tl-key .s-off,
+.tl-key .s-wait {
+  background: var(--off);
+}
+
+/* The open run stands below the rows, always in sight */
+.tlp .tl-panel {
+  position: sticky;
+  top: auto;
+  right: auto;
+  bottom: 0;
+  z-index: 20;
+  width: auto;
+  max-height: 46vh;
+  border-radius: 4px 4px 0 0;
+  box-shadow: 0 -6px 18px rgb(44 26 20 / 0.16);
+}
+.tl-run {
+  columns: 3 360px;
+  column-gap: 0;
+  column-rule: 1px solid var(--line-soft);
+}
+.tl-run .rl-top {
+  column-span: all;
+}
+.tl-run .rl-top .m {
+  user-select: all;
+}
+/* The arrow keys belong to the list of runs. */
+.tl-run .rl-top .q {
+  display: none;
+}
+.tl-run h3 {
+  break-after: avoid;
+}
+.tl-run tr,
+.tl-run .rl-life,
+.tl-run .rl-actions,
+.tl-run pre,
+.tl-run .rl-family > div {
+  break-inside: avoid;
+}
+.tl-run .rl-actions {
+  position: static;
+}
+.tl-tree {
+  border-top: 1px solid var(--line);
+}
+.tl-tree > div {
+  overflow: auto;
+  max-height: 60vh;
+  padding: 4px 12px 10px;
+}
+.tl-tree .ft-node {
+  cursor: pointer;
+}
+@media (max-width: 640px) {
+  .tlp .tl-panel {
+    max-height: 60vh;
+    border: 1px solid var(--line);
+  }
+}
+
 /* Lines of the axis, behind the rows */
 .tl .grid {
   display: block;
@@ -196,24 +433,25 @@
   line-height: 13px;
   overflow: hidden;
   text-overflow: ellipsis;
-  text-indent: 4px;
+  text-indent: 7px;
   white-space: nowrap;
 }
 .tlp .bar:hover {
   text-decoration: none;
 }
-.tlp .lgs i {
-  box-sizing: border-box;
-  border: 1px solid;
-}
+/* The colours of the statuses, dark enough for the white name on them */
 .tlp .b-done {
-  background: #cdead7;
-  border-color: #5fb582;
-  color: #184f30;
+  background: #23864b;
+  border-color: #1b6a3b;
+  color: #fff;
 }
 .tlp .b-run {
-  background: var(--run);
-  border-color: #2470aa;
+  background: repeating-linear-gradient(
+    135deg,
+    #2a76b4 0 7px,
+    #2469a2 7px 14px
+  );
+  border-color: #1f5c8f;
   color: #fff;
 }
 .tlp .b-fail {
@@ -222,19 +460,19 @@
   color: #fff;
 }
 .tlp .b-cut {
-  background: #d9e8f5;
+  background: repeating-linear-gradient(135deg, #cfe2f2 0 5px, #f6d3cd 5px 9px);
   border-color: var(--run);
   color: #1b4a70;
 }
 .tlp .b-wait {
-  background: #f3f1fb;
-  border-color: #c5bdec;
-  color: #33277c;
+  background: #e9ecec;
+  border-color: var(--reg);
+  color: var(--ink);
 }
 .tlp .b-taken {
-  background: #8f82d6;
-  border-color: #7565c6;
-  color: #fff;
+  background: var(--pend);
+  border-color: #b8730a;
+  color: var(--ink);
 }
 .tlp .b-off {
   background: #ece2dc;
@@ -245,10 +483,15 @@
   border-color: #d9a396;
   color: var(--fail-text);
 }
+.tlp .again {
+  background: #8e4bab;
+  border-color: #6f3888;
+  color: #fff;
+}
 .tlp .goes-on {
-  background: #ded9f4;
-  border-color: var(--wait);
-  color: #33277c;
+  background: #12836d;
+  border-color: #0d6655;
+  color: #fff;
 }
 /* Many short runs as one: no sides, so that it does not look like one run */
 .tlp .many {
@@ -258,7 +501,7 @@
   cursor: zoom-in;
 }
 .tlp .many.b-done {
-  background: #8fcda6;
+  background: #4fa573;
 }
 .tlp .has-fail {
   border-bottom: 3px solid var(--fail);
@@ -313,6 +556,7 @@
   font-size: 11px;
   color: #8f1d16;
   background: var(--band);
+  z-index: 5;
 }
 .tl .atomic-service-window {
   position: absolute;
@@ -352,14 +596,29 @@
   border-color: var(--fail-text);
   color: #fff;
 }
+.tl .ev-emit {
+  background: #fdf1ea;
+  border-color: var(--link);
+  color: #7d3012;
+}
 .tl .ev-back {
   background: #fff;
   border-color: var(--ink);
   color: var(--ink);
 }
 
-/* On a phone only the sign of an event has room. */
+/* On a phone only the sign of an event has room, and every second time. */
 @media (max-width: 640px) {
+  .tl .ax:nth-child(even) {
+    display: none;
+  }
+  .tl .callers b {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tl .callers .q {
+    display: none;
+  }
   .tl .ev {
     width: 13px;
     padding: 0 2px;

@@ -38,21 +38,25 @@ repository ([more](../contributing/monitoring-test-fixtures.md)).
 
 ### Words
 
-The pages use short words. The stored status has not changed: it is in the title of the word,
-in the JSON and in the API.
+The pages name every status as it is stored, in plain words: `ConcurrencyControlledFinal` is
+"Refused by concurrency control", the others read the same.
 
-| Word              | Stored status                        | Meaning                                            |
-| ----------------- | ------------------------------------ | -------------------------------------------------- |
-| Registered        | `Registered`                         | Submitted, no worker has it yet                    |
-| Taken             | `Pending`                            | A worker has it and starts it in a moment          |
-| Running           | `Running`                            | Its body runs                                      |
-| Will retry        | `Retry`                              | The attempt failed and another one follows         |
-| Waits for a place | `ConcurrencyControlled`              | Its concurrency limit is full                      |
-| Recovered         | `RunningRecovery`, `PendingRecovery` | Taken back from a worker that died or was too slow |
-| Queued again      | `Rerouted`                           | Back in its queue                                  |
-| Done              | `Success`                            | Ended with a result                                |
-| Failed            | `Failed`                             | Ended with an error, no attempt is left            |
-| Refused           | `ConcurrencyControlledFinal`         | Dropped by its concurrency limit                   |
+| Status                         | Meaning                                                                                  |
+| ------------------------------ | ---------------------------------------------------------------------------------------- |
+| Registered                     | Submitted, no worker has it yet                                                          |
+| Pending                        | A worker has it and starts it in a moment                                                |
+| Running                        | Its body runs                                                                            |
+| Success                        | Ended with a result                                                                      |
+| Failed                         | Ended with an error, no attempt is left                                                  |
+| Retry                          | The attempt failed and another one follows, or the workflow sleeps or waits for a signal |
+| Rerouted                       | Back in its queue                                                                        |
+| Concurrency controlled         | Its concurrency limit is full, it waits for a place                                      |
+| Refused by concurrency control | Dropped by its concurrency limit                                                         |
+| Pending recovery               | Taken back from a worker that did not start it in time                                   |
+| Running recovery               | Taken back from a worker that died                                                       |
+| Paused                         | Suspended in the middle, runs again later                                                |
+| Killed                         | Its process was stopped; it can go back in the queue                                     |
+| Cancelled                      | Cancelled before it ended                                                                |
 
 A **run** is an invocation, a **worker** is a runner process, and a worker has **slots**: each
 runs one task at a time. A run that is **Waiting** says what it waits for: a queue, a rate
@@ -158,12 +162,26 @@ one key with its starts, and `rate_wait` in the JSON of an invocation.
 ### Timeline
 
 The timeline has one row per slot, grouped by worker. A bar is an attempt: green ended well, blue
-still runs, red failed. A light blue bar with red stripes behind it was cut off because its worker
-died. The slots a worker lends to waiting tasks stand below its own. Click a bar to open the run.
+still runs, red failed, purple failed and is tried again, dark green sleeps or waits and goes on
+later. A light bar with red and blue stripes was cut off because its worker died. The slots a
+worker lends to waiting tasks stand below its own.
 
-Two rows at the top explain the rest:
+**Points and lines.** Each point is a change of status, in the colour of that status. Lines join
+the changes of one run from row to row, so you can follow it: submitted outside or by its parent,
+taken by a worker, cut off, queued again, finished at another worker. Orange lines go from the run
+that emitted an event to the event, and to the runs it started. Purple lines go from a run to the
+runs that a trigger started because of it. Point at a bar or a point to see the whole way of that
+run. With more than 150 runs, only the run you point at or open has lines. The box **Lines** hides
+them.
 
-- **Events** marks failures, dead workers and recovered runs under the time axis.
+**Click a bar or a point** to see the run below the rows, without leaving the page: its history,
+arguments, result, error, options and family tree. Point at a run in the family tree to see it in
+the rows. Escape closes it. The address keeps the open run, so a link opens the same view.
+
+These rows at the top explain the rest:
+
+- **Incidents** marks failures, dead workers and recovered runs under the time axis.
+- **Events** marks what the app emitted. The row is there when there is an event.
 - **Waiting** is one line that says how many runs waited at each moment: the darker, the more.
   Open it to see one line per reason, such as "Rate limit: sync_orders, customer 42" or
   "Queue: media". All lines use the same colours for the same numbers, so dark means the same
@@ -179,6 +197,17 @@ The chart counts the runs that were registered, taken or running in each stretch
 by task. It stands below the timeline, on the page of a workflow type (the latest three runs, up
 to ten) and in **Logs** for the runs of the pasted text. Up to 12 tasks have a colour; the others
 are "Other". Point at a bar to see its numbers, click it to list its runs.
+
+### Logs
+
+Paste log lines of your workers, as text or JSON. Every id in them becomes a link: the worker and
+the run of each line, ids in a message such as `invocation:<id>` or `worker_id=<id>`, events, and
+an id on its own. Beside a run stand its status now and its task. An id that the monitor does not
+have says "not stored here". Point at a run, a worker or a task to mark it in all lines and in the
+small timeline below them. Click a run to open it in the page.
+
+The text is sent to the monitor only and is not stored there. The browser keeps it until you close
+the tab.
 
 ### Tasks
 

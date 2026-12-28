@@ -754,7 +754,7 @@ async fn check(shop: &Shop) {
     expect(
         &server,
         &format!("/invocations/{recovered}"),
-        &["export_orders", "Done", died, dead_host],
+        &["export_orders", "Success", died, dead_host],
     )
     .await;
     expect(

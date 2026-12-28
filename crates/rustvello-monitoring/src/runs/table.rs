@@ -129,7 +129,7 @@ impl Tab {
             Self::Recovered => "Recovered",
             Self::Waiting => "Waiting",
             Self::Running => "Running",
-            Self::Done => "Done",
+            Self::Done => "Success",
             Self::Cancelled => "Cancelled",
             Self::Refused => "Refused",
         }
@@ -312,7 +312,7 @@ impl Section {
                         parts.push(format!("{count} {word}"));
                     }
                 }
-                let title = if done > 0 { "Done" } else { "Ended" };
+                let title = if done > 0 { "Success" } else { "Ended" };
                 format!("{title}: {}, newest first", parts.join(", "))
             }
         }
@@ -1108,7 +1108,7 @@ pub(super) mod tests {
         assert!(Section::Waiting.heading(&runs).starts_with("Waiting: 3, "));
         assert_eq!(
             Section::Done.heading(&runs),
-            "Done: 2 more, 1 cancelled, newest first"
+            "Success: 2 more, 1 cancelled, newest first"
         );
         let stopped: Vec<&Run> = runs
             .iter()

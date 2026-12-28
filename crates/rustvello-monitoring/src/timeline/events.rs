@@ -1,11 +1,13 @@
 //! What happened: the marks under the time axis.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::trigger::EventRecord;
 
 use super::bars::{px, zoom_to};
+use super::Scope;
 use crate::runs::{words, RunState, RunWindow, Worker};
 
 /// Events of one kind closer than this are one mark.
@@ -17,11 +19,13 @@ const EDGE_PX: f64 = 12.0;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mark {
     pub left: f64,
-    /// `ev-fail`, `ev-dead` or `ev-back`.
+    /// `ev-fail`, `ev-dead`, `ev-back` or `ev-emit`.
     pub class: String,
     pub text: String,
     pub title: String,
     pub href: String,
+    /// The run it is about, if it is one: a click opens it in the page.
+    pub run: String,
 }
 
 /// Runs of one kind of event that happened at almost the same time.
@@ -71,6 +75,13 @@ impl Cluster<'_> {
         }
     }
 
+    fn only_run(&self) -> String {
+        match (self.runs.len(), self.runs.first()) {
+            (1, Some(run)) => (*run).to_owned(),
+            _ => String::new(),
+        }
+    }
+
     /// The page of the run, or the list of the runs.
     fn href(&self, query: &str) -> String {
         match (self.runs.len(), self.runs.first()) {
@@ -105,6 +116,7 @@ pub(super) fn marks(window: &RunWindow, died: &[(&Worker, DateTime<Utc>)]) -> Ve
                 words::clock_ms(*at, now)
             ),
             href: format!("/runners/{}", worker.id),
+            run: String::new(),
         };
         marks.push((mark, "✕".to_owned()));
     }
@@ -132,6 +144,7 @@ pub(super) fn marks(window: &RunWindow, died: &[(&Worker, DateTime<Utc>)]) -> Ve
             ),
             text: format!("↻ {text}"),
             href: cluster.href("status=PendingRecovery,RunningRecovery&status_mode=history&"),
+            run: cluster.only_run(),
         };
         marks.push((mark, format!("↻ {count}")));
     }
@@ -154,9 +167,72 @@ pub(super) fn marks(window: &RunWindow, died: &[(&Worker, DateTime<Utc>)]) -> Ve
                 cluster.time(window)
             ),
             href: cluster.href("status=Failed&"),
+            run: cluster.only_run(),
         };
         marks.push((mark, text));
     }
+    side_by_side(marks)
+}
+
+/// The events that the app emitted. A filtered page shows those of its runs.
+pub(super) fn emitted(window: &RunWindow, scope: &Scope<'_>) -> Vec<Mark> {
+    let codes: HashMap<&str, &EventRecord> = scope
+        .events
+        .iter()
+        .filter(|event| {
+            let runs = event
+                .emitted_by_invocation_id
+                .iter()
+                .chain(&event.triggered_invocation_ids);
+            !scope.filtered || runs.into_iter().any(|id| window.run(id.as_str()).is_some())
+        })
+        .map(|event| (event.event_id.as_str(), event))
+        .collect();
+    let events = codes
+        .values()
+        .map(|event| (event.timestamp, event.event_id.as_str()))
+        .collect();
+    let marks = clusters(window, events)
+        .into_iter()
+        .map(|cluster| {
+            let count = cluster.runs.len();
+            let one = cluster.runs.first().and_then(|id| codes.get(id));
+            let (text, about, href) = match one.filter(|_| count == 1) {
+                Some(event) => {
+                    let started = event.triggered_invocation_ids.len();
+                    let about = if started == 0 {
+                        "it started no run".to_owned()
+                    } else {
+                        format!("it started {}", words::count(started, "run", "runs"))
+                    };
+                    let href = format!("/events/{}", event.event_id);
+                    (event.event_code.clone(), about, href)
+                }
+                None => {
+                    let names: BTreeSet<&str> = cluster
+                        .runs
+                        .iter()
+                        .filter_map(|id| Some(codes.get(id)?.event_code.as_str()))
+                        .collect();
+                    let names: Vec<&str> = names.into_iter().take(6).collect();
+                    (
+                        format!("{count} events"),
+                        format!("{}\nClick to zoom in", names.join(", ")),
+                        scope.link(&zoom_to(cluster.first, cluster.last)),
+                    )
+                }
+            };
+            let mark = Mark {
+                left: cluster.left,
+                class: "ev-emit".to_owned(),
+                title: format!("Event {text} {}\n{about}", cluster.time(window)),
+                text: format!("◆ {text}"),
+                href,
+                run: String::new(),
+            };
+            (mark, "◆".to_owned())
+        })
+        .collect();
     side_by_side(marks)
 }
 

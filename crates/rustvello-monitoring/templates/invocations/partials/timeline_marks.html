@@ -1,0 +1,2 @@
+{# What happened at one moment. Needs `marks`: a list of `timeline::Mark`. #}
+{% for mark in marks %}<a class="ev {{ mark.class }}" href="{{ mark.href }}" style="left:{{ mark.left }}%" title="{{ mark.title }}"{% if !mark.run.is_empty() %} data-invocation-id="{{ mark.run }}"{% endif %} draggable="false">{{ mark.text }}</a>{% endfor %}

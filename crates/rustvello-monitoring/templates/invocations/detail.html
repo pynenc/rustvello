@@ -18,7 +18,7 @@
     <span class="m" title="{{ run.id }}">{{ run.short }}</span><button type="button" class="cp" data-copy="{{ run.id }}" title="Copy {{ run.id }}">⧉</button>
     <span class="sp"></span>
     <a class="bt" href="{{ run.timeline_url }}">Show in timeline</a>
-    <a class="bt" href="/log-explorer" title="Paste log lines there: every line of this run has its id">Logs</a>
+    <a class="bt" href="/log-explorer?log=invocation:{{ run.id }}" title="This run in the log page; paste its log lines there">Logs</a>
     <details class="mn right">
       <summary class="bt">JSON</summary>
       <div>
@@ -196,7 +196,7 @@
         <pre class="js">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</pre>
         {% endif %}
       </div>
-      {% else if run.state == "Done" %}
+      {% else if run.state == "Success" %}
       <div class="cd"><h2>Result</h2><p class="empty">No result is stored.</p></div>
       {% endif %}
 

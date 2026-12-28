@@ -111,28 +111,30 @@ pub fn task(task_id: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
-/// The word for a stored status. The stored name goes in the title.
+/// The word for a stored status: its own name, as the logs and the JSON write it.
 pub fn status(status: InvocationStatus) -> &'static str {
     use InvocationStatus as S;
     match status {
         S::Registered => "Registered",
-        S::ConcurrencyControlled => "Waits for a place",
-        S::ConcurrencyControlledFinal => "Refused",
-        S::Rerouted => "Queued again",
-        S::Pending => "Taken",
-        S::PendingRecovery | S::RunningRecovery => "Recovered",
+        S::ConcurrencyControlled => "Concurrency controlled",
+        S::ConcurrencyControlledFinal => "Refused by concurrency control",
+        S::Rerouted => "Rerouted",
+        S::Pending => "Pending",
+        S::PendingRecovery => "Pending recovery",
+        S::RunningRecovery => "Running recovery",
         S::Running => "Running",
         S::Paused => "Paused",
         S::Killed => "Killed",
-        S::Success => "Done",
+        S::Success => "Success",
         S::Failed => "Failed",
-        S::Retry => "Will retry",
+        S::Retry => "Retry",
         S::Cancelled => "Cancelled",
         _ => "Unknown",
     }
 }
 
-/// The CSS class of a status mark: `s-fail`, `s-done`, `s-run`, `s-wait` or `s-off`.
+/// The CSS class of a status mark. Each status has the colour of
+/// [`hex_color`](crate::util::status_colors::hex_color).
 pub fn status_class(status: InvocationStatus) -> &'static str {
     use InvocationStatus as S;
     match status {
@@ -140,6 +142,12 @@ pub fn status_class(status: InvocationStatus) -> &'static str {
         S::Success => "s-done",
         S::Running => "s-run",
         S::Cancelled | S::ConcurrencyControlledFinal => "s-off",
+        S::Registered => "s-reg",
+        S::Pending => "s-pend",
+        S::Retry => "s-retry",
+        S::Rerouted => "s-rero",
+        S::Paused => "s-paus",
+        S::ConcurrencyControlled | S::PendingRecovery | S::RunningRecovery => "s-rec",
         _ => "s-wait",
     }
 }

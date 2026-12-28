@@ -102,11 +102,7 @@ pub(crate) async fn execute_invocation_common(
     executor: &dyn TaskExecutor,
     outer: Option<&Arc<WaitingBody>>,
 ) -> RustvelloResult<()> {
-    let span = tracing::info_span!(
-        "invocation",
-        invocation_id = %candidate.invocation_id,
-        task_id = tracing::field::Empty,
-    );
+    let span = crate::logging::invocation_span(&candidate.invocation_id);
     async {
         let mut slot = None;
         // The orchestrator describes the observing worker in workflow events

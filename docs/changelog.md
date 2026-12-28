@@ -14,9 +14,14 @@ No stored data has to be migrated.
   a line to open the run beside the list.
 - **The page of a run** shows its whole life as one bar, and says for each state how long it
   stayed, on which worker and why.
-- **Timeline** has a line **Waiting** that shows how many runs waited at each moment. Open it to
-  see one line per reason: each rate limit and key, each queue, places, sleeps, signals and next
-  attempts.
+- **Timeline** shows every change of status as a point, and lines that follow a run from worker to
+  worker, from a parent to its children, and from an event or a trigger to the runs it started.
+  Click a bar to see the run below the rows, with its family tree. A line **Waiting** shows how
+  many runs waited at each moment. Open it to see one line per reason: each rate limit and key,
+  each queue, places, sleeps, signals and next attempts.
+- **Logs** links more: ids on their own in a message, lists of ids, events, JSON lines and lines of
+  older versions. Beside each run stand its status and its task, and a click opens the run in the
+  page.
 - **Tasks** shows, for each task, its runs by state, the usual and the longest time of an
   attempt, and how long runs wait.
 - **One time range** for these pages, in the menu bar. It stays when you change the page.
@@ -28,19 +33,14 @@ See [Monitoring](monitoring/index.md), or try it with `make monitor-demo` in the
 
 ### New words
 
-Only the words on the pages change. The stored status, the JSON and the API keep their names.
+Only the words on the pages change. The JSON and the API keep their names, and each status has
+the name that is stored.
 
-| Before                               | Now               |
-| ------------------------------------ | ----------------- |
-| Invocations                          | Runs              |
-| Runners                              | Workers           |
-| Broker                               | Queues            |
-| `Pending`                            | Taken             |
-| `RunningRecovery`, `PendingRecovery` | Recovered         |
-| `Rerouted`                           | Queued again      |
-| `Retry`                              | Will retry        |
-| `ConcurrencyControlled`              | Waits for a place |
-| `Success`                            | Done              |
+| Before      | Now     |
+| ----------- | ------- |
+| Invocations | Runs    |
+| Runners     | Workers |
+| Broker      | Queues  |
 
 ### Notes in the history
 
@@ -52,6 +52,11 @@ Only the words on the pages change. The stored status, the JSON and the API keep
 
 ### Fixed
 
+- **Warnings and errors in the log name their app, worker and run** also when only warnings or
+  errors are logged. Before, those lines lost all three.
+- A JSON log line has the values of its event in `text`. Colour codes no longer get into a log that
+  does not go to a terminal.
+- The family tree shows how long a run took. Before, it was always 0.
 - **MongoDB 3.6: a slow server could let one run too many pass a concurrency limit.** When the
   server needed more than five seconds to give a worker its place, a second worker could get the
   same place, and both ran at once. Now the first worker notices it, and tries again. Only the

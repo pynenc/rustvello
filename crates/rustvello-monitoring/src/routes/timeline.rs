@@ -11,6 +11,7 @@ use rustvello_core::error::RustvelloResult;
 use rustvello_core::rate::{RateKey, RateLimitQuery, RateLimitView, MAX_RATE_PAGE};
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::status::ConcurrencyControlType;
+use rustvello_proto::trigger::{EventQuery, EventRecord, TriggerRunQuery, TriggerRunRecord};
 
 use crate::histogram::{
     build_histogram, parse_categories, HistogramEntry, HistogramPanel, HistogramPanelOptions,
@@ -28,6 +29,8 @@ const PATH: &str = "/invocations/timeline";
 /// Width of the drawing below the timeline, close to that of a track, so that its
 /// text keeps its size.
 const HISTOGRAM_WIDTH: f64 = 1_100.0;
+/// Events and trigger runs of one page.
+const MAX_EVENTS: usize = 500;
 /// Up to this many listed runs the Tab key stops at every bar.
 const MAX_REACHABLE: usize = 50;
 
@@ -240,6 +243,7 @@ pub(crate) async fn timeline(
         notes.push("The selected run did nothing in this time range.".to_owned());
     }
 
+    let (events, trigger_runs) = read_events(&app, &window.range, &mut notes).await;
     let mut waits = timeline::waits(&window, filtered);
     read_limits(&app, &mut waits.reasons, &window, live, filtered).await;
     let base = encode(query.pairs());
@@ -251,6 +255,8 @@ pub(crate) async fn timeline(
         query: &base,
         dead_after: app.config.runner_dead_after_seconds,
         service: &service,
+        events: &events,
+        trigger_runs: &trigger_runs,
     };
     let layout = timeline::layout(&window, &scope);
     let range = window.range.clone();
@@ -326,6 +332,45 @@ pub(crate) async fn timeline(
         query,
         range,
     }))
+}
+
+/// The events of the range and what triggers started in it.
+async fn read_events(
+    app: &AppInstance,
+    range: &TimeRange,
+    notes: &mut Vec<String>,
+) -> (Vec<EventRecord>, Vec<TriggerRunRecord>) {
+    let Some(store) = &app.trigger_store else {
+        return (Vec::new(), Vec::new());
+    };
+    let events = EventQuery {
+        start: Some(range.start),
+        end: Some(range.end),
+        limit: Some(MAX_EVENTS),
+        ..EventQuery::default()
+    };
+    let started = TriggerRunQuery {
+        start: Some(range.start),
+        end: Some(range.end),
+        limit: Some(MAX_EVENTS),
+        ..TriggerRunQuery::default()
+    };
+    let (events, started) =
+        tokio::join!(store.get_events(&events), store.get_trigger_runs(&started));
+    let events = events.unwrap_or_else(|error| {
+        notes.push(format!("The events could not be read: {error}"));
+        Vec::new()
+    });
+    if events.len() == MAX_EVENTS {
+        notes.push(format!(
+            "Only {MAX_EVENTS} events are shown. Zoom in to see all."
+        ));
+    }
+    let started = started.unwrap_or_else(|error| {
+        notes.push(format!("What triggers started could not be read: {error}"));
+        Vec::new()
+    });
+    (events, started)
 }
 
 /// `545 runs in the last 15 min, 3 worker processes`.

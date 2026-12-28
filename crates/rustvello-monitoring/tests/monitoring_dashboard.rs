@@ -1272,7 +1272,7 @@ async fn test_timeline_renders_complete_invocation_history() {
     ] {
         assert!(
             body.contains(&format!(
-                "data-state=\"Done\" data-invocation-id=\"{id}\" data-task-key=\"{task}\""
+                "data-state=\"Success\" data-invocation-id=\"{id}\" data-task-key=\"{task}\""
             )),
             "timeline should render the run of {task} on its worker"
         );
@@ -1281,6 +1281,35 @@ async fn test_timeline_renders_complete_invocation_history() {
         body.contains("data-wait-kind=\"Queue\""),
         "the time before a worker had them is a wait"
     );
+    assert!(body.contains("id=\"run-panel\""), "a run opens in the page");
+    let points = body
+        .split("id=\"timeline-paths\">")
+        .nth(1)
+        .and_then(|rest| rest.split("</script>").next())
+        .expect("the points of the runs");
+    let points: serde_json::Value = serde_json::from_str(points).expect("points as JSON");
+    let runs = points["runs"].as_array().expect("runs");
+    let at = |id: &InvocationId| {
+        runs.iter()
+            .position(|run| run["id"] == id.as_str())
+            .expect("every run has points")
+    };
+    let (parent, child) = (at(&python_invocation_id), at(&rust_invocation_id));
+    assert_eq!(runs[child]["parent"], parent);
+    let rows: Vec<u64> = runs[child]["points"]
+        .as_array()
+        .expect("points")
+        .iter()
+        .filter_map(|point| point[0].as_u64())
+        .collect();
+    assert_eq!(rows.len(), 4, "one point for each status");
+    assert_ne!(rows[0], rows[1], "submitted at its parent, run elsewhere");
+    for row in rows {
+        assert!(
+            body.contains(&format!("data-row=\"{row}\"")),
+            "the row {row} of a point is on the page"
+        );
+    }
     assert!(
         body.contains("data-histogram-start=") && body.contains("data-bucket-start="),
         "should render an aligned occupancy histogram"
@@ -1933,10 +1962,7 @@ async fn test_log_explorer() {
         .expect("log-explorer request");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
-    assert!(
-        body.contains("Log Explorer"),
-        "should have Log Explorer heading"
-    );
+    assert!(body.contains("<h1>Logs</h1>"), "should have the heading");
     assert!(
         body.contains("<textarea"),
         "should have textarea for log input"
@@ -3327,8 +3353,8 @@ async fn test_atomic_service_recovery() {
     let body = resp.text().await.expect("body");
     // The late worker took all three; none was lost, and none needs a look.
     assert!(
-        body.contains("3 in this time range") && body.contains("Done: 3"),
-        "the list should show the three runs as done"
+        body.contains("3 in this time range") && body.contains("Success: 3"),
+        "the list should show the three runs as ended well"
     );
 
     handle_keep_alive(server).await;

@@ -89,7 +89,8 @@ async fn build_node(
     *node_count += 1;
 
     let inv = state_backend.get_invocation(invocation_id).await.ok()?;
-    let status = orchestrator
+    // How long it took, or how long ago it was submitted when it has not ended.
+    let (status, until) = orchestrator
         .get_invocation_status(invocation_id)
         .await
         .map_or_else(
@@ -99,15 +100,22 @@ async fn build_node(
                     error = %e,
                     "Failed to get invocation status, defaulting to Registered"
                 );
-                InvocationStatus::Registered
+                (InvocationStatus::Registered, Utc::now())
             },
-            |r| r.status,
+            |record| {
+                let until = if record.status.is_terminal() {
+                    record.timestamp
+                } else {
+                    Utc::now()
+                };
+                (record.status, until)
+            },
         );
 
     let task_module = format!("{}::{}", inv.task_id.language(), inv.task_id.module());
     let task_func = inv.task_id.name().to_owned();
 
-    let elapsed = (inv.updated_at - inv.created_at).num_milliseconds() as f64 / 1000.0;
+    let elapsed = (until - inv.created_at).num_milliseconds().max(0) as f64 / 1000.0;
 
     let mut children = Vec::new();
     let mut truncated = false;

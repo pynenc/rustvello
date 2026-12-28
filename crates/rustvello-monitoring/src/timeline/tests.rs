@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use chrono::TimeZone;
-use rustvello_proto::identifiers::{InvocationId, RunnerId};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
@@ -115,6 +115,8 @@ fn scope<'a>() -> Scope<'a> {
         query: "",
         dead_after: 16,
         service: &[],
+        events: &[],
+        trigger_runs: &[],
     }
 }
 
@@ -263,7 +265,7 @@ fn a_moment_between_taken_and_started_is_not_drawn() {
         .iter()
         .map(|bar| bar.state)
         .collect();
-    assert_eq!(states, ["Done", "Taken", "Done"]);
+    assert_eq!(states, ["Success", "Pending", "Success"]);
 }
 
 /// Worker 1 died at 30 s with two runs; the first went on at worker 2.
@@ -582,4 +584,184 @@ fn a_short_range_still_has_an_axis() {
     let layout = layout(&window, &scope());
     assert_eq!(layout.ticks.len(), 5);
     assert!(layout.ticks[0].label.contains('.'), "with milliseconds");
+}
+
+/// A status change of `run` at `ms`, made by `runner`.
+fn change(run: &str, status: InvocationStatus, runner: Option<&str>, ms: i64) -> InvocationHistory {
+    let mut record = InvocationStatusRecord::new(status, runner.map(RunnerId::from_string));
+    record.timestamp = at(ms);
+    InvocationHistory::new(InvocationId::from_string(run), record, None)
+}
+
+/// Row and status word of the points of a run.
+fn points(layout: &Timeline, id: &str) -> Vec<(usize, &'static str)> {
+    let run = layout.paths.runs.iter().find(|run| run.id == id).unwrap();
+    run.points
+        .iter()
+        .map(|point| (point.0, layout.paths.statuses[point.2].0))
+        .collect()
+}
+
+#[test]
+fn the_points_of_a_run_lie_where_each_status_changed() {
+    use InvocationStatus as S;
+    let mut parent = done("parent", "s1", 1_000, 9_000);
+    parent.history = vec![
+        change("parent", S::Registered, None, 500),
+        change("parent", S::Running, Some("s1"), 1_000),
+        change("parent", S::Success, Some("s1"), 9_000),
+    ];
+    let mut child = done("child", "s2", 3_000, 5_000);
+    child.identity = Arc::new(RunIdentity {
+        parent: Some("parent".to_owned()),
+        ..RunIdentity::clone(&child.identity)
+    });
+    child.history = vec![
+        change("child", S::Registered, None, 2_000),
+        change("child", S::Running, Some("s2"), 3_000),
+        change("child", S::Rerouted, Some("worker-1"), 4_000),
+        change("child", S::Failed, Some("s2"), 5_000),
+    ];
+    let window = window(
+        vec![parent, child],
+        vec![worker(
+            1,
+            WorkerState::Answers,
+            60_000,
+            &[("s1", false), ("s2", false)],
+        )],
+    );
+    let layout = layout(&window, &scope());
+    let head = layout.groups[0].row;
+    let (first, second) = (layout.groups[0].rows[0].row, layout.groups[0].rows[1].row);
+    assert!(layout.callers, "the parent came from outside");
+    assert_eq!(
+        points(&layout, "parent"),
+        [
+            (path::CALLERS_ROW, "Registered"),
+            (first, "Running"),
+            (first, "Success")
+        ]
+    );
+    // The child begins on the bar of its parent; the worker itself queued it again.
+    assert_eq!(
+        points(&layout, "child"),
+        [
+            (first, "Registered"),
+            (second, "Running"),
+            (head, "Rerouted"),
+            (second, "Failed")
+        ]
+    );
+    assert_eq!(layout.paths.runs[1].parent, Some(0));
+    let words: Vec<&str> = layout.paths.used.iter().map(|(word, _)| *word).collect();
+    assert_eq!(
+        words,
+        ["Registered", "Running", "Success", "Failed", "Rerouted"]
+    );
+}
+
+#[test]
+fn slots_that_share_rows_have_their_points_on_the_right_row() {
+    // Two lent slots at the same time need two rows, the third fits in the first.
+    let runs = [
+        ("a", "l1", 0, 100),
+        ("b", "l2", 50, 150),
+        ("c", "l3", 200, 300),
+    ];
+    let runs = runs
+        .into_iter()
+        .map(|(id, slot, start, end)| {
+            let mut run = done(id, slot, start * 100, end * 100);
+            let running = InvocationStatus::Running;
+            run.history = vec![change(id, running, Some(slot), start * 100)];
+            run
+        })
+        .collect();
+    let slots = [("s1", false), ("l1", true), ("l2", true), ("l3", true)];
+    let window = window(runs, vec![worker(1, WorkerState::Answers, 60_000, &slots)]);
+    let layout = layout(&window, &scope());
+    let rows: Vec<usize> = layout.groups[0].rows.iter().map(|row| row.row).collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(points(&layout, "a"), [(rows[1], "Running")]);
+    assert_eq!(points(&layout, "b"), [(rows[2], "Running")]);
+    assert_eq!(points(&layout, "c"), [(rows[1], "Running")]);
+}
+
+#[test]
+fn an_event_joins_the_run_that_emitted_it_and_the_run_it_started() {
+    let mut order = done("order", "s1", 1_000, 5_000);
+    order.history = vec![change(
+        "order",
+        InvocationStatus::Running,
+        Some("s1"),
+        1_000,
+    )];
+    let mut close = done("close", "s1", 7_000, 8_000);
+    close.history = vec![change("close", InvocationStatus::Registered, None, 6_000)];
+    let event: EventRecord = serde_json::from_value(serde_json::json!({
+        "event_id": "e1", "event_code": "order.paid", "payload": null,
+        "timestamp": at(3_000), "matched_condition_ids": [], "valid_condition_ids": [],
+        "triggered_invocation_ids": ["close"], "emitted_by_invocation_id": "order",
+        "emitted_by_task_id": null, "emitted_by_runner_id": null,
+    }))
+    .unwrap();
+    let cause = |event: Option<&str>, run: Option<&str>| {
+        serde_json::json!({
+            "context_type": "event", "condition_id": "c", "valid_condition_id": "v",
+            "event_id": event, "source_invocation_id": run, "context_summary": "",
+        })
+    };
+    let fired: TriggerRunRecord = serde_json::from_value(serde_json::json!({
+        "trigger_run_id": "t1", "trigger_id": "t", "task_id": "python::shop.close".parse::<TaskId>().unwrap(),
+        "logic": "Or", "arguments": {}, "claimed_at": at(5_500), "executed_at": null,
+        "participants": [cause(Some("e1"), None), cause(None, Some("order"))],
+        "triggered_invocation_id": "close", "atomic_service_run_id": null,
+        "atomic_service_runner_id": null,
+    }))
+    .unwrap();
+    let window = one_slot(vec![order, close]);
+    let layout = layout(
+        &window,
+        &Scope {
+            events: &[event],
+            trigger_runs: &[fired],
+            ..scope()
+        },
+    );
+    assert_eq!(layout.emitted[0].text, "◆ order.paid");
+    assert_eq!(layout.emitted[0].href, "/events/e1");
+    assert!(layout.emitted[0].title.contains("it started 1 run"));
+    let ends = |run| at(run).timestamp_millis();
+    let links: Vec<_> = layout
+        .paths
+        .links
+        .iter()
+        .map(|link| {
+            (
+                link.kind,
+                link.from.at,
+                link.from.run,
+                link.to.at,
+                link.to.run,
+            )
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("emits", ends(3_000), Some(0), ends(3_000), None),
+            ("event", ends(3_000), None, ends(6_000), Some(1)),
+            ("trigger", ends(1_000), Some(0), ends(6_000), Some(1)),
+        ]
+    );
+}
+
+#[test]
+fn a_name_cannot_end_the_script_with_the_points() {
+    let mut run = run("r", "</script><b>", RunState::Done, Vec::new());
+    run.history = vec![change("r", InvocationStatus::Registered, None, 0)];
+    let json = layout(&one_slot(vec![run]), &scope()).paths.json();
+    assert!(!json.contains('<'));
+    assert!(json.contains("\\u003c/script>"));
 }

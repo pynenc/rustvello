@@ -151,7 +151,7 @@ impl RunState {
             Self::Failed => "Failed",
             Self::Running => "Running",
             Self::Waiting(_) => "Waiting",
-            Self::Done => "Done",
+            Self::Done => "Success",
             Self::Cancelled => "Cancelled",
             Self::Refused => "Refused",
         }

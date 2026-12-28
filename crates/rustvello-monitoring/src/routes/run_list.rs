@@ -756,7 +756,7 @@ fn filter_form(query: &RunListQuery, app: &AppInstance, window: &RunWindow) -> F
         .iter()
         .map(|status| Pick {
             value: format!("{status:?}"),
-            words: format!("{} ({status:?})", words::status(*status)),
+            words: words::status(*status).to_owned(),
             on: selected == [*status],
         })
         .collect();
@@ -1297,7 +1297,7 @@ mod tests {
             taken.filter().statuses,
             Some(vec![InvocationStatus::Pending])
         );
-        assert_eq!(taken.filter_words()[0].value, "Taken");
+        assert_eq!(taken.filter_words()[0].value, "Pending");
         assert_eq!(taken.filter_words()[0].remove_url, "/invocations");
 
         let once = query("status=Running&status_mode=history&state=failed");

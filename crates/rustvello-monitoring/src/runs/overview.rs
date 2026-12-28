@@ -844,20 +844,20 @@ fn fate(window: &RunWindow, worker: &Worker) -> String {
                 format!(" at {}", words::clock(at, window.as_of()))
             });
         let now: Vec<String> = [
-            "Done",
-            "Running",
-            "Waiting",
-            "Failed",
-            "Cancelled",
-            "Refused",
+            ("Success", "done"),
+            ("Running", "running"),
+            ("Waiting", "waiting"),
+            ("Failed", "failed"),
+            ("Cancelled", "cancelled"),
+            ("Refused", "refused"),
         ]
         .iter()
-        .filter_map(|word| {
+        .filter_map(|(word, text)| {
             let count = recovered
                 .iter()
                 .filter(|run| run.state.word() == *word)
                 .count();
-            (count > 0).then(|| format!("{count} {}", word.to_lowercase()))
+            (count > 0).then(|| format!("{count} {text}"))
         })
         .collect();
         parts.push(format!(

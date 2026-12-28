@@ -106,7 +106,10 @@ async fn reject_writes_when_read_only(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    // Reading a pasted log changes nothing. It is a POST because a log is long.
+    let only_reads = request.uri().path() == "/log-explorer/analyze";
     if state.read_only()
+        && !only_reads
         && !matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS

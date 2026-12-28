@@ -40,7 +40,7 @@
 <div class="rl-actions">
   <a class="bt p" href="/invocations/{{ run.id }}">Open full page</a>
   <a class="bt" href="{{ run.timeline_url }}">Show in timeline</a>
-  <a class="bt" href="/log-explorer" title="Paste the log lines of this run there">Logs</a>
+  <a class="bt" href="/log-explorer?log=invocation:{{ run.id }}" title="This run in the log page; paste its log lines there">Logs</a>
 </div>
 {% else %}
 <div class="rl-top">

@@ -7,6 +7,7 @@
 
 mod bars;
 mod events;
+mod path;
 #[cfg(test)]
 mod tests;
 mod waits;
@@ -15,12 +16,15 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use rustvello_core::orchestrator::AtomicServiceExecution;
+use rustvello_proto::trigger::{EventRecord, TriggerRunRecord};
 
 pub use bars::Bar;
 pub use events::Mark;
+pub use path::Paths;
 pub use waits::{waits, Number, Piece as StripPart, StripRow, Waits, MAX_REASONS};
 
 use self::bars::{place, px, Look, Piece};
+use self::path::Places;
 use crate::navigation::{MonitoringDestination, MonitoringLink};
 use crate::runs::{
     words, Activity, Outcome, Run, RunState, RunWindow, Slot, TimeRange, Worker, WorkerState,
@@ -47,6 +51,9 @@ pub struct Scope<'a> {
     /// Silence after which a worker counts as dead, in seconds.
     pub dead_after: u64,
     pub service: &'a [AtomicServiceExecution],
+    /// Events that the app emitted, and what triggers started, in the range.
+    pub events: &'a [EventRecord],
+    pub trigger_runs: &'a [TriggerRunRecord],
 }
 
 impl Scope<'_> {
@@ -69,6 +76,8 @@ pub struct Tick {
 /// A run with a row of its own, waits included.
 #[derive(Debug, Clone)]
 pub struct RunRow {
+    /// The number of the row, for the points on it.
+    pub row: usize,
     pub id: String,
     pub short: String,
     pub task: String,
@@ -81,6 +90,7 @@ pub struct RunRow {
 
 #[derive(Debug, Clone)]
 pub struct SlotRow {
+    pub row: usize,
     /// Empty for a row that is not one slot.
     pub id: String,
     pub short: String,
@@ -117,6 +127,7 @@ pub struct Story {
 
 #[derive(Debug, Clone)]
 pub struct Group {
+    pub row: usize,
     pub id: String,
     pub name: String,
     pub state: &'static str,
@@ -133,6 +144,12 @@ pub struct Group {
 pub struct Timeline {
     pub ticks: Vec<Tick>,
     pub marks: Vec<Mark>,
+    /// The events that the app emitted.
+    pub emitted: Vec<Mark>,
+    /// The points and lines over the rows.
+    pub paths: Paths,
+    /// Whether a run was submitted from outside the shown workers.
+    pub callers: bool,
     /// The selected run first, then runs of a filtered page that no worker had.
     pub runs: Vec<RunRow>,
     /// Such runs without a row.
@@ -173,6 +190,7 @@ pub fn layout(window: &RunWindow, scope: &Scope<'_>) -> Timeline {
     let mut on_a_worker: HashSet<&str> = HashSet::new();
     let mut died = Vec::new();
     let mut groups = Vec::new();
+    let mut places = Places::new();
     for worker in &window.workers {
         let silent_since = silent_since(window, worker);
         let mut pieces: HashMap<&str, Vec<Piece<'_>>> = HashMap::new();
@@ -195,11 +213,18 @@ pub fn layout(window: &RunWindow, scope: &Scope<'_>) -> Timeline {
             }
         }
         let rounds = service.remove(&Some(worker.id.as_str()));
-        groups.push(group(&look, worker, silent_since, pieces, rounds));
+        groups.push(group(
+            &look,
+            worker,
+            silent_since,
+            pieces,
+            rounds,
+            &mut places,
+        ));
     }
 
     let mut runs: Vec<RunRow> = selected
-        .map(|run| run_row(&look, run))
+        .map(|run| run_row(&look, run, places.row()))
         .into_iter()
         .collect();
     let mut more_runs = 0;
@@ -211,7 +236,9 @@ pub fn layout(window: &RunWindow, scope: &Scope<'_>) -> Timeline {
             .filter(|run| scope.selected != Some(run.id.as_str()));
         for run in waiting {
             if runs.len() < MAX_RUN_ROWS {
-                runs.push(run_row(&look, run));
+                let row = places.row();
+                places.run(&run.id, row);
+                runs.push(run_row(&look, run, row));
             } else {
                 more_runs += 1;
             }
@@ -222,9 +249,13 @@ pub fn layout(window: &RunWindow, scope: &Scope<'_>) -> Timeline {
     } else {
         service_marks(window, service.into_values().flatten().collect())
     };
+    let paths = path::paths(window, scope, &places);
     Timeline {
         ticks: ticks(&window.range),
         marks: events::marks(window, &died),
+        emitted: events::emitted(window, scope),
+        callers: paths.has_callers(window),
+        paths,
         runs,
         more_runs,
         groups,
@@ -264,12 +295,13 @@ fn cut_off<'a>(
     })
 }
 
-fn group(
+fn group<'a>(
     look: &Look<'_>,
-    worker: &Worker,
+    worker: &'a Worker,
     silent_since: Option<DateTime<Utc>>,
-    mut pieces: HashMap<&str, Vec<Piece<'_>>>,
+    mut pieces: HashMap<&str, Vec<Piece<'a>>>,
     rounds: Option<Vec<&AtomicServiceExecution>>,
+    places: &mut Places<'a>,
 ) -> Group {
     let window = look.window;
     let range = &window.range;
@@ -284,10 +316,15 @@ fn group(
     });
 
     let (own, lent): (Vec<&Slot>, Vec<&Slot>) = worker.slots.iter().partition(|slot| !slot.lent);
+    let head = places.row();
+    places.worker(&worker.id, head);
     let mut rows = Vec::new();
     if own.len() <= MAX_SLOT_ROWS {
         for slot in &own {
+            let row = places.row();
+            places.slot(&slot.id, row);
             rows.push(SlotRow {
+                row,
                 id: slot.id.clone(),
                 short: words::id(&slot.id),
                 words: String::new(),
@@ -299,6 +336,7 @@ fn group(
         let lanes = pack(take(&mut pieces, &own));
         let count = lanes.len();
         rows.extend(lanes.iter().enumerate().map(|(index, lane)| SlotRow {
+            row: lane_row(places, lane),
             id: String::new(),
             short: String::new(),
             words: if index == 0 {
@@ -318,6 +356,7 @@ fn group(
             "lent slot"
         };
         rows.push(SlotRow {
+            row: lane_row(places, lane),
             id: String::new(),
             short: String::new(),
             words: words.to_owned(),
@@ -339,6 +378,7 @@ fn group(
         WorkerState::Unknown => ("its record is gone", "s-off"),
     };
     Group {
+        row: head,
         id: worker.id.clone(),
         name: worker.name(),
         state,
@@ -359,6 +399,17 @@ fn take<'a>(pieces: &mut HashMap<&str, Vec<Piece<'a>>>, slots: &[&Slot]) -> Vec<
         .filter_map(|slot| pieces.remove(slot.id.as_str()))
         .flatten()
         .collect()
+}
+
+/// The number of a row that several slots share.
+fn lane_row<'a>(places: &mut Places<'a>, lane: &[Piece<'a>]) -> usize {
+    let row = places.row();
+    for piece in lane {
+        if let Some(slot) = &piece.segment.slot {
+            places.stretch(slot, piece.segment.start, piece.segment.end, row);
+        }
+    }
+    row
 }
 
 /// Stretches that may overlap, on as few rows as they need.
@@ -456,13 +507,14 @@ fn fate(window: &RunWindow, worker: &Worker) -> String {
     }
 }
 
-fn run_row(look: &Look<'_>, run: &Run) -> RunRow {
+fn run_row(look: &Look<'_>, run: &Run, row: usize) -> RunRow {
     let bars = (0..run.segments.len())
         .filter_map(|index| Piece::new(run, index, &look.window.range))
         .take(MAX_STRETCHES)
         .map(|piece| look.one(&piece))
         .collect();
     RunRow {
+        row,
         id: run.id.clone(),
         short: words::id(&run.id),
         task: run.task().to_owned(),
