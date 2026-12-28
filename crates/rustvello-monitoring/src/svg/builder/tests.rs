@@ -536,3 +536,29 @@ fn a_timeline_without_rate_waits_keeps_its_layout() {
     assert_eq!(data.groups[0].y_start, data.config.top_margin);
     assert!(!TimelineSvgRenderer::render(&data).contains("rate-wait-band"));
 }
+
+#[test]
+fn the_bar_of_a_dead_runner_ends_when_another_one_takes_over() {
+    use InvocationStatus as S;
+    let t0 = Utc::now();
+    let at = |seconds| t0 + Duration::seconds(seconds);
+    let mut builder = TimelineDataBuilder::new(TimelineConfig::default());
+    builder.add_history_batch_for_task(
+        vec![
+            make_entry("inv-0", S::Running, Some("dead"), at(0)),
+            make_entry("inv-0", S::RunningRecovery, Some("other"), at(10)),
+            make_entry("inv-0", S::Running, Some("other"), at(11)),
+            make_entry("inv-0", S::Success, Some("other"), at(20)),
+        ],
+        "rust::test.task",
+    );
+    let data = builder.build();
+    let dead = data
+        .groups
+        .iter()
+        .find(|group| group.runner_info.runner_id == "dead")
+        .expect("the dead runner has a row");
+    let bar = &dead.lanes[0].segments[0];
+    assert_eq!(bar.end, at(10));
+    assert!(!bar.is_ongoing);
+}

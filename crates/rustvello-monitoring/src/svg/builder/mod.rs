@@ -238,6 +238,7 @@ impl TimelineDataBuilder {
                         ElementChain::new(inv_id, &effective[group_start], start, end, deferred);
                     chain.entry_start = group_start;
                     chain.entry_end = i;
+                    chain.taken_over_at = entries.get(i).map(|next| next.status_record.timestamp);
                     chains.push(chain);
                     group_start = i;
                 }

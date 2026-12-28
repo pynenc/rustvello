@@ -16,6 +16,9 @@ pub struct ElementChain {
     pub runner_id: String,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
+    /// When another runner went on with the invocation. A status that lasts ends
+    /// then: the runner of this chain may have died without a word.
+    pub taken_over_at: Option<DateTime<Utc>>,
     /// Whether this chain is deferred (e.g., Registered status with no runner).
     pub deferred: bool,
     /// Assigned lane index within the runner group (set during assignment).
@@ -39,6 +42,7 @@ impl ElementChain {
             runner_id: runner_id.to_owned(),
             start,
             end,
+            taken_over_at: None,
             deferred,
             lane_index: 0,
             entry_start: 0,

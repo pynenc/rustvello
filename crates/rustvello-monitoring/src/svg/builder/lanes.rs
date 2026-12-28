@@ -1,5 +1,6 @@
 //! Lane group construction and element population.
 
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
 use rustvello_proto::invocation::InvocationHistory;
@@ -161,6 +162,7 @@ impl TimelineDataBuilder {
                                 &chain.invocation_id,
                                 &task_id,
                                 &entries,
+                                chain.taken_over_at,
                                 bounds,
                             );
                         }
@@ -207,6 +209,7 @@ impl TimelineDataBuilder {
                             &chain.invocation_id,
                             &task_id,
                             &entries,
+                            chain.taken_over_at,
                             bounds,
                         );
                     }
@@ -228,6 +231,7 @@ impl TimelineDataBuilder {
         inv_id: &str,
         task_id: &str,
         entries: &[InvocationHistory],
+        taken_over_at: Option<DateTime<Utc>>,
         bounds: &TimelineBounds,
     ) {
         let y_center = self.config.lane_height / 2.0; // center within the lane row
@@ -273,7 +277,9 @@ impl TimelineDataBuilder {
             // If this status should also be a segment (has a duration), create it
             let is_segment = segment_statuses.contains(&status);
             let next_entry = entries.get(i + 1);
-            let next_timestamp = next_entry.map(|e| e.status_record.timestamp);
+            let next_timestamp = next_entry
+                .map(|e| e.status_record.timestamp)
+                .or(taken_over_at);
 
             if is_segment {
                 if let Some(end_t) = next_timestamp {
