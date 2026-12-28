@@ -11,6 +11,7 @@
 
 pub mod broker;
 mod connection;
+pub mod failpoints;
 mod join;
 pub mod orchestrator;
 pub mod payload_store;

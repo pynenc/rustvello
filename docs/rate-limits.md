@@ -129,15 +129,15 @@ minute longer, until the other workers put the line right.
 
 What you can rely on depends on the backend:
 
-| Backend                          | The limit holds                                | After a crash                                                                             |
-| -------------------------------- | ---------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| SQLite, PostgreSQL               | Always                                         | No run is lost. The start and the new status are saved together                           |
-| MongoDB, replica set             | Always                                         | No run is lost. A worker that dies while it takes a run can waste one start               |
-| Redis                            | While Redis keeps its data                     | As good as the persistence of your Redis: what it loses, runs and counts, is gone         |
-| MongoDB, standalone              | Always                                         | Best effort: a run can be lost if a process dies between two writes. Starts can be wasted |
-| MongoDB with `broker="rabbitmq"` | Yes, but starts can come late (see below)      | As MongoDB standalone                                                                     |
-| `mongo3`                         | As exactly as the clocks of your workers agree | As MongoDB standalone                                                                     |
-| Memory                           | Within one process                             | Everything is gone when the process ends                                                  |
+| Backend                          | The limit holds                                | After a crash                                                                     |
+| -------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------- |
+| SQLite, PostgreSQL               | Always                                         | No run is lost. The start and the new status are saved together                   |
+| MongoDB, replica set             | Always                                         | No run is lost. A worker that dies while it takes a run can waste one start       |
+| Redis                            | While Redis keeps its data                     | As good as the persistence of your Redis: what it loses, runs and counts, is gone |
+| MongoDB, standalone              | Always                                         | No run is lost. A worker that dies while it takes a run can waste one start       |
+| MongoDB with `broker="rabbitmq"` | Yes, but starts can come late (see below)      | As MongoDB standalone                                                             |
+| `mongo3`                         | As exactly as the clocks of your workers agree | As MongoDB standalone                                                             |
+| Memory                           | Within one process                             | Everything is gone when the process ends                                          |
 
 - **Clock:** PostgreSQL, Redis and MongoDB use the clock of the server, SQLite that of its
   machine. `mongo3` uses the clock of each worker, so keep them in sync.

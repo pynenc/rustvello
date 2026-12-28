@@ -31,8 +31,8 @@ may happen more than once.
 | **A timeout or cancellation of an async body.**                                                                | The body stops at its next `.await`/`await`. An effect split across awaits can be left half done, and the retry starts from the top.                                                                                                    | `retry_timeout_cancel.rs::async_body_past_its_deadline_is_aborted_and_retried`, `test_retry_timeout_cancel.py::test_async_timeout_cancels_the_coroutine_and_retries` |
 | **A client repeats a submission** after an ambiguous acknowledgement (timeout, dropped connection).            | With a plain submit, this creates a second invocation. Submit with an explicit id or an idempotency key (below) to get the same invocation back.                                                                                        | `publication_crash_acceptance.rs::submission_kill_at_every_boundary_and_lost_ack_replay`                                                                             |
 
-Two backend notes. **Delayed retries** are stored by every backend, but only SQLite,
-PostgreSQL and MongoDB as a replica set are tested with kills. On the others a retry can start
+Two backend notes. **Delayed retries** are stored by every backend and none is lost, but the
+matrix guarantees their time only on SQLite, PostgreSQL, a MongoDB replica set and Redis. On the others a retry can start
 early in rare cases, so a rate-limited API may see it sooner than configured; see
 [Retries](retries-timeouts-cancellation.md#durable-delayed-retries). This does not
 duplicate a run. **Stale-owner

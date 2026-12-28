@@ -1,16 +1,24 @@
-use async_trait::async_trait;
-use mongodb::bson::doc;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::time::{sleep, Duration};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::TryStreamExt;
+use mongodb::bson::oid::ObjectId;
+use mongodb::bson::{doc, DateTime, Document};
+use mongodb::options::{FindOptions, UpdateOptions};
+use mongodb::Collection;
+use tokio::time::sleep;
 
 use rustvello_core::error::{InfraErrorKind, RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
-use rustvello_proto::status::ConcurrencyControlType;
+use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
-use super::{cc_pair_mongo_key, Mongo3Orchestrator, CC_COL, PARKED_COL, STATUS_COL};
+use super::rate::{RATED, RUNS_COL};
+use super::{cc_pair_mongo_key, Mongo3Orchestrator, CC_COL, PARKED_COL, PLACES_COL, STATUS_COL};
 use crate::connection::{is_duplicate_key, mongo_err};
 
 const CC_LOCK_ID: &str = "__rustvello_concurrency_lock__";
@@ -85,6 +93,247 @@ impl Mongo3Orchestrator {
             .map_err(mongo_err)?;
         Ok(())
     }
+
+    async fn places(&self) -> RustvelloResult<Collection<Document>> {
+        Ok(self.pool.db().await?.collection(PLACES_COL))
+    }
+
+    async fn listed(&self) -> RustvelloResult<Collection<Document>> {
+        Ok(self.pool.db().await?.collection(CC_COL))
+    }
+
+    /// The clock that writes the time of a place.
+    async fn server_time_ms(&self) -> RustvelloResult<i64> {
+        let db = self.pool.db().await?;
+        let answer = db
+            .run_command(doc! { "isMaster": 1 }, None)
+            .await
+            .map_err(mongo_err)?;
+        answer
+            .get_datetime("localTime")
+            .map(|now| now.timestamp_millis())
+            .map_err(|e| RustvelloError::state_backend(e.to_string()))
+    }
+
+    /// The runs listed under every one of `pairs`.
+    async fn listed_runs(
+        &self,
+        task_id: &TaskId,
+        pairs: &[(String, String)],
+    ) -> RustvelloResult<HashSet<String>> {
+        let listed = self.listed().await?;
+        let mut runs: Option<HashSet<String>> = None;
+        for key in pair_keys(task_id, pairs) {
+            let document = listed
+                .find_one(doc! { "_id": key }, None)
+                .await
+                .map_err(mongo_err)?;
+            let members: HashSet<String> = document
+                .iter()
+                .filter_map(|document| document.get_array("invocations").ok())
+                .flatten()
+                .filter_map(|run| run.as_str().map(ToOwned::to_owned))
+                .collect();
+            let in_all: HashSet<String> = match runs {
+                Some(runs) => runs.intersection(&members).cloned().collect(),
+                None => members,
+            };
+            if in_all.is_empty() {
+                return Ok(in_all);
+            }
+            runs = Some(in_all);
+        }
+        Ok(runs.unwrap_or_default())
+    }
+
+    /// Take a place for a run, or renew the one it has. Only under the lock.
+    async fn take_place(
+        &self,
+        invocation_id: &InvocationId,
+        task_id: &TaskId,
+        limit: u32,
+        args: &SerializedArguments,
+    ) -> RustvelloResult<bool> {
+        let id = invocation_id.as_str();
+        let pairs = args.cc_arg_pairs();
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut others = self.listed_runs(task_id, &pairs).await?;
+        // An entry left by this run's own earlier attempt (rerouted by recovery)
+        // must not block it.
+        others.remove(id);
+        if others.len() >= limit {
+            self.forget_finished(task_id, &pairs, &mut others).await?;
+            if others.len() >= limit {
+                return Ok(false);
+            }
+        }
+        // Written before the run is listed: a kill in between leaves a record that
+        // `release_stale_places` removes, never a listed run it knows nothing of.
+        self.places()
+            .await?
+            .update_one(
+                doc! { "_id": id },
+                doc! {
+                    "$set": { "task_id": task_id.to_string(), "token": ObjectId::new() },
+                    "$currentDate": { "at": true },
+                },
+                UpdateOptions::builder().upsert(true).build(),
+            )
+            .await
+            .map_err(mongo_err)?;
+        self.index_for_concurrency_control(invocation_id, task_id, Some(args))
+            .await?;
+        Ok(true)
+    }
+
+    /// Drop listed runs that have ended or were purged, and that have no record of
+    /// their place: a worker before 0.19 that was killed after the end was saved
+    /// leaves them behind, and nothing says when. Only done when they stand in
+    /// somebody's way.
+    async fn forget_finished(
+        &self,
+        task_id: &TaskId,
+        pairs: &[(String, String)],
+        runs: &mut HashSet<String>,
+    ) -> RustvelloResult<()> {
+        let ids: Vec<&str> = runs.iter().map(String::as_str).collect();
+        let unfinished = doc! {
+            "_id": { "$in": &ids },
+            "status_name": { "$nin": names(InvocationStatus::final_statuses()) },
+        };
+        let mut kept = self.ids_of(STATUS_COL, unfinished).await?;
+        let recorded = doc! { "_id": { "$in": &ids } };
+        kept.extend(self.ids_of(PLACES_COL, recorded).await?);
+        let finished: Vec<&str> = ids.into_iter().filter(|id| !kept.contains(*id)).collect();
+        if finished.is_empty() {
+            return Ok(());
+        }
+        self.listed()
+            .await?
+            .update_many(
+                doc! { "_id": { "$in": pair_keys(task_id, pairs) } },
+                doc! { "$pull": { "invocations": { "$in": finished } } },
+                None,
+            )
+            .await
+            .map_err(mongo_err)?;
+        runs.retain(|run| kept.contains(run));
+        Ok(())
+    }
+
+    async fn ids_of(&self, collection: &str, filter: Document) -> RustvelloResult<HashSet<String>> {
+        let options = FindOptions::builder().projection(doc! { "_id": 1 }).build();
+        let found: Vec<Document> = self
+            .pool
+            .db()
+            .await?
+            .collection::<Document>(collection)
+            .find(filter, options)
+            .await
+            .map_err(mongo_err)?
+            .try_collect()
+            .await
+            .map_err(mongo_err)?;
+        Ok(found
+            .iter()
+            .filter_map(|document| document.get_str("_id").ok().map(ToOwned::to_owned))
+            .collect())
+    }
+
+    /// Free those of the places that nobody took again. Only under the lock.
+    async fn free_places(&self, stale: &[Document]) -> RustvelloResult<Vec<TaskId>> {
+        let ids: Vec<&str> = stale.iter().filter_map(|p| p.get_str("_id").ok()).collect();
+        let tokens: Vec<ObjectId> = stale
+            .iter()
+            .filter_map(|place| place.get_object_id("token").ok())
+            .collect();
+        let places = self.places().await?;
+        let same = doc! { "_id": { "$in": ids }, "token": { "$in": tokens } };
+        let same: Vec<Document> = places
+            .find(same, None)
+            .await
+            .map_err(mongo_err)?
+            .try_collect()
+            .await
+            .map_err(mongo_err)?;
+        let ids: Vec<&str> = same.iter().filter_map(|p| p.get_str("_id").ok()).collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.listed()
+            .await?
+            .update_many(
+                doc! { "invocations": { "$in": &ids } },
+                doc! { "$pull": { "invocations": { "$in": &ids } } },
+                None,
+            )
+            .await
+            .map_err(mongo_err)?;
+        places
+            .delete_many(doc! { "_id": { "$in": &ids } }, None)
+            .await
+            .map_err(mongo_err)?;
+        let tasks: BTreeSet<&str> = same
+            .iter()
+            .filter_map(|place| place.get_str("task_id").ok())
+            .collect();
+        tasks
+            .into_iter()
+            .map(|task| {
+                task.parse::<TaskId>()
+                    .map_err(|error| RustvelloError::Serialization {
+                        message: format!("task id of a place: {error}"),
+                    })
+            })
+            .collect()
+    }
+}
+
+fn names(statuses: &[InvocationStatus]) -> Vec<String> {
+    statuses.iter().map(ToString::to_string).collect()
+}
+
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn pair_keys(task_id: &TaskId, pairs: &[(String, String)]) -> Vec<String> {
+    pairs
+        .iter()
+        .map(|(key, value)| cc_pair_mongo_key(task_id, key, value))
+        .collect()
+}
+
+fn stale_places(taken_before: i64, limit: usize) -> Vec<Document> {
+    let mut useless = names(InvocationStatus::final_statuses());
+    useless.extend(names(&[
+        InvocationStatus::Retry,
+        InvocationStatus::ConcurrencyControlled,
+    ]));
+    vec![
+        doc! { "$match": { "at": { "$lte": DateTime::from_millis(taken_before) } } },
+        doc! { "$lookup": {
+            "from": STATUS_COL,
+            "localField": "_id",
+            "foreignField": "_id",
+            "as": "run",
+        } },
+        doc! { "$match": { "$or": [
+            { "run": { "$size": 0 } },
+            { "run.status_name": { "$in": useless } },
+        ] } },
+        // A run in the line of a rate limit keeps its place in any status.
+        doc! { "$match": { format!("run.{RATED}"): { "$ne": true } } },
+        doc! { "$lookup": {
+            "from": RUNS_COL,
+            "localField": "_id",
+            "foreignField": "_id",
+            "as": "in_line",
+        } },
+        doc! { "$match": { "in_line": { "$size": 0 } } },
+        doc! { "$limit": i64::try_from(limit).unwrap_or(i64::MAX) },
+        doc! { "$project": { "token": 1 } },
+    ]
 }
 
 #[async_trait]
@@ -100,37 +349,8 @@ impl OrchestratorConcurrency for Mongo3Orchestrator {
         // Get candidate invocation IDs via per-pair intersection
         let candidates: Vec<String> = match cc_args {
             Some(args) => {
-                let pairs = args.cc_arg_pairs();
-                let col = db.collection::<mongodb::bson::Document>(CC_COL);
-                let mut result: Option<std::collections::HashSet<String>> = None;
-                for (k, v) in &pairs {
-                    let mongo_key = cc_pair_mongo_key(task_id, k, v);
-                    let filter = doc! { "_id": &mongo_key };
-                    let members: Vec<String> =
-                        match col.find_one(filter, None).await.map_err(mongo_err)? {
-                            Some(d) => {
-                                let empty = Vec::new();
-                                d.get_array("invocations")
-                                    .unwrap_or(&empty)
-                                    .iter()
-                                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                                    .collect()
-                            }
-                            None => Vec::new(),
-                        };
-                    let set: std::collections::HashSet<String> = members.into_iter().collect();
-                    result = Some(match result {
-                        Some(prev) => prev.intersection(&set).cloned().collect(),
-                        None => set,
-                    });
-                    if result
-                        .as_ref()
-                        .is_some_and(std::collections::HashSet::is_empty)
-                    {
-                        break;
-                    }
-                }
-                result.map(|s| s.into_iter().collect()).unwrap_or_default()
+                let runs = self.listed_runs(task_id, &args.cc_arg_pairs()).await?;
+                runs.into_iter().collect()
             }
             None => {
                 // Task-level CC: all invocations for this task
@@ -210,12 +430,25 @@ impl OrchestratorConcurrency for Mongo3Orchestrator {
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<()> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(CC_COL);
-        let update = doc! { "$pull": { "invocations": invocation_id.to_string() } };
-        col.update_many(doc! {}, update, None)
+        let places = self.places().await?;
+        let id = invocation_id.as_str();
+        // Its record goes last: if this worker is killed before that,
+        // `release_stale_places` finds the record and does all of this again.
+        let place = places
+            .find_one(doc! { "_id": id }, None)
             .await
             .map_err(mongo_err)?;
+        self.listed()
+            .await?
+            .update_many(doc! {}, doc! { "$pull": { "invocations": id } }, None)
+            .await
+            .map_err(mongo_err)?;
+        if let Some(token) = place.and_then(|place| place.get_object_id("token").ok()) {
+            places
+                .delete_one(doc! { "_id": id, "token": token }, None)
+                .await
+                .map_err(mongo_err)?;
+        }
         Ok(())
     }
 
@@ -244,64 +477,46 @@ impl OrchestratorConcurrency for Mongo3Orchestrator {
         };
 
         let owner = self.acquire_concurrency_lock(invocation_id).await?;
-        let result = async {
-            let db = self.pool.db().await?;
-            let cc_col = db.collection::<mongodb::bson::Document>(CC_COL);
-            let pairs = args.cc_arg_pairs();
-            let mut intersection: Option<std::collections::HashSet<String>> = None;
-
-            for (key, value) in &pairs {
-                let mongo_key = cc_pair_mongo_key(task_id, key, value);
-                let members: Vec<String> = match cc_col
-                    .find_one(doc! { "_id": &mongo_key }, None)
-                    .await
-                    .map_err(mongo_err)?
-                {
-                    Some(document) => {
-                        let empty = Vec::new();
-                        document
-                            .get_array("invocations")
-                            .unwrap_or(&empty)
-                            .iter()
-                            .filter_map(|value| value.as_str().map(ToString::to_string))
-                            .collect()
-                    }
-                    None => Vec::new(),
-                };
-                let members: std::collections::HashSet<String> = members.into_iter().collect();
-                intersection = Some(match intersection {
-                    Some(previous) => previous.intersection(&members).cloned().collect(),
-                    None => members,
-                });
-                if intersection
-                    .as_ref()
-                    .is_some_and(std::collections::HashSet::is_empty)
-                {
-                    break;
-                }
-            }
-
-            // Count only other invocations: an entry left by this invocation's
-            // own earlier attempt (rerouted by recovery) must not block it.
-            let own = invocation_id.as_str();
-            if intersection.map_or(0, |members| {
-                members
-                    .iter()
-                    .filter(|member| member.as_str() != own)
-                    .count()
-            }) < task_config.running_concurrency.unwrap_or(1) as usize
-            {
-                self.index_for_concurrency_control(invocation_id, task_id, Some(args))
-                    .await?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        }
-        .await;
+        let limit = task_config.running_concurrency.unwrap_or(1);
+        let result = self.take_place(invocation_id, task_id, limit, args).await;
         self.release_concurrency_lock(&owner).await?;
         result
     }
+
+    /// Places older than `held_for` whose run cannot use them any more. A place is
+    /// read before the status of its run, and freed under the lock only if it was
+    /// not taken again since: then it has another token.
+    async fn release_stale_places(
+        &self,
+        held_for: Duration,
+        limit: usize,
+    ) -> RustvelloResult<Vec<TaskId>> {
+        // For the server, 0 is an error.
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let taken_before = self
+            .server_time_ms()
+            .await?
+            .saturating_sub(millis(held_for));
+        let stale: Vec<Document> = self
+            .places()
+            .await?
+            .aggregate(stale_places(taken_before, limit), None)
+            .await
+            .map_err(mongo_err)?
+            .try_collect()
+            .await
+            .map_err(mongo_err)?;
+        if stale.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owner = self.acquire_concurrency_lock(&InvocationId::new()).await?;
+        let freed = self.free_places(&stale).await;
+        self.release_concurrency_lock(&owner).await?;
+        freed
+    }
+
     async fn park_invocation(&self, parked: &ParkedInvocation) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(PARKED_COL);
@@ -403,5 +618,186 @@ impl OrchestratorConcurrency for Mongo3Orchestrator {
             .await
             .map_err(mongo_err)?;
         Ok(result.deleted_count > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rustvello_core::orchestrator::{OrchestratorStatus, PLACE_GRACE};
+    use rustvello_proto::call::CallDTO;
+
+    use super::*;
+    use crate::connection::{testing, MongoPool};
+
+    /// A task with a limit of runs at once.
+    struct Fixture {
+        control: Mongo3Orchestrator,
+        task: TaskId,
+        config: TaskConfig,
+    }
+
+    impl Fixture {
+        fn new(pool: &Arc<MongoPool>, limit: u32) -> Self {
+            let mut config = TaskConfig::default();
+            config.concurrency_control = ConcurrencyControlType::Task;
+            config.running_concurrency = Some(limit);
+            Self {
+                control: Mongo3Orchestrator::new(Arc::clone(pool)),
+                task: TaskId::new("shop", "order"),
+                config,
+            }
+        }
+
+        async fn run_in(&self, status: InvocationStatus) -> InvocationId {
+            let call = CallDTO::new(self.task.clone(), SerializedArguments::new());
+            let id = self.control.register_invocation(&call).await.unwrap();
+            self.set(&id, status).await;
+            id
+        }
+
+        /// Set the status past the state machine: only its name matters here.
+        async fn set(&self, id: &InvocationId, status: InvocationStatus) {
+            let db = self.control.pool.db().await.unwrap();
+            db.collection::<Document>(STATUS_COL)
+                .update_one(
+                    doc! { "_id": id.as_str() },
+                    doc! { "$set": { "status_name": status.to_string() } },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn take(&self, id: &InvocationId) -> bool {
+            let whole_task = SerializedArguments::new();
+            self.control
+                .try_acquire_concurrency_slot(id, &self.task, &self.config, Some(&whole_task))
+                .await
+                .unwrap()
+        }
+
+        async fn list(&self, id: &InvocationId) {
+            let whole_task = SerializedArguments::new();
+            self.control
+                .index_for_concurrency_control(id, &self.task, Some(&whole_task))
+                .await
+                .unwrap();
+        }
+
+        async fn listed(&self) -> HashSet<String> {
+            let pairs = SerializedArguments::new().cc_arg_pairs();
+            self.control.listed_runs(&self.task, &pairs).await.unwrap()
+        }
+
+        /// Make every place look as if it was taken long ago.
+        async fn age_places(&self) {
+            let then = DateTime::now().timestamp_millis() - 2 * millis(PLACE_GRACE);
+            self.control
+                .places()
+                .await
+                .unwrap()
+                .update_many(
+                    doc! {},
+                    doc! { "$set": { "at": DateTime::from_millis(then) } },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn free_stale(&self) -> Vec<TaskId> {
+            self.control
+                .release_stale_places(PLACE_GRACE, 100)
+                .await
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn only_old_places_of_runs_that_cannot_use_them_are_stale() {
+        let (_server, pool) = testing::pool().await;
+        let f = Fixture::new(&pool, 10);
+        let ended = f.run_in(InvocationStatus::Failed).await;
+        let retried = f.run_in(InvocationStatus::Retry).await;
+        let marked = f.run_in(InvocationStatus::Retry).await;
+        let in_line = f.run_in(InvocationStatus::Retry).await;
+        let running = f.run_in(InvocationStatus::Running).await;
+        let woken = f.run_in(InvocationStatus::Rerouted).await;
+        let purged = InvocationId::new();
+        let db = pool.db().await.unwrap();
+        db.collection::<Document>(STATUS_COL)
+            .update_one(
+                doc! { "_id": marked.as_str() },
+                doc! { "$set": { RATED: true } },
+                None,
+            )
+            .await
+            .unwrap();
+        db.collection::<Document>(RUNS_COL)
+            .insert_one(doc! { "_id": in_line.as_str() }, None)
+            .await
+            .unwrap();
+        for id in [
+            &ended, &retried, &marked, &in_line, &running, &woken, &purged,
+        ] {
+            assert!(f.take(id).await);
+        }
+        assert!(f.free_stale().await.is_empty(), "all of them are new");
+
+        f.age_places().await;
+        assert!(f.take(&retried).await, "confirmed: new again");
+        let none = f.control.release_stale_places(PLACE_GRACE, 0).await;
+        assert!(none.unwrap().is_empty());
+        assert_eq!(f.free_stale().await, std::slice::from_ref(&f.task));
+        let left = f.listed().await;
+        for (id, stays) in [
+            (&ended, false),
+            (&purged, false),
+            (&retried, true),
+            (&marked, true),
+            (&in_line, true),
+            (&running, true),
+            (&woken, true),
+        ] {
+            assert_eq!(left.contains(id.as_str()), stays);
+        }
+        assert!(f.free_stale().await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn a_place_that_was_taken_again_is_not_freed() {
+        let (_server, pool) = testing::pool().await;
+        let f = Fixture::new(&pool, 1);
+        let run = f.run_in(InvocationStatus::Retry).await;
+        assert!(f.take(&run).await);
+        let places = f.control.places().await.unwrap();
+        let old = places.find_one(None, None).await.unwrap().unwrap();
+        assert!(f.take(&run).await, "its own place never counts");
+        let freed = f.control.free_places(std::slice::from_ref(&old)).await;
+        assert!(freed.unwrap().is_empty());
+        assert!(!f.take(&InvocationId::new()).await);
+
+        f.control.remove_from_concurrency_index(&run).await.unwrap();
+        assert!(f.listed().await.is_empty());
+        assert_eq!(places.count_documents(None, None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn a_run_listed_by_an_older_worker_counts_until_it_has_ended() {
+        let (_server, pool) = testing::pool().await;
+        let f = Fixture::new(&pool, 1);
+        let old = f.run_in(InvocationStatus::Running).await;
+        f.list(&old).await;
+        let run = InvocationId::new();
+        assert!(!f.take(&run).await);
+        // Its worker was killed after the end was saved.
+        f.set(&old, InvocationStatus::Success).await;
+        assert!(f.take(&run).await);
+        assert_eq!(f.listed().await, HashSet::from([run.to_string()]));
     }
 }

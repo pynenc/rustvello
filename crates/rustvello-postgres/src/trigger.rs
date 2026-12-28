@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::trigger::TriggerStore;
+use rustvello_core::trigger::{ReportNote, TriggerStore};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::trigger::{
     ConditionContext, ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
@@ -17,6 +17,10 @@ use rustvello_proto::trigger::{
 
 use crate::db::{pg_err, Database};
 use crate::failpoints::boundary;
+
+/// Mark conditions as consumed. The row stays, so recording the id again does nothing.
+const CONSUME: &str = "UPDATE trg_valid_conditions SET consumed_at = $2, context_json = ''
+     WHERE valid_condition_id = ANY($1) AND consumed_at IS NULL";
 
 /// PostgreSQL-backed trigger store implementation.
 pub struct PostgresTriggerStore {
@@ -376,7 +380,7 @@ impl TriggerStore for PostgresTriggerStore {
         client
             .execute(
                 "INSERT INTO trg_valid_conditions (valid_condition_id, condition_id, context_json) VALUES ($1, $2, $3)
-                 ON CONFLICT (valid_condition_id) DO UPDATE SET condition_id = $2, context_json = $3",
+                 ON CONFLICT (valid_condition_id) DO NOTHING",
                 &[&vc.valid_condition_id, &vc.condition_id.as_str(), &context_json],
             )
             .await
@@ -389,7 +393,8 @@ impl TriggerStore for PostgresTriggerStore {
 
         let rows = client
             .query(
-                "SELECT valid_condition_id, condition_id, context_json FROM trg_valid_conditions",
+                "SELECT valid_condition_id, condition_id, context_json FROM trg_valid_conditions
+                 WHERE consumed_at IS NULL",
                 &[],
             )
             .await
@@ -419,13 +424,82 @@ impl TriggerStore for PostgresTriggerStore {
         }
         let client = self.db.conn().await?;
         client
+            .execute(CONSUME, &[&ids, &Utc::now()])
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    async fn forget_consumed_conditions(
+        &self,
+        consumed_before: DateTime<Utc>,
+    ) -> RustvelloResult<u64> {
+        let client = self.db.conn().await?;
+        let forgotten = client
             .execute(
-                "DELETE FROM trg_valid_conditions WHERE valid_condition_id = ANY($1)",
-                &[&ids],
+                "DELETE FROM trg_valid_conditions
+                 WHERE consumed_at IS NOT NULL AND consumed_at < $1",
+                &[&consumed_before],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(forgotten)
+    }
+
+    async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
+        let json = serde_json::to_string(note).map_err(|e| RustvelloError::Serialization {
+            message: e.to_string(),
+        })?;
+        let client = self.db.conn().await?;
+        client
+            .execute(
+                "INSERT INTO trg_report_notes (note_id, noted_at, note_json) VALUES ($1, $2, $3)
+                 ON CONFLICT (note_id) DO NOTHING",
+                &[&note.note_id, &note.noted_at, &json],
             )
             .await
             .map_err(pg_err)?;
         Ok(())
+    }
+
+    async fn clear_report(&self, note_id: &str) -> RustvelloResult<()> {
+        let client = self.db.conn().await?;
+        client
+            .execute(
+                "DELETE FROM trg_report_notes WHERE note_id = $1",
+                &[&note_id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    async fn open_reports(
+        &self,
+        noted_before: DateTime<Utc>,
+        skip: usize,
+        limit: usize,
+    ) -> RustvelloResult<Vec<ReportNote>> {
+        let skip = i64::try_from(skip).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let client = self.db.conn().await?;
+        let rows = client
+            .query(
+                "SELECT note_json FROM trg_report_notes WHERE noted_at <= $1
+                 ORDER BY noted_at, note_id LIMIT $2 OFFSET $3",
+                &[&noted_before, &limit, &skip],
+            )
+            .await
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|row| {
+                serde_json::from_str(row.get::<_, String>(0).as_str()).map_err(|e| {
+                    RustvelloError::Serialization {
+                        message: e.to_string(),
+                    }
+                })
+            })
+            .collect()
     }
 
     async fn get_last_cron_execution(
@@ -627,10 +701,7 @@ impl TriggerStore for PostgresTriggerStore {
         }
         if !consumed.is_empty() {
             transaction
-                .execute(
-                    "DELETE FROM trg_valid_conditions WHERE valid_condition_id = ANY($1)",
-                    &[&consumed],
-                )
+                .execute(CONSUME, &[&consumed, &now])
                 .await
                 .map_err(pg_err)?;
         }
@@ -751,6 +822,7 @@ impl TriggerStore for PostgresTriggerStore {
                  DELETE FROM trg_trigger_run_claims;
                  DELETE FROM trg_cron_executions;
                  DELETE FROM trg_valid_conditions;
+                 DELETE FROM trg_report_notes;
                  DELETE FROM trg_source_task_conditions;
                  DELETE FROM trg_condition_triggers;
                  DELETE FROM trg_triggers;

@@ -102,10 +102,13 @@ dies depends on the setup:
 The matrix says, for each column, what is guaranteed, what is best effort, and which test
 proves it. The monitor shows the row of the running app at `/api/capabilities`.
 
-**What stays best effort:** everything the matrix does not call guaranteed, and in any case
-a standalone server, RabbitMQ and `mongo3`. There, a submission and the end of a run are
-several writes. A process killed between two of them can leave a run without its queue
-entry or its history. Recovery repairs most of it, not all.
+**No row loses a run** that was accepted. On a standalone server, with RabbitMQ and with
+`mongo3`, a submission and the end of a run are several writes. A run is noted before its
+status says that it is queued, and maintenance queues what a dead process left, after a
+minute. A process killed between two writes can still leave a run without a line in its
+history.
+
+**What stays best effort:** everything the matrix does not call guaranteed.
 
 **Not covered in any row:**
 

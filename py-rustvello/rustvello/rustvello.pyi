@@ -37,8 +37,20 @@ def set_current_invocation_context(
     parent_invocation_id: str | None = None,
     traceparent: str | None = None,
     tracestate: str | None = None,
-) -> None: ...
+    workflow: tuple[str, str, str | None, int] | None = None,
+    is_workflow_defining: bool = False,
+    state_backend: Any = None,
+) -> None:
+    """Install the invocation a worker process is about to run.
+
+    ``workflow`` is ``(workflow_id, workflow_type, parent_id, depth)``. ``state_backend``
+    is the app's; ``workflow_root()`` needs it.
+    """
+
 def clear_current_invocation_context() -> None: ...
+def get_current_suspension() -> str | None:
+    """What the running workflow has to wait for, as JSON, once a sleep or a signal ended its body."""
+
 def get_current_workflow_info() -> tuple[str, str, str | None] | None: ...
 def get_current_trace_context() -> tuple[str | None, str | None] | None: ...
 def workflow_root() -> WorkflowRoot: ...

@@ -7,7 +7,7 @@ use mongodb::bson::{doc, Document};
 use mongodb::{ClientSession, Database};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::trigger::TriggerStore;
+use rustvello_core::trigger::{ReportNote, TriggerStore};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::trigger::{
     ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
@@ -26,6 +26,28 @@ const CRON_EXEC_COL: &str = "trg_cron_executions";
 const RUN_COL: &str = "trg_runs";
 const EVENT_RECORD_COL: &str = "trg_event_records";
 const TRIGGER_RUN_RECORD_COL: &str = "trg_trigger_run_records";
+const REPORT_COL: &str = "trg_report_notes";
+
+/// Not consumed yet. A consumed condition keeps its document for a while, without
+/// the data, so recording the id again does nothing.
+fn unconsumed() -> Document {
+    doc! { "consumed_at": { "$exists": false } }
+}
+
+/// Filter and update that consume these conditions.
+fn consume(ids: &[String]) -> (Document, Document) {
+    let mut filter = unconsumed();
+    filter.insert("_id", doc! { "$in": ids });
+    let update = doc! {
+        "$set": { "consumed_at": mongodb::bson::DateTime::now() },
+        "$unset": { "data": "" },
+    };
+    (filter, update)
+}
+
+fn bson_time(at: DateTime<Utc>) -> mongodb::bson::DateTime {
+    mongodb::bson::DateTime::from_millis(at.timestamp_millis())
+}
 
 /// MongoDB-backed trigger store.
 #[non_exhaustive]
@@ -99,8 +121,9 @@ async fn claim_runs(
             .await?;
     }
     if !consumed.is_empty() {
+        let (filter, update) = consume(consumed);
         db.collection::<Document>(VALID_COL)
-            .delete_many(doc! { "_id": { "$in": consumed } })
+            .update_many(filter, update)
             .session(&mut *session)
             .await?;
     }
@@ -348,18 +371,19 @@ impl TriggerStore for MongoTriggerStore {
             message: e.to_string(),
         })?;
         let filter = doc! { "_id": &vc.valid_condition_id };
-        let update = doc! { "$set": { "data": &json } };
-        col.update_one(filter, update)
-            .upsert(true)
-            .await
-            .map_err(mongo_err)?;
-        Ok(())
+        let update = doc! { "$setOnInsert": { "data": &json } };
+        match col.update_one(filter, update).upsert(true).await {
+            Ok(_) => Ok(()),
+            // Another process recorded it at the same time.
+            Err(e) if is_duplicate_key(&e) => Ok(()),
+            Err(e) => Err(mongo_err(e)),
+        }
     }
 
     async fn get_valid_conditions(&self) -> RustvelloResult<Vec<ValidCondition>> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(VALID_COL);
-        let mut cursor = col.find(doc! {}).await.map_err(mongo_err)?;
+        let mut cursor = col.find(unconsumed()).await.map_err(mongo_err)?;
 
         let mut result = Vec::new();
         use futures_util::StreamExt;
@@ -382,13 +406,79 @@ impl TriggerStore for MongoTriggerStore {
         }
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(VALID_COL);
-        let bson_ids: Vec<mongodb::bson::Bson> = ids
-            .iter()
-            .map(|id| mongodb::bson::Bson::String(id.clone()))
-            .collect();
-        let filter = doc! { "_id": { "$in": bson_ids } };
-        col.delete_many(filter).await.map_err(mongo_err)?;
+        let (filter, update) = consume(ids);
+        col.update_many(filter, update).await.map_err(mongo_err)?;
         Ok(())
+    }
+
+    async fn forget_consumed_conditions(
+        &self,
+        consumed_before: DateTime<Utc>,
+    ) -> RustvelloResult<u64> {
+        let db = self.pool.db().await?;
+        let col = db.collection::<Document>(VALID_COL);
+        let filter = doc! { "consumed_at": { "$lt": bson_time(consumed_before) } };
+        let forgotten = col.delete_many(filter).await.map_err(mongo_err)?;
+        Ok(forgotten.deleted_count)
+    }
+
+    async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
+        let json = serde_json::to_string(note).map_err(|e| RustvelloError::Serialization {
+            message: e.to_string(),
+        })?;
+        let db = self.pool.db().await?;
+        let col = db.collection::<Document>(REPORT_COL);
+        let document = doc! {
+            "_id": &note.note_id,
+            "noted_at": bson_time(note.noted_at),
+            "data": json,
+        };
+        col.insert_one(document).await.map_err(mongo_err)?;
+        Ok(())
+    }
+
+    async fn clear_report(&self, note_id: &str) -> RustvelloResult<()> {
+        let db = self.pool.db().await?;
+        let col = db.collection::<Document>(REPORT_COL);
+        col.delete_one(doc! { "_id": note_id })
+            .await
+            .map_err(mongo_err)?;
+        Ok(())
+    }
+
+    async fn open_reports(
+        &self,
+        noted_before: DateTime<Utc>,
+        skip: usize,
+        limit: usize,
+    ) -> RustvelloResult<Vec<ReportNote>> {
+        // No limit at all is what 0 means to the server.
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let db = self.pool.db().await?;
+        let col = db.collection::<Document>(REPORT_COL);
+        let mut cursor = col
+            .find(doc! { "noted_at": { "$lte": bson_time(noted_before) } })
+            .sort(doc! { "noted_at": 1, "_id": 1 })
+            .skip(skip as u64)
+            .limit(i64::try_from(limit).unwrap_or(i64::MAX))
+            .await
+            .map_err(mongo_err)?;
+        let mut notes = Vec::new();
+        use futures_util::StreamExt;
+        while let Some(item) = StreamExt::next(&mut cursor).await {
+            let document = item.map_err(mongo_err)?;
+            let json = document
+                .get_str("data")
+                .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
+            let note: ReportNote =
+                serde_json::from_str(json).map_err(|e| RustvelloError::Serialization {
+                    message: e.to_string(),
+                })?;
+            notes.push(note);
+        }
+        Ok(notes)
     }
 
     async fn get_last_cron_execution(
@@ -701,6 +791,7 @@ impl TriggerStore for MongoTriggerStore {
             RUN_COL,
             EVENT_RECORD_COL,
             TRIGGER_RUN_RECORD_COL,
+            REPORT_COL,
         ] {
             let col = db.collection::<mongodb::bson::Document>(col_name);
             col.delete_many(doc! {}).await.map_err(mongo_err)?;

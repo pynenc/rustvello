@@ -75,6 +75,11 @@ mod rate_suite {
     rustvello_test_suite::rate_store_suite!(((), make_triple()));
 }
 
+mod queue_intent_suite {
+    use super::*;
+    rustvello_test_suite::queue_intent_suite!(((), make_triple()));
+}
+
 mod purge_suite {
     use std::sync::Arc;
 

@@ -10,6 +10,7 @@ use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
 use crate::connection::{redis_err, scan_keys, RedisPool};
+use crate::failpoints::boundary;
 use crate::orchestrator::rate::{self, LINE_LUA};
 
 /// Most due delayed entries one claim promotes before it picks work.
@@ -282,6 +283,14 @@ fn delivery_script(body: &str) -> redis::Script {
     broker_script(&[DELIVERY_LUA, body].concat())
 }
 
+/// An id that a script has leased to this worker.
+async fn delivered(id: Option<String>) -> RustvelloResult<Option<InvocationId>> {
+    if let Some(id) = &id {
+        boundary("delivery.after_commit", id).await?;
+    }
+    Ok(id.map(InvocationId::from_string))
+}
+
 /// Delay in whole milliseconds, capped at [`MAX_DELAY_MS`].
 pub(crate) fn delay_millis(delay: Duration) -> u64 {
     u64::try_from(delay.as_millis())
@@ -451,7 +460,7 @@ impl RedisBroker {
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        Ok(id.map(InvocationId::from_string))
+        delivered(id).await
     }
 
     /// Promote every due delayed entry of `queue_name`, then count its queue.
@@ -608,7 +617,7 @@ impl Broker for RedisBroker {
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        Ok(id.map(|id| Delivery::new(InvocationId::from_string(id), None)))
+        Ok(delivered(id).await?.map(|id| Delivery::new(id, None)))
     }
 
     async fn retrieve_invocation_for_language(
@@ -754,6 +763,9 @@ impl Broker for RedisBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orchestrator::concurrency::{ACQUIRE_LUA, PLACES_LUA};
+    use crate::orchestrator::parking::RESERVE_LUA;
+    use crate::publication::{CHANGE_LUA, SIGNAL_LUA};
 
     fn test_pool() -> Arc<RedisPool> {
         Arc::new(RedisPool::new("redis://localhost/", "test_app").unwrap())
@@ -783,6 +795,10 @@ mod tests {
         for script in [
             [BROKER_LUA, DELIVERY_LUA, DELIVER_WAITED_LUA].concat(),
             [BROKER_LUA, LINE_LUA, rate::CLAIM_LUA].concat(),
+            [BROKER_LUA, LINE_LUA, SIGNAL_LUA].concat(),
+            [BROKER_LUA, LINE_LUA, PLACES_LUA, CHANGE_LUA].concat(),
+            [BROKER_LUA, LINE_LUA, PLACES_LUA, ACQUIRE_LUA].concat(),
+            [BROKER_LUA, PLACES_LUA, RESERVE_LUA].concat(),
         ] {
             let mut helpers = 0;
             for (defined_at, _) in script.match_indices("local function ") {

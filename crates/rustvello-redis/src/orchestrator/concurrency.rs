@@ -1,17 +1,107 @@
+use std::sync::LazyLock;
+
 use async_trait::async_trait;
 use redis::AsyncCommands;
 
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
+use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation, PLACE_GRACE};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::status::{InvocationStatus, ALL_STATUSES};
 
 use super::{
     cc_pair_redis_key, deserialize_status_record, parking, prefixed_key, RedisOrchestrator,
 };
+use crate::broker::line_script;
 use crate::connection::redis_err;
+
+/// Lua helpers for concurrency places. A place is held by an id in the set of every
+/// `(name, digest)` pair of its run; `orch:cc_rev:<id>` names those sets.
+pub(crate) const PLACES_LUA: &str = r#"
+local function names_from(first)
+    local names = {}
+    for n = first, #ARGV do names[ARGV[n]] = true end
+    return names
+end
+
+local function status_of(p, id)
+    local record = redis.call('GET', p .. 'orch:status:' .. id)
+    return record and cjson.decode(record)['status']
+end
+
+local function release_place(p, id)
+    local reverse = p .. 'orch:cc_rev:' .. id
+    for _, key in ipairs(redis.call('SMEMBERS', reverse)) do redis.call('SREM', key, id) end
+    redis.call('DEL', reverse)
+end
+
+-- Take the place in all `keys` while fewer than `limit` other runs hold it.
+local function take_place(p, id, keys, limit, ended)
+    local holders = nil
+    for _, key in ipairs(keys) do
+        local both = {}
+        for _, holder in ipairs(redis.call('SMEMBERS', key)) do
+            if holders == nil or holders[holder] then both[holder] = true end
+        end
+        holders = both
+    end
+    holders = holders or {}
+    -- Its own place, left by an attempt that recovery rerouted, does not count.
+    holders[id] = nil
+    local active = 0
+    for _ in next, holders do active = active + 1 end
+    if active >= limit then
+        -- Nobody frees the place of a run that ended before it took one.
+        for holder in next, holders do
+            if ended[status_of(p, holder)] then
+                release_place(p, holder)
+                active = active - 1
+            end
+        end
+    end
+    if active >= limit then return false end
+    for _, key in ipairs(keys) do
+        redis.call('SADD', key, id)
+        redis.call('SADD', p .. 'orch:cc_rev:' .. id, key)
+    end
+    return true
+end
+"#;
+
+/// Body of [`OrchestratorConcurrency::try_acquire_concurrency_slot`]. KEYS: the sets
+/// of the pairs. ARGV: 1 prefix, 2 id, 3 limit, 4 [`PLACE_GRACE`] in ms, then the
+/// final statuses.
+///
+/// A slow worker may ask for a run that another one took and ended since. It gets
+/// no place then, because nobody would free it. The answer is still yes when the
+/// claim that follows is refused anyway: a no would drop or park the run.
+pub(crate) const ACQUIRE_LUA: &str = r#"
+local p, id = ARGV[1], ARGV[2]
+local ended = names_from(5)
+local status = status_of(p, id)
+if ended[status] then return 1 end
+if status == 'ConcurrencyControlled' then
+    -- Parked. Only a woken run has a place.
+    return redis.call('SISMEMBER', KEYS[1], id)
+end
+if status == 'Retry' and not read_run(p, id) then
+    -- A claim that takes so long that the retry is due confirms its place.
+    local entry = find_entry(p, id)
+    if entry and entry.due and entry.due > server_now_ms() + tonumber(ARGV[4]) then return 1 end
+end
+if take_place(p, id, KEYS, tonumber(ARGV[3]), ended) then return 1 end
+return 0
+"#;
+
+/// The final statuses as they are stored.
+pub(crate) fn final_statuses() -> Vec<String> {
+    ALL_STATUSES
+        .iter()
+        .filter(|status| status.is_terminal())
+        .map(|status| format!("{status:?}"))
+        .collect()
+}
 
 #[async_trait]
 impl OrchestratorConcurrency for RedisOrchestrator {
@@ -97,47 +187,40 @@ impl OrchestratorConcurrency for RedisOrchestrator {
             return Ok(());
         };
         let task_str = task_id.to_string();
-        let pairs = args.cc_arg_pairs();
-        let mut conn = self.pool.conn().await?;
         let rev_key = prefixed_key(&self.cc_rev_prefix, invocation_id.as_str());
-
-        for (k, v) in &pairs {
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for (k, v) in &args.cc_arg_pairs() {
             let redis_key = cc_pair_redis_key(&self.cc_prefix, &task_str, k, v);
-            conn.sadd::<_, _, ()>(&redis_key, invocation_id.as_str())
-                .await
-                .map_err(redis_err)?;
-            // Store the redis key in the reverse SET for O(1) removal
-            conn.sadd::<_, _, ()>(&rev_key, &redis_key)
-                .await
-                .map_err(redis_err)?;
+            // The reverse set names the sets to remove the run from.
+            pipe.sadd(&redis_key, invocation_id.as_str())
+                .ignore()
+                .sadd(&rev_key, &redis_key)
+                .ignore();
         }
-        Ok(())
+        let mut conn = self.pool.conn().await?;
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
     }
 
     async fn remove_from_concurrency_index(
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+            redis::Script::new(&[PLACES_LUA, "release_place(ARGV[1], ARGV[2])\nreturn 1"].concat())
+        });
         let mut conn = self.pool.conn().await?;
-        let rev_key = prefixed_key(&self.cc_rev_prefix, invocation_id.as_str());
-        // Look up ALL CC pair keys from the reverse SET
-        let cc_keys: Vec<String> = conn.smembers(&rev_key).await.map_err(redis_err)?;
-        for key in &cc_keys {
-            conn.srem::<_, _, ()>(key, invocation_id.as_str())
-                .await
-                .map_err(redis_err)?;
-        }
-        if !cc_keys.is_empty() {
-            conn.del::<_, ()>(&rev_key).await.map_err(redis_err)?;
-        }
-        Ok(())
+        SCRIPT
+            .arg(self.pool.prefix())
+            .arg(invocation_id.as_str())
+            .invoke_async::<()>(&mut conn)
+            .await
+            .map_err(redis_err)
     }
 
-    /// Atomic check-and-index using a Lua script to prevent TOCTOU races.
-    ///
-    /// The script reads the CC set members per pair, intersects them,
-    /// counts non-terminal invocations, and if under the limit, atomically
-    /// adds the new invocation to all pair sets and the reverse mapping.
+    /// One script checks the limit and takes the place, so no other run can come
+    /// between: it counts the runs that hold a place in the sets of all pairs, and
+    /// if there is room it adds this one to them and to its reverse set.
     async fn try_acquire_concurrency_slot(
         &self,
         invocation_id: &InvocationId,
@@ -145,6 +228,8 @@ impl OrchestratorConcurrency for RedisOrchestrator {
         task_config: &TaskConfig,
         cc_args: Option<&SerializedArguments>,
     ) -> RustvelloResult<bool> {
+        static SCRIPT: LazyLock<redis::Script> =
+            LazyLock::new(|| line_script(&[PLACES_LUA, ACQUIRE_LUA].concat()));
         if task_config.concurrency_control
             == rustvello_proto::status::ConcurrencyControlType::Unlimited
         {
@@ -160,84 +245,17 @@ impl OrchestratorConcurrency for RedisOrchestrator {
         };
 
         let task_str = task_id.to_string();
-        let pairs = args.cc_arg_pairs();
-        let rev_key = prefixed_key(&self.cc_rev_prefix, invocation_id.as_str());
-        let limit = task_config.running_concurrency.unwrap_or(1) as i64;
-        let inv_str = invocation_id.as_str();
-
-        // Build per-pair Redis keys
-        let pair_keys: Vec<String> = pairs
-            .iter()
-            .map(|(k, v)| cc_pair_redis_key(&self.cc_prefix, &task_str, k, v))
-            .collect();
-        let n_pair_keys = pair_keys.len();
-
-        // Lua script: atomically check all pairs + index
-        // KEYS = [pair_key_1, ..., pair_key_N, rev_key]
-        // ARGV = [invocation_id, limit, status_prefix, n_pair_keys]
-        let script = redis::Script::new(
-            r#"
-            local n_pairs = tonumber(ARGV[4])
-            local inv_id = ARGV[1]
-            local limit = tonumber(ARGV[2])
-            local status_prefix = ARGV[3]
-            local rev_key = KEYS[n_pairs + 1]
-
-            -- Intersect all per-pair sets
-            local intersection = nil
-            for i = 1, n_pairs do
-                local members = redis.call('SMEMBERS', KEYS[i])
-                if intersection == nil then
-                    intersection = {}
-                    for _, m in ipairs(members) do
-                        intersection[m] = true
-                    end
-                else
-                    local new_set = {}
-                    for _, m in ipairs(members) do
-                        if intersection[m] then
-                            new_set[m] = true
-                        end
-                    end
-                    intersection = new_set
-                end
-            end
-
-            -- Every indexed member owns or reserves one execution slot. This
-            -- invocation's own entry (left by an attempt that recovery
-            -- rerouted) is not counted against it.
-            local active = 0
-            if intersection then
-                for id, _ in pairs(intersection) do
-                    if id ~= inv_id then
-                        active = active + 1
-                    end
-                end
-            end
-
-            if active < limit then
-                for i = 1, n_pairs do
-                    redis.call('SADD', KEYS[i], inv_id)
-                    redis.call('SADD', rev_key, KEYS[i])
-                end
-                return 1
-            else
-                return 0
-            end
-            "#,
-        );
-
-        let mut conn = self.pool.conn().await?;
-        let mut invocation = script.prepare_invoke();
-        for pk in &pair_keys {
-            invocation.key(pk);
+        let mut invocation = SCRIPT.prepare_invoke();
+        for (k, v) in &args.cc_arg_pairs() {
+            invocation.key(cc_pair_redis_key(&self.cc_prefix, &task_str, k, v));
         }
-        invocation.key(&rev_key);
-        invocation.arg(inv_str);
-        invocation.arg(limit);
-        invocation.arg(&self.status_prefix);
-        invocation.arg(n_pair_keys as i64);
-
+        invocation
+            .arg(self.pool.prefix())
+            .arg(invocation_id.as_str())
+            .arg(task_config.running_concurrency.unwrap_or(1))
+            .arg(PLACE_GRACE.as_millis() as u64)
+            .arg(final_statuses());
+        let mut conn = self.pool.conn().await?;
         let result: i32 = invocation
             .invoke_async(&mut conn)
             .await

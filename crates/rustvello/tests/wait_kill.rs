@@ -9,7 +9,10 @@
 //! SQLite runs in `make test-fault`. PostgreSQL runs in
 //! `make test-fault-postgres`, with `RUSTVELLO_POSTGRES_DSN` set to a
 //! disposable database. MongoDB runs in `make test-fault-mongo`, on a replica
-//! set: there a kill also leaves a transaction open on the server.
+//! set: there a kill also leaves a transaction open on the server. Redis runs with
+//! the feature `redis-fault-injection` and `RUSTVELLO_REDIS_URI` set to a disposable
+//! server. Its scripts are atomic, so there is no boundary inside a change, only
+//! before a script and between a script and its answer.
 #![cfg(all(feature = "sqlite", feature = "fault-injection"))]
 
 use std::io::Write;
@@ -49,6 +52,27 @@ const KILLS: [(&str, Killed); 15] = [
     ("signal.stored", Killed::Sender),
     ("signal.before_commit", Killed::Sender),
     ("signal.after_commit", Killed::Sender),
+    ("none", Killed::Nobody),
+];
+
+/// The same for Redis, and the boundaries of taking and ending a run.
+#[cfg(feature = "redis-fault-injection")]
+const REDIS_KILLS: [(&str, Killed); 15] = [
+    ("step.nap.wait_saved", Killed::Worker),
+    ("suspend.before_begin", Killed::Worker),
+    ("suspend.after_commit", Killed::Worker),
+    ("step.middle.before_run", Killed::Worker),
+    ("step.go.wait_saved", Killed::Worker),
+    ("step.go.signal_saved", Killed::WorkerWithSignal),
+    ("signal.before_begin", Killed::Sender),
+    ("signal.after_commit", Killed::Sender),
+    // Delivered, but not taken.
+    ("delivery.after_commit", Killed::Worker),
+    ("status.PENDING.before_begin", Killed::Worker),
+    ("status.PENDING.after_commit", Killed::Worker),
+    ("execution.after_commit", Killed::Worker),
+    ("complete.before_begin", Killed::WorkerWithSignal),
+    ("complete.after_commit", Killed::WorkerWithSignal),
     ("none", Killed::Nobody),
 ];
 
@@ -105,10 +129,23 @@ async fn app(backend: &str, location: &str, app_id: &str) -> RustvelloApp {
         ),
         #[cfg(feature = "mongodb")]
         "mongodb" => builder.mongodb(location, "rvtest", app_id),
+        #[cfg(feature = "redis")]
+        "redis" => builder.redis_with_options(
+            location,
+            app_id,
+            rustvello::redis::prelude::RedisOptions {
+                // Generous budget: many worker processes share one server.
+                connection_timeout_ms: 10_000,
+                operation_timeout_ms: 30_000,
+                // The killed worker may have received a run, but not taken it.
+                delivery_lease_ms: 3_000,
+                ..Default::default()
+            },
+        ),
         other => panic!("unsupported backend {other}"),
     };
     let app = builder.build().await.unwrap();
-    if backend == "mongodb" {
+    if matches!(backend, "mongodb" | "redis") {
         // Without transactions the test would prove the wrong thing.
         app.require_crash_consistent_publication().unwrap();
     }
@@ -144,7 +181,7 @@ impl Case {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
         // The runtime and each backend read their own variables.
-        for part in ["", "SQLITE_", "POSTGRES_", "MONGO_"] {
+        for part in ["", "SQLITE_", "POSTGRES_", "MONGO_", "REDIS_"] {
             command
                 .env(format!("RUSTVELLO_{part}FAILPOINT"), failpoint)
                 .env(
@@ -239,11 +276,15 @@ async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
 
 /// Every boundary at once: most of the time is waiting for a dead worker to be
 /// noticed.
-async fn kill_at_every_boundary(backend: &'static str, location: impl Fn(&Path) -> String) {
+async fn kill_at_every_boundary(
+    backend: &'static str,
+    kills: &[(&'static str, Killed)],
+    location: impl Fn(&Path) -> String,
+) {
     let dir = tempfile::tempdir().unwrap();
     let mut cases = tokio::task::JoinSet::new();
     let local = tokio::task::LocalSet::new();
-    for (index, (failpoint, killed)) in KILLS.into_iter().enumerate() {
+    for (index, (failpoint, killed)) in kills.iter().copied().enumerate() {
         let dir = dir.path().join(index.to_string());
         std::fs::create_dir(&dir).unwrap();
         let case = Case {
@@ -265,7 +306,7 @@ async fn kill_at_every_boundary(backend: &'static str, location: impl Fn(&Path) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_waits_survive_kill_at_every_boundary() {
-    kill_at_every_boundary("sqlite", |dir| {
+    kill_at_every_boundary("sqlite", &KILLS, |dir| {
         dir.join("kill.db").to_str().unwrap().to_owned()
     })
     .await;
@@ -276,7 +317,7 @@ async fn sqlite_waits_survive_kill_at_every_boundary() {
 #[ignore = "needs RUSTVELLO_POSTGRES_DSN (disposable database)"]
 async fn postgres_waits_survive_kill_at_every_boundary() {
     let dsn = std::env::var("RUSTVELLO_POSTGRES_DSN").expect("RUSTVELLO_POSTGRES_DSN");
-    kill_at_every_boundary("postgres", |_| dsn.clone()).await;
+    kill_at_every_boundary("postgres", &KILLS, |_| dsn.clone()).await;
 }
 
 /// Fails if the parts of a suspension or of a signal are committed one by one
@@ -287,7 +328,16 @@ async fn postgres_waits_survive_kill_at_every_boundary() {
 #[ignore = "needs RUSTVELLO_MONGODB_URI (disposable replica set)"]
 async fn mongodb_waits_survive_kill_at_every_boundary() {
     let uri = std::env::var("RUSTVELLO_MONGODB_URI").expect("RUSTVELLO_MONGODB_URI");
-    kill_at_every_boundary("mongodb", |_| uri.clone()).await;
+    kill_at_every_boundary("mongodb", &KILLS, |_| uri.clone()).await;
+}
+
+/// Fails if a suspension, a signal or a claim is more than one script.
+#[cfg(feature = "redis-fault-injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs RUSTVELLO_REDIS_URI (disposable server)"]
+async fn redis_waits_survive_kill_at_every_boundary() {
+    let uri = std::env::var("RUSTVELLO_REDIS_URI").expect("RUSTVELLO_REDIS_URI");
+    kill_at_every_boundary("redis", &REDIS_KILLS, |_| uri.clone()).await;
 }
 
 /// Child process body; a no-op unless spawned by the tests above.

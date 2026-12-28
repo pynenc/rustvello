@@ -5,14 +5,18 @@ use chrono::{DateTime, Utc};
 use mongodb::bson::{doc, Document};
 use mongodb::{ClientSession, Database};
 
-use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::orchestrator::{OrchestratorConcurrency, OrchestratorStatus};
+use rustvello_core::error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult};
+use rustvello_core::orchestrator::{
+    claim_refused, require_not_started, OrchestratorConcurrency, OrchestratorStatus,
+};
 use rustvello_core::publication::RuntimePublication;
+use rustvello_core::queue_intent::QueueIntents;
 use rustvello_core::rate::RateLimitStore;
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
-use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
+use rustvello_proto::status::{status_record_transition, InvocationStatus, InvocationStatusRecord};
 
+use super::intents::MongoQueueIntents;
 use super::rate::{self, Leaving, MongoRateLimits, Runs, RATED};
 use super::{deserialize_record, serialize_record, MongoOrchestrator, AUTO_PURGE_COL, STATUS_COL};
 use crate::connection::{is_duplicate_key, mongo_err};
@@ -26,6 +30,7 @@ const CONTROL_RECORDS: &[&str] = &[
     STATUS_COL,
     super::WAITERS_COL,
     MongoOrchestrator::RETRIES_COL,
+    super::INTENTS_COL,
 ];
 
 /// Collections that the transactions of this crate write too.
@@ -33,6 +38,75 @@ impl MongoOrchestrator {
     pub(crate) const WAITERS_COL: &'static str = super::WAITERS_COL;
     pub(crate) const HEARTBEAT_COL: &'static str = super::HEARTBEAT_COL;
     pub(crate) const RETRIES_COL: &'static str = "orch_retries";
+}
+
+/// A status record, and the text it is stored as.
+pub(super) struct StoredStatus {
+    text: String,
+    pub(super) record: InvocationStatusRecord,
+}
+
+impl MongoOrchestrator {
+    pub(super) async fn stored_status(&self, id: &InvocationId) -> RustvelloResult<StoredStatus> {
+        let document = self
+            .pool
+            .db()
+            .await?
+            .collection::<Document>(STATUS_COL)
+            .find_one(doc! { "_id": id.as_str() })
+            .await
+            .map_err(mongo_err)?
+            .ok_or_else(|| RustvelloError::InvocationNotFound {
+                invocation_id: id.clone(),
+            })?;
+        let text = document
+            .get_str("record")
+            .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
+        Ok(StoredStatus {
+            record: deserialize_record(text)?,
+            text: text.to_owned(),
+        })
+    }
+
+    /// Set the next status, only while the record is exactly the one that was read.
+    /// The name of the status is not enough: a run that was recovered and taken
+    /// again has the same one, with another owner.
+    pub(super) async fn replace_status(
+        &self,
+        id: &InvocationId,
+        old: &StoredStatus,
+        status: InvocationStatus,
+        runner_id: Option<&RunnerId>,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        let next = |record: &InvocationStatusRecord| {
+            status_record_transition(Some(record), status, runner_id)
+                .map_err(|e| status_machine_error_to_rustvello(e, id, record.status))
+        };
+        let new_record = next(&old.record)?;
+        let result = self
+            .pool
+            .db()
+            .await?
+            .collection::<Document>(STATUS_COL)
+            .update_one(
+                doc! { "_id": id.as_str(), "record": old.text.as_str() },
+                doc! { "$set": status_fields(&new_record)?, "$unset": { RATED: "" } },
+            )
+            .await
+            .map_err(mongo_err)?;
+        if result.matched_count > 0 {
+            return Ok(new_record);
+        }
+        // Somebody was faster. Tell what a worker is told that asks after that.
+        let now = self.stored_status(id).await?.record;
+        next(&now)?;
+        Err(RustvelloError::StatusRaceCondition {
+            invocation_id: id.clone(),
+            previous_status: old.record.status,
+            expected_status: status,
+            actual_status: now.status,
+        })
+    }
 }
 
 /// Everything the orchestrator and the queue know of one run. The status document
@@ -80,6 +154,13 @@ impl OrchestratorStatus for MongoOrchestrator {
         }))
     }
 
+    /// Also on a replica set: the queue may be in another system.
+    fn queue_intents(&self) -> Option<Arc<dyn QueueIntents>> {
+        Some(Arc::new(MongoQueueIntents {
+            pool: Arc::clone(&self.pool),
+        }))
+    }
+
     async fn register_invocation(&self, call: &CallDTO) -> RustvelloResult<InvocationId> {
         let inv_id = InvocationId::new();
         let record = InvocationStatusRecord {
@@ -105,21 +186,7 @@ impl OrchestratorStatus for MongoOrchestrator {
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<InvocationStatusRecord> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(STATUS_COL);
-        let filter = doc! { "_id": invocation_id.to_string() };
-        let result = col.find_one(filter).await.map_err(mongo_err)?;
-        match result {
-            Some(d) => {
-                let s = d
-                    .get_str("record")
-                    .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-                deserialize_record(s)
-            }
-            None => Err(RustvelloError::InvocationNotFound {
-                invocation_id: invocation_id.clone(),
-            }),
-        }
+        Ok(self.stored_status(invocation_id).await?.record)
     }
 
     async fn set_invocation_status(
@@ -128,37 +195,30 @@ impl OrchestratorStatus for MongoOrchestrator {
         status: InvocationStatus,
         runner_id: Option<&RunnerId>,
     ) -> RustvelloResult<InvocationStatusRecord> {
-        use rustvello_proto::status::status_record_transition;
+        let old = self.stored_status(invocation_id).await?;
+        self.replace_status(invocation_id, &old, status, runner_id)
+            .await
+    }
 
-        // Read current status and validate transition
-        let current_record = self.get_invocation_status(invocation_id).await?;
-        let new_record = status_record_transition(Some(&current_record), status, runner_id)
-            .map_err(|e| {
-                rustvello_core::error::status_machine_error_to_rustvello(
-                    e,
-                    invocation_id,
-                    current_record.status,
-                )
-            })?;
-
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(STATUS_COL);
-        // Optimistic CAS: only update if status_name still matches what we read
-        let filter = doc! {
-            "_id": invocation_id.to_string(),
-            "status_name": current_record.status.to_string(),
-        };
-        let update = doc! {
-            "$set": status_fields(&new_record)?,
-            "$unset": { RATED: "" },
-        };
-        let result = col.update_one(filter, update).await.map_err(mongo_err)?;
-        if result.matched_count == 0 {
-            return Err(RustvelloError::state_backend(
-                "concurrent status modification detected".to_string(),
-            ));
+    /// The write counts only if the run is still as it was checked, so a retry
+    /// stored in between is never started early.
+    async fn claim_not_started(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        let old = self.stored_status(invocation_id).await?;
+        require_not_started(invocation_id, old.record.status)?;
+        let pending = InvocationStatus::Pending;
+        match self
+            .replace_status(invocation_id, &old, pending, Some(runner_id))
+            .await
+        {
+            Err(RustvelloError::StatusRaceCondition { actual_status, .. }) => {
+                Err(claim_refused(invocation_id, actual_status))
+            }
+            taken => taken,
         }
-        Ok(new_record)
     }
 
     async fn register_invocation_with_id(
@@ -267,6 +327,7 @@ impl OrchestratorStatus for MongoOrchestrator {
             Self::RETRIES_COL,
             AUTO_PURGE_COL,
             super::PARKED_COL,
+            super::INTENTS_COL,
         ]
         .into_iter()
         .chain(rate::PURGED)

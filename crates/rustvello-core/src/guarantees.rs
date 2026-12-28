@@ -66,6 +66,9 @@ const fn g(
 pub struct BackendGuarantees {
     /// Backend profile name, matching `OrchestratorStatus::guarantee_profile`.
     pub backend: &'static str,
+    /// An accepted run is started and finished, whichever worker or client dies and
+    /// whenever, as long as the database keeps what it stored.
+    pub no_lost_run: Guarantee,
     /// Submission, status, retry and completion effects commit in one transaction.
     pub atomic_publication: Guarantee,
     /// Each trigger firing yields exactly one logical invocation after a crash.
@@ -92,8 +95,9 @@ pub struct BackendGuarantees {
 
 impl BackendGuarantees {
     /// The properties in matrix column order.
-    pub fn properties(&self) -> [(&'static str, &Guarantee); 9] {
+    pub fn properties(&self) -> [(&'static str, &Guarantee); 10] {
         [
+            ("no_lost_run", &self.no_lost_run),
             ("atomic_publication", &self.atomic_publication),
             ("trigger_atomicity", &self.trigger_atomicity),
             ("stale_owner_recovery", &self.stale_owner_recovery),
@@ -148,17 +152,23 @@ const OUTBOX_NOTE: &str =
 /// `rate_limits`: the note of that property; the two servers use different clocks.
 fn mongo_without_transactions(
     backend: &'static str,
+    kill_test: &'static [&'static str],
     rate_limits: &'static str,
 ) -> BackendGuarantees {
     BackendGuarantees {
         backend,
+        no_lost_run: g(
+            Guaranteed,
+            "a run is noted before its status says that it is queued, and maintenance queues it after a minute if its process died; an entry stays until a worker has the run; kill-tested at every point",
+            kill_test,
+        ),
         atomic_publication: g(
             NotSupported,
             "no co-located transaction; publication uses the ordered fallback path",
             &[],
         ),
         trigger_atomicity: g(BestEffort, OUTBOX_NOTE, &[]),
-        stale_owner_recovery: g(BestEffort, "heartbeat-based recovery; not kill-tested", &[]),
+        stale_owner_recovery: g(BestEffort, "heartbeat-based recovery; a worker that was replaced can change neither the status nor the result; no kill test of the late worker yet", &[]),
         ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
         durability: g(BestEffort, "depends on the write concern", &[]),
         delayed_retry: g(BestEffort, MONGO_DELAYED_RETRY_NOTE, DELAYED_DELIVERY_SUITE),
@@ -173,6 +183,15 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
     vec![
         BackendGuarantees {
             backend: "sqlite",
+            no_lost_run: g(
+                Guaranteed,
+                "the status and the queue change in one transaction; kill-tested at every boundary",
+                &[
+                    "crates/rustvello/tests/publication_crash_acceptance.rs::submission_kill_at_every_boundary_and_lost_ack_replay",
+                    "crates/rustvello/tests/publication_crash_acceptance.rs::retry_and_terminal_publication_survive_every_kill_boundary",
+                    "crates/rustvello/tests/wait_kill.rs::sqlite_waits_survive_kill_at_every_boundary",
+                ],
+            ),
             atomic_publication: g(
                 Guaranteed,
                 "one SQLite transaction per publication; kill-tested at every boundary",
@@ -234,6 +253,14 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
         },
         BackendGuarantees {
             backend: "postgres",
+            no_lost_run: g(
+                Guaranteed,
+                "the status and the queue change in one transaction; kill-tested at every boundary",
+                &[
+                    "crates/rustvello-postgres/src/acceptance.rs::process_kills_at_every_publication_boundary",
+                    "crates/rustvello/tests/wait_kill.rs::postgres_waits_survive_kill_at_every_boundary",
+                ],
+            ),
             atomic_publication: g(
                 Guaranteed,
                 "one PostgreSQL transaction per publication; kill-tested at every boundary",
@@ -287,6 +314,15 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
         },
         BackendGuarantees {
             backend: "redis",
+            no_lost_run: g(
+                Guaranteed,
+                "the status and the queue change in one script, and a run stays queued until a worker has it; kill-tested. What a crash of Redis itself forgets depends on its persistence",
+                &[
+                    "crates/rustvello/tests/lost_run_kill.rs::redis_loses_no_run_that_a_worker_got",
+                    "crates/rustvello/tests/wait_kill.rs::redis_waits_survive_kill_at_every_boundary",
+                    "crates/rustvello/tests/durable_retry_kill.rs::redis_retry_survives_worker_kill_during_backoff_and_fires_once",
+                ],
+            ),
             atomic_publication: g(
                 BestEffort,
                 "co-located publication is implemented; no process-kill suite yet",
@@ -301,12 +337,20 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 &[],
             ),
             delayed_retry: g(
-                BestEffort,
-                "not-before time stored in Redis with the queued entry; depends on Redis persistence; no kill test yet",
-                DELAYED_DELIVERY_SUITE,
+                Guaranteed,
+                "one script writes the status and the queue entry with its not-before time, on the clock of the worker; kill-tested; what a crash of Redis itself forgets depends on its persistence",
+                &["crates/rustvello/tests/durable_retry_kill.rs::redis_retry_survives_worker_kill_during_backoff_and_fires_once"],
             ),
-            saved_steps: g(BestEffort, UNGUARDED_STEPS_NOTE, STEP_SUITE),
-            sleeps_and_signals: g(BestEffort, UNGUARDED_WAITS_NOTE, &[]),
+            saved_steps: g(
+                Guaranteed,
+                "one script checks that the attempt is still the current one and saves the step; kill-tested; what a crash of Redis itself forgets depends on its persistence",
+                &["crates/rustvello/tests/step_kill.rs::redis_saved_steps_survive_kill_at_every_boundary"],
+            ),
+            sleeps_and_signals: g(
+                Guaranteed,
+                "one script writes the wait or the signal, the status and the queue; kill-tested; what a crash of Redis itself forgets depends on its persistence",
+                &["crates/rustvello/tests/wait_kill.rs::redis_waits_survive_kill_at_every_boundary"],
+            ),
             rate_limits: g(
                 BestEffort,
                 "one script checks and spends the start, on the Redis clock; what a crash of Redis forgets depends on its persistence, and can allow starts again; no kill test yet",
@@ -315,6 +359,15 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
         },
         BackendGuarantees {
             backend: MONGODB,
+            no_lost_run: g(
+                Guaranteed,
+                "the status and the queue change in one transaction; kill-tested at every boundary",
+                &[
+                    "crates/rustvello-mongo/src/acceptance/kills.rs::a_change_is_all_or_nothing_at_every_step",
+                    "crates/rustvello-mongo/src/acceptance/kills.rs::a_kill_between_two_steps_of_a_claim_loses_nothing",
+                    "crates/rustvello/tests/wait_kill.rs::mongodb_waits_survive_kill_at_every_boundary",
+                ],
+            ),
             atomic_publication: g(
                 Guaranteed,
                 "submission, retry, recovery and completion are one transaction each; taking a run is one atomic update, and recovery makes up for a kill after it; kill-tested at every boundary",
@@ -381,14 +434,25 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
         },
         mongo_without_transactions(
             MONGODB_STANDALONE,
-            "the start is spent in one atomic update on the server clock, before the run is taken; a crash in between wastes that start and can lose the run, because its queue entry is already gone; no kill test yet",
+            &["crates/rustvello/tests/lost_run_kill.rs::mongodb_standalone_loses_no_run_at_any_point"],
+            "the start is spent in one atomic update on the server clock, before the run is taken; a crash in between wastes that start; no kill test yet",
         ),
         mongo_without_transactions(
             "mongodb3",
+            &["crates/rustvello/tests/lost_run_kill.rs::mongodb_36_loses_no_run_at_any_point"],
             "as on a standalone server, but on the clock of the worker: clock differences between workers shift the limit; no kill test yet",
         ),
         BackendGuarantees {
             backend: "rabbitmq",
+            no_lost_run: g(
+                Guaranteed,
+                "with MongoDB for the statuses: a message is confirmed only when a worker has the run, a refused message is an error, and a run that did not reach its queue is queued by maintenance after a minute; kill-tested at every point",
+                &[
+                    "crates/rustvello/tests/lost_run_kill.rs::mongodb_with_rabbitmq_loses_no_run_at_any_point",
+                    "crates/rustvello/tests/lost_run_kill.rs::mongodb_36_with_rabbitmq_loses_no_run_at_any_point",
+                    "crates/rustvello-rabbitmq/tests/suite.rs::a_delivery_that_is_not_settled_comes_back",
+                ],
+            ),
             atomic_publication: g(
                 NotSupported,
                 "broker only; a mixed deployment is not qualified for atomic publication",
@@ -413,6 +477,11 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
         },
         BackendGuarantees {
             backend: "memory",
+            no_lost_run: g(
+                NotApplicable,
+                "single process; nothing outlives it",
+                &[],
+            ),
             atomic_publication: g(NotSupported, "in-process only; uses the ordered fallback path", &[]),
             trigger_atomicity: g(
                 Guaranteed,
@@ -470,12 +539,12 @@ pub fn render_markdown() -> String {
          the monitoring API at `/api/capabilities` (`guarantees`). A backend may only\n\
          claim *guaranteed* when the listed tests prove it; those tests run in the\n\
          release gate (`make test-fault`, `make test-fault-postgres`,\n\
-         `make test-fault-mongo` and the backend suites in `release-gate.yml`), which\n\
+         `make test-fault-mongo`, `make test-fault-redis` and the backend suites in `release-gate.yml`), which\n\
          also runs on pull requests that touch a backend, so a failing one blocks the\n\
          release.\n\n",
     );
-    out.push_str("| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Saved steps | Sleeps and signals | Rate limits | Largest payload |\n");
-    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    out.push_str("| Backend | No lost run | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Saved steps | Sleeps and signals | Rate limits | Largest payload |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for row in &matrix {
         out.push_str(&format!("| {} ", row.backend));
         for (_, guarantee) in row.properties() {
@@ -490,6 +559,11 @@ pub fn render_markdown() -> String {
         };
         out.push_str(&format!("| {largest} |\n"));
     }
+    out.push_str(
+        "\n*No lost run*: once a submission has returned, its run is started and finished,\n\
+         whichever worker or client dies and at whatever moment. It can start more than\n\
+         once. This holds as long as the database keeps what it stored (*Durability*).\n",
+    );
     out.push_str(
         "\n*Mixed backends* (for example a RabbitMQ broker with another control\n\
          backend) never qualify for atomic publication: every port must share one\n\

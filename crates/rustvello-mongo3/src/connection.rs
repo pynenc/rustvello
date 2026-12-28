@@ -265,6 +265,22 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         )
         .await?;
 
+    // Conditions still to use, and old used ones; notes of reports by age
+    for (collection, keys) in [
+        (
+            "trg_valid_conditions",
+            mongodb::bson::doc! { "consumed_at": 1 },
+        ),
+        (
+            "trg_report_notes",
+            mongodb::bson::doc! { "noted_at": 1, "_id": 1 },
+        ),
+    ] {
+        db.collection::<mongodb::bson::Document>(collection)
+            .create_index(IndexModel::builder().keys(keys).build(), None)
+            .await?;
+    }
+
     // What a run waits for, and the runs somebody waits for
     db.collection::<mongodb::bson::Document>("orch_waiters")
         .create_index(
@@ -410,6 +426,22 @@ async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
         )
         .await?;
 
+    // Notes of runs about to be queued, in the order of their pages; places by age.
+    for (collection, keys) in [
+        (
+            crate::orchestrator::INTENTS_COL,
+            mongodb::bson::doc! { "noted_at": 1, "_id": 1 },
+        ),
+        (
+            crate::orchestrator::PLACES_COL,
+            mongodb::bson::doc! { "at": 1 },
+        ),
+    ] {
+        db.collection::<mongodb::bson::Document>(collection)
+            .create_index(IndexModel::builder().keys(keys).build(), None)
+            .await?;
+    }
+
     let join_col = db.collection::<mongodb::bson::Document>(crate::join::JOIN_COL);
     join_col
         .create_index(
@@ -449,6 +481,34 @@ pub(crate) fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
 
 pub(crate) fn mongo_err(e: mongodb::error::Error) -> RustvelloError {
     RustvelloError::state_backend(format!("MongoDB: {}", e))
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::Arc;
+
+    use testcontainers::core::{ContainerPort, WaitFor};
+    use testcontainers::runners::AsyncRunner;
+    use testcontainers::{ContainerAsync, GenericImage};
+
+    use super::MongoPool;
+
+    /// A pool on a new MongoDB 3.6. Keep the first value as long as the pool.
+    pub(crate) async fn pool() -> (ContainerAsync<GenericImage>, Arc<MongoPool>) {
+        let container = GenericImage::new("mongo", "3.6")
+            .with_exposed_port(ContainerPort::Tcp(27017))
+            .with_wait_for(WaitFor::message_on_stdout(
+                "waiting for connections on port",
+            ))
+            .start()
+            .await
+            .unwrap();
+        let host = container.get_host().await.unwrap();
+        let port = container.get_host_port_ipv4(27017).await.unwrap();
+        let uri = format!("mongodb://{host}:{port}/");
+        let pool = Arc::new(MongoPool::new(&uri, "unit", "test"));
+        (container, pool)
+    }
 }
 
 #[cfg(test)]

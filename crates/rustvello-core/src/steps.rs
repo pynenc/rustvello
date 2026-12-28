@@ -57,8 +57,9 @@ struct Places {
     free: Vec<FreePlace>,
 }
 
-/// Why an attempt ends before its body does.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why an attempt ends before its body does. A worker process sends it to its
+/// runner as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suspended {
     pub kind: WaitKind,
     pub name: String,
@@ -116,6 +117,12 @@ impl StepCounter {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Places> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// End this attempt: it has to wait. A runner calls this when the body ran in
+    /// another process, which has a counter of its own.
+    pub fn suspend(&self, suspended: Suspended) {
+        self.lock().suspended = Some(suspended);
     }
 
     /// What this attempt has to wait for, once a sleep or a signal ended it.
@@ -683,7 +690,7 @@ impl WorkflowRoot {
         slot: &StepSlot,
         until: Option<DateTime<Utc>>,
     ) -> RustvelloError {
-        self.steps.lock().suspended = Some(Suspended {
+        self.steps.suspend(Suspended {
             kind,
             name: slot.name.to_string(),
             until,

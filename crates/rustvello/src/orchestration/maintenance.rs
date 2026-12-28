@@ -18,7 +18,10 @@
 //!
 //! Each pass also takes back concurrency places lost in a crash, and wakes the
 //! runs parked for them. It sweeps stored joins (see `joins.rs`): an open join whose
-//! members are all final gets its callback submitted exactly once.
+//! members are all final gets its callback submitted exactly once. And it queues the
+//! runs that a process noted and did not queue before it died (see `queueing.rs`).
+
+use std::time::Duration;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_core::orchestrator::PLACE_GRACE;
@@ -59,6 +62,10 @@ impl Orchestrator {
         task_catalog: &TaskCatalog,
         runner_id: &RunnerId,
     ) -> RustvelloResult<u32> {
+        // First: once a run has moved on, a change nobody reported is hard to find.
+        if let Err(error) = self.sweep_trigger_reports().await {
+            tracing::error!("recovery: status changes not reported to triggers: {error}");
+        }
         let mut candidates: Vec<(InvocationId, InvocationStatus)> = Vec::new();
         for invocation_id in self
             .backends
@@ -133,6 +140,10 @@ impl Orchestrator {
                     ""
                 }
             );
+        }
+        // Runs whose status says that they are queued, and that nobody queued.
+        if let Err(error) = self.sweep_noted_runs(app_config).await {
+            tracing::error!("recovery: noted runs not queued: {error}");
         }
         // Joins whose last member's report was lost (a crash between the
         // member's final status and the join update, or a dead claimer).
@@ -334,17 +345,18 @@ impl Orchestrator {
             }
         }
 
-        self.set_invocation_status(invocation_id, InvocationStatus::Rerouted, runner_id)
-            .await?;
-        self.backends
-            .broker
-            .route_invocation_with_options(
+        let intent = self
+            .note_queueing(
                 invocation_id,
-                Some(&invocation.task_id),
+                &invocation.task_id,
                 &queue,
                 priority,
+                Duration::ZERO,
             )
             .await?;
+        self.set_invocation_status(invocation_id, InvocationStatus::Rerouted, runner_id)
+            .await?;
+        self.queue_noted(&intent, Duration::ZERO).await?;
         Ok(RecoveryOutcome::Rerouted)
     }
 

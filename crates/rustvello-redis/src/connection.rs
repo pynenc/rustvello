@@ -20,7 +20,8 @@ pub struct RedisOptions {
     /// Time a dequeued invocation remains reserved before it is redelivered.
     pub delivery_lease_ms: u64,
     /// Maximum queued plus leased invocations in this application namespace,
-    /// runs that wait for a rate limit included.
+    /// runs that wait for a rate limit included. It refuses new submissions, never
+    /// the retry or the recovery of a run that was accepted.
     pub max_queue_rows: u32,
     /// Maximum size of one record: a submission (call with its inline
     /// arguments), a result or an error. Large values go to the payload store

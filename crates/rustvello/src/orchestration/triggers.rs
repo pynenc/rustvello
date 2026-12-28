@@ -1,16 +1,19 @@
 //! Trigger evaluation and atomic service scheduling use cases.
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::failpoints;
 use rustvello_core::orchestrator::ActiveRunnerInfo;
 use rustvello_core::rate::RateRequest;
+use rustvello_core::trigger::{
+    ReportNote, TriggerManager, CONSUMED_KEPT_SECONDS, REPORT_GRACE_SECONDS,
+};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::AppConfig;
-use rustvello_proto::identifiers::{InvocationId, RunnerId};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
-use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
-use rustvello_proto::trigger::TriggerRunRecord;
+use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
+use rustvello_proto::trigger::{ConditionContext, TriggerRunRecord};
 
 use crate::task_catalog::TaskCatalog;
 
@@ -22,7 +25,214 @@ const PENDING_TRIGGER_RUN_BATCH: usize = 1000;
 /// `skipped_reason` of a trigger run skipped by `skip_if_running`.
 pub(crate) const SKIPPED_TASK_RUNNING: &str = "skip_if_running: task still running";
 
+/// Notes of reports read at once, and how many times per pass; the rest wait.
+const REPORT_NOTES_PER_PAGE: usize = 200;
+const REPORT_PAGES_PER_PASS: usize = 20;
+
+/// How long a status write may still arrive after its note: a process that was
+/// suspended, or a slow network. After that the writer is taken for dead.
+const REPORT_WRITE_SECONDS: i64 = 3600;
+
+/// The time of a status can come from another clock than the time of its note.
+const REPORT_CLOCK_MARGIN_SECONDS: i64 = 3600;
+
+/// What the sweep did with one note.
+enum NoteOutcome {
+    Reported,
+    /// The status was never written, and will not be.
+    Dropped,
+    /// The status may still be written.
+    Kept,
+}
+
 impl Orchestrator {
+    /// Note what a status about to be written has to report to the triggers. `None`,
+    /// without any write, when no trigger watches it.
+    ///
+    /// Next: write the status, pass the answer through [`Self::after_write`], and
+    /// call [`Self::report_change`] with the written record.
+    pub(super) async fn note_change(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+        status: InvocationStatus,
+        task_id: &TaskId,
+        contexts: Vec<ConditionContext>,
+    ) -> RustvelloResult<Option<ReportNote>> {
+        match &self.backends.trigger_manager {
+            Some(tm) => {
+                tm.note_change(invocation_id, runner_id, status, task_id, contexts)
+                    .await
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Pass on the answer to a noted status write. A refused write needs its note no
+    /// more; after any other error nobody knows, so the note stays for the sweep.
+    pub(super) async fn after_write<T: Send>(
+        &self,
+        note: Option<&ReportNote>,
+        written: RustvelloResult<T>,
+    ) -> RustvelloResult<T> {
+        let Some(note) = note else {
+            return written;
+        };
+        let refused = matches!(
+            written,
+            Err(RustvelloError::InvalidStatusTransition { .. }
+                | RustvelloError::OwnershipViolation { .. }
+                | RustvelloError::StatusRaceCondition { .. }
+                | RustvelloError::InvocationNotFound { .. })
+        );
+        if written.is_ok() {
+            failpoints::boundary("trigger.report.committed", &note.note_id).await?;
+        } else if refused {
+            self.forget_report(note).await;
+        }
+        written
+    }
+
+    /// Record the conditions of a noted status that was just written.
+    pub(super) async fn report_change(
+        &self,
+        note: Option<&ReportNote>,
+        record: &InvocationStatusRecord,
+    ) -> RustvelloResult<()> {
+        if let (Some(tm), Some(note)) = (&self.backends.trigger_manager, note) {
+            tm.record_change(note, record.timestamp).await?;
+            self.forget_report(note).await;
+        }
+        Ok(())
+    }
+
+    /// A note left behind does no harm: the sweep finds out what became of it.
+    async fn forget_report(&self, note: &ReportNote) {
+        if let Some(tm) = &self.backends.trigger_manager {
+            if let Err(error) = tm.store().clear_report(&note.note_id).await {
+                tracing::warn!(note_id = %note.note_id, %error, "trigger report note not removed");
+            }
+        }
+    }
+
+    /// Report the status changes whose process died before it told the triggers.
+    /// Returns how many. Part of every maintenance pass, before the parts that move
+    /// runs on: a run that kept its status is certain to be found.
+    pub async fn sweep_trigger_reports(&self) -> RustvelloResult<u32> {
+        self.sweep_trigger_reports_before(Utc::now() - Duration::seconds(REPORT_GRACE_SECONDS))
+            .await
+    }
+
+    /// [`Self::sweep_trigger_reports`] for the notes written at or before
+    /// `noted_before`.
+    pub async fn sweep_trigger_reports_before(
+        &self,
+        noted_before: DateTime<Utc>,
+    ) -> RustvelloResult<u32> {
+        let Some(tm) = &self.backends.trigger_manager else {
+            return Ok(0);
+        };
+        let mut reported = 0;
+        let mut kept = 0;
+        let mut failed = 0;
+        let mut finished = false;
+        for _ in 0..REPORT_PAGES_PER_PASS {
+            let notes = tm
+                .store()
+                .open_reports(noted_before, kept + failed, REPORT_NOTES_PER_PAGE)
+                .await?;
+            finished = notes.len() < REPORT_NOTES_PER_PAGE;
+            for note in notes {
+                match self.settle_note(tm, &note).await {
+                    Ok(NoteOutcome::Reported) => reported += 1,
+                    Ok(NoteOutcome::Dropped) => {}
+                    Ok(NoteOutcome::Kept) => kept += 1,
+                    Err(error) => {
+                        tracing::warn!(note_id = %note.note_id, %error, "trigger report failed; retried next pass");
+                        failed += 1;
+                    }
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        // Not while an old note is left: it may repeat a condition used long ago.
+        if finished && failed == 0 {
+            tm.store()
+                .forget_consumed_conditions(Utc::now() - Duration::seconds(CONSUMED_KEPT_SECONDS))
+                .await?;
+        }
+        if reported > 0 {
+            tracing::info!("triggers: {reported} status change(s) of dead processes reported");
+        }
+        Ok(reported)
+    }
+
+    async fn settle_note(
+        &self,
+        tm: &TriggerManager,
+        note: &ReportNote,
+    ) -> RustvelloResult<NoteOutcome> {
+        let current = match self
+            .backends
+            .invocation_control
+            .get_invocation_status(&note.invocation_id)
+            .await
+        {
+            Ok(record) => Some(record),
+            // Removed since.
+            Err(RustvelloError::InvocationNotFound { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        let since = note.noted_at - Duration::seconds(REPORT_CLOCK_MARGIN_SECONDS);
+        // Another runner that wrote this status has a note of its own.
+        let is_noted = |record: &InvocationStatusRecord, runner: Option<&RunnerId>| {
+            record.status == note.status
+                && record.timestamp >= since
+                && runner.is_none_or(|runner| *runner == note.runner_id)
+        };
+        let mut changes: Vec<DateTime<Utc>> = current
+            .iter()
+            .filter(|record| is_noted(record, record.runner_id.as_ref()))
+            .map(|record| record.timestamp)
+            .collect();
+        if changes.is_empty() && current.is_some() {
+            // The run went on since.
+            changes = self
+                .backends
+                .state_backend
+                .get_history(&note.invocation_id)
+                .await?
+                .iter()
+                .filter(|entry| {
+                    let record = &entry.status_record;
+                    is_noted(
+                        record,
+                        entry.runner_id.as_ref().or(record.runner_id.as_ref()),
+                    )
+                })
+                .map(|entry| entry.status_record.timestamp)
+                .collect();
+        }
+        // More than one if this runner made several attempts; those reported before
+        // are recorded under the same ids again, which changes nothing.
+        for changed_at in &changes {
+            tm.record_change(note, *changed_at).await?;
+        }
+        let may_come = current.is_some_and(|record| !record.status.is_terminal())
+            && note.noted_at > Utc::now() - Duration::seconds(REPORT_WRITE_SECONDS);
+        if changes.is_empty() && may_come {
+            return Ok(NoteOutcome::Kept);
+        }
+        tm.store().clear_report(&note.note_id).await?;
+        Ok(if changes.is_empty() {
+            NoteOutcome::Dropped
+        } else {
+            NoteOutcome::Reported
+        })
+    }
+
     pub(crate) async fn run_trigger_iteration(
         &self,
         app_config: &AppConfig,

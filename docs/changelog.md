@@ -2,13 +2,62 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
-## Unreleased
+## 0.19.0 - 2026-12-27
+
+An accepted run is not lost when a worker or a client dies, on every database. Before, this
+was guaranteed on SQLite, PostgreSQL and MongoDB as a replica set only.
+
+**Update all workers of an app together.** Older workers cannot read the trigger records
+that this version writes. No stored data has to be migrated.
+
+### No lost run
+
+- **MongoDB without a replica set, MongoDB 3.6 and RabbitMQ.** There, the status of a run and
+  its place in the queue are two writes. A process killed between them left a run that
+  nobody started. Now the run is noted first, and the maintenance of any worker queues what
+  a dead process left, after a minute.
+- **A run stays in its queue until a worker has it.** A worker killed just after it got a run
+  gives it back after a minute.
+- **RabbitMQ: a message that the server refuses is an error of the submission.** Before, it
+  was dropped silently. RabbitMQ keeps the queue; the statuses are in MongoDB.
+- **Redis:** retry, sleep, signal, waiting for a place and saving a step change the status and
+  the queue in one script. A worker that was replaced can no longer change the run. What
+  Redis forgets when Redis itself crashes depends on its persistence, as before.
+- **MongoDB 3.6:** the place of a killed worker under a concurrency limit is given back.
+- **The price:** a submission writes a note and removes it. On one machine it took about 4 ms in
+  place of 3 on a single MongoDB server, and 7 in place of 4 with RabbitMQ. Nothing changes on
+  SQLite, PostgreSQL, Redis and a MongoDB replica set.
+- Each claim has a test that kills real processes at every point; see the new first column of
+  the [guarantee matrix](guarantees.md).
+
+A submission that ends with an error can still run: the connection may break after the run
+was stored. To submit again safely, use an [idempotency key](idempotency.md) on a database
+with transactions.
+
+### Workflows in worker processes
+
+- **Workflows run with `python -m rustvello.worker --processes N`**, with saved steps, sleeps
+  and signals. Before, they needed worker threads. The memory backend cannot be shared
+  between processes: the worker says so.
+
+### Triggers
+
+- **A cron schedule does not skip a time when a worker dies** in the middle of starting it,
+  and does not start it twice.
+- **A trigger on the end of a run fires also when the worker dies** just after the run
+  ended. The triggers on a success, a failure, a result, an exception and a cancellation are
+  covered. A trigger on a status in between, such as `PENDING` or `RETRY`, can still be missed.
+
+### Changed on Redis
+
+- A run that waits for its retry or sleeps gives back its place under a concurrency limit.
+- `max_queue_rows` refuses new runs only. Before, it could also refuse a retry or a recovery.
+
+### Documentation
 
 - **New page: Python API.** Every public class and function, taken from the code
   ([Python API](api/python.md)).
-- The Cargo snippets named version 0.16. They name the current version now, and a
-  check fails when a release forgets them. A warning in the documentation fails its
-  build.
+- The Cargo snippets name the current version, and a check fails when a release forgets them.
 
 ## 0.18.0 - 2026-12-25
 

@@ -7,10 +7,12 @@ use rustvello_core::context::{
 };
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
-use rustvello_proto::invocation::TraceContextCarrier;
+use rustvello_proto::invocation::{TraceContextCarrier, WorkflowIdentity};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::backend_extract::{extract_payloads, extract_state_backend};
 
 /// Parse `s` as an invocation ID and return an `InvocationId`.
 ///
@@ -51,8 +53,11 @@ pub fn optional_task_id(
 
 /// Install the invocation context in this thread, as a worker process does before it
 /// runs task code it received from the subprocess executor.
+///
+/// `workflow` is `(workflow_id, workflow_type, parent_id, depth)`. `state_backend` is
+/// the one of this process's app; without it, `workflow_root()` fails.
 #[pyfunction]
-#[pyo3(signature = (invocation_id, task_module, task_name, num_retries=0, language="python", parent_invocation_id=None, traceparent=None, tracestate=None))]
+#[pyo3(signature = (invocation_id, task_module, task_name, num_retries=0, language="python", parent_invocation_id=None, traceparent=None, tracestate=None, workflow=None, is_workflow_defining=false, state_backend=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn set_current_invocation_context(
     invocation_id: &str,
@@ -63,16 +68,32 @@ pub fn set_current_invocation_context(
     parent_invocation_id: Option<&str>,
     traceparent: Option<String>,
     tracestate: Option<String>,
+    workflow: Option<(String, String, Option<String>, u32)>,
+    is_workflow_defining: bool,
+    state_backend: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let task_id = parse_task_id(language, task_module, task_name)?;
+    let workflow = workflow
+        .map(|(workflow_id, workflow_type, parent_id, depth)| {
+            let workflow_type = workflow_type
+                .parse::<TaskId>()
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            Ok::<_, PyErr>(WorkflowIdentity {
+                workflow_id: parse_invocation_id(&workflow_id)?,
+                workflow_type,
+                parent_id: parent_id.map(InvocationId::from_string),
+                depth,
+            })
+        })
+        .transpose()?;
     set_thread_invocation_context(InvocationContext {
         steps: Default::default(),
         invocation_id: parse_invocation_id(invocation_id)?,
         task_id,
-        workflow: None,
-        is_workflow_defining: false,
-        state_backend: None,
-        payloads: None,
+        workflow,
+        is_workflow_defining,
+        state_backend: state_backend.map(extract_state_backend).transpose()?,
+        payloads: state_backend.map(extract_payloads).transpose()?,
         parent_invocation_id: parent_invocation_id.map(InvocationId::from_string),
         num_retries,
         trace_context: TraceContextCarrier {

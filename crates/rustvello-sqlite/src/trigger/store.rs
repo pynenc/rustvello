@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::trigger::TriggerStore;
+use rustvello_core::trigger::{ReportNote, TriggerStore};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::trigger::{
     ConditionContext, ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
@@ -437,7 +437,7 @@ impl TriggerStore for SqliteTriggerStore {
 
             let conn = db.conn.lock().map_err(lock_err)?;
             conn.execute(
-                "INSERT OR REPLACE INTO trg_valid_conditions (valid_condition_id, condition_id, context_json) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO trg_valid_conditions (valid_condition_id, condition_id, context_json) VALUES (?1, ?2, ?3)",
                 rusqlite::params![&vc.valid_condition_id, &vc.condition_id.as_str(), &context_json],
             )
             .map_err(sql_err)?;
@@ -450,11 +450,11 @@ impl TriggerStore for SqliteTriggerStore {
     async fn get_valid_conditions(&self) -> RustvelloResult<Vec<ValidCondition>> {
         let db = Arc::clone(&self.db);
         blocking(move || {
-
             let conn = db.conn.lock().map_err(lock_err)?;
             let mut stmt = conn
                 .prepare(
-                    "SELECT valid_condition_id, condition_id, context_json FROM trg_valid_conditions",
+                    "SELECT valid_condition_id, condition_id, context_json FROM trg_valid_conditions
+                     WHERE consumed_at IS NULL",
                 )
                 .map_err(sql_err)?;
 
@@ -481,7 +481,6 @@ impl TriggerStore for SqliteTriggerStore {
                 });
             }
             Ok(result)
-
         })
         .await
     }
@@ -491,14 +490,91 @@ impl TriggerStore for SqliteTriggerStore {
         let ids = ids.to_vec();
         blocking(move || {
             let conn = db.conn.lock().map_err(lock_err)?;
-            for id in ids {
-                conn.execute(
-                    "DELETE FROM trg_valid_conditions WHERE valid_condition_id = ?1",
-                    rusqlite::params![id],
+            consume(&conn, &ids)
+        })
+        .await
+    }
+
+    async fn forget_consumed_conditions(
+        &self,
+        consumed_before: DateTime<Utc>,
+    ) -> RustvelloResult<u64> {
+        let db = Arc::clone(&self.db);
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let forgotten = conn
+                .execute(
+                    "DELETE FROM trg_valid_conditions
+                     WHERE consumed_at IS NOT NULL AND consumed_at < ?1",
+                    [consumed_before.timestamp_micros()],
                 )
                 .map_err(sql_err)?;
-            }
+            Ok(forgotten as u64)
+        })
+        .await
+    }
+
+    async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
+        let db = Arc::clone(&self.db);
+        let json = serde_json::to_string(note).map_err(|error| RustvelloError::Serialization {
+            message: error.to_string(),
+        })?;
+        let note_id = note.note_id.clone();
+        let noted_at = note.noted_at.timestamp_micros();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO trg_report_notes (note_id, noted_at, note_json)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![note_id, noted_at, json],
+            )
+            .map_err(sql_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn clear_report(&self, note_id: &str) -> RustvelloResult<()> {
+        let db = Arc::clone(&self.db);
+        let note_id = note_id.to_owned();
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            conn.execute("DELETE FROM trg_report_notes WHERE note_id = ?1", [note_id])
+                .map_err(sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn open_reports(
+        &self,
+        noted_before: DateTime<Utc>,
+        skip: usize,
+        limit: usize,
+    ) -> RustvelloResult<Vec<ReportNote>> {
+        let db = Arc::clone(&self.db);
+        let skip = i64::try_from(skip).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT note_json FROM trg_report_notes WHERE noted_at <= ?1
+                     ORDER BY noted_at, note_id LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([noted_before.timestamp_micros(), limit, skip], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(sql_err)?;
+            rows.map(|row| {
+                let json = row.map_err(sql_err)?;
+                serde_json::from_str(&json).map_err(|error| RustvelloError::Serialization {
+                    message: error.to_string(),
+                })
+            })
+            .collect()
         })
         .await
     }
@@ -765,13 +841,7 @@ impl TriggerStore for SqliteTriggerStore {
                 }
                 claimed.push(first);
             }
-            for id in &consumed {
-                tx.execute(
-                    "DELETE FROM trg_valid_conditions WHERE valid_condition_id = ?1",
-                    [id],
-                )
-                .map_err(sql_err)?;
-            }
+            consume(&tx, &consumed)?;
             let subject = records
                 .first()
                 .map_or("", |record| record.trigger_run_id.as_str());
@@ -902,6 +972,7 @@ impl TriggerStore for SqliteTriggerStore {
                  DELETE FROM trg_trigger_run_claims;
                  DELETE FROM trg_cron_executions;
                  DELETE FROM trg_valid_conditions;
+                 DELETE FROM trg_report_notes;
                  DELETE FROM trg_source_task_conditions;
                  DELETE FROM trg_condition_triggers;
                  DELETE FROM trg_triggers;
@@ -912,6 +983,20 @@ impl TriggerStore for SqliteTriggerStore {
         })
         .await
     }
+}
+
+/// Mark conditions as consumed. The row stays, so recording the id again does nothing.
+fn consume(conn: &rusqlite::Connection, ids: &[String]) -> RustvelloResult<()> {
+    let now = Utc::now().timestamp_micros();
+    for id in ids {
+        conn.execute(
+            "UPDATE trg_valid_conditions SET consumed_at = ?2, context_json = ''
+             WHERE valid_condition_id = ?1 AND consumed_at IS NULL",
+            rusqlite::params![id, now],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
 }
 
 /// Upsert one run record and its lookup rows inside the caller's transaction.

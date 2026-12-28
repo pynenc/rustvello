@@ -1,18 +1,22 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use async_trait::async_trait;
-use lapin::message::Delivery;
+use lapin::message::Delivery as Message;
 use lapin::options::{
     BasicAckOptions, BasicGetOptions, BasicNackOptions, BasicPublishOptions, QueueDeclareOptions,
     QueuePurgeOptions,
 };
 use lapin::protocol::{AMQPErrorKind, AMQPSoftError};
+
 use lapin::types::{AMQPValue, FieldTable, ShortString};
-use lapin::{BasicProperties, ErrorKind};
+use lapin::{BasicProperties, Confirmation, ErrorKind};
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, Duration};
 
-use rustvello_core::broker::{validate_routing, Broker, DEFAULT_QUEUE};
+use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_proto::config::{MAX_PRIORITY, MIN_PRIORITY};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
@@ -23,6 +27,10 @@ const MAX_RABBITMQ_PRIORITY: u8 = 255;
 
 /// AMQP delivery mode of messages written to disk.
 const PERSISTENT: u8 = 2;
+
+/// How long a message handed to a worker waits for [`Broker::settle`] before it
+/// goes back to its queue. RabbitMQ returns it at once when the process dies.
+const DELIVERY_LEASE: Duration = Duration::from_secs(60);
 
 /// Number of delay buckets: 2^(k/2) seconds for k = 0..=40.
 const DELAY_BUCKETS: u32 = 41;
@@ -84,11 +92,34 @@ struct MessageEnvelope {
 /// under one second waits one second, and a delay above the largest bucket
 /// is refused with an error. Waiting messages are invisible to retrieval and
 /// counts; [`Broker::purge`] clears them too.
+///
+/// ## Delivery
+///
+/// A message handed to a worker is confirmed only when its run is safe without it
+/// ([`Broker::settle`]). Until then RabbitMQ keeps it, and gives it to another worker
+/// when the connection of this one closes. The `retrieve_*` methods confirm at once.
 #[non_exhaustive]
 pub struct RabbitMqBroker {
     conn: AmqpConnection,
     prefix: String,
     logical_queues: tokio::sync::Mutex<HashSet<String>>,
+    /// Messages handed to a worker and not confirmed yet, by [`Delivery::entry`].
+    unsettled: Mutex<HashMap<i64, Unsettled>>,
+    next_entry: AtomicI64,
+}
+
+struct Unsettled {
+    message: Message,
+    since: Instant,
+}
+
+/// What to do with the message that was found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// Confirm it: it is gone from RabbitMQ.
+    Remove,
+    /// Keep it unconfirmed until [`Broker::settle`].
+    Lease,
 }
 
 impl RabbitMqBroker {
@@ -97,6 +128,29 @@ impl RabbitMqBroker {
             conn: AmqpConnection::new(uri),
             prefix: prefix.to_owned(),
             logical_queues: tokio::sync::Mutex::new(HashSet::from([DEFAULT_QUEUE.to_owned()])),
+            unsettled: Mutex::default(),
+            next_entry: AtomicI64::new(0),
+        }
+    }
+
+    fn unsettled(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Unsettled>> {
+        self.unsettled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Give back the messages whose worker did not settle them in time.
+    async fn return_unsettled(&self, held_for: Duration) {
+        let late: Vec<Message> = self
+            .unsettled()
+            .extract_if(|_, held| held.since.elapsed() >= held_for)
+            .map(|(_, held)| held.message)
+            .collect();
+        for message in late {
+            // An error means a closed channel, and RabbitMQ has them back already.
+            if let Err(error) = Self::requeue(vec![message]).await {
+                tracing::debug!(%error, "late message not returned");
+            }
         }
     }
 
@@ -204,11 +258,16 @@ impl RabbitMqBroker {
         })
         .map_err(|error| RustvelloError::broker_err(error.to_string()))?;
         let channel = self.conn.channel().await.map_err(broker_err)?;
-        channel
+        // Mandatory: RabbitMQ sends back a message that no queue takes.
+        let options = BasicPublishOptions {
+            mandatory: true,
+            ..BasicPublishOptions::default()
+        };
+        let confirmation = channel
             .basic_publish(
                 "".into(),
                 routing_key.into(),
-                BasicPublishOptions::default(),
+                options,
                 &envelope,
                 BasicProperties::default()
                     .with_priority(Self::priority_rank(priority))
@@ -218,7 +277,13 @@ impl RabbitMqBroker {
             .map_err(broker_err)?
             .await
             .map_err(broker_err)?;
-        Ok(())
+        if confirmation == Confirmation::Ack(None) {
+            return Ok(());
+        }
+        Err(RustvelloError::broker_err(format!(
+            "RabbitMQ did not take the message of invocation {invocation_id} for queue \
+             {routing_key}: {confirmation:?}"
+        )))
     }
 
     /// Clear the wait queues of one target queue: every delayed message, or
@@ -283,7 +348,7 @@ impl RabbitMqBroker {
         Ok(())
     }
 
-    async fn requeue(deliveries: Vec<Delivery>) -> RustvelloResult<()> {
+    async fn requeue(deliveries: Vec<Message>) -> RustvelloResult<()> {
         for delivery in deliveries {
             delivery
                 .nack(BasicNackOptions {
@@ -318,8 +383,9 @@ impl RabbitMqBroker {
         &self,
         logical_queue: &str,
         language: TaskLanguage,
+        take: Take,
         matches: F,
-    ) -> RustvelloResult<Option<InvocationId>>
+    ) -> RustvelloResult<Option<Delivery>>
     where
         F: Fn(&MessageEnvelope) -> bool + Send,
     {
@@ -356,14 +422,24 @@ impl RabbitMqBroker {
                 }
             };
             if matches(&envelope) {
-                delivery
-                    .ack(BasicAckOptions::default())
-                    .await
-                    .map_err(broker_err)?;
+                let entry = if take == Take::Lease {
+                    let entry = self.next_entry.fetch_add(1, Ordering::Relaxed);
+                    let since = Instant::now();
+                    let message = delivery;
+                    self.unsettled().insert(entry, Unsettled { message, since });
+                    Some(entry)
+                } else {
+                    delivery
+                        .ack(BasicAckOptions::default())
+                        .await
+                        .map_err(broker_err)?;
+                    None
+                };
                 Self::requeue(held).await?;
                 self.wait_for_requeued_messages(logical_queue, language, message_count - 1)
                     .await?;
-                return Ok(Some(InvocationId::from_string(envelope.invocation_id)));
+                let id = InvocationId::from_string(envelope.invocation_id);
+                return Ok(Some(Delivery::new(id, entry)));
             }
             held.push(delivery);
         }
@@ -518,18 +594,22 @@ impl Broker for RabbitMqBroker {
         if let Some(task_id) = task_id {
             let language = task_id.language();
             let task_id = task_id.to_string();
-            return self
-                .take_matching(queue_name, language, move |envelope| {
+            let delivery = self
+                .take_matching(queue_name, language, Take::Remove, move |envelope| {
                     envelope.task_id.as_ref() == Some(&task_id)
                 })
-                .await;
+                .await?;
+            return Ok(delivery.map(|delivery| delivery.invocation_id));
         }
 
         // Language-agnostic administrative retrieval has no cross-language
         // ordering guarantee. Worker paths always use the language API below.
         for language in TaskLanguage::ALL {
-            if let Some(invocation_id) = self.take_matching(queue_name, language, |_| true).await? {
-                return Ok(Some(invocation_id));
+            let delivery = self
+                .take_matching(queue_name, language, Take::Remove, |_| true)
+                .await?;
+            if let Some(delivery) = delivery {
+                return Ok(Some(delivery.invocation_id));
             }
         }
         Ok(None)
@@ -549,7 +629,34 @@ impl Broker for RabbitMqBroker {
         queue_name: &str,
     ) -> RustvelloResult<Option<InvocationId>> {
         validate_routing(queue_name, 0.0)?;
-        self.take_matching(queue_name, language, |_| true).await
+        let delivery = self
+            .take_matching(queue_name, language, Take::Remove, |_| true)
+            .await?;
+        Ok(delivery.map(|delivery| delivery.invocation_id))
+    }
+
+    async fn deliver_for_language_from_queue(
+        &self,
+        language: TaskLanguage,
+        queue_name: &str,
+    ) -> RustvelloResult<Option<Delivery>> {
+        validate_routing(queue_name, 0.0)?;
+        self.return_unsettled(DELIVERY_LEASE).await;
+        self.take_matching(queue_name, language, Take::Lease, |_| true)
+            .await
+    }
+
+    async fn settle(&self, invocation_id: &InvocationId, entry: i64) -> RustvelloResult<()> {
+        let held = self.unsettled().remove(&entry);
+        let Some(Unsettled { message, .. }) = held else {
+            return Ok(());
+        };
+        // An error means a closed channel: RabbitMQ gives the message to a worker
+        // again, and the run refuses it.
+        if let Err(error) = message.ack(BasicAckOptions::default()).await {
+            tracing::debug!(%invocation_id, %error, "message of a taken run not confirmed");
+        }
+        Ok(())
     }
 
     async fn retrieve_invocation_for_language(

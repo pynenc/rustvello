@@ -18,6 +18,7 @@ use rustvello_core::publication::PublicationDomain;
 
 use crate::broker::QUEUE_COL;
 use crate::orchestrator::rate::{self, Runs, LIMITS_COL, LINE, RUNS_COL, STARTS_COL};
+use crate::orchestrator::INTENTS_COL;
 
 /// MongoDB refuses a longer application name.
 const MAX_APP_NAME_BYTES: usize = 128;
@@ -193,9 +194,11 @@ impl MongoPool {
         self.backends.fetch_or(STATE_BACKEND, Ordering::Relaxed);
     }
 
-    /// Whether a delivered queue entry is kept until its run is claimed. Only the
-    /// publication removes it then, and that needs the orchestrator and the state
-    /// backend on this pool; without them the entry would come back for ever.
+    /// Whether the claim of a run removes its queue entry, however it was handed out:
+    /// then every delivery keeps the entry until that claim. Only the publication does
+    /// it, and that needs the orchestrator and the state backend on this pool. Without
+    /// them an entry is kept only for a caller that settles it
+    /// ([`Broker::settle`](rustvello_core::broker::Broker::settle)).
     pub(crate) fn keeps_delivered_entries(&self) -> bool {
         self.transactions() && self.backends.load(Ordering::Relaxed) == ORCHESTRATOR | STATE_BACKEND
     }
@@ -360,6 +363,7 @@ const COLLECTIONS: &[&str] = &[
     "orch_concurrency",
     "orch_heartbeat",
     "orch_parked",
+    "orch_queue_intents",
     "orch_retries",
     "orch_status",
     "orch_submissions",
@@ -387,6 +391,7 @@ const COLLECTIONS: &[&str] = &[
     "trg_cron_executions",
     "trg_definitions",
     "trg_event_records",
+    "trg_report_notes",
     "trg_runs",
     "trg_trigger_run_records",
     "trg_valid_conditions",
@@ -441,6 +446,8 @@ fn indexes() -> Vec<(&'static str, Vec<Document>)> {
             "orch_parked",
             vec![doc! { "task_id": 1, "cc_key": 1, "parked_at_us": 1, "_id": 1 }],
         ),
+        // Notes of runs about to be queued, in the order of their pages.
+        (INTENTS_COL, vec![doc! { "noted_at": 1, "_id": 1 }]),
         ("orch_atomic_service_timeline", vec![doc! { "start": -1 }]),
         ("orch_auto_purge", vec![doc! { "scheduled_at": 1 }]),
         (
@@ -469,6 +476,9 @@ fn indexes() -> Vec<(&'static str, Vec<Document>)> {
                 doc! { "triggered_invocation_id": 1 },
             ],
         ),
+        // Conditions still to use, and old used ones; notes of reports by age.
+        ("trg_valid_conditions", vec![doc! { "consumed_at": 1 }]),
+        ("trg_report_notes", vec![doc! { "noted_at": 1, "_id": 1 }]),
         // History by runner, by time range and by invocation.
         (
             "state_history",
@@ -612,11 +622,9 @@ pub(crate) mod testing {
 
     use super::*;
 
-    /// A connected pool with a database of its own, on the server named by
-    /// `RUSTVELLO_MONGODB_URI` or on a new replica set of one node. Keep the first
-    /// value as long as the pool.
-    pub(crate) async fn pool() -> (Option<ContainerAsync<Mongo>>, Arc<MongoPool>) {
-        let (container, uri) = match std::env::var("RUSTVELLO_MONGODB_URI") {
+    /// The server named by `RUSTVELLO_MONGODB_URI`, or a new replica set of one node.
+    async fn server() -> (Option<ContainerAsync<Mongo>>, String) {
+        match std::env::var("RUSTVELLO_MONGODB_URI") {
             Ok(uri) => (None, uri),
             Err(_) => {
                 let container = Mongo::repl_set().with_tag("7").start().await.unwrap();
@@ -625,10 +633,30 @@ pub(crate) mod testing {
                 let uri = format!("mongodb://{host}:{port}/?directConnection=true");
                 (Some(container), uri)
             }
-        };
+        }
+    }
+
+    fn new_pool(uri: &str) -> Arc<MongoPool> {
         let app_id = ObjectId::new().to_hex();
-        let pool = Arc::new(MongoPool::new(&uri, "unit", &app_id));
+        Arc::new(MongoPool::new(uri, "unit", &app_id))
+    }
+
+    /// A connected pool with a database of its own. Keep the first value as long as
+    /// the pool.
+    pub(crate) async fn pool() -> (Option<ContainerAsync<Mongo>>, Arc<MongoPool>) {
+        let (container, uri) = server().await;
+        let pool = new_pool(&uri);
         pool.connect().await.unwrap();
+        (container, pool)
+    }
+
+    /// [`pool`], but without transactions, as on a standalone server: it is used
+    /// before it is connected.
+    pub(crate) async fn separate_pool() -> (Option<ContainerAsync<Mongo>>, Arc<MongoPool>) {
+        let (container, uri) = server().await;
+        let pool = new_pool(&uri);
+        pool.db().await.unwrap();
+        assert!(!pool.transactions());
         (container, pool)
     }
 }

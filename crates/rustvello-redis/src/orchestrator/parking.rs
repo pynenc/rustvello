@@ -13,6 +13,7 @@ use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::ParkedInvocation;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 
+use super::concurrency::{final_statuses, PLACES_LUA};
 use crate::connection::{redis_err, RedisPool};
 
 fn member(task: &str, cc_key: &str) -> String {
@@ -37,10 +38,16 @@ fn decode(json: &str) -> RustvelloResult<ParkedInvocation> {
     })
 }
 
-/// Park a run; a run already parked keeps its place.
-pub(crate) async fn park(pool: &RedisPool, parked: &ParkedInvocation) -> RustvelloResult<()> {
-    let prefix = pool.prefix();
-    let task = parked.task_id.to_string();
+/// A parked run as it is stored: member of `orch:parked_keys` (also the suffix of
+/// its queue), score and record. Empty for a change that parks nothing.
+#[derive(Default)]
+pub(crate) struct StoredParked {
+    pub(crate) member: String,
+    pub(crate) score: f64,
+    pub(crate) json: String,
+}
+
+pub(crate) fn stored(parked: &ParkedInvocation) -> RustvelloResult<StoredParked> {
     // The wake script builds index keys from digests, which Lua cannot
     // compute: store the pairs with the record.
     let mut record =
@@ -53,14 +60,29 @@ pub(crate) async fn park(pool: &RedisPool, parked: &ParkedInvocation) -> Rustvel
             serde_json::json!(parked.cc_args.cc_arg_pairs()),
         );
     }
-    let json = record.to_string();
+    Ok(StoredParked {
+        member: member(&parked.task_id.to_string(), &parked.cc_key),
+        score: parked.parked_at.timestamp_micros() as f64,
+        json: record.to_string(),
+    })
+}
+
+/// Park a run; a run already parked keeps its place. The publication does the same
+/// together with the status.
+pub(crate) async fn park(pool: &RedisPool, parked: &ParkedInvocation) -> RustvelloResult<()> {
+    let prefix = pool.prefix();
+    let StoredParked {
+        member,
+        score,
+        json,
+    } = stored(parked)?;
     let mut conn = pool.conn().await?;
     let mut pipe = redis::pipe();
     pipe.atomic()
         .cmd("ZADD")
-        .arg(queue_key(prefix, &task, &parked.cc_key))
+        .arg(format!("{prefix}orch:parked:{member}"))
         .arg("NX")
-        .arg(parked.parked_at.timestamp_micros() as f64)
+        .arg(score)
         .arg(parked.invocation_id.as_str())
         .ignore()
         .cmd("HSETNX")
@@ -70,10 +92,46 @@ pub(crate) async fn park(pool: &RedisPool, parked: &ParkedInvocation) -> Rustvel
         .ignore()
         .cmd("SADD")
         .arg(keys_key(prefix))
-        .arg(member(&task, &parked.cc_key))
+        .arg(member)
         .ignore();
     pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
 }
+
+/// KEYS: the parked runs of the key, their records, the keys with parked runs. ARGV:
+/// 1 prefix, 2 task, 3 member of the last set, then the final statuses.
+pub(crate) const RESERVE_LUA: &str = r#"
+local p, task, keys_member = ARGV[1], ARGV[2], ARGV[3]
+local ended = names_from(4)
+while true do
+    local first = redis.call('ZRANGE', KEYS[1], 0, 0)
+    if #first == 0 then
+        redis.call('SREM', KEYS[3], keys_member)
+        return false
+    end
+    local id = first[1]
+    local record = redis.call('HGET', KEYS[2], id)
+    if not record or status_of(p, id) ~= 'ConcurrencyControlled' then
+        redis.call('ZREM', KEYS[1], id)
+        redis.call('HDEL', KEYS[2], id)
+    else
+        local parked = cjson.decode(record)
+        local places = {}
+        for _, pair in ipairs(parked['cc_pairs'] or {}) do
+            table.insert(places, p .. 'orch:cc:' .. task .. '\31' .. pair[1] .. '\31' .. pair[2])
+        end
+        if #places == 0 then
+            table.insert(places, p .. 'orch:cc:' .. task .. '\31\31')
+        end
+        if not take_place(p, id, places, tonumber(parked['limit']), ended) then return false end
+        redis.call('ZREM', KEYS[1], id)
+        redis.call('HDEL', KEYS[2], id)
+        if redis.call('ZCARD', KEYS[1]) == 0 then
+            redis.call('SREM', KEYS[3], keys_member)
+        end
+        return record
+    end
+end
+"#;
 
 /// Atomically reserve a free place of `(task, cc_key)` for its oldest parked
 /// run (indexing it like slot admission) and remove it from the parked set.
@@ -84,63 +142,7 @@ pub(crate) async fn reserve_next(
 ) -> RustvelloResult<Option<ParkedInvocation>> {
     let prefix = pool.prefix();
     let task = task_id.to_string();
-    let script = redis::Script::new(
-        r#"
-        local p, task, keys_member = ARGV[1], ARGV[2], ARGV[3]
-        while true do
-            local first = redis.call('ZRANGE', KEYS[1], 0, 0)
-            if #first == 0 then
-                redis.call('SREM', KEYS[3], keys_member)
-                return false
-            end
-            local id = first[1]
-            local record = redis.call('HGET', KEYS[2], id)
-            local status = redis.call('GET', p .. 'orch:status:' .. id)
-            local waiting = false
-            if record and status then
-                waiting = cjson.decode(status)['status'] == 'ConcurrencyControlled'
-            end
-            if not waiting then
-                redis.call('ZREM', KEYS[1], id)
-                redis.call('HDEL', KEYS[2], id)
-            else
-                local parked = cjson.decode(record)
-                local pair_keys = {}
-                for _, pair in ipairs(parked['cc_pairs'] or {}) do
-                    table.insert(pair_keys, p .. 'orch:cc:' .. task .. '\31' .. pair[1] .. '\31' .. pair[2])
-                end
-                if #pair_keys == 0 then
-                    table.insert(pair_keys, p .. 'orch:cc:' .. task .. '\31\31')
-                end
-                local intersection = nil
-                for _, key in ipairs(pair_keys) do
-                    local members = redis.call('SMEMBERS', key)
-                    local next_set = {}
-                    for _, m in ipairs(members) do
-                        if intersection == nil or intersection[m] then next_set[m] = true end
-                    end
-                    intersection = next_set
-                end
-                local active = 0
-                for m, _ in pairs(intersection or {}) do
-                    if m ~= id then active = active + 1 end
-                end
-                if active >= tonumber(parked['limit']) then return false end
-                local reverse = p .. 'orch:cc_rev:' .. id
-                for _, key in ipairs(pair_keys) do
-                    redis.call('SADD', key, id)
-                    redis.call('SADD', reverse, key)
-                end
-                redis.call('ZREM', KEYS[1], id)
-                redis.call('HDEL', KEYS[2], id)
-                if redis.call('ZCARD', KEYS[1]) == 0 then
-                    redis.call('SREM', KEYS[3], keys_member)
-                end
-                return record
-            end
-        end
-        "#,
-    );
+    let script = redis::Script::new(&[PLACES_LUA, RESERVE_LUA].concat());
     let mut conn = pool.conn().await?;
     let record: Option<String> = script
         .key(queue_key(prefix, &task, cc_key))
@@ -149,6 +151,7 @@ pub(crate) async fn reserve_next(
         .arg(prefix)
         .arg(&task)
         .arg(member(&task, cc_key))
+        .arg(final_statuses())
         .invoke_async(&mut conn)
         .await
         .map_err(redis_err)?;

@@ -13,6 +13,7 @@
 //! lost in a crash.
 
 use std::collections::{BTreeSet, HashSet};
+use std::time::Duration;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{ParkedInvocation, MAX_WAKES_PER_KEY};
@@ -52,9 +53,8 @@ impl Orchestrator {
         }
         let dropped = InvocationStatus::ConcurrencyControlledFinal;
         let is_rated = config.rate_limit.is_some();
-        let publication = self.publication()?.filter(|_| is_rated);
-        let written = if let Some(publication) = publication {
-            // Its queue entry holds a place in the line and has to go with it.
+        let written = if let Some(publication) = self.publication()? {
+            // Its queue entry has to go with it, and its place in the line.
             let runner = runner_id.cloned().unwrap_or_else(|| {
                 rustvello_core::context::get_or_create_runner_context().runner_id
             });
@@ -257,15 +257,26 @@ impl Orchestrator {
                     false,
                 )
                 .await
-                .map(|_| true)
+                .map(|_| None)
         } else {
+            let intent = self
+                .note_queueing(
+                    invocation_id,
+                    &parked.task_id,
+                    &parked.queue,
+                    parked.priority,
+                    Duration::ZERO,
+                )
+                .await?;
             self.set_invocation_status(invocation_id, InvocationStatus::Rerouted, runner_id)
                 .await
-                .map(|_| false)
+                .map(|_| Some(intent))
         };
         match written {
-            Ok(published) => {
-                if published {
+            Ok(noted) => {
+                if let Some(intent) = noted {
+                    self.queue_noted(&intent, Duration::ZERO).await?;
+                } else {
                     self.report_status_with_lookup(
                         invocation_id,
                         runner_id,
@@ -273,16 +284,6 @@ impl Orchestrator {
                         &parked.task_id,
                     )
                     .await?;
-                } else {
-                    self.backends
-                        .broker
-                        .route_invocation_with_options(
-                            invocation_id,
-                            Some(&parked.task_id),
-                            &parked.queue,
-                            parked.priority,
-                        )
-                        .await?;
                 }
                 Ok(true)
             }

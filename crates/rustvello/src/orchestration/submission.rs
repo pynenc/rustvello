@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use rustvello_core::context::{
     get_or_create_runner_context, with_invocation_context, RunnerContext,
 };
@@ -160,12 +162,13 @@ impl Orchestrator {
         let trace_context = Self::resolve_trace_context(explicit_trace_context)?;
         let child = root.begin_child(slot, &call, trace_context).await?;
         // Without atomic publication a repeated submission would write the
-        // child's records again, so look for it first.
+        // child's records again, so look for it first. By its status: that is the
+        // last record, and from then on it is noted for its queue.
         if child.saved && self.publication()?.is_none() {
             match self
                 .backends
-                .state_backend
-                .get_invocation(&child.invocation_id)
+                .invocation_control
+                .get_invocation_status(&child.invocation_id)
                 .await
             {
                 Ok(_) => return Ok(child.invocation_id),
@@ -382,10 +385,6 @@ impl Orchestrator {
         } = &prepared.records;
         let invocation_id = &invocation.invocation_id;
         self.backends
-            .invocation_control
-            .register_invocation_with_id(invocation_id, call, Some(runner_id))
-            .await?;
-        self.backends
             .state_backend
             .upsert_invocation(invocation, call)
             .await?;
@@ -396,6 +395,20 @@ impl Orchestrator {
                 .await?;
         }
         self.ensure_runner_context_stored(&prepared.caller).await?;
+        // The status last: a run that has one has all its records.
+        let intent = self
+            .note_queueing(
+                invocation_id,
+                &call.task_id,
+                &route.queue,
+                route.priority,
+                Duration::ZERO,
+            )
+            .await?;
+        self.backends
+            .invocation_control
+            .register_invocation_with_id(invocation_id, call, Some(runner_id))
+            .await?;
         self.backends
             .state_backend
             .add_history(
@@ -410,8 +423,12 @@ impl Orchestrator {
                 .with_runner(runner_id.clone()),
             )
             .await?;
+        rustvello_core::failpoints::boundary("queue.status", invocation_id.as_str()).await?;
         self.queue_new(invocation_id, &call.task_id, route, rate.as_ref())
-            .await
+            .await?;
+        rustvello_core::failpoints::boundary("queue.queued", invocation_id.as_str()).await?;
+        self.drop_note(&intent).await;
+        Ok(())
     }
 
     /// Report submissions that one caller made together.

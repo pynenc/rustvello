@@ -287,6 +287,17 @@ impl RustvelloApp {
             .await
     }
 
+    /// Report the status changes, noted at or before `noted_before`, whose process
+    /// died before it told the triggers. Maintenance does this for old notes.
+    pub async fn sweep_trigger_reports_before(
+        &self,
+        noted_before: chrono::DateTime<chrono::Utc>,
+    ) -> RustvelloResult<u32> {
+        self.orchestrator
+            .sweep_trigger_reports_before(noted_before)
+            .await
+    }
+
     /// Execute one atomic service check: coordination + triggers + recording.
     ///
     /// Returns `None` if this runner is not authorized to run now,

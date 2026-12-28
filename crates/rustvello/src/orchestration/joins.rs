@@ -382,8 +382,10 @@ impl Orchestrator {
                     .await?;
             }
         }
+        failpoints::boundary("join.callback.registered", invocation_id.as_str()).await?;
         self.store_registered(step, &invocation, &call, &runner_id)
             .await?;
+        failpoints::boundary("join.callback.stored", invocation_id.as_str()).await?;
         self.backends
             .broker
             .route_invocation_with_options(

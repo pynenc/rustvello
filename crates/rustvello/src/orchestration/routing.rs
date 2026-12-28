@@ -1,6 +1,7 @@
 //! Call routing and rerouting use cases.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::publication::PublicationRoute;
@@ -250,6 +251,15 @@ impl Orchestrator {
             .state_backend
             .upsert_invocation(&inv_dto, call_dto)
             .await?;
+        let intent = self
+            .note_queueing(
+                invocation_id,
+                &call_dto.task_id,
+                &route.queue,
+                route.priority,
+                Duration::ZERO,
+            )
+            .await?;
 
         let record = self
             .backends
@@ -280,6 +290,7 @@ impl Orchestrator {
 
         self.queue_new(invocation_id, &call_dto.task_id, &route, rate.as_ref())
             .await?;
+        self.drop_note(&intent).await;
 
         Ok(invocation_id.clone())
     }
@@ -319,6 +330,18 @@ impl Orchestrator {
                 }
                 continue;
             }
+            let (queue, priority) = routes.get(inv_id).ok_or_else(|| RustvelloError::Internal {
+                message: format!("missing routing for invocation {inv_id}"),
+            })?;
+            let task_id = self
+                .backends
+                .state_backend
+                .get_invocation(inv_id)
+                .await?
+                .task_id;
+            let intent = self
+                .note_queueing(inv_id, &task_id, queue, *priority, Duration::ZERO)
+                .await?;
             match self
                 .backends
                 .invocation_control
@@ -341,20 +364,7 @@ impl Orchestrator {
                         let _ = tm.report_status_change(&ctx).await;
                     }
 
-                    let invocation = self.backends.state_backend.get_invocation(inv_id).await?;
-                    let (queue_name, priority) =
-                        routes.get(inv_id).ok_or_else(|| RustvelloError::Internal {
-                            message: format!("missing routing for invocation {inv_id}"),
-                        })?;
-                    self.backends
-                        .broker
-                        .route_invocation_with_options(
-                            inv_id,
-                            Some(&invocation.task_id),
-                            queue_name,
-                            *priority,
-                        )
-                        .await?
+                    self.queue_noted(&intent, Duration::ZERO).await?;
                 }
                 Err(RustvelloError::InvalidStatusTransition { .. }) => {}
                 Err(e) => return Err(e),

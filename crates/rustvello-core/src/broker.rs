@@ -153,6 +153,23 @@ pub trait Broker: Send + Sync {
         Ok(id.map(|id| Delivery::new(id, None)))
     }
 
+    /// Remove the entry `entry` that [`Self::deliver_for_language_from_queue`] or
+    /// [`Self::deliver_waited`] handed out. Called when the run is safe without it:
+    /// taken (`PENDING` is stored), parked, in the line of a rate limit, finished,
+    /// or gone.
+    ///
+    /// Until then the broker keeps the entry hidden, and hands it out again after
+    /// about a minute, so a worker killed before it took the run loses nothing.
+    /// An entry that is no longer there, or that was handed out again, is not an
+    /// error and nothing is removed.
+    ///
+    /// Only called when the backends do not publish in one transaction. The default
+    /// does nothing, for brokers that hand out no entry ([`Delivery::entry`]).
+    async fn settle(&self, invocation_id: &InvocationId, entry: i64) -> RustvelloResult<()> {
+        let _ = (invocation_id, entry);
+        Ok(())
+    }
+
     /// Whether [`Self::deliver_waited`] works. When `false` (a broker that cannot
     /// pick one entry), a run somebody waits for is taken by its id past the
     /// queue, and only while no worker has started it.

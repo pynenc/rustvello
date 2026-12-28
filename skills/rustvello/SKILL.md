@@ -3,7 +3,7 @@ name: rustvello
 description: Build, run and debug Rustvello task queues from Python (and Rust). Covers setting up an app on SQLite, sync and async tasks with retries, backoff, timeouts and cancellation, concurrency limits, rate limits, tasks that run after others (then, when_all), running workers, submitting and waiting, idempotent (keyed) submission, cron triggers, choosing a backend from the guarantee matrix, and investigating a failed invocation through /api/capabilities and investigation reports. Use when code imports rustvello or the rustvello crate, or when asked to add, run or debug background tasks in a project that uses it.
 license: MIT
 metadata:
-  rustvello-version: "0.18"
+  rustvello-version: "0.19"
 ---
 
 # Rustvello
@@ -15,7 +15,7 @@ the calls shown here exist in the version below.
 
 ## Requirements
 
-- `rustvello` **0.18.x** (`pip install "rustvello>=0.18,<0.19"`), CPython 3.12+.
+- `rustvello` **0.19.x** (`pip install "rustvello>=0.19,<0.20"`), CPython 3.12+.
   Check with `python -c "import rustvello; print(rustvello.__version__)"`.
 - SQLite needs nothing else. Other backends need their server (PostgreSQL,
   Redis, MongoDB, RabbitMQ).
@@ -286,8 +286,8 @@ A wait holds no worker, survives crashes and uses up no retry. The body is left
 with `WorkflowSuspended` and runs again from the top when the wait is over, so put
 every effect in a step and never catch `BaseException` around a wait. In an
 `async def` workflow use `await root.sleep_async(...)` and
-`await root.wait_signal_async(...)`. Do not run these workflows with
-`app.run(num_processes=...)`. The stored status of a waiting workflow is `RETRY`;
+`await root.wait_signal_async(...)`. With `app.run(num_processes=...)` a workflow
+needs a database backend, not memory. The stored status of a waiting workflow is `RETRY`;
 `rustvello status <id>` and the dashboard say what it waits for.
 
 ### Pydantic AI agents
@@ -334,13 +334,13 @@ keep running but their result is discarded). `result()` then raises
 
 ## 6. Choose a backend
 
-| Need                              | Use                                                                             |
-| --------------------------------- | ------------------------------------------------------------------------------- |
-| One machine, durable, no server   | `backend="sqlite"` (a file on local disk, WAL)                                  |
-| Several machines, durable         | `backend="postgres"`                                                            |
-| Tests, throwaway scripts          | `backend="memory"` (nothing survives the process)                               |
-| MongoDB already in place          | `backend="mongo"`; as a replica set it has every guarantee                      |
-| Redis / RabbitMQ already in place | allowed; delayed retries work there too, but several guarantees are best effort |
+| Need                              | Use                                                                                         |
+| --------------------------------- | ------------------------------------------------------------------------------------------- |
+| One machine, durable, no server   | `backend="sqlite"` (a file on local disk, WAL)                                              |
+| Several machines, durable         | `backend="postgres"`                                                                        |
+| Tests, throwaway scripts          | `backend="memory"` (nothing survives the process)                                           |
+| MongoDB already in place          | `backend="mongo"`; as a replica set it has every guarantee                                  |
+| Redis / RabbitMQ already in place | allowed; no accepted run is lost there either, but several other guarantees are best effort |
 
 Only SQLite, PostgreSQL and MongoDB as a replica set carry every guarantee (atomic publication, trigger
 atomicity, stale-owner recovery, ordering, durability), each proven by

@@ -2,26 +2,30 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mongodb::bson::{doc, Bson, Document};
+use mongodb::options::UpdateOptions;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_core::state_backend::{
     StateBackendCore, StateBackendQuery, StateBackendRunner, StoredRunnerContext,
 };
 use rustvello_proto::call::{CallDTO, SerializedArguments};
-use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
+use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
 use rustvello_proto::payload::Payload;
+use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::connection::{mongo_err, MongoPool};
+use crate::fence;
+use crate::orchestrator::{deserialize_record, STATUS_COL};
 
 const INV_COL: &str = "state_invocations";
 const CALL_COL: &str = "state_calls";
-const RESULT_COL: &str = "state_results";
+pub(crate) const RESULT_COL: &str = "state_results";
 const ERROR_COL: &str = "state_errors";
 const RETRY_CARRY_COL: &str = "state_retry_carries";
 const HISTORY_COL: &str = "state_history";
 const WF_RUNS_COL: &str = "state_workflow_runs";
-const WF_DATA_COL: &str = "state_workflow_data";
+pub(crate) const WF_DATA_COL: &str = "state_workflow_data";
 const APP_INFOS_COL: &str = "state_app_infos";
 const WF_SUB_COL: &str = "state_workflow_sub_invocations";
 const RUNNER_CTX_COL: &str = "state_runner_contexts";
@@ -43,6 +47,31 @@ fn payload_field(document: &Document, field: &str) -> RustvelloResult<Option<Pay
         .get(field)
         .map(|value| mongodb::bson::from_bson(value.clone()).map_err(serialization))
         .transpose()
+}
+
+pub(crate) fn result_fields(result: &Payload) -> RustvelloResult<Document> {
+    Ok(doc! { "result": payload_bson(result)? })
+}
+
+fn error_fields(error: &TaskError) -> RustvelloResult<Document> {
+    let json = serde_json::to_string(error).map_err(serialization)?;
+    Ok(doc! { "error": json })
+}
+
+pub(crate) fn workflow_data_id(workflow_id: &InvocationId, key: &str) -> String {
+    format!("{}:{}", workflow_id.as_str(), key)
+}
+
+fn workflow_data_fields(
+    workflow_id: &InvocationId,
+    key: &str,
+    value: &Payload,
+) -> RustvelloResult<Document> {
+    Ok(doc! {
+        "workflow_id": workflow_id.as_str(),
+        "key": key,
+        "value": payload_bson(value)?,
+    })
 }
 
 /// A call as a native document: `{_id, task_id, arguments: [{n, v}, ..]}`.
@@ -102,6 +131,109 @@ impl Mongo3StateBackend {
     pub fn new(pool: Arc<MongoPool>) -> Self {
         Self { pool }
     }
+
+    /// Set fields of the document `id`, or create it, whoever wrote it before.
+    async fn store(&self, collection: &str, id: &str, fields: Document) -> RustvelloResult<()> {
+        self.pool
+            .db()
+            .await?
+            .collection::<Document>(collection)
+            .update_one(
+                doc! { "_id": id },
+                doc! { "$set": fence::marked(fields) },
+                UpdateOptions::builder().upsert(true).build(),
+            )
+            .await
+            .map_err(mongo_err)?;
+        Ok(())
+    }
+
+    /// Store the end of an attempt only while `runner_id` runs it.
+    async fn store_for_runner(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+        end: InvocationStatus,
+        fields: Document,
+    ) -> RustvelloResult<()> {
+        match self
+            .store_fenced(invocation_id, runner_id, end, &fields)
+            .await
+        {
+            // The statuses are in another database: nothing here tells who runs it.
+            Err(RustvelloError::InvocationNotFound { .. }) => {
+                self.store(end_collection(end), invocation_id.as_str(), fields)
+                    .await
+            }
+            stored => stored,
+        }
+    }
+
+    /// Two documents without a transaction; see [`fence`].
+    async fn store_fenced(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+        end: InvocationStatus,
+        fields: &Document,
+    ) -> RustvelloResult<()> {
+        let db = self.pool.db().await?;
+        let statuses = db.collection::<Document>(STATUS_COL);
+        let payloads = db.collection::<Document>(end_collection(end));
+        let id = invocation_id.as_str();
+        let mut seen = None;
+        for _ in 0..fence::MAX_TRIES {
+            let status = statuses
+                .find_one(doc! { "_id": id }, None)
+                .await
+                .map_err(mongo_err)?
+                .ok_or_else(|| RustvelloError::InvocationNotFound {
+                    invocation_id: invocation_id.clone(),
+                })?;
+            let record = status
+                .get_str("record")
+                .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
+            require_runner(invocation_id, &deserialize_record(record)?, runner_id, end)?;
+            if fence::write(&payloads, id, seen, fields.clone()).await? {
+                return Ok(());
+            }
+            seen = fence::mark_of(&payloads, id).await?;
+        }
+        Err(fence::too_many_writers())
+    }
+}
+
+/// Where the payload of an attempt that ends with this status is stored.
+fn end_collection(end: InvocationStatus) -> &'static str {
+    if end == InvocationStatus::Success {
+        RESULT_COL
+    } else {
+        ERROR_COL
+    }
+}
+
+/// Fail unless `runner` runs the invocation.
+fn require_runner(
+    id: &InvocationId,
+    record: &InvocationStatusRecord,
+    runner: &RunnerId,
+    end: InvocationStatus,
+) -> RustvelloResult<()> {
+    if record.status == InvocationStatus::Running && record.runner_id.as_ref() == Some(runner) {
+        return Ok(());
+    }
+    Err(RustvelloError::OwnershipViolation {
+        invocation_id: id.clone(),
+        from_status: record.status,
+        to_status: end,
+        current_owner: record
+            .runner_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        attempted_owner: runner.to_string(),
+        reason: "completion payload requires current Running ownership".into(),
+    })
 }
 
 #[async_trait]
@@ -204,22 +336,19 @@ impl StateBackendCore for Mongo3StateBackend {
         invocation_id: &InvocationId,
         result: &Payload,
     ) -> RustvelloResult<()> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(RESULT_COL);
-        let filter = doc! { "_id": invocation_id.to_string() };
-        let update = doc! { "$set": { "result": payload_bson(result)? } };
-        col.update_one(
-            filter,
-            update,
-            Some(
-                mongodb::options::UpdateOptions::builder()
-                    .upsert(true)
-                    .build(),
-            ),
-        )
-        .await
-        .map_err(mongo_err)?;
-        Ok(())
+        self.store(RESULT_COL, invocation_id.as_str(), result_fields(result)?)
+            .await
+    }
+
+    async fn store_result_for_runner(
+        &self,
+        invocation_id: &InvocationId,
+        result: &Payload,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<()> {
+        let (end, fields) = (InvocationStatus::Success, result_fields(result)?);
+        self.store_for_runner(invocation_id, runner_id, end, fields)
+            .await
     }
 
     async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<Payload>> {
@@ -238,25 +367,19 @@ impl StateBackendCore for Mongo3StateBackend {
         invocation_id: &InvocationId,
         error: &TaskError,
     ) -> RustvelloResult<()> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(ERROR_COL);
-        let json = serde_json::to_string(error).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        let filter = doc! { "_id": invocation_id.to_string() };
-        let update = doc! { "$set": { "error": &json } };
-        col.update_one(
-            filter,
-            update,
-            Some(
-                mongodb::options::UpdateOptions::builder()
-                    .upsert(true)
-                    .build(),
-            ),
-        )
-        .await
-        .map_err(mongo_err)?;
-        Ok(())
+        self.store(ERROR_COL, invocation_id.as_str(), error_fields(error)?)
+            .await
+    }
+
+    async fn store_error_for_runner(
+        &self,
+        invocation_id: &InvocationId,
+        error: &TaskError,
+        runner_id: &RunnerId,
+    ) -> RustvelloResult<()> {
+        let (end, fields) = (InvocationStatus::Failed, error_fields(error)?);
+        self.store_for_runner(invocation_id, runner_id, end, fields)
+            .await
     }
 
     async fn get_error(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<TaskError>> {
@@ -655,27 +778,35 @@ impl StateBackendQuery for Mongo3StateBackend {
         key: &str,
         value: &Payload,
     ) -> RustvelloResult<()> {
+        let id = workflow_data_id(workflow_id, key);
+        let fields = workflow_data_fields(workflow_id, key, value)?;
+        self.store(WF_DATA_COL, &id, fields).await
+    }
+
+    /// The guard and the value are two documents; see [`fence`].
+    async fn set_workflow_data_if(
+        &self,
+        workflow_id: &InvocationId,
+        guard: (&str, &Payload),
+        key: &str,
+        value: &Payload,
+    ) -> RustvelloResult<bool> {
         let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(WF_DATA_COL);
-        let doc_id = format!("{}:{}", workflow_id.as_str(), key);
-        let filter = doc! { "_id": &doc_id };
-        let update = doc! { "$set": {
-            "workflow_id": workflow_id.as_str(),
-            "key": key,
-            "value": payload_bson(value)?,
-        } };
-        col.update_one(
-            filter,
-            update,
-            Some(
-                mongodb::options::UpdateOptions::builder()
-                    .upsert(true)
-                    .build(),
-            ),
-        )
-        .await
-        .map_err(mongo_err)?;
-        Ok(())
+        let data = db.collection::<Document>(WF_DATA_COL);
+        let id = workflow_data_id(workflow_id, key);
+        let fields = workflow_data_fields(workflow_id, key, value)?;
+        let mut seen = None;
+        for _ in 0..fence::MAX_TRIES {
+            let held = self.get_workflow_data(workflow_id, guard.0).await?;
+            if held.as_ref() != Some(guard.1) {
+                return Ok(false);
+            }
+            if fence::write(&data, &id, seen, fields.clone()).await? {
+                return Ok(true);
+            }
+            seen = fence::mark_of(&data, &id).await?;
+        }
+        Err(fence::too_many_writers())
     }
 
     async fn get_workflow_data(
@@ -685,8 +816,7 @@ impl StateBackendQuery for Mongo3StateBackend {
     ) -> RustvelloResult<Option<Payload>> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(WF_DATA_COL);
-        let doc_id = format!("{}:{}", workflow_id.as_str(), key);
-        let filter = doc! { "_id": &doc_id };
+        let filter = doc! { "_id": workflow_data_id(workflow_id, key) };
         let result = col.find_one(filter, None).await.map_err(mongo_err)?;
         match result {
             Some(d) => payload_field(&d, "value"),

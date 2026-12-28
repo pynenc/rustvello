@@ -193,6 +193,11 @@ fn rustvello(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         m
     )?)?;
 
+    m.add_function(wrap_pyfunction!(
+        rustvello_python::workflow::get_current_suspension,
+        m
+    )?)?;
+
     // Logging
     m.add_function(wrap_pyfunction!(
         rustvello_python::logging::init_logging,

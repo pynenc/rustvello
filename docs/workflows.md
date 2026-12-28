@@ -24,14 +24,6 @@ macro does. It also marks the invocation as workflow-defining and guarantees
 blocking execution, which allows the synchronous function to use persistent
 deterministic operations safely.
 
-```{important}
-In Python, a workflow needs a worker with threads: `--workers N`, or `app.run()` without
-`num_processes`. In a worker with `--processes` it fails with "is not a workflow member".
-Give workflows a queue of their own, for example `@app.workflow(queue="workflows")` and a
-second worker with `--queues workflows --workers 4`. The tasks it submits can run in
-worker processes.
-```
-
 ## Identity rules
 
 | Submission                    | Result                                          |
@@ -155,8 +147,8 @@ What to know:
 - An old attempt that is still running, for example a timed-out function in its
   thread, cannot save steps once the next attempt has started.
 
-SQLite and PostgreSQL guarantee this with a process-kill test at every
-boundary. Redis and MongoDB are best effort; see the
+SQLite, PostgreSQL, a MongoDB replica set and Redis guarantee this with a process-kill
+test at every boundary. The other setups are best effort; see the
 [guarantee matrix](guarantees.md).
 
 ## Sleep without a worker
@@ -277,9 +269,10 @@ From a shell: `rustvello signal <id> approval '{"ok": true}' --db-path tasks.db`
   arrives later does not change it. Without a timeout, the wait has no end.
 - All the points about [sleeps](#sleep-without-a-worker) apply to a wait too.
 
-SQLite and PostgreSQL store a wait, or a signal, and the wake-up in one
-transaction, and a test kills the processes at every boundary. The other backends
-are best effort; see the [guarantee matrix](guarantees.md).
+SQLite, PostgreSQL and a MongoDB replica set store a wait, or a signal, and the wake-up in
+one transaction, and Redis in one script. A test kills the processes at every boundary.
+On the other setups no sleeping or waiting workflow is lost, but a signal is best effort; see
+the [guarantee matrix](guarantees.md).
 
 **When you upgrade to 0.16**, start the first workflow that sleeps or waits after the
 last old worker is gone. An old worker leaves a sleeping workflow alone, but if it
@@ -315,8 +308,15 @@ ID of the running invocation.
 Workflows need a runner (`app.run()` or `python -m rustvello.worker`). With
 `dev_mode_force_sync=True` the body runs inline without an invocation context,
 so `workflow_root()` raises `RustvelloError` ("workflow context is unavailable").
-The same happens in the worker processes of `app.run(num_processes=...)`: for
-workflows that use `workflow_root()`, start several workers instead.
+
+Workflows work the same in threads (`--workers N`) and in worker processes
+(`--processes N`), with two things to know about processes:
+
+- They need a database backend. The memory backend cannot be shared between
+  processes, so there `workflow_root()` raises `ConfigurationError`.
+- A process that dies in the body, for example killed for its memory use, is a
+  failed attempt (`WorkerProcessCrashed`). Set `max_retries` so that the workflow
+  runs again; its finished steps return their saved results.
 
 [Pydantic AI agents](pydantic_ai.md) can run in a workflow with every model request
 and tool call saved as a step.

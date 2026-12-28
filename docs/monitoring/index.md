@@ -336,7 +336,7 @@ lists the routes:
 
 ```toml
 [dependencies]
-rustvello-monitoring = "0.18"
+rustvello-monitoring = "0.19"
 ```
 
 The monitoring crate does **not** require `rustvello`'s feature flags — it depends
@@ -352,9 +352,9 @@ runner lifecycle. Python applications can pass `otlp_endpoint` and
 
 ```toml
 [dependencies]
-rustvello = "0.18"
-rustvello-otel = "0.18"
-rustvello-monitoring = "0.18"
+rustvello = "0.19"
+rustvello-otel = "0.19"
+rustvello-monitoring = "0.19"
 ```
 
 The exporter maps retries as sibling execution spans under the persisted W3C parent,

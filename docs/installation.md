@@ -1,16 +1,16 @@
 # Installation
 
-Rustvello is available as a Rust crate, a Python wheel (`py-rustvello`), and a CLI binary.
+Rustvello is available as a Rust crate, a Python package (`pip install rustvello`), and a CLI binary.
 
 ---
 
 ## Rust Crate
 
-Add the main library crate to your `Cargo.toml`:
+It needs Rust 1.99 or later. Add the main library crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustvello = "0.18"
+rustvello = "0.19"
 ```
 
 Or via Cargo:
@@ -40,13 +40,13 @@ Examples:
 
 ```toml
 # SQLite for single-host persistence
-rustvello = { version = "0.18", features = ["sqlite"] }
+rustvello = { version = "0.19", features = ["sqlite"] }
 
 # Redis for distributed production
-rustvello = { version = "0.18", features = ["redis"] }
+rustvello = { version = "0.19", features = ["redis"] }
 
 # Everything
-rustvello = { version = "0.18", features = ["full"] }
+rustvello = { version = "0.19", features = ["full"] }
 ```
 
 ---

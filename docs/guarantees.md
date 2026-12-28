@@ -7,20 +7,24 @@ What each backend promises when a process dies. The same data is served by
 the monitoring API at `/api/capabilities` (`guarantees`). A backend may only
 claim *guaranteed* when the listed tests prove it; those tests run in the
 release gate (`make test-fault`, `make test-fault-postgres`,
-`make test-fault-mongo` and the backend suites in `release-gate.yml`), which
+`make test-fault-mongo`, `make test-fault-redis` and the backend suites in `release-gate.yml`), which
 also runs on pull requests that touch a backend, so a failing one blocks the
 release.
 
-| Backend | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Saved steps | Sleeps and signals | Rate limits | Largest payload |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| sqlite | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
-| postgres | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
-| redis | best effort | best effort | best effort | guaranteed | best effort | best effort | best effort | best effort | best effort | 1 GiB |
-| mongodb | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
-| mongodb-standalone | not supported | best effort | best effort | guaranteed | best effort | best effort | best effort | best effort | best effort | 1 GiB |
-| mongodb3 | not supported | best effort | best effort | guaranteed | best effort | best effort | best effort | best effort | best effort | 1 GiB |
-| rabbitmq | not supported | n/a | n/a | guaranteed | best effort | best effort | n/a | best effort | n/a | n/a |
-| memory | not supported | guaranteed | n/a | guaranteed | not supported | best effort | best effort | best effort | best effort | 1 GiB |
+| Backend | No lost run | Atomic publication | Trigger atomicity | Stale-owner recovery | Ordering | Durability | Delayed retry | Saved steps | Sleeps and signals | Rate limits | Largest payload |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sqlite | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
+| postgres | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
+| redis | guaranteed | best effort | best effort | best effort | guaranteed | best effort | guaranteed | guaranteed | guaranteed | best effort | 1 GiB |
+| mongodb | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | guaranteed | 1 GiB |
+| mongodb-standalone | guaranteed | not supported | best effort | best effort | guaranteed | best effort | best effort | best effort | best effort | best effort | 1 GiB |
+| mongodb3 | guaranteed | not supported | best effort | best effort | guaranteed | best effort | best effort | best effort | best effort | best effort | 1 GiB |
+| rabbitmq | guaranteed | not supported | n/a | n/a | guaranteed | best effort | best effort | n/a | best effort | n/a | n/a |
+| memory | n/a | not supported | guaranteed | n/a | guaranteed | not supported | best effort | best effort | best effort | best effort | 1 GiB |
+
+*No lost run*: once a submission has returned, its run is started and finished,
+whichever worker or client dies and at whatever moment. It can start more than
+once. This holds as long as the database keeps what it stored (*Durability*).
 
 *Mixed backends* (for example a RabbitMQ broker with another control
 backend) never qualify for atomic publication: every port must share one
@@ -51,6 +55,10 @@ raised; see [Large arguments and results](payloads.md).
 
 ## sqlite
 
+- **no lost run**: guaranteed. the status and the queue change in one transaction; kill-tested at every boundary.
+  - `crates/rustvello/tests/publication_crash_acceptance.rs::submission_kill_at_every_boundary_and_lost_ack_replay`
+  - `crates/rustvello/tests/publication_crash_acceptance.rs::retry_and_terminal_publication_survive_every_kill_boundary`
+  - `crates/rustvello/tests/wait_kill.rs::sqlite_waits_survive_kill_at_every_boundary`
 - **atomic publication**: guaranteed. one SQLite transaction per publication; kill-tested at every boundary.
   - `crates/rustvello/tests/publication_crash_acceptance.rs::submission_kill_at_every_boundary_and_lost_ack_replay`
   - `crates/rustvello/tests/publication_crash_acceptance.rs::retry_and_terminal_publication_survive_every_kill_boundary`
@@ -80,6 +88,9 @@ raised; see [Large arguments and results](payloads.md).
 
 ## postgres
 
+- **no lost run**: guaranteed. the status and the queue change in one transaction; kill-tested at every boundary.
+  - `crates/rustvello-postgres/src/acceptance.rs::process_kills_at_every_publication_boundary`
+  - `crates/rustvello/tests/wait_kill.rs::postgres_waits_survive_kill_at_every_boundary`
 - **atomic publication**: guaranteed. one PostgreSQL transaction per publication; kill-tested at every boundary.
   - `crates/rustvello-postgres/src/acceptance.rs::process_kills_at_every_publication_boundary`
 - **trigger atomicity**: guaranteed. claim, run record and condition clear in one transaction; publication idempotent by the run-derived invocation id.
@@ -105,6 +116,10 @@ raised; see [Large arguments and results](payloads.md).
 
 ## redis
 
+- **no lost run**: guaranteed. the status and the queue change in one script, and a run stays queued until a worker has it; kill-tested. What a crash of Redis itself forgets depends on its persistence.
+  - `crates/rustvello/tests/lost_run_kill.rs::redis_loses_no_run_that_a_worker_got`
+  - `crates/rustvello/tests/wait_kill.rs::redis_waits_survive_kill_at_every_boundary`
+  - `crates/rustvello/tests/durable_retry_kill.rs::redis_retry_survives_worker_kill_during_backoff_and_fires_once`
 - **atomic publication**: best effort. co-located publication is implemented; no process-kill suite yet.
 - **trigger atomicity**: best effort. trigger outbox: claim, run record and condition clear are separate writes that the next evaluator repairs; publication is idempotent by the run-derived invocation id; no process-kill suite for this backend yet.
 - **stale owner recovery**: best effort. heartbeat-based recovery; not kill-tested.
@@ -112,16 +127,12 @@ raised; see [Large arguments and results](payloads.md).
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_fifo_ordering`
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_named_queues_and_priorities`
 - **durability**: best effort. depends on Redis persistence (AOF with appendfsync).
-- **delayed retry**: best effort. not-before time stored in Redis with the queued entry; depends on Redis persistence; no kill test yet.
-  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability`
-  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_invisible_until_due`
-  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_language_routing`
-  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_counts_exclude_delayed`
-  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_purge_removes_delayed`
-  - `crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority`
-- **saved steps**: best effort. the check that the attempt is still the current one and the save are two operations; no kill test yet.
-  - `crates/rustvello-test-suite/src/state_backend.rs::test_stored_payload_references_round_trip`
-- **sleeps and signals**: best effort. the wait or signal is written first and the state is read again after it, in place of one transaction; no kill test yet.
+- **delayed retry**: guaranteed. one script writes the status and the queue entry with its not-before time, on the clock of the worker; kill-tested; what a crash of Redis itself forgets depends on its persistence.
+  - `crates/rustvello/tests/durable_retry_kill.rs::redis_retry_survives_worker_kill_during_backoff_and_fires_once`
+- **saved steps**: guaranteed. one script checks that the attempt is still the current one and saves the step; kill-tested; what a crash of Redis itself forgets depends on its persistence.
+  - `crates/rustvello/tests/step_kill.rs::redis_saved_steps_survive_kill_at_every_boundary`
+- **sleeps and signals**: guaranteed. one script writes the wait or the signal, the status and the queue; kill-tested; what a crash of Redis itself forgets depends on its persistence.
+  - `crates/rustvello/tests/wait_kill.rs::redis_waits_survive_kill_at_every_boundary`
 - **rate limits**: best effort. one script checks and spends the start, on the Redis clock; what a crash of Redis forgets depends on its persistence, and can allow starts again; no kill test yet.
   - `crates/rustvello-test-suite/src/rate.rs::test_no_period_exceeds_the_bound`
   - `crates/rustvello-test-suite/src/rate.rs::test_twenty_claims_at_once`
@@ -129,6 +140,10 @@ raised; see [Large arguments and results](payloads.md).
 
 ## mongodb
 
+- **no lost run**: guaranteed. the status and the queue change in one transaction; kill-tested at every boundary.
+  - `crates/rustvello-mongo/src/acceptance/kills.rs::a_change_is_all_or_nothing_at_every_step`
+  - `crates/rustvello-mongo/src/acceptance/kills.rs::a_kill_between_two_steps_of_a_claim_loses_nothing`
+  - `crates/rustvello/tests/wait_kill.rs::mongodb_waits_survive_kill_at_every_boundary`
 - **atomic publication**: guaranteed. submission, retry, recovery and completion are one transaction each; taking a run is one atomic update, and recovery makes up for a kill after it; kill-tested at every boundary.
   - `crates/rustvello-mongo/src/acceptance/kills.rs::a_change_is_all_or_nothing_at_every_step`
   - `crates/rustvello-mongo/src/acceptance/kills.rs::a_kill_between_two_steps_of_a_claim_loses_nothing`
@@ -157,9 +172,11 @@ raised; see [Large arguments and results](payloads.md).
 
 ## mongodb-standalone
 
+- **no lost run**: guaranteed. a run is noted before its status says that it is queued, and maintenance queues it after a minute if its process died; an entry stays until a worker has the run; kill-tested at every point.
+  - `crates/rustvello/tests/lost_run_kill.rs::mongodb_standalone_loses_no_run_at_any_point`
 - **atomic publication**: not supported. no co-located transaction; publication uses the ordered fallback path.
 - **trigger atomicity**: best effort. trigger outbox: claim, run record and condition clear are separate writes that the next evaluator repairs; publication is idempotent by the run-derived invocation id; no process-kill suite for this backend yet.
-- **stale owner recovery**: best effort. heartbeat-based recovery; not kill-tested.
+- **stale owner recovery**: best effort. heartbeat-based recovery; a worker that was replaced can change neither the status nor the result; no kill test of the late worker yet.
 - **ordering**: guaranteed. priority, then FIFO, per queue.
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_fifo_ordering`
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_named_queues_and_priorities`
@@ -174,16 +191,18 @@ raised; see [Large arguments and results](payloads.md).
 - **saved steps**: best effort. the check that the attempt is still the current one and the save are two operations; no kill test yet.
   - `crates/rustvello-test-suite/src/state_backend.rs::test_stored_payload_references_round_trip`
 - **sleeps and signals**: best effort. the wait or signal is written first and the state is read again after it, in place of one transaction; no kill test yet.
-- **rate limits**: best effort. the start is spent in one atomic update on the server clock, before the run is taken; a crash in between wastes that start and can lose the run, because its queue entry is already gone; no kill test yet.
+- **rate limits**: best effort. the start is spent in one atomic update on the server clock, before the run is taken; a crash in between wastes that start; no kill test yet.
   - `crates/rustvello-test-suite/src/rate.rs::test_no_period_exceeds_the_bound`
   - `crates/rustvello-test-suite/src/rate.rs::test_twenty_claims_at_once`
   - `crates/rustvello-test-suite/src/rate.rs::test_no_run_is_lost`
 
 ## mongodb3
 
+- **no lost run**: guaranteed. a run is noted before its status says that it is queued, and maintenance queues it after a minute if its process died; an entry stays until a worker has the run; kill-tested at every point.
+  - `crates/rustvello/tests/lost_run_kill.rs::mongodb_36_loses_no_run_at_any_point`
 - **atomic publication**: not supported. no co-located transaction; publication uses the ordered fallback path.
 - **trigger atomicity**: best effort. trigger outbox: claim, run record and condition clear are separate writes that the next evaluator repairs; publication is idempotent by the run-derived invocation id; no process-kill suite for this backend yet.
-- **stale owner recovery**: best effort. heartbeat-based recovery; not kill-tested.
+- **stale owner recovery**: best effort. heartbeat-based recovery; a worker that was replaced can change neither the status nor the result; no kill test of the late worker yet.
 - **ordering**: guaranteed. priority, then FIFO, per queue.
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_fifo_ordering`
   - `crates/rustvello-test-suite/src/broker.rs::suite_broker_named_queues_and_priorities`
@@ -205,6 +224,10 @@ raised; see [Large arguments and results](payloads.md).
 
 ## rabbitmq
 
+- **no lost run**: guaranteed. with MongoDB for the statuses: a message is confirmed only when a worker has the run, a refused message is an error, and a run that did not reach its queue is queued by maintenance after a minute; kill-tested at every point.
+  - `crates/rustvello/tests/lost_run_kill.rs::mongodb_with_rabbitmq_loses_no_run_at_any_point`
+  - `crates/rustvello/tests/lost_run_kill.rs::mongodb_36_with_rabbitmq_loses_no_run_at_any_point`
+  - `crates/rustvello-rabbitmq/tests/suite.rs::a_delivery_that_is_not_settled_comes_back`
 - **atomic publication**: not supported. broker only; a mixed deployment is not qualified for atomic publication.
 - **trigger atomicity**: n/a. broker only; triggers live in the paired store.
 - **stale owner recovery**: n/a. broker only; recovery lives in the paired control backend.
@@ -225,6 +248,7 @@ raised; see [Large arguments and results](payloads.md).
 
 ## memory
 
+- **no lost run**: n/a. single process; nothing outlives it.
 - **atomic publication**: not supported. in-process only; uses the ordered fallback path.
 - **trigger atomicity**: guaranteed. within one process: claim, record and clear under one lock; fallback publication is exactly-once across failures at every boundary.
   - `crates/rustvello/tests/trigger_fallback_faults.rs::fallback_trigger_publication_is_exactly_once_after_failure_at_every_boundary`

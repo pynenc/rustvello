@@ -168,6 +168,11 @@ mod broker_suite {
     }
 }
 
+mod waited_delivery_suite {
+    use super::*;
+    rustvello_test_suite::waited_delivery_suite!(ignored: make_broker().await);
+}
+
 mod orchestrator_suite {
     use super::*;
     rustvello_test_suite::async_orchestrator_suite!(make_orchestrator());
@@ -203,6 +208,12 @@ mod concurrency_suite {
 mod rate_suite {
     use super::*;
     rustvello_test_suite::rate_store_suite!(ignored: make_triple().await);
+}
+
+/// On a replica set too: the queue may be in another system.
+mod queue_intent_suite {
+    use super::*;
+    rustvello_test_suite::queue_intent_suite!(ignored: make_triple().await);
 }
 
 mod lifecycle_suite {

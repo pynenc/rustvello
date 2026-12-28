@@ -1,5 +1,6 @@
 mod blocking;
 mod concurrency;
+mod intents;
 mod query;
 mod rate;
 mod recovery;
@@ -15,6 +16,7 @@ use tokio::sync::Mutex;
 use chrono::{DateTime, Utc};
 
 use rustvello_core::orchestrator::{AtomicServiceExecution, ParkedInvocation};
+use rustvello_core::queue_intent::QueueIntent;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::invocation::InvocationDTO;
 use rustvello_proto::status::InvocationStatusRecord;
@@ -63,6 +65,8 @@ pub struct OrchestratorState {
     pub(crate) auto_purge_by_time: BTreeSet<(DateTime<Utc>, Arc<str>)>,
     /// Rate limits and the runs in their lines.
     pub(crate) rates: rate::RateLines,
+    /// Notes of runs about to be queued.
+    pub(crate) intents: HashMap<Arc<str>, QueueIntent>,
 }
 
 /// Remove `member` from the set of `key`, and the set with its last member.
@@ -157,6 +161,7 @@ impl MemOrchestrator {
                 parked_by_id: HashMap::new(),
                 auto_purge_by_time: BTreeSet::new(),
                 rates: rate::RateLines::default(),
+                intents: HashMap::new(),
             })),
         }
     }
