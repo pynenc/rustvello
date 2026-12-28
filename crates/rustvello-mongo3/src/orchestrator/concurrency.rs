@@ -1,5 +1,12 @@
+//! Places under a concurrency limit, without any transaction.
+//!
+//! A place is taken under a lock that one worker holds at a time. The lock lasts
+//! [`CC_LOCK_TIMEOUT_MS`], so that a killed worker stops nobody for longer. A worker
+//! that needs more time loses it to another one, and both may have found the same
+//! place free. So a place counts only when its worker still held the lock after
+//! writing it: whoever gets the lock later sees that place.
+
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,21 +31,14 @@ use crate::connection::{is_duplicate_key, mongo_err};
 const CC_LOCK_ID: &str = "__rustvello_concurrency_lock__";
 const CC_LOCK_TIMEOUT_MS: i64 = 5_000;
 const CC_LOCK_ATTEMPTS: usize = 500;
-static CC_LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// How often a worker that lost the lock tries to take its place again.
+const PLACE_ATTEMPTS: usize = 5;
 
 impl Mongo3Orchestrator {
-    async fn acquire_concurrency_lock(
-        &self,
-        invocation_id: &InvocationId,
-    ) -> RustvelloResult<String> {
+    async fn acquire_concurrency_lock(&self) -> RustvelloResult<ObjectId> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(CC_COL);
-        let owner = format!(
-            "{}:{}:{}",
-            std::process::id(),
-            invocation_id,
-            CC_LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        );
+        let owner = ObjectId::new();
 
         for _ in 0..CC_LOCK_ATTEMPTS {
             let now = mongodb::bson::DateTime::now();
@@ -48,10 +48,10 @@ impl Mongo3Orchestrator {
                 "_id": CC_LOCK_ID,
                 "$or": [
                     { "locked_until": { "$lte": now } },
-                    { "owner": &owner },
+                    { "owner": owner },
                 ],
             };
-            let update = doc! { "$set": { "owner": &owner, "locked_until": expires_at } };
+            let update = doc! { "$set": { "owner": owner, "locked_until": expires_at } };
 
             match col
                 .update_one(
@@ -81,17 +81,29 @@ impl Mongo3Orchestrator {
         })
     }
 
-    async fn release_concurrency_lock(&self, owner: &str) -> RustvelloResult<()> {
-        let db = self.pool.db().await?;
-        db.collection::<mongodb::bson::Document>(CC_COL)
+    /// Whether `owner` had the lock until now: nobody took it over.
+    async fn release_concurrency_lock(&self, owner: ObjectId) -> RustvelloResult<bool> {
+        self.set_lock_end(owner, 0).await
+    }
+
+    /// Whether `owner` has the lock, now for its full time again.
+    async fn renew_concurrency_lock(&self, owner: ObjectId) -> RustvelloResult<bool> {
+        let end = DateTime::now().timestamp_millis() + CC_LOCK_TIMEOUT_MS;
+        self.set_lock_end(owner, end).await
+    }
+
+    async fn set_lock_end(&self, owner: ObjectId, end_ms: i64) -> RustvelloResult<bool> {
+        let updated = self
+            .listed()
+            .await?
             .update_one(
                 doc! { "_id": CC_LOCK_ID, "owner": owner },
-                doc! { "$set": { "locked_until": mongodb::bson::DateTime::from_millis(0) } },
+                doc! { "$set": { "locked_until": DateTime::from_millis(end_ms) } },
                 None,
             )
             .await
             .map_err(mongo_err)?;
-        Ok(())
+        Ok(updated.matched_count == 1)
     }
 
     async fn places(&self) -> RustvelloResult<Collection<Document>> {
@@ -146,14 +158,15 @@ impl Mongo3Orchestrator {
         Ok(runs.unwrap_or_default())
     }
 
-    /// Take a place for a run, or renew the one it has. Only under the lock.
+    /// Take a place for a run, or renew the one it has: the token of that place, or
+    /// `None` when there is no room. Only under the lock.
     async fn take_place(
         &self,
         invocation_id: &InvocationId,
         task_id: &TaskId,
         limit: u32,
         args: &SerializedArguments,
-    ) -> RustvelloResult<bool> {
+    ) -> RustvelloResult<Option<ObjectId>> {
         let id = invocation_id.as_str();
         let pairs = args.cc_arg_pairs();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -164,9 +177,12 @@ impl Mongo3Orchestrator {
         if others.len() >= limit {
             self.forget_finished(task_id, &pairs, &mut others).await?;
             if others.len() >= limit {
-                return Ok(false);
+                return Ok(None);
             }
         }
+        #[cfg(test)]
+        tests::slow_worker().await;
+        let token = ObjectId::new();
         // Written before the run is listed: a kill in between leaves a record that
         // `release_stale_places` removes, never a listed run it knows nothing of.
         self.places()
@@ -174,7 +190,7 @@ impl Mongo3Orchestrator {
             .update_one(
                 doc! { "_id": id },
                 doc! {
-                    "$set": { "task_id": task_id.to_string(), "token": ObjectId::new() },
+                    "$set": { "task_id": task_id.to_string(), "token": token },
                     "$currentDate": { "at": true },
                 },
                 UpdateOptions::builder().upsert(true).build(),
@@ -183,7 +199,7 @@ impl Mongo3Orchestrator {
             .map_err(mongo_err)?;
         self.index_for_concurrency_control(invocation_id, task_id, Some(args))
             .await?;
-        Ok(true)
+        Ok(Some(token))
     }
 
     /// Drop listed runs that have ended or were purged, and that have no record of
@@ -241,7 +257,11 @@ impl Mongo3Orchestrator {
     }
 
     /// Free those of the places that nobody took again. Only under the lock.
-    async fn free_places(&self, stale: &[Document]) -> RustvelloResult<Vec<TaskId>> {
+    async fn free_places(
+        &self,
+        lock: ObjectId,
+        stale: &[Document],
+    ) -> RustvelloResult<Vec<TaskId>> {
         let ids: Vec<&str> = stale.iter().filter_map(|p| p.get_str("_id").ok()).collect();
         let tokens: Vec<ObjectId> = stale
             .iter()
@@ -257,7 +277,8 @@ impl Mongo3Orchestrator {
             .await
             .map_err(mongo_err)?;
         let ids: Vec<&str> = same.iter().filter_map(|p| p.get_str("_id").ok()).collect();
-        if ids.is_empty() {
+        // Without the lock, a run may be taking its place again at this moment.
+        if ids.is_empty() || !self.renew_concurrency_lock(lock).await? {
             return Ok(Vec::new());
         }
         self.listed()
@@ -476,11 +497,34 @@ impl OrchestratorConcurrency for Mongo3Orchestrator {
                 .await;
         };
 
-        let owner = self.acquire_concurrency_lock(invocation_id).await?;
         let limit = task_config.running_concurrency.unwrap_or(1);
-        let result = self.take_place(invocation_id, task_id, limit, args).await;
-        self.release_concurrency_lock(&owner).await?;
-        result
+        // The place written by the attempt before, which lost the lock.
+        let mut unsure: Option<ObjectId> = None;
+        for _ in 0..PLACE_ATTEMPTS {
+            let lock = self.acquire_concurrency_lock().await?;
+            let mut taken = self.take_place(invocation_id, task_id, limit, args).await;
+            if let (Ok(None), Some(token)) = (&taken, unsure) {
+                let place = doc! { "_id": invocation_id.as_str(), "token": token };
+                if let Err(error) = self.free_places(lock, &[place]).await {
+                    taken = Err(error);
+                }
+            }
+            let held = self.release_concurrency_lock(lock).await?;
+            match taken? {
+                None => return Ok(false),
+                Some(_) if held => return Ok(true),
+                Some(token) => unsure = Some(token),
+            }
+            tracing::warn!(
+                %invocation_id,
+                "the database took over {CC_LOCK_TIMEOUT_MS} ms to give a place; trying again"
+            );
+        }
+        Err(RustvelloError::Infrastructure {
+            kind: InfraErrorKind::Timeout,
+            message: "MongoDB is too slow to take a place under a concurrency limit".to_string(),
+            source: None,
+        })
     }
 
     /// Places older than `held_for` whose run cannot use them any more. A place is
@@ -511,9 +555,9 @@ impl OrchestratorConcurrency for Mongo3Orchestrator {
         if stale.is_empty() {
             return Ok(Vec::new());
         }
-        let owner = self.acquire_concurrency_lock(&InvocationId::new()).await?;
-        let freed = self.free_places(&stale).await;
-        self.release_concurrency_lock(&owner).await?;
+        let lock = self.acquire_concurrency_lock().await?;
+        let freed = self.free_places(lock, &stale).await;
+        self.release_concurrency_lock(lock).await?;
         freed
     }
 
@@ -623,13 +667,31 @@ impl OrchestratorConcurrency for Mongo3Orchestrator {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::Arc;
 
     use rustvello_core::orchestrator::{OrchestratorStatus, PLACE_GRACE};
     use rustvello_proto::call::CallDTO;
+    use tokio::sync::oneshot;
 
     use super::*;
     use crate::connection::{testing, MongoPool};
+
+    type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    tokio::task_local! {
+        /// Stops the first attempt of this task to take a place: it says that it is
+        /// there, then waits.
+        static PAUSE: Cell<Option<Pause>>;
+    }
+
+    /// Between finding room and writing the place.
+    pub(super) async fn slow_worker() {
+        if let Ok(Some((there, go_on))) = PAUSE.try_with(Cell::take) {
+            there.send(()).unwrap();
+            go_on.await.unwrap();
+        }
+    }
 
     /// A task with a limit of runs at once.
     struct Fixture {
@@ -678,6 +740,32 @@ mod tests {
                 .unwrap()
         }
 
+        /// `slow` finds room and then needs longer than the lock lasts; `other` asks
+        /// in that time. Who got a place.
+        async fn take_both(&self, slow: &InvocationId, other: &InvocationId) -> (bool, bool) {
+            let (there, is_there) = oneshot::channel();
+            let (go_on, may_go_on) = oneshot::channel();
+            let first = PAUSE.scope(Cell::new(Some((there, may_go_on))), self.take(slow));
+            let second = async {
+                is_there.await.unwrap();
+                self.control
+                    .listed()
+                    .await
+                    .unwrap()
+                    .update_one(
+                        doc! { "_id": CC_LOCK_ID },
+                        doc! { "$set": { "locked_until": DateTime::from_millis(0) } },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let got = self.take(other).await;
+                go_on.send(()).unwrap();
+                got
+            };
+            tokio::join!(first, second)
+        }
+
         async fn list(&self, id: &InvocationId) {
             let whole_task = SerializedArguments::new();
             self.control
@@ -713,6 +801,36 @@ mod tests {
                 .await
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn a_worker_slower_than_the_lock_breaks_no_limit() {
+        let (_server, pool) = testing::pool().await;
+        let f = Fixture::new(&pool, 1);
+        let slow = f.run_in(InvocationStatus::Registered).await;
+        let other = f.run_in(InvocationStatus::Registered).await;
+        assert_eq!(f.take_both(&slow, &other).await, (false, true));
+        assert_eq!(f.listed().await, HashSet::from([other.to_string()]));
+        let places = f.control.ids_of(PLACES_COL, doc! {}).await.unwrap();
+        assert_eq!(places, HashSet::from([other.to_string()]));
+
+        f.control
+            .remove_from_concurrency_index(&other)
+            .await
+            .unwrap();
+        assert!(f.take(&slow).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn a_worker_slower_than_the_lock_gets_a_place_that_is_free() {
+        let (_server, pool) = testing::pool().await;
+        let f = Fixture::new(&pool, 2);
+        let slow = f.run_in(InvocationStatus::Registered).await;
+        let other = f.run_in(InvocationStatus::Registered).await;
+        assert_eq!(f.take_both(&slow, &other).await, (true, true));
+        assert_eq!(f.listed().await.len(), 2);
     }
 
     #[tokio::test]
@@ -777,7 +895,9 @@ mod tests {
         let places = f.control.places().await.unwrap();
         let old = places.find_one(None, None).await.unwrap().unwrap();
         assert!(f.take(&run).await, "its own place never counts");
-        let freed = f.control.free_places(std::slice::from_ref(&old)).await;
+        let lock = f.control.acquire_concurrency_lock().await.unwrap();
+        let old = std::slice::from_ref(&old);
+        let freed = f.control.free_places(lock, old).await;
         assert!(freed.unwrap().is_empty());
         assert!(!f.take(&InvocationId::new()).await);
 

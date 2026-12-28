@@ -162,7 +162,11 @@ async fn stuck() -> RustvelloResult<()> {
 )]
 async fn alone() -> RustvelloResult<()> {
     log("start");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Until the other run was refused, however slow the server is.
+    let refused = PathBuf::from(std::env::var("RUSTVELLO_BARRIER_FILE").unwrap());
+    while !refused.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     Ok(())
 }
 

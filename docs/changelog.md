@@ -50,6 +50,13 @@ Only the words on the pages change. The stored status, the JSON and the API keep
 - Runs from before this version have no notes. The monitor shows less for them. A note is never
   needed to run anything.
 
+### Fixed
+
+- **MongoDB 3.6: a slow server could let one run too many pass a concurrency limit.** When the
+  server needed more than five seconds to give a worker its place, a second worker could get the
+  same place, and both ran at once. Now the first worker notices it, and tries again. Only the
+  backend for MongoDB 3.6 had this.
+
 ### Changed for Rust
 
 - **`AppInstance` has a new field, `task_configs`**: the options of the tasks, which the monitor
