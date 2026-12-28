@@ -1,0 +1,615 @@
+/* The dense look: menu bar, page head, cards, tables, bars, strips.
+   Pages use these classes and add no colours or sizes of their own.
+   State colours (red, blue, green, violet) belong to states only. */
+@font-face {
+  font-family: "Inter";
+  src: url("/static/fonts/inter.woff2") format("woff2");
+  font-weight: 400 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/static/fonts/geist-mono.woff2") format("woff2");
+  font-weight: 400 600;
+  font-display: swap;
+}
+
+:root {
+  --font-family: "Inter", system-ui, -apple-system, "Segoe UI", Roboto,
+    sans-serif;
+  --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ink: #2c1a14;
+  --quiet: #6b5147;
+  --line: #e0d6d0;
+  --line-soft: #f1ebe7;
+  --edge: #d3c5bd;
+  --link: #b0441a;
+  --pick: #fbe9e0;
+  --band: #f7f2ef;
+  --fail: #d0342c;
+  --fail-text: #a8241d;
+  --run: #2f86c9;
+  --done: #2f9e5b;
+  --wait: #5b4bb5;
+  --off: #9c8a80;
+}
+
+/* Menu bar */
+.tb {
+  min-height: 40px;
+  background: #3b2320;
+  color: #f0ebe8;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 0 14px;
+  font-size: 13px;
+  gap: 0 2px;
+}
+.tb a,
+.tb summary {
+  color: #e2d5cf;
+  text-decoration: none;
+  padding: 0 10px;
+  line-height: 28px;
+  border-radius: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.tb a:hover,
+.tb summary:hover {
+  background: #4a2e2a;
+  color: #fff;
+}
+.tb a.on,
+.tb details.on > summary {
+  background: #5a3a35;
+  color: #fff;
+  box-shadow: inset 0 -2px 0 #f28a5e;
+}
+.tb a:focus-visible,
+.tb summary:focus-visible,
+.dn a:focus-visible,
+.dn button:focus-visible,
+.dn summary:focus-visible {
+  outline: 2px solid #f28a5e;
+  outline-offset: -2px;
+}
+.tb .br {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 6px 0 0;
+  margin-right: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #f28a5e;
+}
+.tb .br:hover {
+  background: none;
+  color: #f28a5e;
+}
+.tb .br img {
+  height: 20px;
+  width: auto;
+}
+.tb nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 0;
+}
+.tb .side {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 0;
+}
+
+/* A small menu: <details class="mn"><summary>…</summary><div>…</div></details> */
+.mn {
+  position: relative;
+}
+.mn > summary {
+  list-style: none;
+}
+.mn > summary::-webkit-details-marker {
+  display: none;
+}
+.mn > summary::after {
+  content: "▾";
+  margin-left: 5px;
+  font-size: 10px;
+}
+.tb .side .mn > summary {
+  border: 1px solid #6d4c45;
+  line-height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+  color: #f0ebe8;
+}
+.mn > div {
+  position: absolute;
+  z-index: 60;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 190px;
+  background: #fff;
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+  box-shadow: 0 6px 20px rgb(44 26 20 / 0.16);
+  padding: 4px;
+  font-size: 12px;
+}
+.tb .side .mn > div,
+.mn.right > div {
+  left: auto;
+  right: 0;
+}
+.mn > div a {
+  display: block;
+  color: var(--ink);
+  line-height: 26px;
+  padding: 0 9px;
+  border-radius: 3px;
+  text-decoration: none;
+}
+.mn > div a:hover {
+  background: var(--band);
+  color: var(--ink);
+}
+.mn > div a.on {
+  background: var(--pick);
+  color: var(--ink);
+  box-shadow: none;
+}
+.mn form {
+  display: grid;
+  gap: 6px;
+  padding: 8px 9px;
+  border-top: 1px solid var(--line-soft);
+}
+.mn label {
+  display: grid;
+  gap: 2px;
+  color: var(--quiet);
+}
+.mn input {
+  font: inherit;
+  border: 1px solid var(--edge);
+  border-radius: 3px;
+  padding: 3px 6px;
+  color: var(--ink);
+  background: #fff;
+}
+
+/* A page in the dense look: <div class="dn"> around its content */
+.dn {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ink);
+}
+.dn a {
+  color: var(--link);
+  text-decoration: none;
+}
+.dn a:hover {
+  text-decoration: underline;
+}
+.dn b,
+.dn strong {
+  font-weight: 500;
+}
+.dn .q {
+  color: var(--quiet);
+}
+.dn .m {
+  font-family: var(--mono);
+}
+.dn .n {
+  font-variant-numeric: tabular-nums;
+}
+.dn .bad {
+  color: var(--fail-text);
+}
+.dn .cols {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-start;
+}
+.dn .cols > .main {
+  flex: 999 1 640px;
+  min-width: 0;
+}
+.dn .cols > .aside {
+  flex: 1 1 320px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Page head, one line: title, a short fact, actions at the right */
+.hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-height: 42px;
+  padding: 4px 0;
+}
+.hd h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 24px;
+}
+.hd .f {
+  color: var(--quiet);
+  font-size: 13px;
+}
+.hd .sp {
+  flex: 1;
+}
+.dn .bt,
+.dn button.bt {
+  display: inline-block;
+  border: 1px solid var(--edge);
+  background: #fff;
+  border-radius: 4px;
+  padding: 0 10px;
+  font: inherit;
+  line-height: 24px;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dn .bt:hover {
+  background: var(--band);
+  text-decoration: none;
+}
+.dn .bt.p {
+  border-color: var(--link);
+  color: var(--link);
+}
+.dn .mn > summary.bt {
+  list-style: none;
+}
+
+/* Cards */
+.cd {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  margin: 0 0 12px;
+  overflow: hidden;
+}
+.cd > h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--table-border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  align-items: baseline;
+}
+.cd > h2 .q {
+  font-size: 12px;
+  font-weight: 400;
+}
+.cd .empty {
+  padding: 14px 12px;
+  color: var(--quiet);
+}
+.dn .note {
+  margin: 0 0 12px;
+  padding: 6px 12px;
+  border-left: 3px solid #c98a6c;
+  background: #fff;
+  color: var(--quiet);
+}
+
+/* Number tiles */
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  margin: 0 0 12px;
+}
+.tile {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 8px 12px 7px;
+  min-width: 0;
+}
+.tile .k {
+  color: var(--quiet);
+}
+.tile .v {
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.tile .d {
+  font-size: 11px;
+  color: var(--quiet);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Tables: one line per row, 25 px. In <div class="tw"> so that a phone scrolls the table only */
+.tw {
+  overflow-x: auto;
+}
+.t {
+  border-collapse: collapse;
+  width: 100%;
+  table-layout: fixed;
+}
+.t th {
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--quiet);
+  text-align: left;
+  padding: 0 6px;
+  height: 24px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.t td {
+  height: 25px;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--line-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.t th:first-child,
+.t td:first-child {
+  padding-left: 12px;
+}
+.t th:last-child,
+.t td:last-child {
+  padding-right: 12px;
+}
+.t tr:last-child td {
+  border-bottom: 0;
+}
+.t .r {
+  text-align: right;
+}
+.t .n {
+  font-variant-numeric: tabular-nums;
+}
+.t tr[data-href],
+.t tr[data-open] {
+  cursor: pointer;
+}
+.t tr[data-href]:hover td,
+.t tr[data-open]:hover td {
+  background: var(--band);
+}
+.t tr.sel td,
+.t tr.sel:hover td {
+  background: var(--pick);
+}
+.t tr.gr td {
+  height: 22px;
+  background: var(--band);
+  color: var(--quiet);
+  font-size: 11px;
+}
+
+/* Name and value pairs */
+.kv {
+  display: grid;
+  grid-template-columns: minmax(90px, 130px) minmax(0, 1fr);
+  padding: 4px 12px 6px;
+  margin: 0;
+}
+.kv dt,
+.kv dd {
+  margin: 0;
+  line-height: 22px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+}
+.kv dt {
+  color: var(--quiet);
+}
+.js {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 18px;
+  padding: 7px 12px;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  background: none;
+}
+
+/* State mark: <span class="st s-fail"><i></i>Failed</span>. Never a mark without its word */
+.st {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.st i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+  background: var(--off);
+}
+.s-fail i {
+  background: var(--fail);
+}
+.s-run i {
+  background: var(--run);
+}
+.s-done i {
+  background: var(--done);
+}
+.s-wait i {
+  background: var(--wait);
+}
+.s-off i {
+  background: var(--off);
+}
+
+/* Track of a run's life: <div class="trk"><i class="b-done" style="left:…%;width:…%"></i></div> */
+.trk {
+  position: relative;
+  height: 10px;
+  background: #f5f0ed;
+  border-radius: 2px;
+  overflow: hidden;
+}
+.trk i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 2px;
+  border-radius: 1px;
+}
+.trk.big {
+  height: 16px;
+}
+.b-wait {
+  background: #c5bdec;
+}
+.b-taken {
+  background: #8f82d6;
+}
+.b-run {
+  background: var(--run);
+}
+.b-done {
+  background: var(--done);
+}
+.b-fail {
+  background: var(--fail);
+}
+.b-cut {
+  background: #7fb2dc;
+}
+.b-off {
+  background: var(--off);
+}
+.b-silent {
+  background: repeating-linear-gradient(135deg, #f2c9c0 0 2px, #fdf3f0 2px 7px);
+}
+
+/* Strip of colour: how many at the same time. h1 to h5 waiting, u1 to u5 busy slots */
+.strip {
+  position: relative;
+  height: 12px;
+}
+.strip i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.h1 {
+  background: #e4e0f6;
+}
+.h2 {
+  background: #c5bdec;
+}
+.h3 {
+  background: #9d91dc;
+}
+.h4 {
+  background: #7565c6;
+}
+.h5 {
+  background: #4b3ba3;
+}
+.u1 {
+  background: #d9e8f5;
+}
+.u2 {
+  background: #b0d0ea;
+}
+.u3 {
+  background: #7fb2dc;
+}
+.u4 {
+  background: #4c97cf;
+}
+.u5 {
+  background: #1f6fa8;
+}
+
+.lg {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 12px;
+  font-size: 11px;
+  color: var(--quiet);
+}
+.lg i {
+  display: inline-block;
+  width: 14px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+/* Copy an id: <button class="cp" data-copy="…" title="Copy the id">⧉</button> */
+.dn .cp {
+  border: 0;
+  background: none;
+  padding: 0 3px;
+  margin-left: 2px;
+  font-size: 12px;
+  line-height: 18px;
+  color: #8b7065;
+  cursor: pointer;
+}
+.dn .cp:hover {
+  color: var(--link);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tb a,
+  .tb summary,
+  .dn .bt {
+    transition: background 0.12s;
+  }
+}
+@media (max-width: 640px) {
+  .app-shell {
+    padding-inline: 8px;
+  }
+  .hd .sp {
+    flex-basis: 100%;
+    height: 0;
+  }
+}
+
+/* The last refresh failed: say so above old numbers */
+.stale-note {
+  display: none;
+}
+.stale .stale-note {
+  display: block;
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--fail);
+  background: #fff;
+  font-size: 12px;
+}

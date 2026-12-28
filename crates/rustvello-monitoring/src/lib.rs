@@ -11,6 +11,7 @@ pub mod log_explorer;
 pub mod navigation;
 pub mod query;
 pub mod routes;
+pub mod runs;
 pub mod server;
 pub mod state;
 pub mod svg;
@@ -26,7 +27,7 @@ use rustvello_core::orchestrator::InvocationControlBackend;
 use rustvello_core::payload::PayloadManager;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::trigger::TriggerStore;
-use rustvello_proto::config::AppConfig;
+use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::TaskId;
 
 use crate::state::AppState;
@@ -114,6 +115,9 @@ pub struct AppInstance {
     /// loads the full text only on request (`/payloads/{digest}`).
     pub payloads: Arc<PayloadManager>,
     pub task_ids: Vec<TaskId>,
+    /// Options of the tasks, for the pages that show or need them (queue, retries,
+    /// limits). A task that is not in it is shown without its options.
+    pub task_configs: std::collections::HashMap<TaskId, TaskConfig>,
 }
 
 /// Start the monitoring web server.

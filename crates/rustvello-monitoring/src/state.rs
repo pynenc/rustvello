@@ -12,6 +12,7 @@ use crate::AppInstance;
 pub struct AppState {
     inner: Arc<RwLock<AppStateInner>>,
     workflow_histories: Arc<std::sync::Mutex<WorkflowHistoryCache>>,
+    run_cache: Arc<crate::runs::RunCache>,
     read_only: bool,
 }
 
@@ -44,6 +45,7 @@ impl AppState {
         }
         Ok(Self {
             workflow_histories: Arc::default(),
+            run_cache: Arc::default(),
             inner: Arc::new(RwLock::new(AppStateInner {
                 apps,
                 active_app_id: selected.to_owned(),
@@ -63,6 +65,10 @@ impl AppState {
     /// Whether this monitor refuses writes.
     pub fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub(crate) fn run_cache(&self) -> &crate::runs::RunCache {
+        &self.run_cache
     }
 
     pub(crate) fn workflow_history(
@@ -149,6 +155,7 @@ mod tests {
                 active_app_id: String::new(),
             })),
             workflow_histories: Arc::default(),
+            run_cache: Arc::default(),
             read_only: false,
         };
         let snapshot = Arc::new(WorkflowHistorySnapshot {

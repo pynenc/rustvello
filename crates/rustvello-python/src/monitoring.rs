@@ -97,6 +97,7 @@ fn build_instance(
             .iter()
             .map(|(module, name)| parse_task_id("python", module, name))
             .collect::<PyResult<Vec<_>>>()?,
+        task_configs: HashMap::new(),
     })
 }
 

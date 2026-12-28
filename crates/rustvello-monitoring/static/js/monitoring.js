@@ -236,4 +236,118 @@
     if (document.querySelector("[data-workflow-comparison]"))
       loadWorkflow(new URL(global.location.href), false);
   });
+
+  // --- Time range, small menus, rows, copy ---------------------------------
+
+  var RANGE_KEYS = ["time_range", "start_date", "end_date"];
+
+  function rangeOf(url) {
+    var found = {};
+    RANGE_KEYS.forEach(function (key) {
+      var value = url.searchParams.get(key);
+      if (value) found[key] = value;
+    });
+    return found;
+  }
+
+  // The range follows a person to the next page: menu links carry it.
+  function keepRange() {
+    var here = new URL(global.location.href);
+    var range = rangeOf(here);
+    document.querySelectorAll("a[data-keeps-range]").forEach(function (link) {
+      var url = new URL(link.href);
+      RANGE_KEYS.forEach(function (key) {
+        url.searchParams.delete(key);
+      });
+      link.href = apply(url, range);
+    });
+    // A choice in the range menu keeps the other parameters of the page.
+    document.querySelectorAll("a[data-range-value]").forEach(function (link) {
+      var url = new URL(here);
+      url.searchParams.delete("start_date");
+      url.searchParams.delete("end_date");
+      url.searchParams.delete("page");
+      link.href = apply(url, { time_range: link.dataset.rangeValue });
+    });
+  }
+  document.addEventListener("DOMContentLoaded", keepRange);
+
+  document.addEventListener("submit", function (event) {
+    if (!event.target.matches("[data-range-form]")) return;
+    event.preventDefault();
+    var url = new URL(global.location.href);
+    url.searchParams.delete("page");
+    var values = {};
+    new FormData(event.target).forEach(function (value, key) {
+      values[key] = value;
+    });
+    global.location.href = apply(url, values);
+  });
+
+  // A small menu closes with a click elsewhere and with Escape.
+  document.addEventListener("click", function (event) {
+    document.querySelectorAll("details.mn[open]").forEach(function (menu) {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
+    var copy = event.target.closest("[data-copy]");
+    if (copy) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (navigator.clipboard) navigator.clipboard.writeText(copy.dataset.copy);
+      var before = copy.textContent;
+      copy.textContent = "copied";
+      global.setTimeout(function () {
+        copy.textContent = before;
+      }, 900);
+      return;
+    }
+    // A whole row is the link of its first link.
+    var row = event.target.closest("tr[data-href]");
+    if (row && !event.target.closest("a,button,input,summary")) {
+      if (event.metaKey || event.ctrlKey) global.open(row.dataset.href);
+      else global.location.href = row.dataset.href;
+    }
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape") return;
+    document.querySelectorAll("details.mn[open]").forEach(function (menu) {
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    });
+  });
+
+  // <div id="…" data-refresh="5"> is read again from the same address every N
+  // seconds while the page is in sight and no menu is open.
+  function refresh(part) {
+    var seconds = Number(part.dataset.refresh) || 5;
+    global.setTimeout(async function () {
+      var current = document.getElementById(part.id);
+      if (!current || !current.dataset.refresh) return;
+      if (document.hidden || document.querySelector("details.mn[open]")) {
+        refresh(current);
+        return;
+      }
+      try {
+        var response = await fetch(global.location.href);
+        if (!response.ok) throw new Error("status " + response.status);
+        var html = new DOMParser().parseFromString(
+          await response.text(),
+          "text/html",
+        );
+        var next = html.getElementById(part.id);
+        if (next) current.replaceWith(next);
+        document.body.classList.remove("stale");
+        keepRange();
+        document.dispatchEvent(new Event("rustvello:refreshed"));
+      } catch (error) {
+        // An old answer never looks like a new one.
+        document.body.classList.add("stale");
+      }
+      var again = document.getElementById(part.id);
+      if (again) refresh(again);
+    }, seconds * 1000);
+  }
+  document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll("[data-refresh][id]").forEach(refresh);
+  });
 })(window);

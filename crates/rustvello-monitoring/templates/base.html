@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>{% block title %}Rustvello Monitor{% endblock %}</title>
+    <title>{% block title %}Rustvello{% endblock %}</title>
 
     <!-- Bootstrap CSS -->
     <link
@@ -24,6 +24,7 @@
     <link href="/static/css/invocations.css" rel="stylesheet" />
     <link href="/static/css/histogram.css" rel="stylesheet" />
     <link href="/static/css/rate_limits.css" rel="stylesheet" />
+    <link href="/static/css/dense.css" rel="stylesheet" />
     {% block extra_css %}{% endblock %}
 
     <!-- HTMX for dynamic updates -->
@@ -32,140 +33,45 @@
     {% block extra_head %}{% endblock %}
   </head>
   <body>
-    <nav class="navbar navbar-expand-lg">
-      <div class="container-fluid">
-        <a class="navbar-brand" href="/">
-          <img src="/static/logo.png" alt="Rustvello" class="navbar-logo" />
-          Rustvello Monitor
-        </a>
-        <button
-          class="navbar-toggler"
-          type="button"
-          data-bs-toggle="collapse"
-          data-bs-target="#navbarNav"
-        >
-          <span class="navbar-toggler-icon"></span>
-        </button>
-        <div class="collapse navbar-collapse" id="navbarNav">
-          <ul class="navbar-nav me-auto">
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "dashboard" %} active{% endif %}" href="/">
-                <span class="material-icons">dashboard</span>
-                Dashboard
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "broker" %} active{% endif %}" href="/broker">
-                <span class="material-icons">queue</span>
-                Broker
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "rate_limits" %} active{% endif %}" href="/rate-limits">
-                <span class="material-icons">speed</span>
-                Rate limits
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "orchestrator" %} active{% endif %}" href="/orchestrator">
-                <span class="material-icons">settings</span>
-                Orchestrator
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "runners" %} active{% endif %}" href="/runners">
-                <span class="material-icons">devices</span>
-                Runners
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "atomic_service" %} active{% endif %}" href="/atomic-service">
-                <span class="material-icons">schedule</span>
-                Atomic Service
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "state_backend" %} active{% endif %}" href="/state-backend">
-                <span class="material-icons">storage</span>
-                State Backend
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "payloads" %} active{% endif %}" href="/payloads">
-                <span class="material-icons">inventory_2</span>
-                Payloads
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "invocations" %} active{% endif %}" href="/invocations">
-                <span class="material-icons">list</span>
-                Invocations
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "timeline" %} active{% endif %}" href="/invocations/timeline">
-                <span class="material-icons">timeline</span>
-                Timeline
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "tasks" %} active{% endif %}" href="/tasks">
-                <span class="material-icons">task</span>
-                Tasks
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "workflows" %} active{% endif %}" href="/workflows">
-                <span class="material-icons">workspaces</span>
-                Workflows
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "events" %} active{% endif %}" href="/events">
-                <span class="material-icons">bolt</span>
-                Events
-              </a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link{% if nav_path == "log_explorer" %} active{% endif %}" href="/log-explorer">
-                <span class="material-icons">search</span>
-                Log Explorer
-              </a>
-            </li>
-          </ul>
-
-          <ul class="navbar-nav ms-auto">
-            <li class="nav-item dropdown">
-              <a
-                class="nav-link dropdown-toggle"
-                href="#"
-                id="appDropdown"
-                role="button"
-                data-bs-toggle="dropdown"
-                aria-expanded="false"
-              >
-                App: {{ app_id }}
-              </a>
-              <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="appDropdown">
-                {% for name in app_ids %}
-                <li>
-                  <a class="dropdown-item{% if *name == app_id %} active{% endif %}"
-                     href="/switch-app/{{ name }}">
-                    {{ name }}
-                    {% if *name == app_id %}
-                    <span class="ms-2 badge bg-success">Active</span>
-                    {% endif %}
-                  </a>
-                </li>
-                {% endfor %}
-              </ul>
-            </li>
-          </ul>
-        </div>
+    <header class="tb">
+      <a class="br" href="/"><img src="/static/logo.png" alt="">Rustvello</a>
+      <nav aria-label="Pages">
+        <a href="/" data-keeps-range{% if nav_path == "dashboard" %} class="on" aria-current="page"{% endif %}>Overview</a>
+        <a href="/invocations" data-keeps-range{% if nav_path == "invocations" %} class="on" aria-current="page"{% endif %}>Runs</a>
+        <a href="/invocations/timeline" data-keeps-range{% if nav_path == "timeline" %} class="on" aria-current="page"{% endif %}>Timeline</a>
+        <a href="/tasks" data-keeps-range{% if nav_path == "tasks" %} class="on" aria-current="page"{% endif %}>Tasks</a>
+        <a href="/workflows"{% if nav_path == "workflows" %} class="on" aria-current="page"{% endif %}>Workflows</a>
+        <a href="/broker"{% if nav_path == "broker" %} class="on" aria-current="page"{% endif %}>Queues</a>
+        <a href="/rate-limits"{% if nav_path == "rate_limits" %} class="on" aria-current="page"{% endif %}>Rate limits</a>
+        <a href="/runners"{% if nav_path == "runners" %} class="on" aria-current="page"{% endif %}>Workers</a>
+        <a href="/events"{% if nav_path == "events" %} class="on" aria-current="page"{% endif %}>Events</a>
+        <a href="/log-explorer"{% if nav_path == "log_explorer" %} class="on" aria-current="page"{% endif %}>Logs</a>
+        <details class="mn{% if nav_path == "settings" || nav_path == "orchestrator" || nav_path == "atomic_service" || nav_path == "state_backend" || nav_path == "payloads" %} on{% endif %}">
+          <summary>System</summary>
+          <div>
+            <a href="/settings"{% if nav_path == "settings" %} class="on" aria-current="page"{% endif %}>Settings</a>
+            <a href="/orchestrator"{% if nav_path == "orchestrator" %} class="on" aria-current="page"{% endif %}>Orchestrator</a>
+            <a href="/atomic-service"{% if nav_path == "atomic_service" %} class="on" aria-current="page"{% endif %}>Atomic service</a>
+            <a href="/state-backend"{% if nav_path == "state_backend" %} class="on" aria-current="page"{% endif %}>State backend</a>
+            <a href="/payloads"{% if nav_path == "payloads" %} class="on" aria-current="page"{% endif %}>Payloads</a>
+          </div>
+        </details>
+      </nav>
+      <div class="side">
+        <details class="mn">
+          <summary>app: {{ app_id }}</summary>
+          <div>
+            {% for name in app_ids %}
+            <a href="/switch-app/{{ name }}"{% if *name == app_id %} class="on" aria-current="true"{% endif %}>{{ name }}</a>
+            {% endfor %}
+          </div>
+        </details>
+        {% block range %}{% endblock %}
       </div>
-    </nav>
+    </header>
 
-    <main class="container-fluid app-shell mt-3">
+    <main class="container-fluid app-shell">
+      <p class="stale-note" role="status">The monitor did not answer the last refresh. These numbers are old.</p>
       {% block content %}{% endblock %}
     </main>
 

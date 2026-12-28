@@ -22,6 +22,7 @@ pub mod error;
 pub mod execution;
 pub mod failpoints;
 pub mod guarantees;
+pub mod history_note;
 pub mod invocation;
 pub mod join;
 pub mod logging;
