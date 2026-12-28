@@ -1,189 +1,557 @@
-/* ===== TIMELINE VISUALIZATION STYLES ===== */
-
-/* Execution Timeline Styling */
-.execution-timeline {
-  position: relative;
-  width: 100%;
-  height: 32px;
-  background: #f8f9fa;
-  border-radius: 4px;
-  overflow: visible;
-  border: 1px solid #e9ecef;
+/* ===== Timeline page =====
+   Every place is in percent of the track, so any width works without a new layout.
+   This file is on every page: the rules below start with .tl, .tlp or .tl-hist. */
+.tlp {
+  --label: 360px;
+  --right: 20px;
 }
-
-.execution-bar-container {
-  position: relative;
-  width: 100%;
-  height: 100%;
+.tlp .lgs {
+  display: inline-flex;
+  flex-wrap: wrap;
 }
-
-.execution-bar {
-  position: absolute;
-  height: 26px;
-  top: 2px;
-  background: linear-gradient(135deg, #3498db, #2980b9);
-  border-radius: 3px;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-  cursor: pointer;
-  transition: all 0.2s ease;
+.tlp .bt.off {
+  color: var(--off);
+  cursor: default;
+}
+.tlp .words {
   display: flex;
-  align-items: center;
-  padding: 0 6px;
-  min-width: 2px;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin: 0 0 8px;
 }
-
-.execution-bar:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.15);
-  z-index: 10;
-  height: 30px;
-  top: 0;
-}
-
-.execution-time-label {
-  color: white;
-  font-size: 9px;
-  font-weight: 600;
-  white-space: nowrap;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+.tlp .words .bt {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.tlp .filters {
+  width: min(340px, 86vw);
+  border-top: 0;
+}
+.tlp .filters select {
+  font: inherit;
+  width: 100%;
+  border: 1px solid var(--edge);
+  border-radius: 3px;
+  padding: 3px 4px;
+  color: var(--ink);
+  background: #fff;
+}
+.tlp .help {
+  margin: -6px 0 12px;
+  font-size: 11px;
+}
 
-/* ===== SVG TIMELINE HIGHLIGHT STYLES ===== */
+/* Rows: a fixed label and a track that takes the rest */
+.tl {
+  position: relative;
+}
+.tl .ln {
+  display: flex;
+  height: 20px;
+  line-height: 19px;
+  border-bottom: 1px solid #f4eeea;
+}
+.tl .ln.thin {
+  height: 18px;
+  line-height: 17px;
+}
+.tl summary.ln {
+  height: 19px;
+  line-height: 18px;
+  cursor: pointer;
+  list-style: none;
+}
+.tl summary.ln::-webkit-details-marker {
+  display: none;
+}
+.tl .l {
+  flex: none;
+  box-sizing: border-box;
+  width: var(--label);
+  padding: 0 10px 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  white-space: nowrap;
+  border-right: 1px solid var(--line);
+}
+.tl .p {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  margin-right: var(--right);
+  user-select: none;
+}
+/* The words of a label that may be cut */
+.tl .w {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tl .now {
+  flex: none;
+  min-width: 22px;
+  text-align: right;
+}
+.tl .lim {
+  flex: none;
+}
+.tl .kind {
+  flex: none;
+  width: 74px;
+}
+.tl .fold::before {
+  content: "▸";
+  color: var(--link);
+}
+.tl details[open] > summary .fold::before {
+  content: "▾";
+}
+.tl .key {
+  height: auto;
+  min-height: 22px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 1px 0;
+}
+.tl .gap {
+  height: 5px;
+  background: #f0e9e4;
+  border-bottom: 1px solid var(--line);
+}
+.tl .group {
+  background: var(--band);
+}
+.tl .group .name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+  color: var(--ink);
+}
+.tl .group .st i {
+  border-radius: 50%;
+}
+.tl .slot .l {
+  padding-left: 32px;
+}
+.tl .chosen .l {
+  background: var(--pick);
+}
 
+/* Lines of the axis, behind the rows */
+.tl .grid {
+  display: block;
+  position: absolute;
+  top: 20px;
+  bottom: 0;
+  left: var(--label);
+  right: var(--right);
+  pointer-events: none;
+}
+.tl .grid i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #efe7e2;
+}
+.tl .axis {
+  font-size: 11px;
+}
+.tl .axis .p {
+  cursor: col-resize;
+}
+.tl .ax {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  color: var(--quiet);
+  white-space: nowrap;
+  user-select: none;
+}
+.tl .ax.first {
+  transform: none;
+}
+.tl .ax.last {
+  transform: translateX(-100%);
+}
+
+/* Bars */
+.tlp .bar {
+  position: absolute;
+  top: 2px;
+  height: 15px;
+  min-width: 2px;
+  box-sizing: border-box;
+  border: 1px solid;
+  border-radius: 2px;
+  padding: 0;
+  font-size: 11px;
+  line-height: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-indent: 4px;
+  white-space: nowrap;
+}
+.tlp .bar:hover {
+  text-decoration: none;
+}
+.tlp .lgs i {
+  box-sizing: border-box;
+  border: 1px solid;
+}
+.tlp .b-done {
+  background: #cdead7;
+  border-color: #5fb582;
+  color: #184f30;
+}
+.tlp .b-run {
+  background: var(--run);
+  border-color: #2470aa;
+  color: #fff;
+}
+.tlp .b-fail {
+  background: var(--fail);
+  border-color: var(--fail-text);
+  color: #fff;
+}
+.tlp .b-cut {
+  background: #d9e8f5;
+  border-color: var(--run);
+  color: #1b4a70;
+}
+.tlp .b-wait {
+  background: #f3f1fb;
+  border-color: #c5bdec;
+  color: #33277c;
+}
+.tlp .b-taken {
+  background: #8f82d6;
+  border-color: #7565c6;
+  color: #fff;
+}
+.tlp .b-off {
+  background: #ece2dc;
+  border-color: var(--off);
+  color: var(--ink);
+}
+.tlp .b-silent {
+  border-color: #d9a396;
+  color: var(--fail-text);
+}
+.tlp .goes-on {
+  background: #ded9f4;
+  border-color: var(--wait);
+  color: #33277c;
+}
+/* Many short runs as one: no sides, so that it does not look like one run */
+.tlp .many {
+  border-left: 0;
+  border-right: 0;
+  border-radius: 0;
+  cursor: zoom-in;
+}
+.tlp .many.b-done {
+  background: #8fcda6;
+}
+.tlp .has-fail {
+  border-bottom: 3px solid var(--fail);
+}
+.tlp .bar.sel,
+.tlp .bar.same {
+  outline: 2px solid var(--ink);
+  outline-offset: 0;
+  z-index: 3;
+}
+.tlp .bar.par {
+  outline: 2px dashed var(--ink);
+  outline-offset: 0;
+  z-index: 2;
+}
+.dn.tlp a.bar:focus-visible,
+.dn.tlp a.ev:focus-visible {
+  outline: 2px solid #f28a5e;
+  outline-offset: 1px;
+  z-index: 4;
+}
+
+/* A worker without a sign of life */
+.tl .hatch {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  background: repeating-linear-gradient(
+    135deg,
+    #ece2dc 0 2px,
+    transparent 2px 7px
+  );
+}
+.tl .cross {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fail);
+  pointer-events: none;
+  z-index: 3;
+}
+.tl .story {
+  position: absolute;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 6px;
+  font-size: 11px;
+  color: #8f1d16;
+  background: var(--band);
+}
+.tl .atomic-service-window {
+  position: absolute;
+  bottom: 1px;
+  height: 4px;
+  min-width: 3px;
+  background: var(--off);
+}
+.tl .atomic-service-window:hover {
+  background: var(--link);
+}
+
+/* What happened */
+.tl .ev {
+  position: absolute;
+  top: 2px;
+  height: 15px;
+  box-sizing: border-box;
+  padding: 0 4px;
+  border: 1px solid;
+  border-left-width: 2px;
+  font-size: 11px;
+  line-height: 13px;
+  white-space: nowrap;
+}
+.tl .ev:hover {
+  text-decoration: none;
+  z-index: 2;
+}
+.tl .ev-fail {
+  background: #fbe4e2;
+  border-color: var(--fail);
+  color: #8f1d16;
+}
+.tl .ev-dead {
+  background: var(--fail);
+  border-color: var(--fail-text);
+  color: #fff;
+}
+.tl .ev-back {
+  background: #fff;
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+/* On a phone only the sign of an event has room. */
+@media (max-width: 640px) {
+  .tl .ev {
+    width: 13px;
+    padding: 0 2px;
+    overflow: hidden;
+  }
+}
+
+/* Strips */
+.tl .strip {
+  height: 100%;
+}
+.tl .strip i {
+  top: 2px;
+  bottom: 2px;
+}
+.tl .strip .num {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 14px;
+  color: #231a52;
+  pointer-events: none;
+}
+.tl .strip .num.u1,
+.tl .strip .num.u2,
+.tl .strip .num.u3 {
+  color: #12385a;
+}
+.tl .strip .num.w4,
+.tl .strip .num.w5,
+.tl .strip .num.u4,
+.tl .strip .num.u5 {
+  color: #fff;
+}
+.tl .strip .num.top {
+  font-weight: 600;
+  z-index: 1;
+}
+
+/* Drawn by timeline.js: the part to zoom to, the time under the histogram, the tip */
+.tl .over {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--label);
+  right: var(--right);
+  pointer-events: none;
+  z-index: 5;
+}
+.tl .over i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 1px;
+}
+.tl .over .drag {
+  background: rgb(176 68 26 / 0.14);
+  border: solid var(--link);
+  border-width: 0 1px;
+}
+.tl .over .cursor {
+  background: rgb(44 26 20 / 0.08);
+  border-left: 1px dashed var(--quiet);
+}
+.tl.dragging {
+  cursor: col-resize;
+  user-select: none;
+}
+.tl-tip {
+  position: fixed;
+  z-index: 70;
+  max-width: min(420px, calc(100vw - 16px));
+  padding: 5px 9px;
+  border-radius: 4px;
+  background: var(--ink);
+  color: #fff;
+  font-size: 12px;
+  line-height: 17px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+/* The histogram below shares the track of the rows above it */
+.tl-hist .histogram-panel {
+  border-color: var(--line);
+  border-radius: 4px;
+  margin: 0 0 12px;
+  overflow: hidden;
+}
+.tl-hist .histogram-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.tl-hist .histogram-layout {
+  display: flex;
+}
+/* The room at its right holds the numbers of the vertical axis */
+.tl-hist .histogram-legend {
+  position: static;
+  flex: none;
+  box-sizing: border-box;
+  width: var(--label);
+  max-height: 260px;
+  padding-right: 34px;
+  border-right: 0;
+  background: none;
+}
+.tl-hist .histogram-svg-container {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  margin-right: var(--right);
+  overflow: visible;
+}
+.tl-hist .histogram-svg-container svg {
+  width: 100%;
+  min-width: 0;
+  overflow: visible;
+}
+
+@media (max-width: 1100px) {
+  .tlp {
+    --label: 250px;
+  }
+  .tl .axis .w {
+    visibility: hidden;
+  }
+}
+@media (max-width: 640px) {
+  .tlp {
+    --label: 128px;
+    --right: 8px;
+  }
+  .tl .l {
+    padding: 0 4px 0 6px;
+    gap: 4px;
+  }
+  .tl .slot .l {
+    padding-left: 14px;
+  }
+  .tl .lim,
+  .tl .cp,
+  .tl .group .q,
+  .tl summary .q,
+  .tl .chosen .l > b {
+    display: none;
+  }
+  .tl summary .now {
+    margin-left: auto;
+  }
+  .tl .group .name {
+    max-width: none;
+    flex: 1;
+  }
+  .tl .kind {
+    width: auto;
+  }
+  .tl-hist .histogram-layout {
+    flex-direction: column-reverse;
+  }
+  .tl-hist .histogram-legend {
+    width: 100%;
+    max-height: 180px;
+    padding-right: 0.55rem;
+  }
+  .tl-hist .histogram-svg-container {
+    margin-left: 34px;
+  }
+}
+
+/* ===== Drawings of other pages (log explorer) ===== */
 rect.invocation-highlight,
 circle.invocation-highlight {
   stroke: #0d6efd;
   stroke-width: 3;
 }
-
-.linked-time-cursor {
-  pointer-events: none;
-  stroke: #0f172a;
-  stroke-dasharray: 3 3;
-  stroke-width: 1.2;
-}
-
 .lane-bg.runner-highlight {
   fill: #0d6efd !important;
   opacity: 0.12 !important;
 }
-
 .runner-label.runner-highlight {
   font-weight: 700 !important;
   fill: #0d6efd !important;
 }
-
-svg [data-invocation-id] {
-  cursor: pointer;
-}
+svg [data-invocation-id],
 svg .runner-label {
   cursor: pointer;
 }
-
-svg .atomic-service-window {
-  cursor: pointer;
-}
-
-svg .atomic-service-window:hover rect {
-  fill-opacity: 0.35;
-  stroke-width: 2;
-  filter: drop-shadow(0 0 3px rgba(249, 115, 22, 0.45));
-}
-
-.timeline-filter-bar {
-  background: #fff;
-  border: 1px solid #dfe4ea;
-  border-radius: 6px;
-  overflow: hidden;
-}
-
-.timeline-filter-toggle {
-  align-items: center;
-  background: #fff;
-  border: 0;
-  color: #334155;
-  display: grid;
-  font-size: 12px;
-  grid-template-columns: auto 1fr auto;
-  min-height: 38px;
-  padding: 0.4rem 0.7rem;
-  text-align: left;
-  width: auto;
-}
-
-.timeline-filter-toggle:hover {
-  background: #f8fafc;
-}
-
-.timeline-filter-toggle .material-icons {
-  font-size: 17px;
-}
-
-.timeline-filter-summary {
-  color: #64748b;
-  overflow: hidden;
-  padding-inline: 1rem;
-  text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.timeline-filter-chevron {
-  transition: transform 0.15s ease;
-}
-
-.timeline-filter-toggle[aria-expanded="true"] .timeline-filter-chevron {
-  transform: rotate(180deg);
-}
-
-.timeline-filter-grid {
-  align-items: end;
-  border-top: 1px solid #edf0f3;
-  display: grid;
-  gap: 0.65rem;
-  grid-template-columns: repeat(4, minmax(150px, 1fr));
-  padding: 0.65rem 0.7rem 0.75rem;
-}
-
-.timeline-filter-dates {
-  display: grid;
-  gap: 0 0.4rem;
-  grid-column: span 2;
-  grid-template-columns: auto 1fr auto 1fr;
-}
-
-.timeline-filter-dates .form-label {
-  align-self: center;
-  margin: 0 !important;
-}
-
-.timeline-filter-apply {
-  min-height: 31px;
-}
-
-.timeline-main > .pynmon-card > .pynmon-card-header {
-  background: #fff;
-}
-
-@media (max-width: 1100px) {
-  .timeline-filter-grid {
-    grid-template-columns: repeat(2, minmax(150px, 1fr));
-  }
-}
-
-@media (max-width: 640px) {
-  .timeline-filter-grid {
-    grid-template-columns: 1fr;
-  }
-  .timeline-filter-dates {
-    grid-column: auto;
-    grid-template-columns: 1fr;
-  }
-}
-
-/* Relation line highlight on invocation hover */
 .relation-line {
   opacity: 0.08 !important;
   pointer-events: none;
@@ -191,4 +559,14 @@ svg .atomic-service-window:hover rect {
 .relation-line.invocation-highlight {
   opacity: 0.9 !important;
   stroke-width: 2.25 !important;
+}
+
+/* Words of the active filters (components/filter_summary.html) */
+.timeline-filter-summary {
+  color: #64748b;
+  overflow: hidden;
+  padding-inline: 1rem;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

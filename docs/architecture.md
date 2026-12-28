@@ -634,7 +634,7 @@ missing. On a standalone server it writes in separate, ordered steps. The
 
 Axum web server with Askama HTML templates and HTMX for live updates. Features:
 
-- **SVG timeline** — visualizes invocation schedules across runners and workers
+- **Timeline** — visualizes invocation schedules across runners and workers
 - **Log explorer** — full-text log search with cross-entity highlighting
 - **Invocation tables** — filterable by status, task, runner, time range
 - **Workflow view** — parent/child invocation trees

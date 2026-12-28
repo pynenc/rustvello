@@ -1,11 +1,9 @@
 use super::TimelineDataBuilder;
 use chrono::{DateTime, Duration, Utc};
-use rustvello_core::orchestrator::AtomicServiceExecution;
-use rustvello_core::rate::{waited_message, RateKey, RateWait};
+use rustvello_core::rate::waited_message;
 use rustvello_core::state_backend::StoredRunnerContext;
-use rustvello_proto::identifiers::{ExecutorKind, InvocationId, RunnerId, TaskId, TaskLanguage};
+use rustvello_proto::identifiers::{ExecutorKind, InvocationId, RunnerId, TaskLanguage};
 use rustvello_proto::invocation::InvocationHistory;
-use rustvello_proto::rate::RatePolicy;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::svg::config::TimelineConfig;
@@ -262,11 +260,6 @@ fn parent_runner_registration_uses_the_control_plane_row() {
             },
         ),
     ]));
-    builder.set_atomic_service_executions(vec![AtomicServiceExecution {
-        runner_id: parent_id.to_owned(),
-        start: t0,
-        end: t0 + Duration::milliseconds(5),
-    }]);
     builder.add_history_batch_for_task(
         vec![
             make_entry("inv-1", InvocationStatus::Registered, Some(parent_id), t0),
@@ -297,57 +290,11 @@ fn parent_runner_registration_uses_the_control_plane_row() {
         .points
         .iter()
         .any(|point| point.status == InvocationStatus::Registered));
-    assert!(control_plane
-        .points
-        .iter()
-        .any(|point| point.tooltip.contains("atomic service trigger evaluation")));
     assert!(group.lanes.iter().all(|lane| {
         lane.points
             .iter()
             .all(|point| point.status != InvocationStatus::Registered)
     }));
-}
-
-#[test]
-fn atomic_only_window_still_renders_a_runner_row() {
-    use crate::svg::render::TimelineSvgRenderer;
-
-    let t0 =
-        chrono::NaiveDateTime::parse_from_str("2026-09-04T19:40:35.412", "%Y-%m-%dT%H:%M:%S%.3f")
-            .unwrap()
-            .and_utc();
-    let runner_id = "runner-atomic-only";
-    let mut builder = TimelineDataBuilder::new(TimelineConfig::default());
-    builder.set_time_bounds(t0, t0 + Duration::milliseconds(4));
-    builder.set_runner_contexts(std::collections::HashMap::from([(
-        runner_id.to_owned(),
-        StoredRunnerContext {
-            runner_cls: "PersistentTokioRunner".to_owned(),
-            runner_language: TaskLanguage::Rust,
-            executor_kind: ExecutorKind::Tokio,
-            runner_id: runner_id.to_owned(),
-            pid: 42,
-            hostname: "host".to_owned(),
-            thread_id: 0,
-            started_at: t0,
-            parent_runner_id: None,
-            parent_runner_cls: None,
-        },
-    )]));
-    builder.set_atomic_service_executions(vec![AtomicServiceExecution {
-        runner_id: runner_id.to_owned(),
-        start: t0 + Duration::milliseconds(1),
-        end: t0 + Duration::milliseconds(2),
-    }]);
-
-    let data = builder.build();
-    assert_eq!(data.groups.len(), 1);
-    assert_eq!(data.groups[0].runner_info.runner_id, runner_id);
-    assert!(data.groups[0].has_control_plane());
-
-    let svg = TimelineSvgRenderer::render(&data);
-    assert!(svg.contains("atomic-service-window"));
-    assert!(svg.contains("runner-atomic-only"));
 }
 
 #[test]
@@ -549,17 +496,6 @@ fn test_rendered_svg_sequential_invocations_same_y() {
     );
 }
 
-/// One run of the policy `10/m` that waits since `since`.
-fn open_wait(inv_id: &str, since: DateTime<Utc>) -> RateWait {
-    RateWait::new(
-        InvocationId::from_string(inv_id),
-        RateKey::new(TaskId::new("shop", "send"), "k1"),
-        RatePolicy::new("10/m".parse().unwrap(), None).unwrap(),
-        since,
-        None,
-    )
-}
-
 #[test]
 fn rate_waits_have_a_band_above_the_runners() {
     let t0 = Utc::now() - Duration::seconds(100);
@@ -570,10 +506,6 @@ fn rate_waits_have_a_band_above_the_runners() {
     let mut started = make_invocation_history("started", "runner-1", at(0), at(40), at(41), at(50));
     started[1].message = Some(waited_message(at(1)));
     builder.add_history_batch_for_task(started, "rust::shop.send");
-    // Waits now.
-    let waits = make_entry("waits", InvocationStatus::Registered, None, at(60));
-    builder.add_history_batch_for_task(vec![waits], "rust::shop.send");
-    builder.set_rate_waits(vec![open_wait("waits", at(60))]);
 
     let data = builder.build();
     let band = data.rate_waits.height();
@@ -581,9 +513,8 @@ fn rate_waits_have_a_band_above_the_runners() {
     assert_eq!(data.groups[0].y_start, data.config.top_margin + band);
 
     let svg = TimelineSvgRenderer::render(&data);
-    assert_eq!(svg.matches("class=\"rate-wait\"").count(), 2);
+    assert_eq!(svg.matches("class=\"rate-wait\"").count(), 1);
     assert!(svg.contains("Waited for its rate limit"));
-    assert!(svg.contains("Waits for its rate limit 10/m"));
     // The one that is over ends where the run was taken.
     assert!(svg.contains(&format!("data-end=\"{}\"", at(40).to_rfc3339())));
 }

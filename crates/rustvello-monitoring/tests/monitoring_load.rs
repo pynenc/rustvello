@@ -620,10 +620,6 @@ async fn monitoring_cross_language_load_fixture() {
         timeline.contains("atomic-service-window"),
         "recorded atomic service executions should be visible"
     );
-    assert!(
-        timeline.contains("Origin: atomic service trigger evaluation"),
-        "triggered registrations should remain on their atomic-service control-plane row"
-    );
     let atomic_service = reqwest::get(format!("{}/atomic-service", server.url))
         .await
         .expect("atomic service request")

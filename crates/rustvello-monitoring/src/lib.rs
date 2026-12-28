@@ -15,6 +15,7 @@ pub mod runs;
 pub mod server;
 pub mod state;
 pub mod svg;
+pub mod timeline;
 pub mod util;
 pub mod view;
 

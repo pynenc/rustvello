@@ -18,6 +18,7 @@ use super::model::{
     RunWindow, Slot, Worker, WorkerState,
 };
 use super::range::TimeRange;
+use crate::navigation::TimeWindow;
 use crate::state::AppState;
 use crate::AppInstance;
 
@@ -171,6 +172,84 @@ pub async fn load_run(
     Ok((!window.runs.is_empty()).then_some(window))
 }
 
+/// Most runs read for one explicit list of ids.
+const MAX_LISTED: usize = 5_000;
+
+/// The time that shows the whole life of one run, with a little room around it.
+/// `None` when nothing is stored about it. See [`life`].
+pub async fn life_of(app: &AppInstance, id: &InvocationId) -> RustvelloResult<Option<TimeRange>> {
+    Ok(life(&read_histories(app, vec![id.clone()]).await?))
+}
+
+/// The runs of a list of ids, whether or not they are in the index of a range.
+///
+/// Without a range, the window shows their whole lives, and the answer is `None`
+/// when nothing is stored about any of them. `more_open` counts the ids that were
+/// left out because the list is too long.
+pub async fn load_ids(
+    state: &AppState,
+    app: &AppInstance,
+    mut ids: Vec<InvocationId>,
+    range: Option<&TimeRange>,
+) -> RustvelloResult<Option<RunWindow>> {
+    let left_out = ids.len().saturating_sub(MAX_LISTED);
+    ids.truncate(MAX_LISTED);
+    let mut histories = read_histories(app, ids).await?;
+    let Some(range) = range.cloned().or_else(|| life(&histories)) else {
+        return Ok(None);
+    };
+    for history in histories.values_mut() {
+        history.retain(|entry| time_of(entry) <= range.end);
+        history.sort_by_key(time_of);
+    }
+    histories.retain(|_, history| {
+        history.last().is_some_and(|last| {
+            !last.status_record.status.is_terminal() || time_of(last) >= range.start
+        })
+    });
+    let window = build(state, app, &range, histories, None, left_out).await?;
+    Ok(Some(window))
+}
+
+async fn read_histories(
+    app: &AppInstance,
+    ids: Vec<InvocationId>,
+) -> RustvelloResult<HashMap<InvocationId, Vec<InvocationHistory>>> {
+    let store = &app.state_backend;
+    let mut read = stream::iter(ids.into_iter().map(|id| async move {
+        let history = store.get_history(&id).await;
+        (id, history)
+    }))
+    .buffer_unordered(PARALLEL);
+    let mut histories = HashMap::new();
+    while let Some((id, history)) = read.next().await {
+        histories.insert(id, history?);
+    }
+    Ok(histories)
+}
+
+/// From the first to the last entry of all these runs, or to now while one of them
+/// is open. Such a range counts as live (it has a preset), so that a load may ask
+/// what the runs wait for now; its dates are still what the page shows.
+fn life(histories: &HashMap<InvocationId, Vec<InvocationHistory>>) -> Option<TimeRange> {
+    let first = histories.values().flatten().map(time_of).min()?;
+    let last = histories.values().flatten().map(time_of).max()?;
+    let open = histories.values().any(|history| {
+        history
+            .iter()
+            .max_by_key(|entry| time_of(entry))
+            .is_some_and(|last| !last.status_record.status.is_terminal())
+    });
+    let now = Utc::now().max(last);
+    let fitted = TimeWindow::fit_default(first, if open { now } else { last });
+    // The room at the right does not reach into the future.
+    let mut range = TimeRange::fixed(fitted.start, fitted.end.min(now));
+    if open {
+        range.preset = Some(super::DEFAULT_RANGE.to_owned());
+    }
+    Some(range)
+}
+
 /// The entries of the range and a little before it, oldest first. When there are
 /// too many, the newest part of the range and where it begins.
 async fn read_entries(
@@ -234,11 +313,29 @@ async fn build(
         .into_iter()
         .map(|wait| (wait.invocation_id.clone(), wait))
         .collect();
-    let last_seen: HashMap<String, DateTime<Utc>> = records
+    let mut last_seen: HashMap<String, DateTime<Utc>> = records
         .unwrap_or_default()
         .into_iter()
         .map(|record| (record.runner_id.to_string(), record.last_heartbeat))
         .collect();
+    // What a worker wrote after its last heartbeat is a sign of life too.
+    for entry in histories.values().flatten() {
+        let record = &entry.status_record;
+        let by_worker = matches!(
+            record.status,
+            InvocationStatus::Pending
+                | InvocationStatus::Running
+                | InvocationStatus::Success
+                | InvocationStatus::Failed
+                | InvocationStatus::Retry
+        );
+        let slot = record.runner_id.as_ref().or(entry.runner_id.as_ref());
+        if let (true, Some(slot)) = (by_worker, slot) {
+            if let Some(seen) = last_seen.get_mut(&slot.to_string()) {
+                *seen = (*seen).max(record.timestamp);
+            }
+        }
+    }
     let queues: HashMap<String, String> = app
         .task_configs
         .iter()
@@ -305,7 +402,7 @@ pub(super) fn finish_run(
     Run {
         id,
         identity,
-        attempts: count(&[InvocationStatus::Running]),
+        attempts: super::model::attempts(&history),
         recovered: count(&[
             InvocationStatus::RunningRecovery,
             InvocationStatus::PendingRecovery,

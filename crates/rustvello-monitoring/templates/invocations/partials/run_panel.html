@@ -1,0 +1,52 @@
+{# One run in the column at the right of the list. Needs `panel: PanelPlace`. #}
+{% if let Some(run) = panel.run %}
+<div class="rl-top">
+  <b class="rl-name" title="{{ run.task_id }}">{{ run.task }}</b>
+  <span class="st {{ run.class }}"><i></i>{{ run.state }}</span>{% if run.recovered %}<span title="Recovered from a dead worker">↻</span>{% endif %}
+  <span class="m" title="{{ run.id }}">{{ run.id_short }}</span><button class="cp" type="button" data-copy="{{ run.id }}" title="Copy the id" aria-label="Copy the id">⧉</button>
+  <span class="rl-space"></span>
+  <span class="q" title="The arrow keys go to the next run">↑ ↓</span>
+  <a class="bt" href="{{ panel.close_url }}" data-close title="Close (Escape)" aria-label="Close">×</a>
+</div>
+<div class="rl-life">
+  <div class="rl-ends"><span class="rl-cut{% if run.remark.bad %} bad{% endif %}" title="{{ run.remark.full }}">{{ run.remark.text }}</span><span class="q">{{ run.took }}</span></div>
+  <div class="trk big">{% for bar in run.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div>
+  <div class="rl-ends q"><span>{{ run.from }}</span><span>{{ run.to }}</span></div>
+</div>
+{% if let Some(error) = run.error %}<h3>Error</h3><pre class="js bad">{{ error }}</pre>{% endif %}
+<h3>Status history <span class="q">{{ run.states }}{% if run.earlier > 0 %}, the first {{ run.earlier }} not shown{% endif %}</span></h3>
+<table class="t rl-history">
+  <colgroup><col class="c-word"><col class="c-at"><col class="c-lasted"><col><col class="c-slot"></colgroup>
+  <tbody>
+    {% for line in run.history %}<tr><td title="{{ line.stored }}"><span class="st {{ line.class }}"><i></i>{{ line.word }}</span></td><td class="m" title="{{ line.at }}">{{ line.at }}</td><td class="n r">{{ line.lasted }}</td><td><div class="rl-lasted {{ line.class }}"><i style="width:{{ line.width }}%"></i></div></td><td class="n" title="{{ line.worker_id }}">{{ line.worker }}</td></tr>{% endfor %}
+  </tbody>
+</table>
+<h3>Arguments</h3>
+{% if run.arguments.is_empty() %}<p class="rl-none q">{{ run.arguments_note }}</p>{% else %}
+<dl class="kv">{% for (name, value) in run.arguments %}<dt title="{{ name }}">{{ name }}</dt><dd class="m" title="{{ value.text }}">{% if let Some(link) = value.link %}<a href="{{ link }}">{{ value.text }}</a>{% else %}{{ value.text }}{% endif %}</dd>{% endfor %}</dl>
+{% endif %}
+{% if let Some(result) = run.result %}<h3>Result</h3><pre class="js">{% if let Some(link) = result.link %}<a href="{{ link }}">{{ result.text }}</a>{% else %}{{ result.text }}{% endif %}</pre>{% endif %}
+{% if !run.result_note.is_empty() %}<h3>Result</h3><p class="rl-none q">{{ run.result_note }}</p>{% endif %}
+{% if !run.family.is_empty() %}
+<h3>Parent and children{% if let Some(workflow) = run.workflow %} <span class="q">workflow {{ workflow }}</span>{% endif %}</h3>
+<div class="rl-family">
+  {% for line in run.family %}<div class="d{{ line.depth }}" title="{{ line.arguments.full }}">{% if line.depth > 0 %}<span class="q">└</span> {% endif %}{% if line.this %}<b>{{ line.task }}</b>{% else %}<a href="/invocations/{{ line.id }}">{{ line.task }}</a>{% endif %} {{ line.arguments.short }} <span class="st {{ line.class }}"><i></i>{{ line.state }}</span> <span class="q">{{ line.took }}</span></div>{% endfor %}
+  {% if run.more_family > 0 %}<div class="q">and {{ run.more_family }} more, on the full page</div>{% endif %}
+</div>
+{% endif %}
+<h3>Task options</h3>
+{% if let Some(options) = run.options %}<dl class="kv">{% for (name, value) in options %}<dt>{{ name }}</dt><dd title="{{ value }}">{{ value }}</dd>{% endfor %}</dl>
+{% else %}<p class="rl-none q">not known here</p>{% endif %}
+<div class="rl-actions">
+  <a class="bt p" href="/invocations/{{ run.id }}">Open full page</a>
+  <a class="bt" href="{{ run.timeline_url }}">Show in timeline</a>
+  <a class="bt" href="/log-explorer" title="Paste the log lines of this run there">Logs</a>
+</div>
+{% else %}
+<div class="rl-top">
+  <b class="rl-name">Run</b> <span class="m" title="{{ panel.id }}">{{ panel.id }}</span>
+  <span class="rl-space"></span>
+  <a class="bt" href="{{ panel.close_url }}" data-close title="Close (Escape)" aria-label="Close">×</a>
+</div>
+<p class="rl-none q">{{ panel.problem }}</p>
+{% endif %}

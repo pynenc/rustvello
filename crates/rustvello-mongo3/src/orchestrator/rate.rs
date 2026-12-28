@@ -1099,7 +1099,8 @@ impl RateLimitStore for MongoRateLimits {
                     read_policy(key)?,
                     since,
                     due,
-                ))
+                )
+                .with_label(key.get_str("label").unwrap_or_default()))
             })
             .collect()
     }

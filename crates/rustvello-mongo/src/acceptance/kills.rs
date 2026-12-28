@@ -310,6 +310,7 @@ impl Fixture {
             "retry" => PublicationChange::DelayedRetry {
                 route: self.route(),
                 delay: HOUR,
+                error: None,
             },
             // The first attempt has the number 0.
             "suspend" => self.suspension(0),

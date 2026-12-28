@@ -1,181 +1,127 @@
-{% extends "base.html" %} {% block title %}Invocations — Rustvello Monitor{%
-endblock %} {% block content %}
-<div class="container-fluid">
-  <div class="row">
-    <div class="col-12 mb-2">
-      <section class="list-filter-bar" aria-label="Invocation filters">
-        <div class="monitor-filter-header">
-          <button class="list-filter-toggle" type="button" data-bs-toggle="collapse" data-bs-target="#invocation-filter-fields" aria-expanded="false" aria-controls="invocation-filter-fields">
-            <span class="d-inline-flex align-items-center gap-2"><span class="material-icons" style="font-size:17px">tune</span><strong>Filters</strong></span>
-            <span class="material-icons list-filter-chevron">expand_more</span>
-          </button>
-          {% include "components/filter_summary.html" %}
+{% extends "base.html" %}
+{% block title %}Runs · Rustvello{% endblock %}
+{% block range %}{% include "components/range.html" %}{% endblock %}
+{% block extra_head %}<script src="/static/js/runs.js" defer></script>{% endblock %}
+{% block content %}
+<div class="dn">
+  <div id="runs-head">
+    <div class="hd">
+      <h1>Runs</h1>
+      <span class="f">{{ fact }}</span>
+      <span class="sp"></span>
+      <a href="{{ timeline_url }}" class="bt invocation-list-timeline-link">Show in timeline</a>
+    </div>
+    {% for note in notes %}<p class="note">{{ note }}</p>{% endfor %}
+  </div>
+  <div class="rl-cols">
+    <div class="rl-main" id="runs-list"{% if live %} data-live="5"{% endif %}>
+      <section class="cd rl-card" aria-label="Runs">
+        <div class="rl-bar">
+          <details class="mn">
+            <summary class="rl-pick">Filters</summary>
+            <div>
+              <form action="/invocations" method="get">
+                {% for (name, value) in form.hidden %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+                <label>Task
+                  <select name="task_id">
+                    <option value="">every task</option>
+                    {% for pick in form.tasks %}<option value="{{ pick.value }}"{% if pick.on %} selected{% endif %}>{{ pick.words }}</option>{% endfor %}
+                  </select>
+                </label>
+                <label>Last status
+                  <select name="status">
+                    <option value="">every status</option>
+                    {% for pick in form.statuses %}<option value="{{ pick.value }}"{% if pick.on %} selected{% endif %}>{{ pick.words }}</option>{% endfor %}
+                  </select>
+                </label>
+                <label>The status counts
+                  <select name="status_mode">
+                    <option value="">when it is the last one</option>
+                    <option value="history"{% if form.at_any_time %} selected{% endif %}>when the run ever had it</option>
+                  </select>
+                </label>
+                <label>Task of the workflow
+                  <select name="workflow_type">
+                    <option value="">every workflow</option>
+                    {% for pick in form.workflow_types %}<option value="{{ pick.value }}"{% if pick.on %} selected{% endif %}>{{ pick.words }}</option>{% endfor %}
+                  </select>
+                </label>
+                <label>Id of the workflow, or a part of it <input type="text" name="workflow_id" value="{{ form.workflow_id }}"></label>
+                <label>On one page
+                  <select name="limit">
+                    {% for pick in form.limits %}<option value="{{ pick.value }}"{% if pick.on %} selected{% endif %}>{{ pick.words }}</option>{% endfor %}
+                  </select>
+                </label>
+                <button class="bt p" type="submit">Show</button>
+              </form>
+            </div>
+          </details>
+          <nav class="rl-tabs" aria-label="State">
+            {% for tab in tabs %}<a href="{{ tab.url }}"{% if tab.on %} class="on" aria-current="true"{% endif %}>{% if let Some(class) = tab.class %}<span class="st {{ class }}"><i></i>{{ tab.word }}</span>{% else %}{% if tab.recovered %}↻ {% endif %}{{ tab.word }}{% endif %} <span class="q n">{{ tab.count }}</span></a>{% endfor %}
+          </nav>
+          <details class="mn right">
+            <summary class="rl-pick q">order: {{ order_words }}</summary>
+            <div>{% for order in orders %}<a href="{{ order.url }}"{% if order.on %} class="on" aria-current="true"{% endif %}>{{ order.words }}</a>{% endfor %}</div>
+          </details>
         </div>
-        <div class="collapse" id="invocation-filter-fields">
-          <form action="/invocations" method="get" class="list-filter-grid">
-            <div class="mb-3">
-              <label for="status-select" class="form-label">Status</label>
-              <input type="hidden" name="status" id="status-hidden" value="" />
-              <select id="status-select" class="form-select" multiple size="6">
-                {% for s in all_statuses %}
-                <option
-                  value="{{ s }}"
-                  {%
-                  if
-                  current_filters.statuses.contains(s)
-                  %}
-                  selected{%
-                  endif
-                  %}
-                >
-                  {{ s }}
-                </option>
-                {% endfor %}
-              </select>
-              <small class="text-muted">Hold Ctrl/Cmd to select multiple</small>
-            </div>
-            <div class="mb-3">
-              <label for="status-mode" class="form-label">Status meaning</label>
-              <select id="status-mode" name="status_mode" class="form-select">
-                <option value="current" {% if current_filters.status_mode == "current" %}selected{% endif %}>Current status</option>
-                <option value="history" {% if current_filters.status_mode == "history" %}selected{% endif %}>Any history status</option>
-              </select>
-            </div>
-            <div class="mb-3">
-              <label for="task_id" class="form-label">Task ID</label>
-              <select name="task_id" id="task_id" class="form-select">
-                <option value="">All Tasks</option>
-                {% for tid in all_task_ids %}
-                <option
-                  value="{{ tid }}"
-                  {% if *tid == current_filters.task_id %}
-                  selected{%
-                  endif
-                  %}
-                >
-                  {{ tid }}
-                </option>
-                {% endfor %}
-              </select>
-            </div>
-            <div class="mb-3">
-              <label for="workflow_type" class="form-label"
-                >Workflow Type</label
-              >
-              <select
-                name="workflow_type"
-                id="workflow_type"
-                class="form-select"
-              >
-                <option value="">All Workflow Types</option>
-                {% for wt in all_workflow_types %}
-                <option
-                  value="{{ wt }}"
-                  {% if *wt == current_filters.workflow_type %}
-                  selected{%
-                  endif
-                  %}
-                >
-                  {{ wt }}
-                </option>
-                {% endfor %}
-              </select>
-            </div>
-            <div class="mb-3">
-              <label for="workflow_id" class="form-label">Workflow ID</label>
-              <input
-                type="text"
-                class="form-control"
-                id="workflow_id"
-                name="workflow_id"
-                value="{{ current_filters.workflow_id }}"
-                placeholder="Partial or full ID"
-              />
-            </div>
-            <div class="mb-3">
-              <label for="limit" class="form-label">Limit</label>
-              <select
-                class="form-select"
-                id="limit"
-                name="limit"
-              ><option value="25" {% if current_filters.limit == 25 %}selected{% endif %}>25</option><option value="50" {% if current_filters.limit == 50 %}selected{% endif %}>50</option><option value="100" {% if current_filters.limit == 100 %}selected{% endif %}>100</option><option value="200" {% if current_filters.limit == 200 %}selected{% endif %}>200</option></select>
-            </div>
-            <div class="mb-3">
-              <label for="start_date" class="form-label">From (UTC)</label>
-              <input type="text" class="form-control" id="start_date" name="start_date" value="{{ current_filters.start_date }}" placeholder="ISO timestamp" />
-            </div>
-            <div class="mb-3">
-              <label for="end_date" class="form-label">To (UTC)</label>
-              <input type="text" class="form-control" id="end_date" name="end_date" value="{{ current_filters.end_date }}" placeholder="ISO timestamp" />
-              <input type="hidden" name="time_range" value="{% if !current_filters.start_date.is_empty() && !current_filters.end_date.is_empty() %}custom{% endif %}" />
-              {% if !current_filters.inv_ids.is_empty() %}<input type="hidden" name="inv_ids" value="{{ current_filters.inv_ids }}" />{% endif %}
-            </div>
-            <button type="submit" class="btn btn-primary monitor-filter-submit">
-              Apply Filters
-            </button>
-          </form>
+        {% if !filters.is_empty() %}
+        <div class="rl-words" aria-label="Filters">
+          {% for filter in filters %}<span class="rl-word" title="{{ filter.title }}"><span class="q">{{ filter.label }}</span> {{ filter.value }}<a href="{{ filter.remove_url }}" aria-label="Remove the filter {{ filter.label }}" title="Remove this filter">×</a></span>{% endfor %}
         </div>
+        {% endif %}
+        {% if lines.is_empty() %}
+        <p class="empty">{{ empty }}{% if !larger.is_empty() %} Look at {% for choice in larger %}{% if !loop.first %} · {% endif %}<a href="{{ choice.url }}">{{ choice.words }}</a>{% endfor %}{% endif %}</p>
+        {% else %}
+        <div class="rl-graph">
+          <span class="q">Runs submitted per {{ graph.per }}, failures in red</span>
+          <div class="rl-plot">
+            {% for bar in graph.bars %}<span class="rl-col" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"><i style="height:{{ bar.height }}%"></i>{% if let Some(failed) = bar.failed %}<i class="b-fail" style="height:{{ failed }}%"></i>{% endif %}</span>{% endfor %}
+            {% if let Some(peak) = graph.peak %}<span class="rl-peak q"{% if let Some(left) = graph.peak_left %} style="left:{{ left }}%"{% endif %}{% if let Some(right) = graph.peak_right %} style="right:{{ right }}%"{% endif %}>{{ peak }}</span>{% endif %}
+          </div>
+          <div class="rl-ticks">{% for (left, word) in graph.ticks %}<span style="left:{{ left }}%">{{ word }}</span>{% endfor %}</div>
+        </div>
+        <div class="tw">
+          <table class="t rl-table">
+            <colgroup><col class="c-state"><col class="c-task"><col class="c-args"><col class="c-time"><col><col class="c-ran"><col class="c-tries"><col class="c-worker"><col class="c-why"></colgroup>
+            <thead><tr><th>State</th><th>Task</th><th>Arguments</th><th title="UTC">Submitted</th><th>Life in this time range</th><th class="r" title="Seconds in the task body, all attempts together">Ran</th><th class="r" title="Times a worker started it">Tries</th><th title="Process number of the worker">Worker</th><th>Error, or why it waits</th></tr></thead>
+            <tbody>
+              {% for line in lines %}
+              {% if let Some(heading) = line.heading %}<tr class="gr"><td colspan="9">{{ heading }}</td></tr>{% endif %}
+              {% if let Some(group) = line.group %}
+              <tr class="rl-group">
+                <td><span class="st s-wait"><i></i>Waiting</span></td>
+                <td title="{{ group.row.task_id }}">{{ group.row.task }}</td>
+                <td><a href="{{ group.url }}" data-group aria-expanded="{{ group.row.open }}"><b>{% if group.row.open %}▾{% else %}▸{% endif %} {{ group.row.count }} runs</b></a></td>
+                <td class="m" title="{{ group.row.submitted_full }}">{{ group.row.submitted }}</td>
+                <td><div class="trk">{% for bar in group.row.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div></td>
+                <td class="r">–</td><td class="r">–</td><td>–</td>
+                <td title="{{ group.row.remark }}">{{ group.row.remark }}</td>
+              </tr>
+              {% endif %}
+              {% if let Some(run) = line.run %}
+              <tr data-open="{{ run.row.id }}"{% if run.open %} class="sel"{% endif %}>
+                <td{% if run.member %} class="rl-member"{% endif %}><span class="st {{ run.row.class }}"><i></i>{{ run.row.state }}</span>{% if run.row.recovered %} <span title="Recovered from a dead worker">↻</span>{% endif %}</td>
+                <td title="{{ run.row.task_id }}"><a href="/invocations/{{ run.row.id }}">{{ run.row.task }}</a></td>
+                <td title="{{ run.arguments.full }}">{{ run.arguments.short }}</td>
+                <td class="m" title="{{ run.row.submitted_full }}">{{ run.row.submitted }}</td>
+                <td><div class="trk">{% for bar in run.row.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div></td>
+                <td class="r n">{{ run.row.ran }}</td>
+                <td class="r n">{{ run.row.tries }}</td>
+                <td class="n" title="{{ run.row.worker_full }}">{{ run.row.worker }}</td>
+                <td title="{{ run.row.remark.full }}"{% if run.row.remark.bad %} class="bad"{% endif %}>{{ run.row.remark.text }}</td>
+              </tr>
+              {% endif %}
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <div class="rl-foot"><span class="q n">{{ page_words }}</span>{% if let Some(url) = previous_url %} <a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %} <a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
+        {% endif %}
       </section>
     </div>
-
-    <!-- Main Content -->
-    <div class="col-12">
-      <div class="card pynmon-card">
-        <div
-          class="card-header pynmon-card-header d-flex justify-content-between align-items-center"
-        >
-          <span class="compact-header">
-            <span
-              class="material-icons align-middle me-1"
-              style="font-size: 20px"
-              >list_alt</span
-            >
-            Invocations
-          </span>
-          <div class="d-flex gap-2 align-items-center">
-            <a
-              href="{{ timeline_url }}"
-              class="btn btn-sm btn-outline-success invocation-list-timeline-link"
-            >
-              <span class="material-icons align-middle" style="font-size: 16px"
-                >timeline</span
-              >
-              Timeline
-            </a>
-          </div>
-        </div>
-        <div class="card-body pynmon-card-body p-0">
-          {% if !invocations.is_empty() %}
-          {% include "components/invocation_table.html" %}
-
-          {% include "components/pagination.html" %}
-          {% else %}
-          <div class="alert alert-info m-3 mb-0">
-            No invocations found matching the filters.
-          </div>
-          {% endif %}
-        </div>
-      </div>
-    </div>
+    <aside class="rl-panel" id="run-panel" aria-label="The open run"{% if panel.is_none() %} hidden{% endif %}>
+      {% if let Some(panel) = panel %}{% include "invocations/partials/run_panel.html" %}{% endif %}
+    </aside>
   </div>
 </div>
-
-<script>
-  document.addEventListener("DOMContentLoaded", function () {
-    // Sync multi-select with hidden input on form submit
-    var statusSelect = document.getElementById("status-select");
-    var statusHidden = document.getElementById("status-hidden");
-    if (statusSelect && statusHidden) {
-      statusSelect.closest("form").addEventListener("submit", function () {
-        var selected = Array.from(statusSelect.selectedOptions).map(
-          function (o) {
-            return o.value;
-          },
-        );
-        statusHidden.value = selected.join(",");
-      });
-    }
-
-  });
-</script>
 {% endblock %}

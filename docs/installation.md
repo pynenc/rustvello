@@ -10,7 +10,7 @@ It needs Rust 1.99 or later. Add the main library crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustvello = "0.19"
+rustvello = "0.20"
 ```
 
 Or via Cargo:
@@ -40,13 +40,13 @@ Examples:
 
 ```toml
 # SQLite for single-host persistence
-rustvello = { version = "0.19", features = ["sqlite"] }
+rustvello = { version = "0.20", features = ["sqlite"] }
 
 # Redis for distributed production
-rustvello = { version = "0.19", features = ["redis"] }
+rustvello = { version = "0.20", features = ["redis"] }
 
 # Everything
-rustvello = { version = "0.19", features = ["full"] }
+rustvello = { version = "0.20", features = ["full"] }
 ```
 
 ---
@@ -68,7 +68,7 @@ For finer-grained control, depend on individual crates directly:
 | `rustvello-rabbitmq`   | RabbitMQ broker implementation                                    |
 | `rustvello-postgres`   | PostgreSQL backend implementations                                |
 | `rustvello-otel`       | Bounded OTLP lifecycle exporter                                   |
-| `rustvello-monitoring` | Axum web dashboard (SVG timelines, log explorer)                  |
+| `rustvello-monitoring` | Axum web dashboard (timeline, runs, log explorer)                 |
 | `rustvello-test-suite` | Macro-generated backend compliance test suite                     |
 | `rustvello-python`     | PyO3 `#[pyclass]` wrappers (Rust → Python bridge)                 |
 | `rustvello-cli`        | CLI binary (`rustvello` command)                                  |

@@ -17,7 +17,7 @@ pub struct StripPiece {
     /// Percent of the range.
     pub left: f64,
     pub width: f64,
-    /// 1 (light) to 5 (dark): the CSS classes `h1` to `h5`.
+    /// 1 (light) to 5 (dark): the CSS classes `w1` to `w5`.
     pub level: usize,
     /// Most at the same time in this piece.
     pub most: usize,

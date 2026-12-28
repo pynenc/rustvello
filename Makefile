@@ -1,6 +1,7 @@
 # Interpreter used by the Python compatibility metadata helper.
 PYTHON_BIN ?= $(CURDIR)/.venv/bin/python
 MONITORING_LOAD_LOG ?= rustvello=debug,rustvello_monitoring=debug
+MONITOR_DEMO_LOG ?= error
 # Markdown checked by `make links` / `make links-online` (and the CI link job).
 LINK_SOURCES = README.md '*.md' py-rustvello/README.md 'crates/*/README.md' 'docs/**/*.md' 'skills/**/*.md' evals/README.md benchmarks/README.md
 
@@ -203,6 +204,10 @@ test-local-cluster-capture: develop ## Verify native Rust/Python retry propagati
 test-soak: ## Run ignored high-volume and SQLite contention tests
 	@cargo test -p rustvello --test concurrency_stress_tests -- --ignored --test-threads=1
 	@cargo test -p rustvello-sqlite --test stress -- --ignored --test-threads=1
+
+.PHONY: monitor-demo
+monitor-demo: ## Open the monitor of a small shop that works until Ctrl-C, on port 8765 (or MONITOR_PORT)
+	@KEEP_ALIVE=1 RUST_LOG="$(MONITOR_DEMO_LOG)" cargo test -p rustvello-monitoring --test monitoring_demo shop_with_live_work -- --exact --nocapture
 
 .PHONY: monitoring-load
 monitoring-load: ## Generate a cross-language monitoring dataset and keep the dashboard open

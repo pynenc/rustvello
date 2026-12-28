@@ -420,7 +420,71 @@ async fn test_dashboard_home() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
     assert!(body.contains("test-dashboard"), "should show app id");
-    assert!(body.contains("Dashboard"), "should have dashboard title");
+    assert!(body.contains("<h1>Overview</h1>"), "should have its title");
+    assert!(body.contains("data-refresh=\"5\""), "a live page refreshes");
+    // Nobody works on them, and the page says so.
+    assert!(body.contains("3 runs are stuck"), "{body}");
+    assert!(body.contains("queue default"), "names the queue");
+    assert!(body.contains("nothing starts them: no worker answers"));
+    assert!(!body.contains("Nothing wrong"));
+
+    // A range that is over: its end does not move, so the page does not refresh.
+    let past = format!(
+        "{}/?time_range=custom&start_date=2020-01-01T10:00:00&end_date=2020-01-01T10:15:00",
+        server.url
+    );
+    let resp = client.get(past).send().await.expect("past request");
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.expect("body");
+    assert!(body.contains("No run in this time range"), "{body}");
+    assert!(body.contains("3 runs are stored from other times."));
+    assert!(!body.contains("data-refresh="));
+
+    handle_keep_alive(server).await;
+}
+
+#[tokio::test]
+async fn test_dashboard_home_of_an_app_without_a_run() {
+    let server = start_test_server(create_test_app("test-first-run")).await;
+    let client = server.client();
+
+    let resp = client.get(&server.url).send().await.expect("home request");
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.expect("body");
+    assert!(body.contains("Failed runs"), "the tiles stay");
+    assert!(body.contains("No run in the last 15 min"), "{body}");
+    assert!(body.contains("Look at the"), "offers a larger range");
+    assert!(body.contains("send the first one"));
+    // No worker was ever seen, so nothing is called fine.
+    assert!(body.contains("No worker was seen in the last 15 min"));
+    assert!(!body.contains("Nothing wrong"));
+
+    handle_keep_alive(server).await;
+}
+
+#[tokio::test]
+async fn test_settings_page() {
+    let server = start_test_server(create_test_app("test-settings")).await;
+    let client = server.client();
+
+    let resp = client
+        .get(format!("{}/settings", server.url))
+        .send()
+        .await
+        .expect("settings request");
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.expect("body");
+    for text in [
+        "In-Memory",
+        "href=\"/state-backend\"",
+        "5 min of silence",
+        "deleted after 7 d",
+        "runner_dead_after_seconds",
+        " registered</a>",
+    ] {
+        assert!(body.contains(text), "{text}: {body}");
+    }
+    assert!(!body.contains("Read-only monitor"));
 
     handle_keep_alive(server).await;
 }
@@ -654,6 +718,10 @@ async fn test_tasks_list() {
         body.contains("process_order"),
         "should list registered tasks"
     );
+    assert!(
+        body.contains("No run in the last 15 min") && body.contains("/tasks?time_range=1w"),
+        "a list without runs says where it looked and offers longer ranges"
+    );
 
     handle_keep_alive(server).await;
 }
@@ -683,11 +751,11 @@ async fn test_tasks_detail() {
         body.contains("rust"),
         "should show Rust as the task language"
     );
-    assert!(body.contains("Module:"), "should show task module");
-    assert!(body.contains("Function:"), "should show task function");
+    assert!(body.contains("Module"), "should show task module");
+    assert!(body.contains("Function"), "should show task function");
     assert!(
-        body.contains("language-rust"),
-        "should use the Rust language badge"
+        body.contains("Task options") && body.contains("2 waiting"),
+        "should show the options and what the task did in the time range"
     );
     assert!(
         body.contains("monitor-table-compact") && body.contains("view-in-timeline-link"),
@@ -717,11 +785,80 @@ async fn test_invocations_list() {
         .expect("invocations request");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
-    // At least one invocation ID (or its truncated form) should appear
     assert!(
-        inv_ids.iter().any(|id| body.contains(&id[..8])),
-        "should show invocation short IDs"
+        body.contains("3 runs") && !inv_ids.iter().any(|id| body.contains(id.as_str())),
+        "runs that wait for the same reason are one line"
     );
+
+    let body = get_page(&server, "/invocations?order=new").await;
+    for id in &inv_ids {
+        assert!(
+            body.contains(&format!("href=\"/invocations/{id}\"")),
+            "every run has its line in the plain order"
+        );
+    }
+
+    handle_keep_alive(server).await;
+}
+
+async fn get_page(server: &TestServer, path: &str) -> String {
+    let response = server
+        .client()
+        .get(format!("{}{path}", server.url))
+        .send()
+        .await
+        .expect("page request");
+    assert_eq!(response.status(), 200, "{path}");
+    response.text().await.expect("page body")
+}
+
+/// The open run is in the address, and the script gets the same column alone.
+#[tokio::test]
+async fn test_invocations_list_opens_a_run_beside_the_list() {
+    let setup = create_test_app("test-invocations-open");
+    let inv_ids = seed_invocations(&setup.app, 2)
+        .await
+        .expect("seed invocations");
+    let server = start_test_server(setup).await;
+    let (first, second) = (&inv_ids[0], &inv_ids[1]);
+
+    let page = get_page(&server, &format!("/invocations?order=new&open={first}")).await;
+    assert!(page.contains("Status history") && page.contains("Open full page"));
+    assert!(page.contains(&format!("data-open=\"{first}\" class=\"sel\"")));
+    assert!(page.contains(&format!("data-open=\"{second}\">")));
+
+    let column = get_page(&server, &format!("/invocations/{first}/panel?order=new")).await;
+    assert!(column.contains("Status history") && !column.contains("<html"));
+    assert!(
+        column.contains("href=\"/invocations?order=new\" data-close"),
+        "closing goes back to the same list"
+    );
+
+    let missing = server
+        .client()
+        .get(format!("{}/invocations/no-such-run/panel", server.url))
+        .send()
+        .await
+        .expect("panel request");
+    assert_eq!(missing.status(), 404);
+    let missing = missing.text().await.expect("panel body");
+    assert!(missing.contains("There is no run with this id."));
+
+    handle_keep_alive(server).await;
+}
+
+/// An old link with a status name selects the tab of that status.
+#[tokio::test]
+async fn test_invocations_list_old_status_link_selects_its_tab() {
+    let setup = create_test_app("test-invocations-status");
+    seed_invocations(&setup.app, 1)
+        .await
+        .expect("seed invocations");
+    let server = start_test_server(setup).await;
+
+    let page = get_page(&server, "/invocations?status=Failed").await;
+    assert!(page.contains("1 run in the last 15 min, none of them failed."));
+    assert!(page.contains("href=\"/invocations?state=failed\" class=\"on\""));
 
     handle_keep_alive(server).await;
 }
@@ -736,7 +873,7 @@ async fn test_invocations_list_timeline_link_preserves_visible_scope() {
     let client = server.client();
 
     let response = client
-        .get(format!("{}/invocations", server.url))
+        .get(format!("{}/invocations?state=waiting", server.url))
         .send()
         .await
         .expect("invocations request");
@@ -753,9 +890,10 @@ async fn test_invocations_list_timeline_link_preserves_visible_scope() {
         + body[href_start..]
             .find('"')
             .expect("end of list timeline href");
-    let timeline_path = body[href_start..href_end].replace("&amp;", "&");
+    let timeline_path = body[href_start..href_end].replace("&#38;", "&");
     assert!(
-        timeline_path.starts_with("/invocations/timeline?inv_ids="),
+        timeline_path.starts_with("/invocations/timeline?")
+            && timeline_path.contains("time_range=15m"),
         "the list-level timeline link should carry the visible invocation scope"
     );
     let query = timeline_path.split_once('?').expect("timeline query").1;
@@ -786,18 +924,20 @@ async fn test_invocations_list_timeline_link_preserves_visible_scope() {
         );
     }
 
-    let row_action_position = body
-        .find("view-in-timeline-link")
-        .expect("row timeline action");
-    let row_href_start = body[..row_action_position]
-        .rfind("href=\"")
-        .expect("row timeline href")
-        + 6;
-    let row_href_end = row_href_start
-        + body[row_href_start..]
-            .find('"')
-            .expect("end of row timeline href");
-    let row_timeline_path = body[row_href_start..row_href_end].replace("&amp;", "&");
+    // An open run has a link of its own, with the run selected.
+    let panel = client
+        .get(format!("{}/invocations?open={}", server.url, inv_ids[0]))
+        .send()
+        .await
+        .expect("open run request")
+        .text()
+        .await
+        .expect("open run body");
+    let row_href_start = panel
+        .find("/invocations/timeline?selected=")
+        .expect("link of the run");
+    let row_href_end = row_href_start + panel[row_href_start..].find('"').expect("end of the link");
+    let row_timeline_path = panel[row_href_start..row_href_end].replace("&#38;", "&");
     let row_timeline = client
         .get(format!("{}{row_timeline_path}", server.url))
         .send()
@@ -835,7 +975,35 @@ async fn test_invocations_detail() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
     assert!(body.contains(inv_id), "should show full invocation ID");
+    assert!(body.contains("called from outside a task"));
+    assert!(body.contains("waits in queue default"));
+    assert!(body.contains("data-refresh="), "it did not end yet");
+    assert!(body.contains(&format!("/invocations/{inv_id}/rerun")));
+    assert!(body.contains("ORD-0000"), "its argument");
+    assert!(
+        body.contains("<dt>Recoveries</dt>"),
+        "the options are known"
+    );
 
+    handle_keep_alive(server).await;
+}
+
+/// A monitor that changes nothing has no button that would.
+#[tokio::test]
+async fn test_run_page_read_only_cannot_run_again() {
+    let setup = create_test_app("test-inv-read-only");
+    let inv_ids = seed_invocations(&setup.app, 1).await.expect("seed");
+    let server = start_test_server_with(setup, true).await;
+    let page = server
+        .client()
+        .get(format!("{}/invocations/{}", server.url, inv_ids[0]))
+        .send()
+        .await
+        .expect("run page request")
+        .text()
+        .await
+        .expect("run page body");
+    assert!(page.contains(&inv_ids[0]) && !page.contains("/rerun"));
     handle_keep_alive(server).await;
 }
 
@@ -934,26 +1102,24 @@ async fn test_invocations_timeline() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
     assert!(
-        body.contains("Invocation Timeline"),
-        "should have timeline heading"
-    );
-    assert!(body.contains("<svg"), "should render an SVG element");
-    assert!(
-        body.contains("timeline-container"),
-        "should have timeline container div"
+        body.contains("<h1>Timeline</h1>") && body.contains("5 runs in the last 15 min"),
+        "the head says how many runs in which time"
     );
     assert!(
-        body.contains("timeline-range-zoom"),
-        "should expose the drag-to-zoom control"
+        body.contains("id=\"timeline-zoom-in\"") && body.contains("id=\"timeline-zoom-out\""),
+        "should have the zoom buttons"
     );
     assert!(
         body.contains("data-timeline-start=") && body.contains("data-timeline-end="),
-        "should expose SVG time bounds for drag-to-zoom"
+        "should expose the time bounds for drag-to-zoom"
+    );
+    assert!(
+        body.contains("data-wait-kind=\"Queue\"") && body.contains("<b class=\"now n\">5</b>"),
+        "should say that five runs wait in a queue"
     );
     let timeline_position = body.find("id=\"timeline-container\"").unwrap();
     let histogram_position = body.find("data-histogram-panel").unwrap();
-    let details_position = body.find("id=\"invocation-details-panel\"").unwrap();
-    assert!(timeline_position < histogram_position && histogram_position < details_position);
+    assert!(timeline_position < histogram_position);
     assert!(body.contains("Apply"), "should have filter Apply button");
 
     let resp = client
@@ -967,12 +1133,14 @@ async fn test_invocations_timeline() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("custom timeline body");
     assert!(
-        body.contains(
-            r#"id="start_date" class="form-control" step="0.001" value="2026-09-04T19:40:35.412""#
-        ) && body.contains(
-            r#"id="end_date" class="form-control" step="0.001" value="2026-09-04T19:40:35.416""#
-        ),
+        body.contains(r#"name="start_date" step="0.001" value="2026-09-04T19:40:35.412""#)
+            && body.contains(r#"name="end_date" step="0.001" value="2026-09-04T19:40:35.416""#),
         "RFC3339 custom timeline links should be echoed as valid datetime-local values"
+    );
+    assert!(
+        body.contains("No run in 19:40:35 to 19:40:35 UTC, 4 Sep.")
+            && body.contains("Look at a longer time"),
+        "an empty page says where it looked and offers more"
     );
 
     handle_keep_alive(server).await;
@@ -1098,49 +1266,55 @@ async fn test_timeline_renders_complete_invocation_history() {
         .await
         .expect("timeline body");
 
-    for status in ["Registered", "Pending", "Running", "Success"] {
+    for (id, task) in [
+        (&python_invocation_id, "python::test.prepare_order"),
+        (&rust_invocation_id, "rust::test.process_order"),
+    ] {
         assert!(
-            body.contains(&format!("data-status=\"{status}\"")),
-            "timeline should render {status} for the complete invocation history"
+            body.contains(&format!(
+                "data-state=\"Done\" data-invocation-id=\"{id}\" data-task-key=\"{task}\""
+            )),
+            "timeline should render the run of {task} on its worker"
         );
     }
+    assert!(
+        body.contains("data-wait-kind=\"Queue\""),
+        "the time before a worker had them is a wait"
+    );
     assert!(
         body.contains("data-histogram-start=") && body.contains("data-bucket-start="),
         "should render an aligned occupancy histogram"
     );
     assert!(
-        body.contains("data-timeline-left=\"420.0\"")
-            && body.contains("data-histogram-left=\"420\"")
-            && body.contains("data-histogram-right=\"1956\""),
-        "timeline and histogram should share the same plot bounds"
+        body.contains("viewBox=\"0 0 1100 ")
+            && body.contains("data-histogram-left=\"0\"")
+            && body.contains("data-histogram-right=\"1100\""),
+        "the histogram should fill the track of the timeline from edge to edge"
     );
     assert!(
-        body.contains("class=\"collapse\" id=\"timeline-filter-fields\"")
-            && body.contains("timeline-filter-summary"),
-        "timeline filters should start as a compact top disclosure"
+        body.contains("<summary class=\"bt\">Filters</summary>")
+            && !body.contains("aria-label=\"Active filters\""),
+        "timeline filters should start as a small closed menu"
     );
     assert!(
-        body.contains("data-timestamp=")
-            && body.contains("rustvelloSetTimeCursor")
-            && body.contains("class=\"relation-line\"")
-            && body.contains("<path d=\""),
-        "timeline should expose constant-cost linked-time metadata and consolidated paths"
+        body.contains("/static/js/timeline.js") && body.contains("rustvelloSetTimeCursor"),
+        "the histogram should show its time on the timeline"
     );
     assert!(
         body.contains("data-statuses=\"pending,running\"") && body.contains("stroke=\"#e9ecef\""),
         "default occupancy should show pending/running with a visible scale"
     );
     assert!(
-        body.contains(">rust</text>")
-            && body.contains(">python</text>")
-            && body.contains("ExternalRunner")
-            && body.contains("PythonWorker")
-            && body.contains("RustWorker"),
-        "timeline lanes should identify the submitting and executing runtimes"
+        body.contains(">Rust workers</text>")
+            && body.contains(">Python workers</text>")
+            && body.contains("python, 1 slot, 1 run,")
+            && body.contains("rust, 1 slot, 1 run,"),
+        "timeline groups should identify the executing runtimes"
     );
-    assert!(
-        body.contains("python") && body.contains("rayon"),
-        "timeline should expose the Python and Rayon executor kinds"
+    assert_eq!(
+        body.matches("data-worker-id=").count(),
+        2,
+        "a caller that only submits is no worker"
     );
     assert!(
         body.contains("python::test.prepare_order") && body.contains("rust::test.process_order"),
@@ -1307,8 +1481,8 @@ async fn test_timeline_renders_complete_invocation_history() {
         .await
         .expect("invocation detail body");
     assert!(
-        detail_body.contains("language-python"),
-        "invocation history should use the Python language badge"
+        detail_body.contains("title=\"PythonWorker, python, python-worker\""),
+        "the status history names the Python worker and its language"
     );
     let rust_detail_body = server
         .client()
@@ -1320,8 +1494,8 @@ async fn test_timeline_renders_complete_invocation_history() {
         .await
         .expect("Rust invocation detail body");
     assert!(
-        rust_detail_body.contains("language-rust"),
-        "Rust invocation history should use the Rust language badge"
+        rust_detail_body.contains("title=\"RustWorker, rust, rust-worker\""),
+        "the status history names the Rust worker and its language"
     );
 
     let history_filtered = server
@@ -1371,7 +1545,10 @@ async fn test_timeline_invocation_scope_filter() {
         !body.contains(&format!("data-invocation-id=\"{}\"", inv_ids[1])),
         "scoped timeline should not render unrelated invocations"
     );
-    assert!(body.contains("Invocation scope:"));
+    assert!(
+        body.contains("aria-label=\"Active filters\"") && body.contains("title=\"Runs: "),
+        "the scope is a word that can be taken away"
+    );
 
     handle_keep_alive(server).await;
 }
@@ -1402,7 +1579,7 @@ async fn test_timeline_workflow_type_filter() {
     let timeline_markup = body
         .split("id=\"timeline-container\"")
         .nth(1)
-        .and_then(|rest| rest.split("</div>").next())
+        .and_then(|rest| rest.split("data-histogram-panel").next())
         .expect("timeline container markup");
     assert!(
         timeline_markup.contains("data-task-key=\"rust::test.parent_task\""),
@@ -1430,7 +1607,7 @@ async fn test_timeline_workflow_type_filter() {
     let timeline_markup = body
         .split("id=\"timeline-container\"")
         .nth(1)
-        .and_then(|rest| rest.split("</div>").next())
+        .and_then(|rest| rest.split("data-histogram-panel").next())
         .expect("timeline container markup");
     assert!(
         timeline_markup.contains(&format!("data-invocation-id=\"{}\"", grandparent_ids[0])),
@@ -1536,7 +1713,7 @@ async fn test_timeline_workflow_type_filter() {
         .await
         .expect("workflow invocations list body");
     assert!(
-        invocations_page.contains("view-in-timeline-link")
+        invocations_page.contains("invocation-list-timeline-link")
             && invocations_page.contains("workflow_type=rust%3A%3Atest.grandparent_task")
             && invocations_page.contains(&format!("workflow_id={}", grandparent_ids[0])),
         "timeline shortcuts from a filtered invocation list should preserve workflow filters"
@@ -2020,16 +2197,15 @@ async fn test_read_only_monitor_refuses_writes_and_hides_purge() {
     let body = resp.text().await.expect("body");
     assert!(body.contains("read-only"), "{body}");
 
-    let body = client
-        .get(format!("{}/", server.url))
-        .send()
-        .await
-        .expect("dashboard")
-        .text()
-        .await
-        .expect("html");
-    assert!(body.contains("Read-only monitor"), "read-only card shown");
-    assert!(!body.contains("Purge Broker"), "purge buttons hidden");
+    let page = |path: &str| client.get(format!("{}{path}", server.url)).send();
+    let settings = page("/settings").await.expect("settings");
+    let settings = settings.text().await.expect("html");
+    assert!(settings.contains("Read-only monitor"), "says read-only");
+    let home = page("/").await.expect("dashboard");
+    let home = home.text().await.expect("html");
+    for body in [settings, home] {
+        assert!(!body.contains("/purge"), "no purge button");
+    }
 
     let caps: serde_json::Value = client
         .get(format!("{}/api/capabilities", server.url))
@@ -2067,7 +2243,7 @@ async fn handle_keep_alive(server: TestServer) {
 async fn test_processed_invocations_full_pipeline() {
     let (server, client) = setup_with_runner().await;
 
-    // 1. Timeline should render an SVG with actual content
+    // 1. Timeline should render the runs on their worker
     let resp = client
         .get(format!("{}/invocations/timeline", server.url))
         .send()
@@ -2076,8 +2252,8 @@ async fn test_processed_invocations_full_pipeline() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
     assert!(
-        body.contains("<svg"),
-        "timeline should contain an SVG element"
+        body.contains("5 runs in the last 15 min") && body.contains("class=\"bar b-done"),
+        "timeline should show the finished runs"
     );
 
     // 2. Invocation list should show invocations
@@ -2323,7 +2499,7 @@ async fn setup_hierarchical_with_runners() -> (TestServer, reqwest::Client) {
 async fn test_hierarchical_timeline() {
     let (server, client) = setup_hierarchical_with_runners().await;
 
-    // 1. Timeline should render an SVG with content from multiple runners
+    // 1. Timeline should show the runs of multiple runners
     let resp = client
         .get(format!("{}/invocations/timeline", server.url))
         .send()
@@ -2331,12 +2507,13 @@ async fn test_hierarchical_timeline() {
         .expect("timeline request");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
-    assert!(body.contains("<svg"), "timeline should contain an SVG");
     assert!(
-        body.contains("data-status=\"Registered\"")
-            && body.contains("data-status=\"Running\"")
-            && body.contains("data-status=\"Success\""),
-        "timeline should render the full invocation lifecycle, not only registration"
+        body.contains("51 runs in the last 15 min"),
+        "timeline should count every run of the hierarchy"
+    );
+    assert!(
+        body.matches("data-worker-id=").count() >= 2 && body.contains("class=\"bar b-done"),
+        "timeline should render finished runs on more than one worker, not only registration"
     );
 
     // 2. Invocation list should show all three task types
@@ -2402,7 +2579,7 @@ async fn test_hierarchical_timeline() {
             "detail should show task name"
         );
         assert!(
-            detail.contains("Workflow root"),
+            detail.contains("this run is its root"),
             "workflow-defining invocation should be identified"
         );
 
@@ -2738,20 +2915,19 @@ async fn test_every_history_entry_has_runner_context() {
 }
 
 // ---------------------------------------------------------------------------
-// SVG timeline must never show "Unknown" workers
+// The timeline must never show "Unknown" workers
 // ---------------------------------------------------------------------------
 
 /// Verifies that all runner_ids seen in invocation histories have stored
-/// RunnerContext entries, and that the SVG timeline contains no "Unknown".
+/// RunnerContext entries, and that the timeline contains no "Unknown".
 ///
 /// This is a regression test: every supported runner must store per-worker
-/// contexts, or the timeline
-/// to fall back to RunnerInfo::from_id() → "Unknown(uuid)" labels.
+/// contexts, or the timeline knows neither the process nor the language.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_no_unknown_workers_in_timeline() {
     let (server, client) = setup_hierarchical_with_runners().await;
 
-    // 1. The SVG timeline must not contain "Unknown"
+    // 1. The timeline must not contain "Unknown"
     let resp = client
         .get(format!("{}/invocations/timeline", server.url))
         .send()
@@ -2759,29 +2935,31 @@ async fn test_no_unknown_workers_in_timeline() {
         .expect("timeline request");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
-    assert!(body.contains("<svg"), "timeline should contain an SVG");
     assert!(
         !body.contains("Unknown"),
-        "SVG timeline must not contain 'Unknown' worker labels.\n\
+        "timeline must not contain 'Unknown' worker labels.\n\
          This means a runner_id in history has no stored RunnerContext.\n\
-         Offending SVG snippet: {}",
+         Page: {}",
         body.chars().take(2000).collect::<String>()
     );
     assert!(
         !body.contains("unassigned"),
-        "SVG timeline must not contain 'unassigned' lane.\n\
+        "timeline must not contain 'unassigned' runs.\n\
          This means a history entry has runner_id=None (missing context).\n\
-         Offending SVG snippet: {}",
+         Page: {}",
         body.chars().take(2000).collect::<String>()
     );
 
-    // 2. Verify at least some known runner classes appear
-    let has_persistent = body.contains("PersistentTokio");
-    let has_per_inv = body.contains("PerInvocation");
-    let has_rayon = body.contains("Rayon");
+    // 2. The language comes from the stored context, so every group has one
+    let groups = body.matches("data-worker-id=").count();
     assert!(
-        has_persistent || has_per_inv || has_rayon,
-        "SVG should contain at least one known runner class name"
+        groups > 0,
+        "timeline should have a group per worker process"
+    );
+    assert_eq!(
+        body.matches("<span class=\"q w\">rust, ").count(),
+        groups,
+        "every worker process should have a stored context"
     );
 
     handle_keep_alive(server).await;
@@ -3147,12 +3325,10 @@ async fn test_atomic_service_recovery() {
         .expect("invocation list");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
-    // At least one recovery-related status should appear
-    let has_recovery_status =
-        body.contains("PendingRecovery") || body.contains("Rerouted") || body.contains("Success");
+    // The late worker took all three; none was lost, and none needs a look.
     assert!(
-        has_recovery_status,
-        "Invocation list should show recovery-related statuses"
+        body.contains("3 in this time range") && body.contains("Done: 3"),
+        "the list should show the three runs as done"
     );
 
     handle_keep_alive(server).await;

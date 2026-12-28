@@ -7,17 +7,21 @@
 
 mod load;
 mod model;
+pub mod overview;
 mod range;
 mod strip;
+pub mod table;
+pub mod task_stats;
 #[cfg(test)]
 mod tests;
+pub mod why;
 pub mod words;
 
 pub(crate) use load::RunCache;
-pub use load::{history_note, load, load_run};
+pub use load::{history_note, life_of, load, load_ids, load_run};
 pub use model::{
-    build_segments, Activity, Outcome, Run, RunIdentity, RunState, RunWindow, Segment, Slot,
-    WaitReason, Worker, WorkerState,
+    begins_attempt, build_segments, Activity, Outcome, Run, RunIdentity, RunState, RunWindow,
+    Segment, Slot, WaitReason, Worker, WorkerState,
 };
 pub use range::{RangeParams, TimeRange, DEFAULT_RANGE, PRESETS};
 pub use strip::{Strip, StripLabel, StripPiece, STRIP_BUCKETS};

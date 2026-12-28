@@ -588,6 +588,11 @@ async fn execute_invocation_scoped(
                     .await?;
                 }
                 let delay = planned.delay;
+                // A body that asks for a retry did not fail, unless it says with what.
+                let error = match &err {
+                    RustvelloError::Retry(request) => request.failure.clone(),
+                    _ => Some(task_error),
+                };
                 let written = deps
                     .lifecycle
                     .set_invocation_retry_after_with_context(
@@ -598,6 +603,7 @@ async fn execute_invocation_scoped(
                         &resolved_task_config.queue,
                         resolved_task_config.priority,
                         delay,
+                        error,
                     )
                     .await;
                 if let Some(reason) =

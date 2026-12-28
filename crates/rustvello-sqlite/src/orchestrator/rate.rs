@@ -905,7 +905,8 @@ impl RateLimitStore for SqliteRateLimits {
                 .prepare_cached(
                     // CROSS JOIN fixes the order: the ids first.
                     "SELECT q.invocation_id, q.task_id, q.rate_key, q.rate_since,
-                            q.queue_name = '~rate', r.expires_at_ms, l.rate_limit, l.burst
+                            q.queue_name = '~rate', r.expires_at_ms, l.rate_limit, l.burst,
+                            l.label
                      FROM json_each(?1) w
                      CROSS JOIN broker_queue q ON q.invocation_id = w.value
                      JOIN rate_limits l ON l.task_id = q.task_id AND l.rate_key = q.rate_key
@@ -1019,5 +1020,6 @@ fn read_wait(row: &Row<'_>) -> RustvelloResult<RateWait> {
         time(row.get(3).map_err(sql_err)?),
         due.filter(|_| !waiting)
             .map(|ms| time(ms.saturating_mul(1000))),
-    ))
+    )
+    .with_label(row.get::<_, String>(8).map_err(sql_err)?))
 }

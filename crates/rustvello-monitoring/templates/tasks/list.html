@@ -1,44 +1,48 @@
-{% extends "base.html" %} {% block title %}Tasks — Rustvello Monitor{% endblock
-%} {% block content %}
-<div class="pynmon-container">
-  <div class="row pynmon-row-compact">
-    <div class="col-12">
-      <div class="card pynmon-card">
-        <div
-          class="card-header pynmon-card-header d-flex justify-content-between align-items-center"
-        >
-          <span class="compact-header">
-            <span
-              class="material-icons align-middle me-1"
-              style="font-size: 20px"
-              >task_alt</span
-            >
-            Tasks ({{ total_tasks }})
-          </span>
-          <button
-            class="btn btn-sm btn-outline-primary"
-            hx-get="/tasks/refresh?{{ pagination_query }}&page={{ pagination.page }}"
-            hx-target="#tasks-content"
-            hx-swap="innerHTML"
-          >
-            <span class="material-icons align-middle" style="font-size: 16px"
-              >refresh</span
-            >
-            Refresh
-          </button>
-        </div>
-        <div class="card-body pynmon-card-body">
-          <div
-            id="tasks-content"
-            hx-get="/tasks/refresh?{{ pagination_query }}&page={{ pagination.page }}"
-            hx-trigger="every 10s"
-            hx-swap="innerHTML"
-          >
-            {% include "tasks/partials/list_content.html" %}
-          </div>
-        </div>
-      </div>
-    </div>
+{% extends "base.html" %}
+{% block title %}Tasks · Rustvello{% endblock %}
+{% block range %}{% include "components/range.html" %}{% endblock %}
+{% block content %}
+<div class="dn" id="tasks-list"{% if live %} data-refresh="5"{% endif %}>
+  <div class="hd">
+    <h1>Tasks</h1>
+    <span class="f">{{ fact }}</span>
+    <span class="sp"></span>
+    <span class="lg"><i class="b-fail"></i>failed</span><span class="lg"><i class="b-wait-now"></i>waiting</span><span class="lg"><i class="b-run"></i>running</span><span class="lg"><i class="b-done"></i>done</span>
+    <span class="lg"><i class="b-run tk-thin"></i>one attempt, p50 to p95</span><span class="lg"><i class="tk-longest"></i>longest</span>
   </div>
+  {% for note in notes %}<p class="note">{{ note }}</p>{% endfor %}
+  {% if !no_runs.is_empty() %}<p class="note">{{ no_runs }}{% if !larger.is_empty() %} Look at {% for choice in larger %}{% if !loop.first %} · {% endif %}<a href="{{ choice.url }}">{{ choice.words }}</a>{% endfor %}{% endif %}</p>{% endif %}
+  <section class="cd" aria-label="Tasks">
+    {% if lines.is_empty() %}
+    <p class="empty">This app registers no task, and none had a run in this time range.</p>
+    {% else %}
+    <div class="tw">
+      <table class="t tk-table">
+        <colgroup><col class="c-task">{% if show_language %}<col class="c-language">{% endif %}<col class="c-options"><col class="c-runs"><col class="c-count"><col class="c-count"><col class="c-count"><col class="c-runs"><col class="c-states"><col><col class="c-time"><col class="c-time"><col class="c-time"><col class="c-wait"><col class="c-last"></colgroup>
+        <thead><tr>
+          <th>Task</th>{% if show_language %}<th>Language</th>{% endif %}<th>Options</th><th class="r">Runs</th><th class="r">Failed</th><th class="r">Waiting</th><th class="r">Running</th><th class="r">Done</th><th>States</th>
+          <th class="tk-axis" aria-label="Duration of one attempt">{% for (left, word) in ticks %}<span style="left:{{ left }}%">{{ word }}</span>{% endfor %}</th>
+          <th class="r" title="Half of the attempts took less than this">p50</th><th class="r" title="95 of 100 attempts took less than this">p95</th><th class="r">Longest</th><th class="r" title="95 of 100 starts waited less than this. Counts everything before a start: queue, limit, place, sleep and pauses">Wait p95</th><th class="r" title="Last start, UTC">Last run</th>
+        </tr></thead>
+        <tbody>
+          {% for line in lines %}
+          <tr{% if line.idle %} class="tk-idle"{% endif %}>
+            <td title="{{ line.row.task_id }}"><a href="{{ line.url }}">{{ line.row.name }}</a></td>
+            {% if show_language %}<td>{{ line.row.language }}</td>{% endif %}
+            {% if let Some(options) = line.row.options %}<td class="q" title="{{ options }}">{{ options }}</td>{% else %}<td class="q" title="The app did not give the options to the monitor">not known here</td>{% endif %}
+            {% for link in line.counts %}<td class="r n">{% if link.count == 0 %}<span class="q">0</span>{% else %}<a href="{{ link.url }}" title="Show the runs: {{ link.word }}"{% if link.word == "failed" %} class="bad"{% endif %}>{{ link.count }}</a>{% endif %}</td>{% endfor %}
+            <td title="{{ line.row.states_title }}"><div class="tk-states">{% for (class, left, width) in line.row.states %}<i class="{{ class }}" style="left:{{ left }}%;width:{{ width }}%"></i>{% endfor %}</div></td>
+            <td>{% if let Some((left, width, longest)) = line.row.span %}<div class="tk-span" title="p50 {{ line.row.p50 }}, p95 {{ line.row.p95 }}, longest {{ line.row.longest }}"><i class="b-run" style="left:{{ left }}%;width:{{ width }}%"></i><i class="tk-longest" style="left:{{ longest }}%"></i></div>{% endif %}</td>
+            <td class="r n">{{ line.row.p50 }}</td><td class="r n">{{ line.row.p95 }}</td><td class="r n">{{ line.row.longest }}</td><td class="r n">{{ line.row.wait_p95 }}</td><td class="r n">{{ line.row.last }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if previous_url.is_some() || next_url.is_some() %}
+    <div class="rl-foot"><span class="q n">{{ page_words }}</span>{% if let Some(url) = previous_url %} <a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %} <a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
+    {% endif %}
+    {% endif %}
+  </section>
 </div>
 {% endblock %}

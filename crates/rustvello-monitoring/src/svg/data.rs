@@ -5,7 +5,6 @@ use super::config::TimelineConfig;
 use super::lane::LaneGroup;
 use super::models::StatusLine;
 use super::rate_waits::RateWaitBand;
-use rustvello_core::orchestrator::AtomicServiceExecution;
 
 /// The assembled timeline data ready for rendering.
 #[derive(Debug)]
@@ -15,8 +14,6 @@ pub struct TimelineData {
     pub groups: Vec<LaneGroup>,
     /// Cross-lane connecting lines (absolute Y coordinates).
     pub global_lines: Vec<StatusLine>,
-    /// Recorded atomic-service executions overlapping the visible window.
-    pub atomic_service_executions: Vec<AtomicServiceExecution>,
     /// Waits for a rate limit, above the groups.
     pub rate_waits: RateWaitBand,
     /// Total computed SVG height.
@@ -24,11 +21,7 @@ pub struct TimelineData {
 }
 
 impl TimelineData {
-    pub fn new(config: TimelineConfig, bounds: TimelineBounds, groups: Vec<LaneGroup>) -> Self {
-        Self::with_rate_waits(config, bounds, groups, RateWaitBand::default())
-    }
-
-    /// [`Self::new`] with the band of rate waits above the groups.
+    /// The band of rate waits stands above the groups.
     pub fn with_rate_waits(
         config: TimelineConfig,
         bounds: TimelineBounds,
@@ -42,7 +35,6 @@ impl TimelineData {
             bounds,
             groups,
             global_lines: Vec::new(),
-            atomic_service_executions: Vec::new(),
             rate_waits,
             total_height,
         }

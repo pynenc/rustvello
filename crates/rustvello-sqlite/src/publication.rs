@@ -13,7 +13,7 @@ use rustvello_core::publication::{
     PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
     SubmissionPublication, SuspendPublication,
 };
-use rustvello_core::rate::{waited_message, RateRequest, RatedClaim};
+use rustvello_core::rate::{RateRequest, RatedClaim};
 use rustvello_core::suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::payload::Payload;
@@ -180,9 +180,10 @@ fn transition(
     runner: &RunnerId,
     old: &InvocationStatusRecord,
     status: InvocationStatus,
+    message: Option<&str>,
 ) -> RustvelloResult<InvocationStatusRecord> {
     let record = next_record(id, runner, old, status)?;
-    save_status(tx, id, runner, &record, None)?;
+    save_status(tx, id, runner, &record, message)?;
     if status == InvocationStatus::Pending || status.is_terminal() {
         dequeue(tx, id.as_str())?;
     }
@@ -209,6 +210,7 @@ fn wake_task(
                 runner,
                 &old,
                 InvocationStatus::Rerouted,
+                None,
             )?;
             let route = PublicationRoute {
                 queue: parked.queue.clone(),
@@ -299,7 +301,7 @@ fn submit_in(tx: &Transaction<'_>, s: &SubmissionPublication) -> RustvelloResult
             timestamp: now,
         },
         &s.runner_id,
-        None,
+        s.message().as_deref(),
     )?;
     boundary("submit.history", id)?;
     if let Some(args) = &s.cc_arguments {
@@ -385,7 +387,7 @@ fn claim_rated_in(
         rate::Attempt::Start { state, since } => (state, since),
     };
     point("spent")?;
-    let message = since.map(waited_message);
+    let message = since.map(|since| request.waited_message(since));
     save_status(tx, id, runner, &record, message.as_deref())?;
     point("status_history")?;
     // The start already took the run out of the counters of its line.
@@ -426,7 +428,7 @@ impl SqlitePublication {
                 .map_err(sql_err)?;
             let old = current(&tx, &id)?;
             allowed(&tx, &id, old.status)?;
-            let record = transition(&tx, &id, &runner, &old, InvocationStatus::Pending)?;
+            let record = transition(&tx, &id, &runner, &old, InvocationStatus::Pending, None)?;
             point("status_history")?;
             point("before_commit")?;
             tx.commit().map_err(sql_err)?;
@@ -682,7 +684,7 @@ impl RuntimePublication for SqlitePublication {
             let status_operation;
             let operation = match &change {
                 PublicationChange::Recover { .. } => "recover",
-                PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => "retry",
+                PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => "retry",
                 PublicationChange::Suspend(_) => "suspend",
                 PublicationChange::Reroute(_) => "reroute",
                 PublicationChange::Park(_) => "park",
@@ -699,7 +701,7 @@ impl RuntimePublication for SqlitePublication {
             let mut old = current(&tx, &id)?;
             let was_parked = old.status == InvocationStatus::ConcurrencyControlled;
             if let PublicationChange::Park(parked) = &change {
-                let record = transition(&tx, &id, &runner, &old, InvocationStatus::ConcurrencyControlled)?;
+                let record = transition(&tx, &id, &runner, &old, InvocationStatus::ConcurrencyControlled, None)?;
                 point("status_history")?;
                 dequeue(&tx, id.as_str())?;
                 parking::park(&tx, parked)?;
@@ -724,18 +726,18 @@ impl RuntimePublication for SqlitePublication {
                     // A runner without a heartbeat yet (a worker that just started) counts from its RUNNING status time.
                     let last_seen = if expected == InvocationStatus::Pending { Some(old.timestamp) } else { heartbeat.as_deref().map(parse_timestamp).transpose()?.or(Some(old.timestamp)) };
                     if last_seen.is_some_and(|t| t >= cutoff) { return Ok(None); }
-                    old = transition(&tx, &id, &runner, &old, *status)?;
+                    old = transition(&tx, &id, &runner, &old, *status, None)?;
                     point("recovery_status")?;
                     Some(route)
                 }
-                PublicationChange::Retry(route) | PublicationChange::Reroute(route)
+                PublicationChange::Retry { route, .. } | PublicationChange::Reroute(route)
                 | PublicationChange::DelayedRetry { route, .. }
                 | PublicationChange::Suspend(SuspendPublication { route, .. }) => Some(route),
                 _ => None,
             };
             let status = match &change {
                 PublicationChange::Status(s) => *s,
-                PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. }
+                PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. }
                 | PublicationChange::Suspend(_) => InvocationStatus::Retry,
                 PublicationChange::Success(_) => InvocationStatus::Success,
                 PublicationChange::Failure(_) => InvocationStatus::Failed,
@@ -750,7 +752,7 @@ impl RuntimePublication for SqlitePublication {
                 });
             }
             // State-machine validation and ownership fencing precede every payload write.
-            let record = transition(&tx, &id, &runner, &old, status)?;
+            let record = transition(&tx, &id, &runner, &old, status, change.message().as_deref())?;
             point("status_history")?;
             let mut delay = match &change {
                 PublicationChange::DelayedRetry { delay, .. } => Some(*delay),
@@ -766,7 +768,7 @@ impl RuntimePublication for SqlitePublication {
                     }
                     point("waiting")?;
                 }
-                PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => {
+                PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => {
                     tx.execute("INSERT INTO retries (invocation_id,retry_count) VALUES (?1,1) ON CONFLICT(invocation_id) DO UPDATE SET retry_count=retry_count+1", [id.as_str()]).map_err(sql_err)?;
                     point("counter")?;
                 }

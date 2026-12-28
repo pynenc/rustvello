@@ -156,9 +156,10 @@ async fn history(
     id: &str,
     record: &InvocationStatusRecord,
     runner: &RunnerId,
+    message: Option<&str>,
 ) -> RustvelloResult<()> {
-    tx.execute("INSERT INTO history (invocation_id,status,runner_id,timestamp,history_timestamp) VALUES ($1,$2,$3,$4,$4)",
-        &[&id,&record.status.to_string(),&runner.as_str(),&record.timestamp]).await?;
+    tx.execute("INSERT INTO history (invocation_id,status,runner_id,timestamp,history_timestamp,message) VALUES ($1,$2,$3,$4,$4,$5)",
+        &[&id,&record.status.to_string(),&runner.as_str(),&record.timestamp,&message]).await?;
     Ok(())
 }
 
@@ -168,6 +169,7 @@ async fn transition(
     runner: &RunnerId,
     old: &InvocationStatusRecord,
     status: InvocationStatus,
+    message: Option<&str>,
     leaving: &mut Leaving,
 ) -> RustvelloResult<InvocationStatusRecord> {
     let mut record = status_record_transition(Some(old), status, Some(runner))
@@ -188,7 +190,7 @@ async fn transition(
         &[&status.to_string(), &record.timestamp, &id.as_str()],
     )
     .await?;
-    history(tx, id.as_str(), &record, runner).await?;
+    history(tx, id.as_str(), &record, runner, message).await?;
     if status == InvocationStatus::Pending || status.is_terminal() {
         leaving.unqueue(tx, id.as_str()).await?;
     }
@@ -216,6 +218,7 @@ async fn wake_task(
                 runner,
                 &old,
                 InvocationStatus::Rerouted,
+                None,
                 leaving,
             )
             .await?;
@@ -262,7 +265,7 @@ impl PostgresPublication {
         // In a line only if the task just lost its rate limit.
         let mut leaving = Leaving::default();
         let pending = InvocationStatus::Pending;
-        let record = transition(&tx, id, runner, &old, pending, &mut leaving).await?;
+        let record = transition(&tx, id, runner, &old, pending, None, &mut leaving).await?;
         boundary("status.PENDING.status_history", id.as_str()).await?;
         leaving.settle(&tx, id.as_str()).await?;
         boundary("status.PENDING.before_commit", id.as_str()).await?;
@@ -469,7 +472,9 @@ impl RuntimePublication for PostgresPublication {
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
         let operation = match &change {
             PublicationChange::Recover { .. } => "recover".into(),
-            PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => "retry".into(),
+            PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => {
+                "retry".into()
+            }
             PublicationChange::Suspend(_) => "suspend".into(),
             PublicationChange::Reroute(_) => "reroute".into(),
             PublicationChange::Park(_) => "park".into(),
@@ -490,6 +495,7 @@ impl RuntimePublication for PostgresPublication {
                 runner,
                 &old,
                 InvocationStatus::ConcurrencyControlled,
+                None,
                 &mut leaving,
             )
             .await?;
@@ -539,11 +545,11 @@ impl RuntimePublication for PostgresPublication {
                 if last_seen.is_some_and(|t| t >= cutoff) {
                     return Ok(None);
                 }
-                old = transition(&tx, id, runner, &old, *status, &mut leaving).await?;
+                old = transition(&tx, id, runner, &old, *status, None, &mut leaving).await?;
                 boundary("recover.recovery_status", id.as_str()).await?;
                 Some(route)
             }
-            PublicationChange::Retry(route)
+            PublicationChange::Retry { route, .. }
             | PublicationChange::Reroute(route)
             | PublicationChange::DelayedRetry { route, .. }
             | PublicationChange::Suspend(SuspendPublication { route, .. }) => Some(route),
@@ -551,7 +557,7 @@ impl RuntimePublication for PostgresPublication {
         };
         let status = match &change {
             PublicationChange::Status(s) => *s,
-            PublicationChange::Retry(_)
+            PublicationChange::Retry { .. }
             | PublicationChange::DelayedRetry { .. }
             | PublicationChange::Suspend(_) => InvocationStatus::Retry,
             PublicationChange::Success(_) => InvocationStatus::Success,
@@ -576,7 +582,17 @@ impl RuntimePublication for PostgresPublication {
                 reason: "completion requires current Running ownership".into(),
             });
         }
-        let record = transition(&tx, id, runner, &old, status, &mut leaving).await?;
+        let message = change.message();
+        let record = transition(
+            &tx,
+            id,
+            runner,
+            &old,
+            status,
+            message.as_deref(),
+            &mut leaving,
+        )
+        .await?;
         boundary(&format!("{operation}.status_history"), id.as_str()).await?;
         let mut delay = match &change {
             PublicationChange::DelayedRetry { delay, .. } => Some(*delay),
@@ -607,7 +623,7 @@ impl RuntimePublication for PostgresPublication {
                 }
                 boundary("suspend.waiting", id.as_str()).await?;
             }
-            PublicationChange::Retry(_) | PublicationChange::DelayedRetry { .. } => {
+            PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => {
                 tx.execute("INSERT INTO retries (invocation_id,count) VALUES ($1,1) ON CONFLICT (invocation_id) DO UPDATE SET count=retries.count+1", &[&id.as_str()]).await?;
                 boundary("retry.counter", id.as_str()).await?;
             }

@@ -226,7 +226,7 @@
   min-width: 0;
 }
 .dn .cols > .aside {
-  flex: 1 1 320px;
+  flex: 1 1 370px;
   min-width: 0;
   max-width: 100%;
 }
@@ -347,6 +347,7 @@
 
 /* Tables: one line per row, 25 px. In <div class="tw"> so that a phone scrolls the table only */
 .tw {
+  position: relative;
   overflow-x: auto;
 }
 .t {
@@ -503,6 +504,9 @@
 .b-fail {
   background: var(--fail);
 }
+.b-part {
+  background: #a9d9bb;
+}
 .b-cut {
   background: #7fb2dc;
 }
@@ -513,7 +517,7 @@
   background: repeating-linear-gradient(135deg, #f2c9c0 0 2px, #fdf3f0 2px 7px);
 }
 
-/* Strip of colour: how many at the same time. h1 to h5 waiting, u1 to u5 busy slots */
+/* Strip of colour: how many at the same time. w1 to w5 waiting, u1 to u5 busy slots */
 .strip {
   position: relative;
   height: 12px;
@@ -523,19 +527,19 @@
   top: 0;
   bottom: 0;
 }
-.h1 {
+.w1 {
   background: #e4e0f6;
 }
-.h2 {
+.w2 {
   background: #c5bdec;
 }
-.h3 {
+.w3 {
   background: #9d91dc;
 }
-.h4 {
+.w4 {
   background: #7565c6;
 }
-.h5 {
+.w5 {
   background: #4b3ba3;
 }
 .u1 {
@@ -591,6 +595,27 @@
     transition: background 0.12s;
   }
 }
+/* On a phone the pages stand in one line that scrolls. */
+@media (max-width: 640px) {
+  .tb .side {
+    order: 1;
+    margin-left: auto;
+  }
+  .tb nav {
+    order: 2;
+    flex: 1 0 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-top: 0;
+  }
+  .tb nav .mn[open] > div {
+    position: fixed;
+    top: 84px;
+    left: auto;
+    right: 8px;
+  }
+}
 @media (max-width: 640px) {
   .app-shell {
     padding-inline: 8px;
@@ -612,4 +637,705 @@
   border-left: 3px solid var(--fail);
   background: #fff;
   font-size: 12px;
+}
+
+/* Run page */
+.rp .life > div {
+  min-width: 1000px;
+  padding: 7px 12px 6px;
+}
+.rp .marks {
+  position: relative;
+  height: 18px;
+}
+.rp .marks span {
+  position: absolute;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+.rp .marks .first {
+  transform: none;
+}
+.rp .marks .last {
+  transform: translateX(-100%);
+}
+.rp .times {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--quiet);
+}
+.rp .states {
+  min-width: 940px;
+}
+.rp .states col:nth-child(1) {
+  width: 44px;
+}
+.rp .states col:nth-child(2) {
+  width: 124px;
+}
+.rp .states col:nth-child(3) {
+  width: 108px;
+}
+.rp .states col:nth-child(4) {
+  width: 178px;
+}
+.rp .states col:nth-child(5) {
+  width: 262px;
+}
+.rp .states span.stay {
+  display: inline-block;
+  min-width: 58px;
+  text-align: right;
+}
+.rp .states i.stay {
+  display: inline-block;
+  height: 9px;
+  margin-left: 8px;
+  border-radius: 1px;
+}
+.rp .relatives {
+  min-width: 720px;
+}
+.rp .relatives col:nth-child(1) {
+  width: 260px;
+}
+.rp .relatives col:nth-child(2) {
+  width: 92px;
+}
+.rp .relatives col:nth-child(3) {
+  width: 104px;
+}
+.rp .relatives col:nth-child(4) {
+  width: 90px;
+}
+.rp .deep {
+  padding-left: 14px;
+}
+.rp .js {
+  max-height: 420px;
+  overflow: auto;
+}
+.rp .foot {
+  margin: 0;
+  padding: 5px 12px;
+  overflow-wrap: anywhere;
+}
+.rp .one {
+  display: block;
+}
+.rp .fold > summary {
+  padding: 5px 12px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.rp .kv dd.long {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.rp .kv dd.long summary {
+  cursor: pointer;
+}
+.rp .tree {
+  max-height: 640px;
+  overflow: auto;
+  padding: 8px 12px;
+}
+
+/* --- Overview --------------------------------------------------------------- */
+.ov-tiles .k {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dn .ov-tiles .k a {
+  color: inherit;
+}
+.dn .ov-calm {
+  margin: 0;
+}
+.dn .cd p.empty {
+  margin: 0;
+}
+.ov-more {
+  margin: 0;
+  padding: 3px 12px 4px;
+  border-top: 1px solid var(--line-soft);
+  color: var(--quiet);
+}
+/* The widths of the columns; a phone scrolls the table and not the page. */
+.ov-wrong {
+  min-width: 820px;
+}
+.ov-wrong col:nth-child(1) {
+  width: 170px;
+}
+.ov-wrong col:nth-child(2) {
+  width: 200px;
+}
+.ov-wrong col:nth-child(4) {
+  width: 104px;
+}
+.ov-wrong col:nth-child(5) {
+  width: 120px;
+}
+.ov-waits {
+  min-width: 860px;
+}
+.ov-waits col:nth-child(1) {
+  width: 104px;
+}
+.ov-waits col:nth-child(2) {
+  width: 220px;
+}
+.ov-waits col:nth-child(3) {
+  width: 60px;
+}
+.ov-waits col:nth-child(4) {
+  width: 96px;
+}
+.ov-waits col:nth-child(5) {
+  width: 176px;
+}
+.ov-strip {
+  background: #f5f0ed;
+  border-radius: 2px;
+  overflow: hidden;
+}
+.ov-running {
+  min-width: 760px;
+}
+.ov-running col:nth-child(1) {
+  width: 130px;
+}
+.ov-running col:nth-child(2) {
+  width: 190px;
+}
+.ov-running col:nth-child(3) {
+  width: 104px;
+}
+.ov-running col:nth-child(4) {
+  width: 96px;
+}
+.ov-running col:nth-child(6) {
+  width: 96px;
+}
+/* The usual longest time: 66 % of the bar, as MARK_AT in overview.rs. */
+.trk i.ov-mark {
+  left: 66%;
+  width: 2px;
+  background: var(--ink);
+}
+.ov-charts {
+  padding: 6px 12px;
+}
+.ov-charts p {
+  margin: 0;
+}
+.ov-charts p + .ov-chart {
+  margin-bottom: 8px;
+}
+.ov-chart {
+  position: relative;
+  height: 92px;
+  padding-top: 14px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--edge);
+}
+.ov-chart svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.ov-in {
+  fill: var(--off);
+}
+.ov-out {
+  fill: var(--done);
+}
+.ov-bad {
+  fill: var(--fail);
+}
+.ov-most {
+  position: absolute;
+  top: 0;
+  padding: 0 3px;
+  font-size: 11px;
+  line-height: 14px;
+}
+.ov-axis {
+  position: relative;
+  height: 17px;
+  margin-top: -6px;
+  overflow: hidden;
+}
+.ov-axis span {
+  position: absolute;
+  font-size: 11px;
+  line-height: 17px;
+  color: var(--quiet);
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+.ov-workers col:nth-child(2) {
+  width: 84px;
+}
+.ov-workers col:nth-child(3) {
+  width: 46px;
+}
+.ov-workers col:nth-child(4) {
+  width: 134px;
+}
+.ov-slot {
+  display: inline-block;
+  width: 14px;
+  height: 10px;
+  margin-right: 2px;
+  border-radius: 2px;
+}
+.ov-slot.busy {
+  background: var(--run);
+}
+.ov-slot.free {
+  background: var(--line);
+}
+.ov-slot.gone {
+  border: 1px dashed var(--fail-text);
+}
+
+/* --- Settings --------------------------------------------------------------- */
+.set-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr));
+  gap: 0 12px;
+  align-items: start;
+}
+.set-components col:nth-child(1),
+.set-components col:nth-child(2) {
+  width: 130px;
+}
+.set-values {
+  min-width: 440px;
+}
+.set-values col:nth-child(1) {
+  width: 40%;
+}
+.set-values col:nth-child(2) {
+  width: 26%;
+}
+
+/* --- Runs list -------------------------------------------------------------- */
+.b-wait-now {
+  background: var(--wait);
+}
+/* The list gives up width for the open run, never lines: no row moves. */
+.rl-cols {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+.rl-main {
+  flex: 1 1 0;
+  min-width: 0;
+}
+/* The menus of the bar must be able to leave the card. */
+.rl-card {
+  overflow: visible;
+}
+.rl-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line);
+}
+.rl-pick {
+  line-height: 24px;
+  padding: 0 6px;
+  border-radius: 3px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.rl-pick:hover {
+  background: var(--band);
+}
+.rl-bar .mn > div {
+  z-index: 30;
+}
+.rl-bar .mn form {
+  width: 300px;
+  max-width: calc(100vw - 40px);
+  border-top: 0;
+}
+.rl-bar select {
+  font: inherit;
+  width: 100%;
+  border: 1px solid var(--edge);
+  border-radius: 3px;
+  padding: 3px 4px;
+  color: var(--ink);
+  background: #fff;
+}
+.rl-tabs {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.rl-tabs a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 33px;
+  padding: 0 10px;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.rl-tabs a:hover {
+  background: var(--band);
+  text-decoration: none;
+}
+.rl-tabs a.on {
+  font-weight: 500;
+  box-shadow: inset 0 -2px 0 var(--link);
+}
+.rl-words {
+  display: flex;
+  gap: 6px;
+  padding: 5px 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--line-soft);
+}
+.rl-word {
+  flex: none;
+  background: var(--band);
+  border-radius: 3px;
+  padding: 1px 2px 1px 7px;
+  white-space: nowrap;
+}
+.rl-word a {
+  display: inline-block;
+  padding: 0 6px;
+}
+.rl-graph {
+  padding: 6px 12px 4px;
+  font-size: 11px;
+  border-bottom: 1px solid var(--line);
+}
+.rl-plot {
+  position: relative;
+  height: 54px;
+  border-bottom: 1px solid var(--edge);
+}
+.rl-col {
+  position: absolute;
+  top: 14px;
+  bottom: 0;
+}
+.rl-col:hover {
+  background: var(--band);
+}
+.rl-col i {
+  position: absolute;
+  left: 0;
+  right: 1px;
+  bottom: 0;
+  background: #c9b8ae;
+}
+.rl-col i.b-fail {
+  background: var(--fail);
+}
+.rl-peak {
+  position: absolute;
+  top: 0;
+  padding: 0 4px;
+  line-height: 13px;
+}
+.rl-ticks {
+  position: relative;
+  height: 16px;
+  overflow: hidden;
+  color: var(--quiet);
+}
+.rl-ticks span {
+  position: absolute;
+  white-space: nowrap;
+}
+.rl-table {
+  min-width: 960px;
+}
+.rl-table .c-state {
+  width: 98px;
+}
+.rl-table .c-task {
+  width: 112px;
+}
+.rl-table .c-args {
+  width: 152px;
+}
+.rl-table .c-time {
+  width: 104px;
+}
+.rl-table .c-ran {
+  width: 62px;
+}
+.rl-table .c-tries {
+  width: 42px;
+}
+.rl-table .c-worker {
+  width: 56px;
+}
+.rl-table .c-why {
+  width: 236px;
+}
+.rl-table td > a {
+  color: var(--ink);
+}
+.rl-table td > a:hover {
+  color: var(--link);
+}
+.rl-table .rl-member {
+  padding-left: 24px;
+}
+.rl-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
+/* The open run */
+.rl-panel {
+  flex: 0 0 424px;
+  position: sticky;
+  top: 8px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.rl-panel[hidden] {
+  display: none;
+}
+.rl-panel[aria-busy] {
+  opacity: 0.6;
+}
+.rl-top {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px 5px 12px;
+  background: #fff;
+  border-bottom: 1px solid var(--line);
+}
+.rl-name,
+.rl-cut {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rl-name {
+  font-size: 13px;
+}
+.rl-top .m,
+.rl-top .q {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rl-space {
+  flex: 1;
+}
+.rl-life {
+  padding: 6px 12px;
+}
+.rl-ends {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  white-space: nowrap;
+}
+.rl-panel h3 {
+  margin: 0;
+  padding: 5px 12px 1px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+}
+.rl-panel h3 .q {
+  font-weight: 400;
+}
+.rl-panel .js {
+  max-height: 190px;
+  overflow-y: auto;
+  padding-top: 2px;
+}
+.rl-none {
+  margin: 0;
+  padding: 2px 12px 7px;
+}
+.rl-history td {
+  height: 21px;
+  border-bottom: 0;
+}
+.rl-history .c-word {
+  width: 112px;
+}
+.rl-history .c-at {
+  width: 114px;
+}
+.rl-history .c-lasted {
+  width: 62px;
+}
+.rl-history .c-slot {
+  width: 82px;
+}
+.rl-lasted {
+  height: 7px;
+}
+.rl-lasted i {
+  display: block;
+  height: 100%;
+  border-radius: 1px;
+}
+.rl-family {
+  padding: 1px 12px 6px;
+}
+.rl-family > div {
+  line-height: 21px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rl-family .d1 {
+  padding-left: 12px;
+}
+.rl-family .d2 {
+  padding-left: 28px;
+}
+.rl-actions {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 12px;
+  background: #fff;
+  border-top: 1px solid var(--line);
+}
+/* Not enough width for both: the run lies over the right part of the list. */
+@media (max-width: 1280px) {
+  .rl-panel {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 70;
+    width: 424px;
+    max-height: none;
+    border-radius: 0;
+    box-shadow: 0 0 24px rgb(44 26 20 / 0.2);
+  }
+}
+@media (max-width: 640px) {
+  .rl-panel {
+    left: 0;
+    width: auto;
+    border: 0;
+  }
+}
+
+/* --- Tasks ------------------------------------------------------------------ */
+.tk-table {
+  min-width: 1240px;
+}
+.tk-table .c-task {
+  width: 140px;
+}
+.tk-table .c-language {
+  width: 70px;
+}
+.tk-table .c-options {
+  width: 150px;
+}
+.tk-table .c-runs {
+  width: 50px;
+}
+.tk-table .c-count {
+  width: 56px;
+}
+.tk-table .c-states {
+  width: 150px;
+}
+.tk-table .c-time {
+  width: 62px;
+}
+.tk-table .c-wait {
+  width: 66px;
+}
+.tk-table .c-last {
+  width: 74px;
+}
+.tk-table .tk-axis {
+  position: relative;
+}
+.tk-axis span {
+  position: absolute;
+  transform: translateX(-50%);
+}
+.tk-states,
+.tk-span {
+  position: relative;
+  height: 10px;
+}
+.tk-states i,
+.tk-span i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 2px;
+}
+.tk-span::before {
+  content: "";
+  position: absolute;
+  inset: 5px 0 auto;
+  height: 1px;
+  background: var(--line);
+}
+.tk-span i.b-run {
+  top: 2px;
+  bottom: 1px;
+}
+.tk-longest {
+  background: var(--ink);
+}
+.tk-span i.tk-longest {
+  width: 2px;
+}
+.lg i.tk-longest {
+  width: 2px;
+}
+.lg i.tk-thin {
+  height: 7px;
+}
+.tk-table .n a:not(.bad) {
+  color: var(--ink);
+}
+.tk-idle td,
+.tk-idle td a {
+  color: var(--off);
+}
+.cd > h2.tk-second {
+  border-top: 1px solid var(--line);
 }

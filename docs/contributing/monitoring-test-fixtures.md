@@ -8,6 +8,39 @@ changes are under review. Most tests shut the server down automatically; add
 from the test. It does not hide logs. `RUST_LOG` decides which tracing events
 are emitted.
 
+## See The Monitor With A Live App
+
+```bash
+make monitor-demo
+```
+
+It starts the monitor of a small shop at `http://127.0.0.1:8765` and prints what to look at. When
+the port is taken, it uses a free one and prints that. `MONITOR_PORT=9000 make monitor-demo` picks
+another port.
+
+The shop works until you press Ctrl-C. Three workers with four slots each get a little work every
+five seconds, so every page has something to show:
+
+| Look for                           | When                                                         |
+| ---------------------------------- | ------------------------------------------------------------ |
+| A worker that dies, runs recovered | After about 15 s, then every 3 min; it comes back after 40 s |
+| Failed runs                        | `import_row` in each round of 50 s, `fetch_rates` for XAU    |
+| A wait for a rate limit            | `sync_orders`, 60 a minute for each customer; `send_receipt` |
+| A wait for a queue                 | `resize_image` in the queue `media`, which one worker reads  |
+| A wait for a place                 | `charge_card`, two at once                                   |
+| A wait for the next attempt        | `fetch_rates`, with a longer pause each time                 |
+| A workflow that waits for a signal | `monthly_report`: "approval" comes about 40 s after it asks  |
+
+Everything is in memory: nothing is left behind, and runs are forgotten an hour after they ended.
+The three workers are in one process, so their host names and process numbers are made up.
+
+The same shop is a normal test, with shorter times and without `KEEP_ALIVE`. It checks the words
+on the main pages:
+
+```bash
+cargo test -p rustvello-monitoring --test monitoring_demo
+```
+
 ## Workflow Comparison Fixture
 
 Seed 32 completed runs with different durations, task counts, and worker counts:
@@ -64,7 +97,7 @@ KEEP_ALIVE=1 RUST_LOG=rustvello=debug,rustvello_monitoring=debug \
   test_timeline_renders_complete_invocation_history -- --nocapture
 ```
 
-Open the printed `/invocations/timeline` URL for the SVG timeline and `/log-explorer`
+Open the printed `/invocations/timeline` URL for the timeline and `/log-explorer`
 for the Log Explorer.
 
 ## Large Cross-Language Load Fixture

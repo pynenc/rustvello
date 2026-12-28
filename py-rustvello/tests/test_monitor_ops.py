@@ -9,7 +9,7 @@ import urllib.request
 
 import pytest
 
-from rustvello import App, MonitorServer
+from rustvello import App, MonitorServer, TaskLanguage
 from rustvello import doctor as doctor_cli
 from rustvello import monitor as monitor_cli
 from rustvello.rustvello import RustMongo3Pool, RustMongoPool
@@ -98,6 +98,41 @@ class TestMonitorServer:
         finally:
             server.stop()
 
+    def test_the_monitor_knows_the_options_of_the_tasks(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("RUSTVELLO__TASK__RESIZE_IMAGE__MAX_RETRIES", "4")
+        app = App(app_id="monitor_options")
+
+        @app.task(
+            queue="media-night",
+            rate_limit="60/m",
+            concurrency="task",
+            running_concurrency=2,
+            on_concurrency_limit="wait",
+        )
+        def resize_image(n: int) -> int:
+            return n
+
+        @app.foreign_task(TaskLanguage.Rust, module="shop", name="pack", queue="packing")
+        def pack(n: int) -> int: ...
+
+        app.send_task("other.module.unknown", {"n": 1})
+
+        options = {(language, name): config for language, _, name, config in app._monitor_task_configs()}
+        # The task known only by name is not in it: its real options are not known here.
+        assert set(options) == {("python", "resize_image"), ("rust", "pack")}
+        resize = options["python", "resize_image"]
+        assert (resize.queue, resize.max_retries, resize.running_concurrency) == ("media-night", 4, 2)
+        assert (resize.rate_limit, resize.on_concurrency_limit) == ("60/m", "wait")
+        assert options["rust", "pack"].queue == "packing"
+
+        server = app.start_monitor(port=0)
+        try:
+            status, body = _get(server.url + "/tasks")
+            # The task has no run, so its queue can only come from its options.
+            assert status == 200 and "resize_image" in body and "media-night" in body
+        finally:
+            server.stop()
+
     def test_read_only_refuses_purge(self) -> None:
         app = App(app_id="monitor_read_only")
         server = app.start_monitor(port=0, read_only=True)
@@ -107,8 +142,10 @@ class TestMonitorServer:
             assert status == 403 and "read-only" in body
             status, body = _get(server.url + "/api/capabilities")
             assert json.loads(body)["read_only"] is True
+            status, body = _get(server.url + "/settings")
+            assert status == 200 and "Read-only monitor" in body
             status, body = _get(server.url + "/")
-            assert "Read-only monitor" in body and "Purge Broker" not in body
+            assert status == 200 and "/purge" not in body
         finally:
             server.stop()
 

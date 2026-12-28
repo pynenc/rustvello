@@ -104,8 +104,8 @@ impl Segment {
         seconds_between(self.start, self.end)
     }
 
-    /// The CSS class of its bar: `b-wait`, `b-taken`, `b-run`, `b-done`, `b-fail`,
-    /// `b-cut`, `b-silent`, `b-off`. A finished stretch of a run that will go on is
+    /// The CSS class of its bar: `b-wait`, `b-taken`, `b-run`, `b-done`, `b-part`,
+    /// `b-fail`, `b-cut`, `b-silent`, `b-off`. A finished stretch of a run that will go on is
     /// light, the last one has the colour of the result.
     pub fn class(&self) -> &'static str {
         match &self.activity {
@@ -114,7 +114,8 @@ impl Segment {
             Activity::Silent => "b-silent",
             Activity::Runs(outcome) => match outcome {
                 Outcome::StillRuns => "b-run",
-                Outcome::Done | Outcome::Suspended => "b-done",
+                Outcome::Done => "b-done",
+                Outcome::Suspended => "b-part",
                 Outcome::Failed | Outcome::WillRetry => "b-fail",
                 Outcome::CutOff => "b-cut",
                 Outcome::Cancelled => "b-off",
@@ -183,7 +184,7 @@ pub struct Run {
     /// Since when it is in this state.
     pub since: DateTime<Utc>,
     pub submitted: DateTime<Utc>,
-    /// Times a worker started it.
+    /// Times it was tried; going on after a sleep or a signal is no new attempt.
     pub attempts: usize,
     /// Times it was taken from a dead worker.
     pub recovered: usize,
@@ -362,9 +363,7 @@ impl RunWindow {
 
     /// Every reason to wait in the window: `(kind, what)` with the waits as
     /// `(start, end)`. In the order of [`WaitReason`], then by name.
-    pub fn waits(
-        &self,
-    ) -> BTreeMap<(usize, &'static str, String), Vec<(DateTime<Utc>, DateTime<Utc>)>> {
+    pub fn waits(&self) -> BTreeMap<(usize, &'static str, String), WaitTimes> {
         let mut waits: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for run in &self.runs {
             for segment in &run.segments {
@@ -413,6 +412,44 @@ impl RunWindow {
             .sum()
     }
 }
+
+/// How many attempts began in a history (oldest first).
+pub fn attempts(history: &[InvocationHistory]) -> usize {
+    let mut goes_on = false;
+    let mut attempts = 0;
+    for entry in history {
+        match entry.status_record.status {
+            InvocationStatus::Running => {
+                attempts += usize::from(!goes_on);
+                goes_on = false;
+            }
+            InvocationStatus::Retry => {
+                goes_on = matches!(
+                    super::history_note(entry),
+                    Some(HistoryNote::Sleep { .. } | HistoryNote::Signal { .. })
+                );
+            }
+            _ => {}
+        }
+    }
+    attempts
+}
+
+/// Whether an attempt begins with the segment at `index`: a body ran, and not to go
+/// on after a sleep or a signal.
+pub fn begins_attempt(segments: &[Segment], index: usize) -> bool {
+    let runs = |segment: &Segment| match segment.activity {
+        Activity::Runs(outcome) => Some(outcome),
+        _ => None,
+    };
+    segments
+        .get(index)
+        .is_some_and(|segment| runs(segment).is_some())
+        && segments[..index].iter().rev().find_map(runs) != Some(Outcome::Suspended)
+}
+
+/// Times of one reason to wait, as `(start, end)`.
+pub type WaitTimes = Vec<(DateTime<Utc>, DateTime<Utc>)>;
 
 /// What the segments need besides the history.
 pub struct LifeContext<'a> {
@@ -502,9 +539,7 @@ fn queue_waits(
             Some(HistoryNote::Rated { since, key }) => Some((since, key)),
             _ => None,
         },
-        None => context
-            .rate_wait
-            .map(|wait| (wait.since, Some(wait.key.key.clone()))),
+        None => context.rate_wait.map(|wait| (wait.since, wait.key_words())),
     };
     let since = rated
         .as_ref()

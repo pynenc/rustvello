@@ -18,7 +18,7 @@ const BAR_GAP_PX: f64 = 1.0;
 const MAX_TASK_LEGEND: usize = 12;
 const TASK_PALETTE: [&str; 15] = [
     "#4c78a8", "#f58518", "#e45756", "#72b7b2", "#54a24b", "#eeca3b", "#b279a2", "#ff9da6",
-    "#9d755d", "#79706e", "#59a14f", "#76b7b2", "#b6992d", "#4c9f70", "#d37295",
+    "#9d755d", "#79706e", "#2f4b7c", "#1b9e9e", "#b6992d", "#a6d854", "#8c6bb1",
 ];
 const HISTOGRAM_PANEL_PREFIX: &str = "histogram-panel";
 const RUST_COLOR: &str = "#ce422b";
@@ -100,6 +100,15 @@ fn task_color(task_id: &str) -> &'static str {
         (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
     });
     TASK_PALETTE[hash as usize % TASK_PALETTE.len()]
+}
+
+/// The colour of a task, or the next one of the palette that no other task has.
+fn free_color(own: &'static str, used: &[&str]) -> &'static str {
+    let first = TASK_PALETTE.iter().position(|color| *color == own);
+    (0..TASK_PALETTE.len())
+        .map(|step| TASK_PALETTE[(first.unwrap_or(0) + step) % TASK_PALETTE.len()])
+        .find(|color| !used.contains(color))
+        .unwrap_or(own)
 }
 
 fn runtime_color(runtime: &str) -> &'static str {
@@ -190,12 +199,17 @@ struct VisibleTask {
 
 fn visible_tasks(data: &HistogramData) -> Vec<VisibleTask> {
     let (visible_task_ids, has_other) = task_series(data);
+    let mut used: Vec<&str> = Vec::new();
     let mut tasks = visible_task_ids
         .into_iter()
-        .map(|task_id| VisibleTask {
-            color: task_color(&task_id),
-            label: task_id.clone(),
-            id: task_id,
+        .map(|task_id| {
+            let color = free_color(task_color(&task_id), &used);
+            used.push(color);
+            VisibleTask {
+                color,
+                label: task_id.clone(),
+                id: task_id,
+            }
         })
         .collect::<Vec<_>>();
     if has_other {
@@ -611,6 +625,9 @@ pub struct HistogramPanel {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HistogramPanelOptions {
+    /// Units of the drawing from edge to edge. The page scales it to its width, so
+    /// a value close to that width keeps the size of the text.
+    pub width: Option<f64>,
     pub y_axis_max: Option<usize>,
     pub worker_axis_max: Option<usize>,
     pub plot_left: Option<f64>,
@@ -690,6 +707,7 @@ impl HistogramPanel {
                 compact,
                 y_axis_max: options.y_axis_max,
                 worker_axis_max: options.worker_axis_max,
+                width: options.width,
                 plot_left: options.plot_left,
                 plot_right: options.plot_right,
                 relative_time: options.relative_time,
@@ -1003,6 +1021,7 @@ fn render_svg_with_y_axis(
         compact,
         y_axis_max,
         worker_axis_max: None,
+        width: None,
         plot_left: None,
         plot_right: None,
         relative_time: false,
@@ -1018,6 +1037,7 @@ struct SvgRenderRequest<'a> {
     compact: bool,
     y_axis_max: Option<usize>,
     worker_axis_max: Option<usize>,
+    width: Option<f64>,
     plot_left: Option<f64>,
     plot_right: Option<f64>,
     relative_time: bool,
@@ -1034,6 +1054,7 @@ fn render_svg_with_y_axis_and_plot_bounds(request: SvgRenderRequest<'_>) -> Stri
         compact,
         y_axis_max,
         worker_axis_max,
+        width,
         plot_left,
         plot_right,
         relative_time,
@@ -1044,7 +1065,7 @@ fn render_svg_with_y_axis_and_plot_bounds(request: SvgRenderRequest<'_>) -> Stri
     if data.buckets.is_empty() || data.max_count == 0 || groups.is_empty() {
         return String::new();
     }
-    let width = if relative_time { 1200.0 } else { 2000.0 };
+    let width = width.unwrap_or(if relative_time { 1200.0 } else { 2000.0 });
     let left = plot_left.unwrap_or(if relative_time { 48.0 } else { 420.0 });
     let right = plot_right.unwrap_or(width - 44.0);
     let chart_height = if compact {

@@ -14,7 +14,7 @@ use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
 use crate::task_catalog::TaskCatalog;
 
-use super::Orchestrator;
+use super::{queue_note, Orchestrator};
 
 /// Result of a `route_call` composite operation.
 #[derive(Debug)]
@@ -267,7 +267,8 @@ impl Orchestrator {
             .register_invocation_with_id(invocation_id, call_dto, Some(runner_id))
             .await?;
 
-        let history = InvocationHistory::new(invocation_id.clone(), record.clone(), None)
+        let note = queue_note(&route.queue);
+        let history = InvocationHistory::new(invocation_id.clone(), record.clone(), note)
             .with_runner(runner_id.clone());
         self.backends.state_backend.add_history(&history).await?;
 

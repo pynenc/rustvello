@@ -15,7 +15,6 @@ pub mod models;
 pub mod rate_chart;
 pub mod rate_waits;
 pub mod render;
-pub mod render_atomic_service;
 pub mod render_axis;
 pub mod render_elements;
 pub mod render_lanes;

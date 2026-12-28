@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_core::publication::{PublicationChange, PublicationRoute};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::payload::Payload;
@@ -60,9 +60,14 @@ impl Orchestrator {
             .await
     }
 
-    /// Set an invocation for retry that must not run before `delay` elapses.
+    /// Set an invocation for retry that must not run before `delay` elapses; zero
+    /// means at once.
     ///
-    /// With a zero delay this is exactly [`Self::set_invocation_retry_with_context`].
+    /// 1. Set status to Retry, with the reason in its history entry: when the next
+    ///    attempt comes, and the `error` that ended this one, if there is one
+    /// 2. Increment retry counter
+    /// 3. Re-route through broker
+    ///
     /// The not-before time is committed with the Retry status (transactional
     /// publication) or with the queued broker entry. A positive delay on
     /// backends without durable delayed delivery is an error: the retry is
@@ -77,20 +82,22 @@ impl Orchestrator {
         queue_name: &str,
         priority: f64,
         delay: Duration,
+        error: Option<TaskError>,
     ) -> RustvelloResult<()> {
-        if delay.is_zero() {
-            return self
-                .set_invocation_retry_with_context(
-                    invocation_id,
-                    runner_id,
-                    task_id,
-                    arguments,
-                    queue_name,
-                    priority,
-                )
-                .await;
-        }
-        if !self.supports_durable_retry_delay()? {
+        let status = InvocationStatus::Retry;
+        let route = PublicationRoute {
+            queue: queue_name.into(),
+            priority,
+        };
+        let change = if delay.is_zero() {
+            PublicationChange::Retry { route, error }
+        } else if self.supports_durable_retry_delay()? {
+            PublicationChange::DelayedRetry {
+                route,
+                delay,
+                error,
+            }
+        } else {
             return Err(RustvelloError::Configuration {
                 message: format!(
                     "invocation {invocation_id}: a retry delay of {} ms needs durable delayed \
@@ -99,41 +106,33 @@ impl Orchestrator {
                     self.backends.broker.backend_name()
                 ),
             });
-        }
+        };
         if let Some(publication) = self.publication()? {
             publication
-                .change(
-                    invocation_id,
-                    runner_id,
-                    PublicationChange::DelayedRetry {
-                        route: PublicationRoute {
-                            queue: queue_name.into(),
-                            priority,
-                        },
-                        delay,
-                    },
-                    false,
-                )
+                .change(invocation_id, runner_id, change, false)
                 .await?;
             return self
-                .report_published_status(
-                    invocation_id,
-                    runner_id,
-                    InvocationStatus::Retry,
-                    task_id,
-                    arguments,
-                )
+                .report_published_status(invocation_id, runner_id, status, task_id, arguments)
                 .await;
         }
-        self.retry_noted(
+        let intent = self
+            .note_queueing(invocation_id, task_id, queue_name, priority, delay)
+            .await?;
+        let message = change.message();
+        self.write_status(
             invocation_id,
+            status,
             runner_id,
             task_id,
             arguments,
-            (queue_name, priority),
-            delay,
+            message,
         )
-        .await
+        .await?;
+        self.backends
+            .invocation_control
+            .increment_invocation_retries(invocation_id)
+            .await?;
+        self.queue_noted(&intent, delay).await
     }
 
     /// Cancel an invocation that has not finished yet.

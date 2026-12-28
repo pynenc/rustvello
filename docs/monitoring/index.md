@@ -1,81 +1,103 @@
 # Monitoring Dashboard
 
-Rustvello ships a built-in web-based monitoring dashboard in the `rustvello-monitoring`
-crate. It provides real-time visibility into invocations, runners, workers, workflows,
-and task timelines — with no external dependencies beyond the Axum web server.
+Rustvello ships a web monitor in the `rustvello-monitoring` crate. It shows what your app does
+now and what it did: which runs failed, which wait and why, and which workers answer. It reads
+the backend your app already uses and needs no other service.
 
 ---
 
-## Features
+## The pages
 
-:::::{grid} 1 2 2 2
-:gutter: 3
+| Menu        | What it shows                                                                        |
+| ----------- | ------------------------------------------------------------------------------------ |
+| Overview    | What is wrong now, what waits and why, what runs, the workers                        |
+| Runs        | All runs of a time range, those that need a look first                               |
+| Timeline    | What each worker did at each moment, and why the other runs waited                   |
+| Tasks       | Each task: runs by state, how long an attempt takes, how long runs wait              |
+| Workflows   | Workflow types and their runs, with their children                                   |
+| Queues      | What is queued in each queue                                                         |
+| Rate limits | The line of each [rate limit](#rate-limits)                                          |
+| Workers     | Worker processes and their slots                                                     |
+| Events      | [Events and the runs they triggered](#event-investigation)                           |
+| Logs        | Paste a block of logs; it finds the runs and workers in it ([Logging](logging.md))   |
+| System      | Settings, orchestrator, atomic service, state backend and [payloads](../payloads.md) |
 
-::::{grid-item-card} SVG Timeline
-Visualizes invocation scheduling across runners and workers. Each runner lane shows
-concurrent sub-lanes when tasks overlap, coloured by status (pending = orange, running
-= green, success = grey). Workers appear as distinct sub-lanes under their parent runner.
-::::
+A monitor can show several apps. Switch between them with **app** at the right of the menu.
 
-::::{grid-item-card} Log Explorer
-Full-text search across structured logs. Cross-highlights related runners, workers, and
-invocations when hovering a chip. Supports filtering by runner ID, worker ID,
-invocation ID, task key, log level, and time range.
-::::
+### Time range
 
-::::{grid-item-card} Invocation Tables
-Filterable tables for every invocation status. Drill into individual invocations to
-see the full status history, call arguments, result, error, runner assignment, and
-workflow parent/child relationships.
-::::
+Overview, Runs, Timeline and Tasks show one time range. Choose it at the right of the menu bar:
+the last minute up to the last week, or two dates. It starts with the last 15 minutes, and it
+stays when you go from one of these pages to another. All times are UTC.
 
-::::{grid-item-card} Large Values
-A large argument or result shows its size, digest, codec and a preview; the full
-value loads only on request (`/payloads/<digest>`). `/payloads` shows what the
-payload store holds. See {doc}`../payloads`.
-::::
+When a range has more history than a page can read, the page says from when on it counts. An
+empty page says which range it looked at and offers longer ones.
 
-::::{grid-item-card} Workflow View
-Parent-child invocation trees rendered as interactive family graphs. Useful for
-debugging fan-out patterns and understanding orchestration chains.
-::::
+To see the monitor with a small app that works, fails and waits, run `make monitor-demo` in the
+repository ([more](../contributing/monitoring-test-fixtures.md)).
 
-::::{grid-item-card} Trigger Evidence
-Inspect emitted events, matched conditions, trigger-run participants, and the
-invocations produced by a trigger. Event rows and details link into bounded
-timeline windows and expose JSON/trace endpoints for script or agent debugging.
-::::
+### Words
 
-::::{grid-item-card} OpenTelemetry
-Attach `rustvello-otel` to export correlated task-attempt spans, lifecycle logs,
-workflow run events, worker resources, and low-cardinality completion metrics over
-OTLP/HTTP-Protobuf.
-::::
+The pages use short words. The stored status has not changed: it is in the title of the word,
+in the JSON and in the API.
 
-::::{grid-item-card} Multi-App Support
-A single monitoring server can observe multiple `RustvelloApp` instances. Switch between
-apps from the navigation bar without restarting.
-::::
+| Word              | Stored status                        | Meaning                                            |
+| ----------------- | ------------------------------------ | -------------------------------------------------- |
+| Registered        | `Registered`                         | Submitted, no worker has it yet                    |
+| Taken             | `Pending`                            | A worker has it and starts it in a moment          |
+| Running           | `Running`                            | Its body runs                                      |
+| Will retry        | `Retry`                              | The attempt failed and another one follows         |
+| Waits for a place | `ConcurrencyControlled`              | Its concurrency limit is full                      |
+| Recovered         | `RunningRecovery`, `PendingRecovery` | Taken back from a worker that died or was too slow |
+| Queued again      | `Rerouted`                           | Back in its queue                                  |
+| Done              | `Success`                            | Ended with a result                                |
+| Failed            | `Failed`                             | Ended with an error, no attempt is left            |
+| Refused           | `ConcurrencyControlledFinal`         | Dropped by its concurrency limit                   |
 
-:::::
+A **run** is an invocation, a **worker** is a runner process, and a worker has **slots**: each
+runs one task at a time. A run that is **Waiting** says what it waits for: a queue, a rate
+limit, a place, a sleep, a signal or its next attempt.
 
----
+### Overview
+
+The first page answers four questions, and refreshes itself:
+
+- **What is wrong?** Workers that died, and failed runs grouped by task and error.
+- **What waits, and why?** One line per reason, with the number of runs, the longest wait and
+  when they go on.
+- **What runs?** The runs of this moment, longest first, beside the usual time of their task.
+- **Who works?** Each worker with its slots, and when it was last heard of.
+
+### Runs
+
+Runs that need a look stand first: they failed, or their worker died. Then come the running, the
+waiting and the finished ones. Many runs of one task that wait for the same thing are one line.
+
+Each line has the arguments, the life of the run as a bar, the number of attempts, the worker,
+and the error or the reason to wait. Click a line to open the run at the right of the list, with
+its history, arguments and result.
+
+### One run
+
+The page of a run shows its whole life as one bar: when it waited, when it ran, when its worker
+was silent. Below it stands one line per state, with the time, how long it stayed, the worker
+and why, for example "left queue media after 6.62 s". Beside it are the error, the arguments, the
+result, the parent and the children, and the options of the task.
+
+A large argument or result shows its size and a preview. The full value is read only when you ask
+for it; see [Payloads](../payloads.md).
+
+"Why" uses notes in the history that Rustvello writes since 0.20. Older runs show less there.
+The options need `task_configs`, see [Running the Dashboard](#running-the-dashboard).
 
 ### Waiting Workflows
 
-A workflow that sleeps or waits for a signal holds no worker. Its stored status
-is `Retry`, but it uses up no retry. The invocation page and the workflow page
-say next to the status what it waits for:
+A workflow that sleeps or waits for a signal holds no worker. Its stored status is `Retry`, but
+it uses up no retry. The monitor counts it as **Waiting** and says for what: the name of the
+sleep and when it ends, or the name of the signal and its deadline.
 
-- `Sleeping until 2026-01-15 14:00:00 UTC ("trial period"), since 2026-01-01 14:00:00 UTC`
-- `Waiting for signal "approval", since 2026-01-01 14:00:00 UTC`
-
-When the time is over but no worker has taken the workflow yet, they say
-`Sleep "trial period" ended at ...; waiting for a worker`.
-
-In the history, an entry made by a wait reads `Waiting`. If the workflow was also
-really retried, past waits read `Retry` like the retries, because the stored
-history does not tell them apart. The invocation lists show the stored status.
+In the history, past sleeps and signals keep their names. Runs of versions before 0.20 did not
+store them, so there a past wait can look like a retry.
 
 The JSON of an invocation (`/invocations/{id}/api`) and its investigation report
 have a `waiting` object, which is `null` when the workflow does not wait:
@@ -126,58 +148,43 @@ Click a task to see its starts in the last 60 periods. A limit appears with the 
 its task and leaves when it was quiet for an hour or more. The names of the keys are printed
 as `argument_print_mode` says, so hidden arguments stay hidden.
 
-The page of a waiting run says so, since when, and when its turn comes. In the timeline this
-wait has its own colour, apart from a run that waits for a worker or for a concurrency place.
-The queue page counts these runs apart from the queued ones.
+The page of a waiting run says so, since when, and when its turn comes. In the timeline each
+limit has a row of its own under **Waiting**, one per key.
+The **Queues** page counts these runs apart from the queued ones.
 
 As JSON: `/api/rate-limits` (options `task_id`, `limit`, `offset`), `/api/rate-limits/key` for
 one key with its starts, and `rate_wait` in the JSON of an invocation.
 
-### Timeline Controls
+### Timeline
 
-The invocation timeline supports bounded time ranges, task filters, workflow type
-and workflow ID filters, and an optional comma-separated invocation scope. The
-scope is useful when following one workflow or a trigger-related set of
-invocations without rendering unrelated history.
+The timeline has one row per slot, grouped by worker. A bar is an attempt: green ended well, blue
+still runs, red failed. A light blue bar with red stripes behind it was cut off because its worker
+died. The slots a worker lends to waiting tasks stand below its own. Click a bar to open the run.
 
-Filters live in a collapsed toolbar above the timeline so the plot keeps the
-full page width. Runner labels use a dedicated left rail with a language badge,
-a stable per-runner colour, and one compact metadata line. Lifecycle relation
-paths stay subdued until their invocation is hovered or selected.
+Two rows at the top explain the rest:
 
-Use the zoom button in the timeline header, then drag across the SVG time axis
-to open the selected range. The selection is converted to UTC and preserves the
-active filters in the URL. Invocation and event detail links can also open a
-focused bounded range around their recorded timestamps.
+- **Events** marks failures, dead workers and recovered runs under the time axis.
+- **Waiting** is one line that says how many runs waited at each moment: the darker, the more.
+  Open it to see one line per reason, such as "Rate limit: sync_orders, customer 42" or
+  "Queue: media". All lines use the same colours for the same numbers, so dark means the same
+  everywhere. The line of busy slots shows whether the workers were full.
 
-The timeline reads history through the backend's bounded time-range query and
-loads complete histories only for invocations that intersect the visible range.
-This preserves status transitions that cross the left edge while avoiding an
-unbounded scan of old invocation histories.
+Zoom in and out with the buttons at the top. **Filters** shows only some runs: a task, a workflow
+type, one workflow, or a list of run ids. The filters and the range are in the address, so a link
+shows the same view.
 
 ### Task Occupancy Histograms
 
-The timeline histogram counts invocations that occupied registered, pending,
-or running states during each bucket. It is aligned to the timeline's UTC bounds
-and plot margins. Its task table occupies the same left rail as the runner
-descriptions, and both views share a linked vertical time cursor and synchronized
-horizontal scrolling, so each bar sits below the corresponding execution period.
-Bars are stacked by task type with a stable task legend shared across selected
-workflow runs. Status checkboxes update the URL; hovering shows exact bounds,
-category counts, and task counts; selecting a bar opens the invocation list with
-matching custom time, status, workflow, task, and invocation filters.
+The chart counts the runs that were registered, taken or running in each stretch of time, stacked
+by task. It stands below the timeline, on the page of a workflow type (the latest three runs, up
+to ten) and in **Logs** for the runs of the pasted text. Up to 12 tasks have a colour; the others
+are "Other". Point at a bar to see its numbers, click it to list its runs.
 
-Workflow detail pages render the latest three run histograms by default and
-allow up to ten selected runs. The Log Explorer uses the same model for the
-invocations resolved from a pasted log block. All three surfaces use complete
-status histories and half-open occupancy intervals rather than counting starts
-or completions. Bars are width-capped for dense ranges and show up to 12 task
-types before aggregating the tail as neutral-grey `Other`.
+### Tasks
 
-Rustvello does not expose Pynenc's system-task or atomic-service visibility
-toggles in this view because those are not separate invocation categories in
-the Rustvello monitoring model. Atomic-service execution has its own dedicated
-timeline view, and event/trigger evidence has dedicated list and detail views.
+One line per task, those with failures first: its options, its runs by state, the usual and the
+longest time of an attempt (p50: half took less; p95: 95 of 100 took less), and how long runs
+waited before a start. Click a task to see its options and its runs.
 
 ### Event Investigation
 
@@ -208,6 +215,13 @@ let app = Rustvello::builder()
     .auto_discover_tasks()
     .build().await?;
 
+// The options of the tasks: queue, retries, limits
+let task_ids: Vec<_> = app.task_registry().task_ids().into_iter().cloned().collect();
+let task_configs = task_ids
+    .iter()
+    .filter_map(|id| Some((id.clone(), app.resolve_task_config(id, app.get_task(id)?.config()))))
+    .collect();
+
 // Wrap it in an AppInstance for the monitoring server
 let instance = AppInstance {
     app_id: "my-app".into(),
@@ -217,7 +231,8 @@ let instance = AppInstance {
     state_backend: app.state_backend(),
     trigger_store: app.trigger_manager().map(|manager| Arc::clone(manager.store())),
     payloads: Arc::clone(app.payloads()),
-    task_ids: app.registered_task_ids(),
+    task_ids,
+    task_configs,
 };
 
 // Start the dashboard (runs until the process exits)
@@ -232,6 +247,9 @@ start_monitor(
 ```
 
 Open a browser at `http://localhost:8000` to view the dashboard.
+
+`task_configs` may be empty. The monitor then shows the tasks without their options, and says
+"not known here".
 
 ### From Python
 
@@ -336,7 +354,7 @@ lists the routes:
 
 ```toml
 [dependencies]
-rustvello-monitoring = "0.19"
+rustvello-monitoring = "0.20"
 ```
 
 The monitoring crate does **not** require `rustvello`'s feature flags — it depends
@@ -352,9 +370,9 @@ runner lifecycle. Python applications can pass `otlp_endpoint` and
 
 ```toml
 [dependencies]
-rustvello = "0.19"
-rustvello-otel = "0.19"
-rustvello-monitoring = "0.19"
+rustvello = "0.20"
+rustvello-otel = "0.20"
+rustvello-monitoring = "0.20"
 ```
 
 The exporter maps retries as sibling execution spans under the persisted W3C parent,

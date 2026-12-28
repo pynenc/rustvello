@@ -1092,6 +1092,7 @@ class App:
                 rate_limit_burst=rate_limit_burst,
                 key_arguments=key_arguments,
                 concurrency_control=concurrency,
+                on_concurrency_limit=on_concurrency_limit,
             )
 
             def _rust_wrapper(args_json: str) -> str:
@@ -1782,10 +1783,25 @@ class App:
             config=self._config,
             read_only=read_only,
             check_backends=check_backends,
+            task_configs=self._monitor_task_configs(),
         )
         if block:
             _serve_until_signal(server)
         return server
+
+    def _monitor_task_configs(self) -> list[tuple[str, str, str, TaskConfig]]:
+        """The options the monitor shows, one entry per task declared in this process.
+
+        Tasks known only from ``send_task`` are left out: their options here are
+        defaults, not what the worker uses.
+        """
+        handles: list[TaskHandle | ForeignTaskHandle] = [*self._tasks.values(), *self._foreign_tasks.values()]
+        found = []
+        for handle in handles:
+            config = self._engine.task_config(handle._language, handle._module, handle._name)
+            if config is not None:
+                found.append((handle._language, handle._module, handle._name, config))
+        return found
 
     def health(self) -> dict[str, Any]:
         """Probe every backend once; the same report as the monitor's ``/health``.

@@ -66,6 +66,7 @@ fn retry_after(delay: Duration) -> PublicationChange {
     PublicationChange::DelayedRetry {
         route: route(),
         delay,
+        error: None,
     }
 }
 

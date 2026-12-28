@@ -418,7 +418,7 @@ impl Orchestrator {
                         InvocationStatus::Registered,
                         Some(runner_id.clone()),
                     ),
-                    None,
+                    prepared.records.message(),
                 )
                 .with_runner(runner_id.clone()),
             )

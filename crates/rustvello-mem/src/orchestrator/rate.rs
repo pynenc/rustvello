@@ -388,13 +388,14 @@ impl RateLines {
         let (key, place) = self.runs.get(invocation_id.as_str())?;
         let line = self.keys.get(key)?;
         let run = line.called.get(place).or_else(|| line.waiting.get(place))?;
-        Some(RateWait::new(
+        let wait = RateWait::new(
             invocation_id.clone(),
             line.key.clone(),
             line.policy,
             time(run.since),
             run.due.map(time),
-        ))
+        );
+        Some(wait.with_label(line.label.as_str()))
     }
 }
 

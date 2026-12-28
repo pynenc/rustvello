@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use rustvello_core::broker::Broker;
 use rustvello_core::error::{RustvelloResult, TaskError};
+use rustvello_core::history_note::HistoryNote;
 use rustvello_core::observability::{EventEmitter, NoopEmitter};
 use rustvello_core::orchestrator::{require_not_started, InvocationControlBackend};
 use rustvello_core::payload::PayloadManager;
@@ -425,6 +426,21 @@ impl Orchestrator {
         task_id: &TaskId,
         arguments: BTreeMap<String, Payload>,
     ) -> RustvelloResult<InvocationStatusRecord> {
+        self.write_status(invocation_id, status, runner_id, task_id, arguments, None)
+            .await
+    }
+
+    /// [`Self::set_invocation_status_with_context`]. `message` goes into the history
+    /// entry; a publication writes its own.
+    async fn write_status(
+        &self,
+        invocation_id: &InvocationId,
+        status: InvocationStatus,
+        runner_id: &RunnerId,
+        task_id: &TaskId,
+        arguments: BTreeMap<String, Payload>,
+        message: Option<String>,
+    ) -> RustvelloResult<InvocationStatusRecord> {
         let context = ConditionContext::Status(StatusContext {
             invocation_id: invocation_id.clone(),
             task_id: task_id.clone(),
@@ -434,7 +450,7 @@ impl Orchestrator {
         let note = self
             .note_change(invocation_id, runner_id, status, task_id, vec![context])
             .await?;
-        self.write_noted_status(invocation_id, status, runner_id, note)
+        self.write_noted_status(invocation_id, status, runner_id, note, message)
             .await
     }
 
@@ -445,6 +461,7 @@ impl Orchestrator {
         status: InvocationStatus,
         runner_id: &RunnerId,
         note: Option<ReportNote>,
+        message: Option<String>,
     ) -> RustvelloResult<InvocationStatusRecord> {
         if let Some(publication) = self.publication()? {
             let written = publication
@@ -489,7 +506,7 @@ impl Orchestrator {
         }
 
         // 4. Record history
-        let history = InvocationHistory::new(invocation_id.clone(), record.clone(), None)
+        let history = InvocationHistory::new(invocation_id.clone(), record.clone(), message)
             .with_runner(runner_id.clone());
         self.backends.state_backend.add_history(&history).await?;
 
@@ -717,9 +734,12 @@ impl Orchestrator {
                 .register_invocation_with_id(&inv_dto.invocation_id, call_dto, Some(runner_id))
                 .await?;
 
-            let history =
-                InvocationHistory::new(inv_dto.invocation_id.clone(), record.clone(), None)
-                    .with_runner(runner_id.clone());
+            let history = InvocationHistory::new(
+                inv_dto.invocation_id.clone(),
+                record.clone(),
+                queue_note(queue),
+            )
+            .with_runner(runner_id.clone());
             self.backends.state_backend.add_history(&history).await?;
 
             if let Some(ref tm) = self.backends.trigger_manager {
@@ -857,7 +877,7 @@ impl Orchestrator {
             let note = self
                 .note_change(invocation_id, runner_id, status, task_id, contexts)
                 .await?;
-            self.write_noted_status(invocation_id, status, runner_id, note)
+            self.write_noted_status(invocation_id, status, runner_id, note, None)
                 .await?;
         }
 
@@ -956,7 +976,7 @@ impl Orchestrator {
             let note = self
                 .note_change(invocation_id, runner_id, status, task_id, contexts)
                 .await?;
-            self.write_noted_status(invocation_id, status, runner_id, note)
+            self.write_noted_status(invocation_id, status, runner_id, note, None)
                 .await?;
         }
 
@@ -993,11 +1013,8 @@ impl Orchestrator {
         .await
     }
 
-    /// Set an invocation for retry with explicit context.
-    ///
-    /// 1. Set status to Retry (via `set_invocation_status_with_context`)
-    /// 2. Increment retry counter
-    /// 3. Re-route through broker
+    /// Set an invocation for retry at once, with explicit context. The caller names
+    /// no error; [`Self::set_invocation_retry_after_with_context`] takes one.
     pub async fn set_invocation_retry_with_context(
         &self,
         invocation_id: &InvocationId,
@@ -1007,65 +1024,17 @@ impl Orchestrator {
         queue_name: &str,
         priority: f64,
     ) -> RustvelloResult<()> {
-        if let Some(publication) = self.publication()? {
-            publication
-                .change(
-                    invocation_id,
-                    runner_id,
-                    PublicationChange::Retry(PublicationRoute {
-                        queue: queue_name.into(),
-                        priority,
-                    }),
-                    false,
-                )
-                .await?;
-            return self
-                .report_published_status(
-                    invocation_id,
-                    runner_id,
-                    InvocationStatus::Retry,
-                    task_id,
-                    arguments,
-                )
-                .await;
-        }
-        self.retry_noted(
+        self.set_invocation_retry_after_with_context(
             invocation_id,
             runner_id,
             task_id,
             arguments,
-            (queue_name, priority),
+            queue_name,
+            priority,
             Duration::ZERO,
+            None,
         )
         .await
-    }
-
-    /// Retry without a transaction, not before `delay`.
-    async fn retry_noted(
-        &self,
-        invocation_id: &InvocationId,
-        runner_id: &RunnerId,
-        task_id: &TaskId,
-        arguments: BTreeMap<String, Payload>,
-        (queue, priority): (&str, f64),
-        delay: Duration,
-    ) -> RustvelloResult<()> {
-        let intent = self
-            .note_queueing(invocation_id, task_id, queue, priority, delay)
-            .await?;
-        self.set_invocation_status_with_context(
-            invocation_id,
-            InvocationStatus::Retry,
-            runner_id,
-            task_id,
-            arguments,
-        )
-        .await?;
-        self.backends
-            .invocation_control
-            .increment_invocation_retries(invocation_id)
-            .await?;
-        self.queue_noted(&intent, delay).await
     }
 
     // -----------------------------------------------------------------------
@@ -1134,6 +1103,11 @@ impl Orchestrator {
         }
         Ok(())
     }
+}
+
+/// The message of the `Registered` history entry of a run for this queue.
+fn queue_note(queue: &str) -> Option<String> {
+    HistoryNote::queue(queue).map(|note| note.to_string())
 }
 
 /// Names a result in a size error; the task id is a placeholder when the

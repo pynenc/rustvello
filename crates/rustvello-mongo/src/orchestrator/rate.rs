@@ -1631,7 +1631,8 @@ impl RateLimitStore for MongoRateLimits {
             if !seen.insert(id) {
                 continue;
             }
-            let key = Key::read(entry.get_document("key").map_err(damaged)?)?;
+            let row = entry.get_document("key").map_err(damaged)?;
+            let key = Key::read(row)?;
             let since = time(int(entry, "rate_since"));
             // One that was due when it was called has the oldest time.
             let due = (!is_waiting(entry)).then(|| {
@@ -1641,13 +1642,14 @@ impl RateLimitStore for MongoRateLimits {
                     .and_then(|at| DateTime::from_timestamp_millis(at.timestamp_millis()))
                     .map_or(since, |at| at.max(since))
             });
-            waits.push(RateWait::new(
+            let wait = RateWait::new(
                 InvocationId::from_string(id.to_owned()),
                 key_of(text(entry, LINE)?)?,
                 key.policy,
                 since,
                 due,
-            ));
+            );
+            waits.push(wait.with_label(row.get_str("label").unwrap_or_default()));
         }
         Ok(waits)
     }

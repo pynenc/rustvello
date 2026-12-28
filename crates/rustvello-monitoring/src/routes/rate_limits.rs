@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use rustvello_core::error::RustvelloError;
 use rustvello_core::publication::MAX_SUBMIT_BLOCK;
 use rustvello_core::rate::{
-    waited_since, RateKey, RateLimitQuery, RateLimitView, RateWait, MAX_RATE_PAGE, RATE_PAGE,
+    RateKey, RateLimitQuery, RateLimitView, RateWait, MAX_RATE_PAGE, RATE_PAGE,
 };
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::rate::RateLimit;
@@ -49,7 +49,7 @@ pub fn router() -> Router<AppState> {
 // ---------------------------------------------------------------------------
 
 /// `10 per minute`.
-fn limit_in_words(limit: RateLimit) -> String {
+pub(crate) fn limit_in_words(limit: RateLimit) -> String {
     format!(
         "{} per {}",
         grouped(limit.quota().into()),
@@ -397,19 +397,6 @@ pub(crate) async fn load_run_rate_wait(
         .await
         .unwrap_or_default();
     Some(RunRateWait { wait, limit })
-}
-
-/// The history message of a run that waited, in words; any other as it is.
-pub(crate) fn history_message(message: &str, started: DateTime<Utc>) -> String {
-    let Some(since) = waited_since(message) else {
-        return message.to_owned();
-    };
-    let seconds = (started - since).num_milliseconds().max(0) as f64 / 1000.0;
-    format!(
-        "Waited {} for its rate limit, since {}",
-        format_duration_secs(seconds),
-        utc(since)
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -932,16 +919,5 @@ mod tests {
         ] {
             assert!(!can_wait_for_rate(status));
         }
-    }
-
-    #[test]
-    fn the_history_tells_how_long_a_run_waited() {
-        let since = now() - chrono::Duration::seconds(90);
-        let message = rustvello_core::rate::waited_message(since);
-        assert_eq!(
-            history_message(&message, now()),
-            "Waited 1m 30s for its rate limit, since 2027-01-15 07:58:30 UTC"
-        );
-        assert_eq!(history_message("retried", now()), "retried");
     }
 }

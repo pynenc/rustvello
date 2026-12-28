@@ -4,7 +4,6 @@
 use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
-use rustvello_core::rate::RateWait;
 
 use super::bounds::TimelineBounds;
 use super::config::TimelineConfig;
@@ -24,15 +23,13 @@ const BAR_HEIGHT: f64 = 10.0;
 const MIN_HEIGHT: f64 = 30.0;
 const SPACING: f64 = 6.0;
 
-/// One wait of one run.
+/// One wait of one run, from its place in the line to its start.
 #[derive(Debug, Clone)]
 pub struct RateWaitSpan {
     pub invocation_id: String,
     pub task_id: String,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
-    /// The wait itself while it lasts; `None` once the run started.
-    pub open: Option<RateWait>,
 }
 
 impl RateWaitSpan {
@@ -46,20 +43,9 @@ impl RateWaitSpan {
             lines.push(format!("Task: {}", self.task_id));
         }
         let from = self.start.format("%H:%M:%S%.3f");
-        if let Some(wait) = &self.open {
-            lines.push(format!("Waits for its rate limit {}", wait.policy.limit()));
-            lines.push(format!(
-                "Since {from}, so far {}",
-                format_duration_secs(seconds)
-            ));
-            if let Some(due) = wait.due {
-                lines.push(format!("Next start: {}", due.format("%H:%M:%S%.3f")));
-            }
-        } else {
-            lines.push("Waited for its rate limit".to_owned());
-            lines.push(format!("{from} → {}", self.end.format("%H:%M:%S%.3f")));
-            lines.push(format!("Duration: {}", format_duration_secs(seconds)));
-        }
+        lines.push("Waited for its rate limit".to_owned());
+        lines.push(format!("{from} → {}", self.end.format("%H:%M:%S%.3f")));
+        lines.push(format!("Duration: {}", format_duration_secs(seconds)));
         lines.join("\n")
     }
 }
@@ -72,7 +58,7 @@ pub struct RateWaitBand {
 }
 
 impl RateWaitBand {
-    /// Leaves out what lies outside `bounds`, and ended waits too short to see:
+    /// Leaves out what lies outside `bounds`, and waits too short to see:
     /// also a run that starts at once stands in the line for a moment.
     pub fn new(
         mut spans: Vec<RateWaitSpan>,
@@ -83,8 +69,7 @@ impl RateWaitBand {
             let seconds = (span.end - span.start).num_milliseconds() as f64 / 1000.0;
             span.start < bounds.end
                 && span.end > bounds.start
-                && (span.open.is_some()
-                    || bounds.duration_to_width(seconds) >= config.min_segment_width)
+                && bounds.duration_to_width(seconds) >= config.min_segment_width
         });
         spans.sort_by(|a, b| (a.start, &a.invocation_id).cmp(&(b.start, &b.invocation_id)));
         let mut band = Self::default();
@@ -226,7 +211,6 @@ mod tests {
             task_id: "rust::shop.send".to_owned(),
             start: at(start),
             end: at(end),
-            open: None,
         }
     }
 

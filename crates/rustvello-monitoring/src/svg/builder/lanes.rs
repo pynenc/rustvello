@@ -140,8 +140,7 @@ impl TimelineDataBuilder {
                 let num_lanes = max_lane + 1;
 
                 // Parent-runner transitions are control-plane work, not an
-                // invented worker. They occupy the runner header alongside
-                // atomic-service windows.
+                // invented worker. They occupy the runner header.
                 if is_parent_control_plane {
                     let control_plane = group.control_plane.get_or_insert_with(RunnerLane::new);
                     for chain in worker_chains.iter() {
@@ -163,7 +162,6 @@ impl TimelineDataBuilder {
                                 &task_id,
                                 &entries,
                                 bounds,
-                                true,
                             );
                         }
                     }
@@ -210,7 +208,6 @@ impl TimelineDataBuilder {
                             &task_id,
                             &entries,
                             bounds,
-                            false,
                         );
                     }
                 }
@@ -232,7 +229,6 @@ impl TimelineDataBuilder {
         task_id: &str,
         entries: &[InvocationHistory],
         bounds: &TimelineBounds,
-        control_plane: bool,
     ) {
         let y_center = self.config.lane_height / 2.0; // center within the lane row
         let segment_statuses = status_colors::SEGMENT_STATUSES;
@@ -248,7 +244,7 @@ impl TimelineDataBuilder {
                 .map(std::string::ToString::to_string);
 
             // Always create a point for every status
-            let mut point = elements::create_status_point(
+            let point = elements::create_status_point(
                 inv_id,
                 task_id,
                 &status,
@@ -258,20 +254,6 @@ impl TimelineDataBuilder {
                 &self.config,
                 y_center,
             );
-            if control_plane
-                && status == InvocationStatus::Registered
-                && runner_id.as_ref().is_some_and(|runner_id| {
-                    self.atomic_service_executions.iter().any(|execution| {
-                        execution.runner_id == *runner_id
-                            && execution.start <= timestamp
-                            && timestamp <= execution.end
-                    })
-                })
-            {
-                point
-                    .tooltip
-                    .push_str("\nOrigin: atomic service trigger evaluation");
-            }
 
             if let Some(px) = prev_x {
                 lane.lines.push(StatusLine {

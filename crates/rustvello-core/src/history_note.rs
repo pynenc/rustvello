@@ -12,8 +12,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use crate::error::TaskError;
 use crate::suspension::{WaitKind, Waiting};
 
-/// Longest error text kept in a note. The whole error is stored only for the last attempt.
-const MAX_ERROR_CHARS: usize = 200;
+/// Longest error text, or key of a rate limit, kept in a note. The whole error is stored only for the last attempt.
+const MAX_CHARS: usize = 200;
 
 const QUEUE: &str = "queue: ";
 const RATED: &str = "waited for its rate limit since ";
@@ -57,10 +57,11 @@ impl HistoryNote {
             at,
             error: error.map(|error| {
                 let line = one_line(&error.message);
+                let error_type = one_line(&error.error_type);
                 let text = if line.is_empty() {
-                    error.error_type.clone()
+                    error_type
                 } else {
-                    format!("{}: {line}", error.error_type)
+                    format!("{error_type}: {line}")
                 };
                 cut(&text)
             }),
@@ -157,12 +158,16 @@ fn time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-fn one_line(text: &str) -> String {
-    text.lines().next().unwrap_or_default().trim().to_owned()
+/// The first line, without control characters: PostgreSQL refuses a NUL in a text,
+/// and a note must never be the reason that a status is not written.
+pub(crate) fn one_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    line.trim().to_owned()
 }
 
-fn cut(text: &str) -> String {
-    match text.char_indices().nth(MAX_ERROR_CHARS) {
+pub(crate) fn cut(text: &str) -> String {
+    match text.char_indices().nth(MAX_CHARS) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
     }
@@ -241,7 +246,7 @@ mod tests {
     fn keeps_the_first_line_of_an_error_and_cuts_it() {
         let error = TaskError {
             error_type: "ValueError".into(),
-            message: format!("{}\nsecond line", "é".repeat(500)),
+            message: format!("\0{}\nsecond line", "é".repeat(500)),
             traceback: None,
         };
         let HistoryNote::NextAttempt {
@@ -250,7 +255,7 @@ mod tests {
         else {
             panic!("no error");
         };
-        assert_eq!(text.chars().count(), MAX_ERROR_CHARS + 1);
+        assert_eq!(text.chars().count(), MAX_CHARS + 1);
         assert!(text.starts_with("ValueError: éé") && text.ends_with('…'));
     }
 

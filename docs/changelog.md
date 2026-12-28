@@ -2,6 +2,63 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
+## 0.20.0 - unreleased
+
+A new monitor: it says what is wrong, what waits and why, on pages that show much more at once.
+No stored data has to be migrated.
+
+### The monitor
+
+- **Overview** shows what is wrong now, what waits and why, what runs, and which workers answer.
+- **Runs** lists the runs that need a look first: failed ones, and those whose worker died. Click
+  a line to open the run beside the list.
+- **The page of a run** shows its whole life as one bar, and says for each state how long it
+  stayed, on which worker and why.
+- **Timeline** has a line **Waiting** that shows how many runs waited at each moment. Open it to
+  see one line per reason: each rate limit and key, each queue, places, sleeps, signals and next
+  attempts.
+- **Tasks** shows, for each task, its runs by state, the usual and the longest time of an
+  attempt, and how long runs wait.
+- **One time range** for these pages, in the menu bar. It stays when you change the page.
+- The menu is one line. Orchestrator, atomic service, state backend, payloads and the new
+  **Settings** page are under **System**.
+- Addresses and JSON routes from before still work.
+
+See [Monitoring](monitoring/index.md), or try it with `make monitor-demo` in the repository.
+
+### New words
+
+Only the words on the pages change. The stored status, the JSON and the API keep their names.
+
+| Before                               | Now               |
+| ------------------------------------ | ----------------- |
+| Invocations                          | Runs              |
+| Runners                              | Workers           |
+| Broker                               | Queues            |
+| `Pending`                            | Taken             |
+| `RunningRecovery`, `PendingRecovery` | Recovered         |
+| `Rerouted`                           | Queued again      |
+| `Retry`                              | Will retry        |
+| `ConcurrencyControlled`              | Waits for a place |
+| `Success`                            | Done              |
+
+### Notes in the history
+
+- **The history says why a run waited.** It keeps the queue when it is not the default one, the
+  key of the rate limit, the name of a sleep or a signal, and the time of the next attempt with
+  the error of the last one. Before, a past sleep looked like a retry.
+- Runs from before this version have no notes. The monitor shows less for them. A note is never
+  needed to run anything.
+
+### Changed for Rust
+
+- **`AppInstance` has a new field, `task_configs`**: the options of the tasks, which the monitor
+  shows and uses to name queues and limits. Code that builds an `AppInstance` must add it; an
+  empty map works. See [Running the Dashboard](monitoring/index.md#running-the-dashboard). In
+  Python, `App.start_monitor` fills it.
+- **`PublicationChange::Retry` and `DelayedRetry` carry the error** of the attempt, when it is
+  known. Only code that writes its own backend meets them.
+
 ## 0.19.0 - 2026-12-27
 
 An accepted run is not lost when a worker or a client dies, on every database. Before, this

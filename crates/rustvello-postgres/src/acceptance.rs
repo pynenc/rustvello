@@ -61,6 +61,13 @@ fn route() -> PublicationRoute {
         priority: 7.0,
     }
 }
+/// The attempt failed; the next one comes at once.
+fn retry() -> PublicationChange {
+    PublicationChange::Retry {
+        route: route(),
+        error: None,
+    }
+}
 fn runner() -> RunnerId {
     RunnerId::from_string("owner-a")
 }
@@ -413,6 +420,7 @@ async fn a_late_claim_does_not_start_the_retry_before_its_delay() {
     f.change(PublicationChange::DelayedRetry {
         route: route(),
         delay,
+        error: None,
     })
     .await;
 
@@ -468,7 +476,7 @@ async fn a_full_queue_refuses_new_submits_but_never_accepted_work() {
     // An identical replay is not a new submit.
     assert!(!f.publication().submit(submission(&f.id)).await.unwrap());
     // The running task's retry goes above the limit.
-    f.change(PublicationChange::Retry(route())).await;
+    f.change(retry()).await;
     assert_eq!(f.count("broker_queue").await, 3);
     // Room made by another process counts at once: no refusal on an old count.
     let other = limited(&f.app, 2).await;
@@ -783,7 +791,7 @@ fn publication_child() {
                 }))
                 .await
             }
-            "retry" => f.change(PublicationChange::Retry(route())).await,
+            "retry" => f.change(retry()).await,
             "suspend" => {
                 let wait = suspension::wait_for(WaitKind::Signal, "approval", 0);
                 f.change(PublicationChange::Suspend(wait)).await

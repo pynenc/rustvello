@@ -1,0 +1,2 @@
+{# The bars of one row. Needs `bars`: a list of `timeline::Bar`. #}
+{% for bar in bars %}<a class="bar {{ bar.class }}" href="{{ bar.href }}" style="{{ bar.style() }}" title="{{ bar.title }}" data-state="{{ bar.state }}"{% if !bar.run.is_empty() %} data-invocation-id="{{ bar.run }}" data-task-key="{{ bar.task }}"{% endif %}{% if !bar.reachable %} tabindex="-1"{% endif %} draggable="false">{{ bar.text }}</a>{% endfor %}
