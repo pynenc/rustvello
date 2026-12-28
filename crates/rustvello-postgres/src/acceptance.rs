@@ -253,12 +253,17 @@ async fn publication_replay_lineage_admission_and_tombstone() {
 async fn leases_competing_recovery_completion_fencing_and_identity() {
     // Long enough that two queries of a slow server lie within it.
     let lease = Duration::from_secs(2);
-    let mut f = Fixture::new().await;
     let with_lease = PostgresOptions {
         delivery_lease_ms: lease.as_millis() as u64,
         ..options()
     };
-    f.db = connect(&dsn(), &f.app, with_lease).await;
+    // An app keeps the lease it was created with, so this one is made here.
+    let app = format!("n_{}", RunnerId::new());
+    let f = Fixture {
+        db: connect(&dsn(), &app, with_lease).await,
+        app,
+        id: InvocationId::new(),
+    };
     let control = PostgresOrchestrator::new(Arc::clone(&f.db));
     control.register_heartbeat(&runner(), false).await.unwrap();
     let manager = RunnerId::from_string("manager");
