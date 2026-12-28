@@ -8,6 +8,9 @@
     <h1>Timeline</h1>
     <span class="f">{{ fact }}</span>
     <span class="sp"></span>
+    {% if let Some(href) = zoom_out %}<a class="bt" id="timeline-zoom-out" href="{{ href }}" title="A longer time (key -)">Zoom out</a>{% else %}<span class="bt off" aria-disabled="true">Zoom out</span>{% endif %}
+    {% if let Some(href) = zoom_in %}<a class="bt" id="timeline-zoom-in" href="{{ href }}" title="A shorter time (key +)">Zoom in</a>{% else %}<span class="bt off" aria-disabled="true">Zoom in</span>{% endif %}
+    {% if let Some(href) = reset %}<a class="bt" id="timeline-reset" href="{{ href }}" title="Back to the time before zooming (key 0)">Reset</a>{% else %}<span class="bt off" aria-disabled="true" title="This is the usual time">Reset</span>{% endif %}
     <details class="mn right">
       <summary class="bt">Filters</summary>
       <div>
@@ -44,8 +47,47 @@
         </form>
       </div>
     </details>
-    {% if let Some(href) = zoom_out %}<a class="bt" id="timeline-zoom-out" href="{{ href }}">⊖ Zoom out</a>{% else %}<span class="bt off" aria-disabled="true">⊖ Zoom out</span>{% endif %}
-    {% if let Some(href) = zoom_in %}<a class="bt" id="timeline-zoom-in" href="{{ href }}">⊕ Zoom in</a>{% else %}<span class="bt off" aria-disabled="true">⊕ Zoom in</span>{% endif %}
+    <details class="mn right tl-help">
+      <summary class="bt" title="Mouse, keys and signs" aria-label="Help: mouse, keys and signs">?</summary>
+      <div>
+        <section>
+          <h3>Mouse</h3>
+          <dl>
+            <dt>Click</dt><dd>a bar, a point or an event to open it beside the rows</dd>
+            <dt>Point</dt><dd>at a bar to follow its run over the workers</dd>
+            <dt>Drag</dt><dd>over the rows or the time axis to zoom in</dd>
+            <dt>Ctrl or ⌘ + wheel</dt><dd>zoom around the pointer</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Keys</h3>
+          <dl>
+            <dt><kbd>+</kbd> <kbd>-</kbd></dt><dd>zoom in, zoom out</dd>
+            <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>earlier, later by a quarter</dd>
+            <dt><kbd>0</kbd></dt><dd>back to the time before zooming</dd>
+            <dt><kbd>j</kbd> <kbd>k</kbd> or <kbd>↓</kbd> <kbd>↑</kbd></dt><dd>next, previous run while one is open</dd>
+            <dt><kbd>Esc</kbd></dt><dd>close</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Signs</h3>
+          <dl>
+            <dt><span class="ev ev-fail">! 2</span></dt><dd>runs that failed</dd>
+            <dt><span class="ev ev-dead">✕</span></dt><dd>a worker died</dd>
+            <dt><span class="ev ev-back">↻ 3</span></dt><dd>runs taken back from a dead worker</dd>
+            <dt><span class="ev ev-emit">◆</span></dt><dd>an event of the app</dd>
+            <dt><i class="round"></i></dt><dd>a round of the atomic service, in the row of its worker</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Strips</h3>
+          <dl>
+            <dt>Waiting runs</dt><dd class="steps">{% for (level, words) in levels %}<span><i class="w{{ level }}"></i>{{ words }}</span>{% endfor %}</dd>
+            <dt>Busy slots</dt><dd class="steps"><span><i class="u1"></i>to 20 %</span><span><i class="u2"></i>40 %</span><span><i class="u3"></i>60 %</span><span><i class="u4"></i>80 %</span><span><i class="u5"></i>100 %</span></dd>
+          </dl>
+        </section>
+      </div>
+    </details>
   </div>
 
   {% if !filters.is_empty() %}
@@ -64,85 +106,96 @@
   </p>
   {% endif %}
 
+  {% if timeline.paths.left_out > 0 %}
+  <p class="note">The {{ timeline.paths.left_out }} oldest runs have no points and lines. Zoom in to see them.</p>
+  {% endif %}
+
+  <div class="tl-key">
+    <div class="tl-chips" role="group" aria-label="Statuses: click one to hide or show it">
+      {% for chip in timeline.legend %}<button type="button" class="tl-chip {{ chip.class }}" data-chip="{{ chip.word }}" aria-pressed="true" title="{{ chip.word }}: {{ chip.runs }} of the runs. Click to hide or show"><i></i>{{ chip.word }}<span class="n">{{ chip.runs }}</span></button>{% endfor %}
+    </div>
+    <div class="tl-ways">
+      <span><i></i>run</span>
+      {% if timeline.paths.has("event") || timeline.paths.has("emits") %}<span class="w-event"><i></i>event</span>{% endif %}
+      {% if timeline.paths.has("trigger") %}<span class="w-trigger"><i></i>trigger</span>{% endif %}
+      <label title="The lines join the status changes of a run, from worker to worker"><input type="checkbox" id="timeline-lines" checked> Lines</label>
+    </div>
+  </div>
+
+  <div class="wp" data-panel-place>
+  <div class="wp-main">
+  <div class="tl-box"><div class="tl-in">
   <div class="cd tl" id="timeline-container" data-timeline-start="{{ range.start.to_rfc3339() }}" data-timeline-end="{{ range.end.to_rfc3339() }}">
     <div class="grid" aria-hidden="true">{% for tick in timeline.ticks %}<i style="left:{{ tick.left }}%"></i>{% endfor %}</div>
 
     <div class="ln axis">
-      <div class="l"><span class="q w">All rows share this time axis (UTC)</span><span class="q lim">in use, of limit</span><span class="q now">{% if live %}now{% else %}at end{% endif %}</span></div>
-      <div class="p" title="Drag to zoom in">{% for tick in timeline.ticks %}<span class="ax {{ tick.class }}" style="left:{{ tick.left }}%">{{ tick.label }}</span>{% endfor %}</div>
+      <div class="l"><span class="q">Time, UTC</span><span class="q now">{% if live %}now{% else %}at end{% endif %}</span></div>
+      <div class="p">{% for tick in timeline.ticks %}<span class="ax {{ tick.class }}" style="left:{{ tick.left }}%">{{ tick.label }}</span>{% endfor %}</div>
     </div>
 
     <div class="ln">
-      <div class="l"><b>Incidents</b><span class="q w">! failed &nbsp;✕ worker died &nbsp;↻ recovered</span></div>
+      <div class="l"><b>Incidents</b>{% if timeline.marks.is_empty() %}<span class="q">none</span>{% endif %}</div>
       <div class="p">{% let marks = timeline.marks %}{% include "invocations/partials/timeline_marks.html" %}</div>
     </div>
     {% if !timeline.emitted.is_empty() %}
     <div class="ln" data-row="0">
-      <div class="l"><b>Events</b><span class="q w">◆ emitted by the app</span></div>
+      <div class="l"><b>Events</b></div>
       <div class="p">{% let marks = timeline.emitted %}{% include "invocations/partials/timeline_marks.html" %}</div>
     </div>
     {% endif %}
 
     <details class="waits" id="timeline-waiting">
       <summary class="ln">
-        <div class="l"><b class="fold" aria-hidden="true"></b><b>{{ waits.all.kind }}</b><span class="q w" title="{{ waits.all.title }}">{{ waits.all.what }}</span><b class="now n">{{ waits.all.now }}</b></div>
+        <div class="l" title="{{ waits.all.title }}. Click to see the reasons"><b class="fold" aria-hidden="true"></b><b>{{ waits.all.kind }}</b><span class="facts"><span class="q">{{ waits.all.what }}</span></span><b class="now n">{{ waits.all.now }}</b></div>
         {% let strip = waits.all %}{% include "invocations/partials/timeline_strip.html" %}
       </summary>
-      <div class="ln thin">
-        <div class="l"><span class="kind">{{ waits.busy.kind }}</span><span class="q w">{{ waits.busy.what }}</span><span class="q lim n">{{ waits.busy.limit }}</span><b class="now n">{{ waits.busy.now }}</b></div>
+      <div class="ln why">
+        <div class="l" title="{{ waits.busy.title }}"><span class="kind only">{{ waits.busy.kind }}</span><span class="q w">{{ waits.busy.what }}</span><span class="q lim n">{{ waits.busy.limit }}</span><b class="now n">{{ waits.busy.now }}</b></div>
         {% let strip = waits.busy %}{% include "invocations/partials/timeline_strip.html" %}
       </div>
       {% for reason in waits.reasons %}
-      <div class="ln thin" data-wait-kind="{{ reason.kind }}">
-        <div class="l"><span class="kind">{{ reason.kind }}</span><span class="q w" title="{{ reason.title }}">{{ reason.what }}</span><span class="q lim n">{{ reason.limit }}</span><b class="now n">{{ reason.now }}</b></div>
+      <div class="ln why" data-wait-kind="{{ reason.kind }}">
+        <div class="l" title="{{ reason.title }}"><span class="kind">{{ reason.kind }}</span><span class="q w">{{ reason.what }}</span><span class="q lim n">{{ reason.limit }}</span><b class="now n">{{ reason.now }}</b></div>
         {% let strip = reason %}{% include "invocations/partials/timeline_strip.html" %}
       </div>
       {% endfor %}
       {% if waits.more > 0 %}
-      <div class="ln thin"><div class="l"><span class="q w">{{ waits.more }} more {% if waits.more == 1 %}reason{% else %}reasons{% endif %}, with shorter lines</span></div><div class="p"></div></div>
+      <div class="ln why"><div class="l"><span class="q w" title="{{ waits.more }} more, with shorter lines">{{ waits.more }} more, with shorter lines</span></div><div class="p"></div></div>
       {% endif %}
-      <div class="ln key">
-        <span class="lg">waiting runs</span>{% for (level, words) in levels %}<span class="lg"><i class="w{{ level }}"></i>{{ words }}</span>{% endfor %}
-        <span class="lg">busy slots</span>
-        <span class="lg"><i class="u1"></i>to 20 %</span><span class="lg"><i class="u2"></i>40 %</span><span class="lg"><i class="u3"></i>60 %</span><span class="lg"><i class="u4"></i>80 %</span><span class="lg"><i class="u5"></i>100 %</span>
-      </div>
     </details>
+    <div class="gap"></div>
 
     {% for run in timeline.runs %}
-    <div class="ln{% if run.selected %} chosen{% endif %}" data-row="{{ run.row }}">
+    <div class="ln one{% if run.selected %} chosen{% endif %}" data-row="{{ run.row }}">
       <div class="l">
-        {% if run.selected %}<b>Selected run</b>{% endif %}
-        <a class="w" href="/invocations/{{ run.id }}" title="{{ run.task_id }}">{{ run.task }}</a>
-        <span class="m" title="{{ run.id }}">{{ run.short }}</span><button type="button" class="cp" data-copy="{{ run.id }}" title="Copy {{ run.id }}">⧉</button>
-        <span class="st {{ run.state_class }}"><i></i>{{ run.state }}</span>
+        <a class="w" href="/invocations/{{ run.id }}" title="{% if run.selected %}Selected run, {% endif %}{{ run.task_id }}">{{ run.task }}</a>
+        <span class="facts"><span class="st {{ run.state_class }}"><i></i>{{ run.state }}</span><span class="q m" title="{{ run.id }}">{{ run.short }}</span></span><button type="button" class="cp" data-copy="{{ run.id }}" title="Copy {{ run.id }}" aria-label="Copy the id of this run">⧉</button>
       </div>
       <div class="p">{% let bars = run.bars %}{% include "invocations/partials/timeline_bars.html" %}</div>
     </div>
     {% endfor %}
     {% if timeline.more_runs > 0 %}
-    <div class="ln"><div class="l"><span class="q w">{{ timeline.more_runs }} more {% if timeline.more_runs == 1 %}run{% else %}runs{% endif %} that no worker had</span></div><div class="p"></div></div>
+    <div class="ln one"><div class="l"><span class="q w" title="{{ timeline.more_runs }} more that no worker had">{{ timeline.more_runs }} more that no worker had</span></div><div class="p"></div></div>
     {% endif %}
-
-    <div class="gap"></div>
-    {% if timeline.callers %}
+    {% if timeline.callers > 0 %}
     <div class="ln callers" data-row="1">
-      <div class="l"><b>Submitted from outside</b><span class="q w">by a client, or a worker not shown here</span></div>
+      <div class="l" title="Submitted by a client, or by a worker that is not shown here"><b>From outside</b><span class="facts"><span class="q n">{{ timeline.callers }} {% if timeline.callers == 1 %}run{% else %}runs{% endif %}</span><span class="q">submitted</span></span></div>
       <div class="p"></div>
     </div>
     {% endif %}
     {% for group in timeline.groups %}
-    <div class="ln group tint{{ loop.index0 % 6 }}" data-worker-id="{{ group.id }}" data-row="{{ group.row }}">
-      <div class="l"><span class="st {{ group.state_class }}" title="{{ group.state }}"><i></i></span><a class="name" href="/runners/{{ group.id }}" title="{{ group.id }}">{{ group.name }}</a><span class="q w">{{ group.about }}, <span{% if group.state_class == "s-fail" %} class="bad"{% endif %}>{{ group.state }}</span></span></div>
+    <div class="wk lane{{ loop.index0 % 6 }}">
+    <div class="ln group" data-worker-id="{{ group.id }}" data-row="{{ group.row }}">
+      <div class="l" title="{{ group.about }}, {{ group.state }}"><span class="st {{ group.state_class }}"><i></i></span><a class="name" href="/runners/{{ group.id }}" title="{{ group.name }}: {{ group.about }}, {{ group.state }}">{{ group.name }}</a><span class="facts">{% if !group.language.is_empty() %}<span class="lang {{ group.language }}">{{ group.language }}</span>{% endif %}{% if group.state_class != "s-done" %}<span{% if group.state_class == "s-fail" %} class="bad"{% else %} class="q"{% endif %}>{{ group.state }}</span>{% endif %}<span class="q n">{{ group.runs }}</span><span class="q n">{{ group.slots }}</span>{% if group.state_class == "s-done" %}<span class="q">{{ group.state }}</span>{% endif %}</span></div>
       <div class="p">
         {% if let Some(at) = group.hatched_from %}<i class="hatch" style="left:{{ at }}%"></i>{% endif %}
-        {% if let Some(story) = group.story %}<span class="story" style="{% if story.turn %}right{% else %}left{% endif %}:{{ story.at }}%" title="{{ story.text }}">{{ story.text }}</span>{% endif %}
+        {% if let Some(story) = group.story %}<span class="story" style="{{ story.style() }}" title="{{ story.text }}">{{ story.text }}</span>{% endif %}
         {% for round in group.service %}<a class="atomic-service-window" href="{{ round.href }}" style="{{ round.style() }}" title="{{ round.title }}" tabindex="-1" draggable="false"></a>{% endfor %}
       </div>
     </div>
-    {% let tint = loop.index0 % 6 %}
     {% for slot in group.rows %}
-    <div class="ln slot tint{{ tint }}" data-row="{{ slot.row }}">
-      <div class="l">{% if slot.id.is_empty() %}<span class="q w">{{ slot.words }}</span>{% else %}<span class="m" title="slot {{ slot.id }}">{{ slot.short }}</span><button type="button" class="cp" data-copy="{{ slot.id }}" title="Copy {{ slot.id }}">⧉</button>{% endif %}</div>
+    <div class="ln slot" data-row="{{ slot.row }}">
+      <div class="l">{% if slot.id.is_empty() %}<span class="q w" title="{{ slot.words }}{% if slot.words.starts_with("lent") %}: a worker lends a slot while a run waits for its children{% endif %}">{{ slot.words }}</span>{% else %}<span class="m" title="slot {{ slot.id }}">{{ slot.short }}</span><button type="button" class="cp" data-copy="{{ slot.id }}" title="Copy {{ slot.id }}" aria-label="Copy the id of this slot">⧉</button>{% endif %}</div>
       <div class="p">
         {% if let Some(at) = group.hatched_from %}<i class="hatch" style="left:{{ at }}%"></i>{% endif %}
         {% let bars = slot.bars %}{% include "invocations/partials/timeline_bars.html" %}
@@ -150,32 +203,24 @@
       </div>
     </div>
     {% endfor %}
+    </div>
     {% endfor %}
     {% if timeline.groups.is_empty() %}
-    <div class="ln"><div class="l"><span class="q w">{% if filters.is_empty() %}No worker process in this time{% else %}No worker had one of these runs{% endif %}</span></div><div class="p"></div></div>
+    <div class="ln"><div class="l"><span class="q w" title="{% if filters.is_empty() %}No worker process in this time{% else %}No worker had one of these runs{% endif %}">{% if filters.is_empty() %}No worker in this time{% else %}No worker had these runs{% endif %}</span></div><div class="p"></div></div>
     {% endif %}
     {% if !timeline.other_service.is_empty() %}
-    <div class="ln group">
-      <div class="l"><span class="q w">Atomic service, other processes</span></div>
+    <div class="ln">
+      <div class="l"><span class="q w" title="Atomic service, other processes">Atomic service, others</span></div>
       <div class="p">{% for round in timeline.other_service %}<a class="atomic-service-window" href="{{ round.href }}" style="{{ round.style() }}" title="{{ round.title }}" tabindex="-1" draggable="false"></a>{% endfor %}</div>
     </div>
     {% endif %}
   </div>
-  <div class="tl-key">
-    <span class="q">Status</span>
-    {% for (word, class) in timeline.paths.used %}<span class="lg"><i class="{{ class }}"></i>{{ word }}</span>{% endfor %}
-    <span class="lg"><i class="box b-cut"></i>cut off, its worker died</span>
-    <span class="lg"><i class="box b-off goes-on"></i>sleeps or waits, goes on later</span>
-    <span class="sp"></span>
-    <label class="lg" title="The lines join the status changes of a run, from worker to worker"><input type="checkbox" id="timeline-lines" checked> Lines</label>
-    <span class="lg"><i class="way"></i>one run</span>
-    <span class="lg"><i class="way w-event"></i>event</span>
-    <span class="lg"><i class="way w-trigger"></i>trigger</span>
-  </div>
-  <p class="q help">Click a bar or a point to see its run below. Point at it to follow the run over the workers. Drag over the time axis or an empty place to zoom in.{% if timeline.paths.left_out > 0 %} The {{ timeline.paths.left_out }} oldest runs have no points and lines: zoom in to see them.{% endif %}</p>
   <script type="application/json" id="timeline-paths">{{ timeline.paths.json()|safe }}</script>
 
   <div class="tl-hist">{% include "partials/histogram.html" %}</div>
-  <aside class="rl-panel tl-panel" id="run-panel" aria-label="The open run" hidden></aside>
+  </div></div>
+  </div>
+  <aside class="rl-panel" id="run-panel" aria-label="The open run" hidden></aside>
+  </div>
 </div>
 {% endblock %}

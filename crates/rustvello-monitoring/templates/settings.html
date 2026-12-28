@@ -1,70 +1,48 @@
 {% extends "base.html" %}
-{% block title %}Settings — Rustvello Monitor{% endblock %}
+{% block title %}Settings · Rustvello{% endblock %}
 {% block content %}
 <div class="dn">
   <div class="hd">
     <h1>Settings</h1>
-    <span class="f">{{ app_id }}, as this monitor was started; a worker with other settings uses its own</span>
+    <span class="f">of {{ app_id }}, as this monitor was started; a worker with other settings uses its own</span>
   </div>
 
-  <div class="set-cards">
-    <section class="cd" aria-label="Components">
-      <h2>Components <span class="q">and where they keep their data</span></h2>
-      <div class="tw">
-        <table class="t set-components">
-          <colgroup><col><col><col></colgroup>
-          <thead><tr><th>Component</th><th>Backend</th><th>State</th></tr></thead>
-          <tbody>
+  <div class="vw">
+    <div class="set-sides">
+      {% for side in sides %}
+      <div class="set-side">
+        {% if loop.first %}
+        <section class="cd">
+          <h2>Components <span class="q">and where they keep their data</span></h2>
+          <dl class="set-list set-parts">
             {% for row in components %}
-            <tr data-href="{{ row.href }}">
-              <td><a href="{{ row.href }}">{{ row.name }}</a></td>
-              <td>{{ row.backend }}</td>
-              {% if let Some(error) = row.error %}
-              <td title="{{ error }}"><span class="st s-fail bad"><i></i>refuses reads: {{ error }}</span></td>
-              {% else %}
-              <td><span class="st s-done"><i></i>answers</span></td>
-              {% endif %}
-            </tr>
+            <div class="set-row"><dt><a href="{{ row.href }}">{{ row.name }}</a></dt><dd>{{ row.backend }}</dd>{% if let Some(error) = row.error %}<dd class="set-state"><span class="st s-fail bad"><i></i>refuses reads: {{ error }}</span></dd>{% else %}<dd class="set-state"><span class="st s-done"><i></i>answers</span></dd>{% endif %}</div>
             {% endfor %}
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="cd" aria-label="Monitor">
-      <h2>Monitor</h2>
-      <dl class="kv">
-        <dt>Version</dt><dd>{{ version }}</dd>
-        <dt>Tasks</dt><dd><a href="/tasks">{{ tasks }} registered</a></dd>
-        <dt>Changes</dt>
-        {% if read_only %}
-        <dd title="Purge, rerun and cancel are disabled on this monitor">Read-only monitor: no purge, rerun or cancel</dd>
+          </dl>
+        </section>
         {% else %}
-        <dd title="Purge is on the pages of the queues, the state backend and the payloads">Allowed: rerun and cancel, and purge on the pages of the components</dd>
+        <section class="cd">
+          <h2>Monitor</h2>
+          <dl class="set-list set-facts">
+            <div class="set-row"><dt>Version</dt><dd class="n">{{ version }}</dd></div>
+            <div class="set-row"><dt>Tasks</dt><dd><a href="/tasks">{{ tasks }} registered</a></dd></div>
+            <div class="set-row"><dt>Changes</dt>{% if read_only %}<dd>Read-only monitor: no purge, rerun or cancel</dd>{% else %}<dd>Allowed: rerun and cancel, and purge on the pages of the components</dd>{% endif %}</div>
+          </dl>
+        </section>
         {% endif %}
-      </dl>
-    </section>
-
-    {% for group in groups %}
-    <section class="cd" aria-label="{{ group.title }}">
-      <h2>{{ group.title }}</h2>
-      <div class="tw">
-        <table class="t set-values">
-          <colgroup><col><col><col></colgroup>
-          <thead><tr><th>Setting</th><th>Value</th><th>Option</th></tr></thead>
-          <tbody>
+        {% for group in side %}
+        <section class="cd">
+          <h2>{{ group.title }}</h2>
+          <dl class="set-list">
             {% for setting in group.settings %}
-            <tr>
-              <td title="{{ setting.name }}">{{ setting.name }}</td>
-              <td title="{{ setting.value }}">{{ setting.value }}</td>
-              <td class="m q" title="{{ setting.option }}">{{ setting.option }}</td>
-            </tr>
+            <div class="set-row"><dt>{{ setting.name }}</dt><dd>{{ setting.value }}</dd><dd class="m q" title="Name of the option">{{ setting.option }}</dd></div>
             {% endfor %}
-          </tbody>
-        </table>
+          </dl>
+        </section>
+        {% endfor %}
       </div>
-    </section>
-    {% endfor %}
+      {% endfor %}
+    </div>
   </div>
 </div>
 {% endblock %}

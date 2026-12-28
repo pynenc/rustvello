@@ -5,6 +5,7 @@ use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
+use super::bars::holds;
 use super::*;
 use crate::runs::{RunIdentity, Segment, WaitReason};
 
@@ -168,6 +169,73 @@ fn bars_join_only_when_they_are_short_and_close() {
         runs,
         [("", ""), ("c", ""), ("d", "send_receipt"), ("e", "")]
     );
+}
+
+#[test]
+fn a_name_stands_in_its_bar_only_when_it_fits_whole() {
+    // A track is 1100 px wide: 9 % are 99 px, and a character has 6.3 px.
+    assert!(holds(9.0, "send_receipt"));
+    assert!(!holds(8.0, "send_receipt"));
+    assert!(holds(8.0, "send"));
+    // One percent of the window is 600 ms.
+    let layout = layout(
+        &one_slot(vec![
+            done("long", "s1", 1_000, 8_000),
+            done("short", "s1", 9_000, 12_000),
+        ]),
+        &scope(),
+    );
+    let bars = &layout.groups[0].rows[0].bars;
+    assert_eq!(bars[0].text, "send_receipt");
+    assert_eq!(bars[1].text, "", "a name is never cut");
+}
+
+#[test]
+fn the_tip_of_a_failed_attempt_has_the_first_line_of_its_error() {
+    let mut run = run(
+        "r",
+        "fetch_rates",
+        RunState::Failed,
+        vec![runs_at("s1", 1_000, 9_000, Outcome::Failed)],
+    );
+    let mut last = change("r", InvocationStatus::Failed, Some("s1"), 9_000);
+    last.message = Some("\nConnectionError: reset\nat line 3".to_owned());
+    run.history = vec![last];
+    let layout = layout(&one_slot(vec![run]), &scope());
+    let title = &layout.groups[0].rows[0].bars[0].title;
+    assert!(title.ends_with("\nConnectionError: reset"), "{title}");
+}
+
+#[test]
+fn the_legend_names_the_bars_that_are_no_status() {
+    let layout = layout(&after_a_death(), &scope());
+    let legend: Vec<(&str, usize)> = layout
+        .legend
+        .iter()
+        .map(|entry| (entry.word, entry.runs))
+        .collect();
+    assert_eq!(legend, [("Cut off", 2)]);
+}
+
+#[test]
+fn a_mark_without_room_is_moved_and_keeps_its_place() {
+    let failed = |id: &str, end: i64| {
+        run(
+            id,
+            "import_row",
+            RunState::Failed,
+            vec![runs_at("s1", end - 10, end, Outcome::Failed)],
+        )
+    };
+    // Dead at 30 s, and a failure 0.5 s later: less than the width of the mark.
+    let mut window = after_a_death();
+    window.runs.push(failed("late", 30_500));
+    let layout = layout(&window, &scope());
+    let (dead, fail) = (&layout.marks[0], &layout.marks[1]);
+    assert_eq!(dead.text, "✕");
+    assert_eq!(dead.long, "✕ worker 1 died", "for a wider track");
+    assert!((dead.left - dead.at).abs() < 1e-9);
+    assert!(fail.left > fail.at, "it stands beside the first one");
 }
 
 #[test]
@@ -373,15 +441,17 @@ fn lent_slots_share_rows() {
         .iter()
         .map(|row| (row.words.as_str(), row.bars.len()))
         .collect();
+    assert_eq!(rows, [("", 1), ("lent slots", 2), ("lent slot", 1),]);
+    let group = &layout.groups[0];
+    assert_eq!(group.about, "python, 1 slot, 4 runs");
     assert_eq!(
-        rows,
-        [
-            ("", 1),
-            ("lent slots, while a run waits for its children", 2),
-            ("lent slot", 1),
-        ]
+        (
+            group.language.as_str(),
+            group.slots.as_str(),
+            group.runs.as_str()
+        ),
+        ("python", "1 slot", "4 runs")
     );
-    assert_eq!(layout.groups[0].about, "python, 1 slot, 4 runs");
 }
 
 #[test]
@@ -497,7 +567,7 @@ fn only_the_longest_lines_get_a_row() {
     assert_eq!(waits.reasons[0].kind, "Rate limit");
     assert_eq!(waits.reasons[11].peak, 15);
     assert_eq!((waits.all.peak, waits.all.now), (120, 120));
-    assert_eq!(waits.all.what, "all reasons, peak 120 at 12:00:01");
+    assert_eq!(waits.all.what, "peak 120 at 12:00:01");
     assert!(waits.reasons.iter().all(|row| row.source.is_some()));
 }
 
@@ -634,7 +704,7 @@ fn the_points_of_a_run_lie_where_each_status_changed() {
     let layout = layout(&window, &scope());
     let head = layout.groups[0].row;
     let (first, second) = (layout.groups[0].rows[0].row, layout.groups[0].rows[1].row);
-    assert!(layout.callers, "the parent came from outside");
+    assert_eq!(layout.callers, 1, "only the parent came from outside");
     assert_eq!(
         points(&layout, "parent"),
         [
@@ -654,10 +724,20 @@ fn the_points_of_a_run_lie_where_each_status_changed() {
         ]
     );
     assert_eq!(layout.paths.runs[1].parent, Some(0));
-    let words: Vec<&str> = layout.paths.used.iter().map(|(word, _)| *word).collect();
+    let legend: Vec<(&str, usize)> = layout
+        .legend
+        .iter()
+        .map(|entry| (entry.word, entry.runs))
+        .collect();
     assert_eq!(
-        words,
-        ["Registered", "Running", "Success", "Failed", "Rerouted"]
+        legend,
+        [
+            ("Registered", 2),
+            ("Running", 2),
+            ("Success", 1),
+            ("Failed", 1),
+            ("Rerouted", 1)
+        ]
     );
 }
 
@@ -731,6 +811,18 @@ fn an_event_joins_the_run_that_emitted_it_and_the_run_it_started() {
     );
     assert_eq!(layout.emitted[0].text, "◆ order.paid");
     assert_eq!(layout.emitted[0].href, "/events/e1");
+    assert_eq!(
+        layout.emitted[0].event, "e1",
+        "a click opens it in the page"
+    );
+    let events: Vec<Option<&str>> = layout
+        .paths
+        .links
+        .iter()
+        .map(|link| link.event.as_deref())
+        .collect();
+    assert_eq!(events, [Some("e1"), Some("e1"), None]);
+    assert!(layout.paths.has("trigger") && !layout.paths.has("other"));
     assert!(layout.emitted[0].title.contains("it started 1 run"));
     let ends = |run| at(run).timestamp_millis();
     let links: Vec<_> = layout

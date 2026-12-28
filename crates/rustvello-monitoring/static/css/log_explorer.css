@@ -2,47 +2,77 @@
 
 /* The pasted text */
 .lx-form {
-  padding: 6px 12px 8px;
+  padding: 8px 12px 12px;
 }
 .lx-form label {
   display: block;
-  margin: 0 0 4px;
+  margin: 0 0 6px;
+}
+.lx-form label b {
+  font-weight: 600;
 }
 .lx-form textarea {
   display: block;
-  box-sizing: border-box;
   width: 100%;
-  padding: 6px 8px;
+  padding: 8px 10px;
   border: 1px solid var(--edge);
-  border-radius: 4px;
-  background: #fff;
+  border-radius: var(--r-s);
+  background: var(--card);
   color: var(--ink);
-  font-size: 12px;
+  font-size: var(--fs-s);
   line-height: 18px;
   resize: vertical;
 }
 .lx-form textarea:focus-visible {
-  outline: 2px solid #f28a5e;
-  outline-offset: -1px;
+  border-color: var(--sel);
+  outline: 1px solid var(--sel);
+  box-shadow: var(--halo);
 }
 .lx-form textarea::placeholder {
-  color: var(--off);
+  color: var(--faint);
+  opacity: 1;
 }
 .lx-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
-  margin-top: 6px;
+  gap: 8px;
+  margin-top: 8px;
 }
-.lx-actions > .q {
-  flex: 1 1 260px;
-  min-width: 0;
-  font-size: 11px;
+
+/* Before a log is pasted: what the page can read */
+.lx-forms {
+  margin: 0;
+}
+.lx-forms > div {
+  display: grid;
+  grid-template-columns: 136px minmax(0, 1fr);
+  gap: 0 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.lx-forms dt {
+  font-weight: 400;
+  color: var(--quiet);
+}
+.lx-forms dd {
+  margin: 0;
+  color: var(--quiet);
   overflow-wrap: anywhere;
+}
+.lx-forms b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.lx-foot {
+  margin: 0;
+  padding: 8px 12px;
 }
 
 /* A row per line: time, level, worker, run, message */
+.lx-card {
+  container: lines / inline-size;
+}
 .lx-lines {
   list-style: none;
   margin: 0;
@@ -52,22 +82,27 @@
   --time: 88px;
   display: grid;
   grid-template-columns:
-    var(--time) 58px minmax(0, 250px) minmax(0, 280px)
-    minmax(0, 1fr);
-  gap: 0 10px;
-  padding: 3px 12px 3px 9px;
+    var(--time) 68px minmax(0, 19fr) minmax(0, 24fr)
+    minmax(0, 57fr);
+  gap: 0 12px;
+  padding: 4px 12px 4px 9px;
   border-left: 3px solid transparent;
   border-bottom: 1px solid var(--line-soft);
+  line-height: 20px;
 }
 .dated .lx-line,
 .lx-line.dated {
-  --time: 136px;
+  --time: 132px;
 }
 .lx-line:last-child {
   border-bottom: 0;
 }
+.lx-line:not(.lx-head):hover {
+  background: var(--band);
+}
 .lx-head {
-  font-size: 11px;
+  color: var(--quiet);
+  font-size: var(--fs-s);
   border-bottom-color: var(--line);
 }
 .lx-line > * {
@@ -78,37 +113,52 @@
 }
 .lx-level {
   font-size: 11px;
+}
+.lx-level > span {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 3px;
   color: var(--quiet);
+  font-weight: 500;
+  line-height: 16px;
 }
 .lx-error {
   border-left-color: var(--fail);
 }
-.lx-error .lx-level {
-  color: var(--fail-text);
-  font-weight: 600;
+.lx-error .lx-level > span {
+  background: var(--fail-soft);
+  color: var(--fail-ink);
 }
 .lx-warning {
   border-left-color: var(--pend);
 }
-.lx-warning .lx-level {
-  color: #855000;
-  font-weight: 600;
+.lx-warning .lx-level > span {
+  background: var(--pend-soft);
+  color: var(--pend-ink);
 }
 .lx-debug .lx-message {
   color: var(--quiet);
 }
+/* These wrap: a name that is cut helps nobody */
 .lx-workers,
 .lx-run {
+  overflow-wrap: anywhere;
+}
+.lx-workers > .q {
+  display: inline-block;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.lx-task {
-  margin-left: 4px;
+  vertical-align: bottom;
 }
 .lx-mark {
   border-radius: 3px;
   padding: 0 2px;
+  margin: 0 2px 0 -2px;
+}
+.lx-line .st {
+  display: inline-flex;
 }
 .lx-plain .lx-message {
   grid-column: 1 / -1;
@@ -117,6 +167,7 @@
 
 /* The message */
 .lx-message {
+  font-size: var(--fs-s);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -134,6 +185,7 @@
 }
 .dn .log-entity-link {
   border-radius: 2px;
+  color: var(--link);
   text-decoration: underline dotted;
   text-underline-offset: 3px;
 }
@@ -141,7 +193,11 @@
   text-decoration: underline;
 }
 .status-token {
-  border-bottom: 2px solid;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--s-soft);
+  color: var(--s-ink);
+  font-weight: 500;
 }
 .lx-name {
   border-bottom: 1px dotted var(--off);
@@ -149,42 +205,101 @@
 .lx-none {
   color: var(--quiet);
 }
-.lx-chip,
+.dn .lx-chip,
 .lx-tag {
-  padding: 0 5px;
+  padding: 0 6px;
   border-radius: 3px;
   background: var(--band);
   font-family: var(--font-family);
   font-size: 11px;
-  line-height: 16px;
+  line-height: 18px;
+}
+.dn .lx-chip {
+  gap: 4px;
+  max-width: 100%;
+  white-space: normal;
+}
+.lx-line:hover :is(.lx-chip, .lx-tag) {
+  background: var(--line-soft);
 }
 .lx-tag {
   color: var(--quiet);
   white-space: nowrap;
 }
 
-/* The picture: timeline and histogram scroll together and stay under each other */
+/* The picture. The drawing grows with the page; its words are HTML over it, at
+   places in percent, so they keep their size. */
+.lx-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  margin: 0;
+  padding: 8px 12px 0;
+  list-style: none;
+  font-size: var(--fs-s);
+}
 .lx-wide {
-  min-width: 1000px;
+  min-width: 900px;
+}
+.lx-times {
+  position: relative;
+  height: 24px;
+  margin-top: 4px;
+  color: var(--quiet);
+  font-size: 11px;
+  line-height: 24px;
+}
+.lx-times > span {
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.lx .log-svg-container {
+  position: relative;
+  border-top: 1px solid var(--line);
 }
 .lx .log-svg-container svg {
   display: block;
+  width: 100%;
+  height: auto;
 }
-.lx .histogram-panel {
-  margin: 0;
-  border-width: 1px 0 0;
-  border-color: var(--line);
+.lx-grid {
+  stroke: var(--line);
+  stroke-width: 1px;
+  vector-effect: non-scaling-stroke;
+}
+.lx-label {
+  position: absolute;
+  left: 0;
+  /* 300 of the 1100 units of the drawing, see picture.rs */
+  width: 27.27%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  font-size: var(--fs-s);
+  line-height: 16px;
+}
+.lx-inner {
+  padding-left: 28px;
+}
+.lx-cut {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lx-label .lang {
+  flex: none;
+}
+.lx .hg {
+  border-top: 1px solid var(--line);
   border-radius: 0;
 }
-/* Room for the list of tasks beside the small drawing */
-.lx .histogram-layout {
-  min-height: 200px;
-}
-.lx .histogram-svg-container svg {
-  min-width: 0;
-}
 .lx .relation-line {
-  opacity: 0.6 !important;
+  stroke: var(--faint);
+  opacity: 0.5 !important;
 }
 
 /* One run, worker or task marked everywhere */
@@ -194,10 +309,18 @@
 }
 .lx a.cross-highlight,
 .lx .lx-mark.cross-highlight {
-  box-shadow: 0 0 0 1px var(--link);
+  box-shadow: 0 0 0 1px var(--sel);
 }
 .lx tr.cross-highlight a.cross-highlight {
   box-shadow: none;
+}
+.lx rect.invocation-highlight,
+.lx circle.invocation-highlight {
+  stroke: var(--sel);
+  stroke-width: 2;
+}
+.lx .lane-bg.runner-highlight {
+  fill: var(--sel) !important;
 }
 .lx.marking
   .log-svg-container
@@ -211,36 +334,40 @@
 
 /* What the lines name */
 .lx-references {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 0 12px;
-  align-items: start;
+  align-items: stretch;
+}
+.lx-references > .cd {
+  flex: 1 1 440px;
+  min-width: 0;
 }
 .lx-references .t {
-  min-width: 400px;
+  min-width: 420px;
 }
 .lx-references .c-id {
-  width: 104px;
+  width: 124px;
 }
 .lx-references .c-status {
-  width: 150px;
+  width: 128px;
 }
 .lx-references .c-link {
-  width: 72px;
+  width: 84px;
 }
 .lx-references .c-host {
-  width: 120px;
+  width: 34%;
 }
 .lx-references .c-process {
-  width: 66px;
+  width: 80px;
 }
 .lx-list {
   list-style: none;
   margin: 0;
-  padding: 4px 12px;
+  padding: 6px 12px 8px;
 }
 .lx-list li {
-  line-height: 22px;
+  line-height: 24px;
   overflow-wrap: anywhere;
 }
 
@@ -251,10 +378,12 @@
   right: 0;
   bottom: 0;
   z-index: 70;
-  width: 424px;
+  width: 440px;
+  max-width: 100%;
   max-height: none;
+  border-width: 0 0 0 1px;
   border-radius: 0;
-  box-shadow: 0 0 24px rgb(44 26 20 / 0.2);
+  box-shadow: var(--shadow);
 }
 .lx .rl-panel:focus {
   outline: none;
@@ -265,9 +394,9 @@
 }
 
 /* No room for five columns: the message goes under the rest */
-@media (max-width: 1180px) {
+@container lines (max-width: 1100px) {
   .lx-line {
-    grid-template-columns: var(--time) 58px minmax(0, 2fr) minmax(0, 3fr);
+    grid-template-columns: var(--time) 68px minmax(0, 2fr) minmax(0, 3fr);
   }
   .lx-message {
     grid-column: 1 / -1;
@@ -276,8 +405,8 @@
     display: none;
   }
 }
-@media (max-width: 640px) {
-  .lx-head {
+@container lines (max-width: 640px) {
+  .lx-line.lx-head {
     display: none;
   }
   .lx-line {
@@ -285,12 +414,13 @@
     flex-wrap: wrap;
     gap: 0 8px;
   }
-  .lx-workers,
-  .lx-run {
-    max-width: 100%;
-  }
   .lx-message {
     flex: 1 0 100%;
+  }
+}
+@media (max-width: 640px) {
+  .lx-forms > div {
+    grid-template-columns: minmax(0, 1fr);
   }
   .lx .rl-panel {
     left: 0;

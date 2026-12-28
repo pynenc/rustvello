@@ -6,14 +6,13 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 
 use regex::Regex;
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::status::{InvocationStatus, ALL_STATUSES};
 
 use super::refs::{self, Target, Token};
 use super::resolve::{Known, KnownRun};
 use crate::navigation::{MonitoringDestination, MonitoringLink, MonitoringScope};
 use crate::runs::words;
 use crate::util::escape::xml_escape;
-use crate::util::status_colors::hex_color;
 
 /// What the page says about an id that the store does not have.
 pub const NOT_STORED: &str = "not stored here";
@@ -55,7 +54,15 @@ pub fn message_html(message: &str, known: &Known, own_run: Option<&str>) -> Stri
     html
 }
 
-/// Plain text, with a coloured line under each status in it.
+/// The CSS class of a status word, for marks that know only the word.
+pub fn status_class(word: &str) -> &'static str {
+    ALL_STATUSES
+        .iter()
+        .find(|status| words::status(**status) == word)
+        .map_or("s-off", |status| words::status_class(*status))
+}
+
+/// Plain text, with each status in it in the colour of the status.
 fn push_text(html: &mut String, text: &str) {
     let mut at = 0;
     for found in status_token_re().captures_iter(text) {
@@ -68,8 +75,8 @@ fn push_text(html: &mut String, text: &str) {
         html.push_str(&xml_escape(&text[at..whole.start()]));
         let _ = write!(
             html,
-            r#"<span class="status-token" style="border-color:{}">{}</span>"#,
-            hex_color(&status),
+            r#"<span class="status-token {}">{}</span>"#,
+            words::status_class(status),
             xml_escape(whole.as_str()),
         );
         at = whole.end();
@@ -149,9 +156,9 @@ fn push_chip(html: &mut String, run: &KnownRun) {
     let task = run.task.to_string();
     let _ = write!(
         html,
-        r#" <span class="lx-chip st" title="Status now, and task: {task}"><i style="background:{color}"></i>{word} <span class="q">{short}</span></span>"#,
+        r#" <span class="lx-chip st {class}" title="Status now, and task: {task}"><i></i>{word} <span class="q">{short}</span></span>"#,
         task = xml_escape(&task),
-        color = hex_color(&run.status),
+        class = words::status_class(run.status),
         word = words::status(run.status),
         short = xml_escape(words::task(&task)),
     );

@@ -8,25 +8,30 @@ the backend your app already uses and needs no other service.
 
 ## The pages
 
-| Menu        | What it shows                                                                        |
-| ----------- | ------------------------------------------------------------------------------------ |
-| Overview    | What is wrong now, what waits and why, what runs, the workers                        |
-| Runs        | All runs of a time range, those that need a look first                               |
-| Timeline    | What each worker did at each moment, and why the other runs waited                   |
-| Tasks       | Each task: runs by state, how long an attempt takes, how long runs wait              |
-| Workflows   | Workflow types and their runs, with their children                                   |
-| Queues      | What is queued in each queue                                                         |
-| Rate limits | The line of each [rate limit](#rate-limits)                                          |
-| Workers     | Worker processes and their slots                                                     |
-| Events      | [Events and the runs they triggered](#event-investigation)                           |
-| Logs        | Paste a block of logs; it finds the runs and workers in it ([Logging](logging.md))   |
-| System      | Settings, orchestrator, atomic service, state backend and [payloads](../payloads.md) |
+| Menu                                        | What it shows                                                                      |
+| ------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Overview                                    | What is wrong now, what waits and why, what runs, the workers                      |
+| Runs                                        | All runs of a time range, those that need a look first                             |
+| Timeline                                    | What each worker did at each moment, and why the other runs waited                 |
+| Tasks                                       | Each task: runs by state, how long an attempt takes, how long runs wait            |
+| Workflows                                   | Workflow types and their runs, with their children                                 |
+| Queues                                      | What is queued in each queue                                                       |
+| Rate limits                                 | The line of each [rate limit](#rate-limits)                                        |
+| Workers                                     | Worker processes and their slots                                                   |
+| Events                                      | [Events and the runs they triggered](#event-investigation)                         |
+| Logs                                        | Paste a block of logs; it finds the runs and workers in it ([Logging](logging.md)) |
+| Settings                                    | The settings of the app and of each task                                           |
+| Orchestrator, Atomic service, State backend | What these parts of the app store and do now                                       |
+| Payloads                                    | Large arguments and results that are stored apart ([more](../payloads.md))         |
 
-A monitor can show several apps. Switch between them with **app** at the right of the menu.
+The menu at the left shows all pages. **Smaller menu** at its bottom leaves only the icons; on a
+narrow window that happens by itself. A monitor can show several apps: switch between them at the
+bottom of the menu. The monitor loads nothing from the internet, so it also works in a closed
+network.
 
 ### Time range
 
-Overview, Runs, Timeline and Tasks show one time range. Choose it at the right of the menu bar:
+Overview, Runs, Timeline and Tasks show one time range. Choose it at the top right of the page:
 the last minute up to the last week, or two dates. It starts with the last 15 minutes, and it
 stays when you go from one of these pages to another. All times are UTC.
 
@@ -171,12 +176,21 @@ the changes of one run from row to row, so you can follow it: submitted outside 
 taken by a worker, cut off, queued again, finished at another worker. Orange lines go from the run
 that emitted an event to the event, and to the runs it started. Purple lines go from a run to the
 runs that a trigger started because of it. Point at a bar or a point to see the whole way of that
-run. With more than 150 runs, only the run you point at or open has lines. The box **Lines** hides
+run. With more than 600 runs, only the run you point at or open has lines. The box **Lines** hides
 them.
 
-**Click a bar or a point** to see the run below the rows, without leaving the page: its history,
-arguments, result, error, options and family tree. Point at a run in the family tree to see it in
-the rows. Escape closes it. The address keeps the open run, so a link opens the same view.
+**Click a bar or a point** to open the run in a panel, without leaving the page: its history,
+arguments, result, error, options and family tree. The rest of the timeline turns pale, so the run
+stands out. Point at a line of the history to see that moment in the rows, or at a run in the family
+tree to see that run. The panel stands at the right; drag its edge to make it wider, or move it
+below the rows with the button at its top. The browser remembers both. Click an event to open it the
+same way, with the runs it started. The address keeps what is open, so a link opens the same view.
+
+With the keyboard: J and K go to the next and the previous run, + and - zoom, the arrows left and
+right move in time, Escape closes the panel.
+
+**The status names above the rows** are the legend, with the number of runs in each. Click one to
+hide or show it. **?** explains the signs, the mouse and the keys.
 
 These rows at the top explain the rest:
 
@@ -195,8 +209,8 @@ shows the same view.
 
 The chart counts the runs that were registered, taken or running in each stretch of time, stacked
 by task. It stands below the timeline, on the page of a workflow type (the latest three runs, up
-to ten) and in **Logs** for the runs of the pasted text. Up to 12 tasks have a colour; the others
-are "Other". Point at a bar to see its numbers, click it to list its runs.
+to ten) and in **Logs** for the runs of the pasted text. Up to 8 tasks have a colour, always the same
+one for a task; the others are "Other". It has the same time axis as the rows above it. Point at a bar to see its numbers, click it to list its runs.
 
 ### Logs
 

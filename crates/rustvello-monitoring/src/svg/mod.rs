@@ -12,7 +12,6 @@ pub mod elements;
 pub mod lane;
 pub mod lane_assign;
 pub mod models;
-pub mod rate_chart;
 pub mod rate_waits;
 pub mod render;
 pub mod render_axis;

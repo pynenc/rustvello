@@ -160,9 +160,9 @@ mod tests {
             embedded_asset_count() >= 7,
             "css, js and logo are compiled in"
         );
-        let (css, mime) = embedded_asset("css/rustvello.css").expect("stylesheet");
+        let (css, mime) = embedded_asset("css/dense.css").expect("stylesheet");
         assert_eq!(mime, "text/css");
-        assert!(std::str::from_utf8(css).expect("utf8").contains("--nav-bg"));
+        assert!(std::str::from_utf8(css).expect("utf8").contains("--link"));
         let (_, mime) = embedded_asset("js/monitoring.js").expect("script");
         assert!(mime.contains("javascript"), "{mime}");
         let (_, mime) = embedded_asset("/logo.png").expect("leading slash tolerated");

@@ -26,12 +26,14 @@ use rustvello_proto::rate::RateLimitBy;
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
 use crate::navigation::{MonitoringDestination, MonitoringLink, MonitoringScope, TimeWindow};
+use crate::routes::calls::full_time;
 use crate::routes::invocations::{
     load_steps_around, load_waits_for, NextStep, StepsAround, WaitsFor,
 };
 use crate::routes::payloads::PayloadView;
 use crate::routes::rate_limits::{limit_in_words, load_run_rate_wait, RunRateWait};
-use crate::runs::why::{self, planned, why, Facts, Origin};
+use crate::runs::table::state_reason;
+use crate::runs::why::{self, planned, Facts, Origin};
 use crate::runs::{
     self, begins_attempt, history_note, words, Activity, Run, RunIdentity, RunState, RunWindow,
     Segment, WaitReason,
@@ -58,8 +60,6 @@ const ARGUMENTS_CHARS: usize = 60;
 const FINEST: f64 = 0.1;
 /// Percent of the life bar that one character of a label needs, at its smallest width.
 const LABEL_CHAR: f64 = 0.62;
-/// Pixels of the bar behind the longest stay.
-const STAY_WIDTH: f64 = 92.0;
 /// Times below the life bar, at equal distances.
 const MARKS: i32 = 7;
 const EXTERNAL_RUNNER: &str = "ExternalRunner";
@@ -142,9 +142,13 @@ struct StateRow {
     class: &'static str,
     stored: String,
     time: String,
+    /// The whole date and time.
+    time_full: String,
     stayed: String,
-    /// Class and width in pixels.
-    bar: Option<(&'static str, String)>,
+    /// Percent of the longest stay; the last state of a run that ended has none.
+    bar: Option<String>,
+    /// A new attempt begins here.
+    begins: bool,
     worker: Option<WorkerCell>,
     why: String,
     /// The whole note, when the text is shorter.
@@ -158,6 +162,8 @@ struct WorkerCell {
     host: String,
     place: String,
     title: String,
+    /// The slot and its thread, for the title of the short id.
+    slot: String,
     /// A caller has no page of its own.
     has_page: bool,
 }
@@ -819,14 +825,13 @@ impl Found {
                     ("end".to_owned(), None)
                 } else {
                     let share = if longest > 0.0 {
-                        seconds / longest
+                        seconds / longest * 100.0
                     } else {
                         0.0
                     };
-                    let width = format!("{:.0}", (share * STAY_WIDTH).max(1.0));
-                    (words::duration(seconds), Some((bar_class(status), width)))
+                    (words::duration(seconds), Some(percent(share)))
                 };
-                let why = why(run, index, &facts);
+                let why = state_reason(run, index, &facts);
                 StateRow {
                     gap: if index == FIRST_STATES + left_out {
                         left_out
@@ -838,8 +843,12 @@ impl Found {
                     class: words::status_class(status),
                     stored: format!("{status:?}"),
                     time: words::clock_ms(time_of(entry), run.submitted),
+                    time_full: full_time(time_of(entry)),
                     stayed,
                     bar,
+                    begins: status == InvocationStatus::Running
+                        && index > 0
+                        && why::attempt(run, index) > why::attempt(run, index - 1),
                     worker: runner_of(entry).map(|id| self.worker_cell(id)),
                     why_title: entry.message.clone().unwrap_or_else(|| why.clone()),
                     why,
@@ -872,6 +881,7 @@ impl Found {
                 title: format!("{id}: no record of this worker"),
                 host: String::new(),
                 place: String::new(),
+                slot: format!("Slot {id}"),
                 has_page: true,
                 short,
                 id,
@@ -879,9 +889,9 @@ impl Found {
         };
         let is_caller = context.runner_cls == EXTERNAL_RUNNER;
         let place = if is_caller {
-            format!("· {} · the caller", context.pid)
+            format!("· {}, the caller", context.pid)
         } else {
-            format!("· {} · thread {}", context.pid, context.thread_id)
+            format!("· {}", context.pid)
         };
         let parent = context
             .parent_runner_id
@@ -897,6 +907,7 @@ impl Found {
             ),
             host: context.hostname.clone(),
             place,
+            slot: format!("Slot {id}, thread {}", context.thread_id),
             has_page: !is_caller,
             short,
             id,
@@ -1308,15 +1319,6 @@ fn times(start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<Mark> {
             }
         })
         .collect()
-}
-
-/// The colour of the bar behind a state.
-fn bar_class(status: InvocationStatus) -> &'static str {
-    match status {
-        InvocationStatus::Running => "b-run",
-        InvocationStatus::Pending => "b-taken",
-        _ => "b-wait",
-    }
 }
 
 fn value_of(name: &str, payload: &Payload) -> Value {

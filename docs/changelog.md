@@ -16,7 +16,9 @@ No stored data has to be migrated.
   stayed, on which worker and why.
 - **Timeline** shows every change of status as a point, and lines that follow a run from worker to
   worker, from a parent to its children, and from an event or a trigger to the runs it started.
-  Click a bar to see the run below the rows, with its family tree. A line **Waiting** shows how
+  Click a bar or a point to open the run in a panel at the right or below, with its history,
+  arguments and family tree; the rest turns pale. A click on an event opens the event. J and K go
+  from run to run. A line **Waiting** shows how
   many runs waited at each moment. Open it to see one line per reason: each rate limit and key,
   each queue, places, sleeps, signals and next attempts.
 - **Logs** links more: ids on their own in a message, lists of ids, events, JSON lines and lines of
@@ -24,9 +26,14 @@ No stored data has to be migrated.
   page.
 - **Tasks** shows, for each task, its runs by state, the usual and the longest time of an
   attempt, and how long runs wait.
-- **One time range** for these pages, in the menu bar. It stays when you change the page.
-- The menu is one line. Orchestrator, atomic service, state backend, payloads and the new
-  **Settings** page are under **System**.
+- **Task occupancy** has the time axis of the timeline above it, and each task keeps its colour.
+- **One time range** for these pages, at the top right. It stays when you change the page.
+- **The menu** stands at the left and shows all pages, with a new page **Settings**. It can shrink to
+  icons.
+- **All pages have one look**, made for many rows on a screen: the same tables, names, colours of a
+  status and sizes everywhere. Nothing is cut without its full text on hover.
+- **It works without internet.** Styles, scripts and icons come from the monitor itself; before,
+  three libraries came from other servers.
 - Addresses and JSON routes from before still work.
 
 See [Monitoring](monitoring/index.md), or try it with `make monitor-demo` in the repository.

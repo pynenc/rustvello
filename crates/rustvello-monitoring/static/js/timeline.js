@@ -1,21 +1,94 @@
-// The timeline page: the points and lines of the runs, the run that is open below,
-// tips, dragging to zoom, the open waiting rows.
+// The timeline page: the points and lines of the runs, names beside short bars, the
+// run or event that is open in the panel, tips, zoom, keys, the open waiting rows.
 // The page works without it; every bar is a link.
 (function (global) {
   "use strict";
 
   var OPEN_KEY = "rustvello.timeline.waiting";
+  var LINES_KEY = "rustvello.timeline.lines";
+  // The time before zooming, for "Reset".
+  var BEFORE_KEY = "rustvello.timeline.before";
+  var RANGE_KEYS = ["time_range", "start_date", "end_date"];
   // Less than this is a click with an unsteady hand.
   var DRAG_PX = 4;
-  var LINES_KEY = "rustvello.timeline.lines";
   // With more runs the lines of all of them hide the bars: only the run that is
   // pointed at or open has lines then.
-  var MAX_LINES = 150;
-  var DOT = 3.2;
-  // How far from a point the mouse may be.
-  var NEAR_PX = 6;
-  // The drawing is a little wider than the track, for the points at its ends.
-  var EDGE = 5;
+  var MAX_LINES = 600;
+  // Children whose lines are drawn with the open run.
+  var MAX_KIN = 200;
+  var DOT = 4;
+  // How far from a point the mouse may be; on a bar it must be on the point.
+  var NEAR_PX = 7;
+  var ON_PX = 5;
+  // The drawing of the points is a little wider than the track, for its ends.
+  var EDGE = 6;
+  // Room for the point where a run starts, and between a bar and a name beside it.
+  var INDENT = 9;
+  var BESIDE = 7;
+  // Runs in the list of one place.
+  var MAX_PICK = 40;
+  var SVG = "http://www.w3.org/2000/svg";
+
+  // Bars whose words are not the name of their status.
+  var CHIP_OF = {
+    "Failed, retry follows": "Retry",
+    "Sleeps or waits, goes on later": "Goes on later",
+    "Cut off, its worker died": "Cut off",
+    "No sign of life": "Cut off",
+  };
+  // Many short runs in one bar have the colour of most of them.
+  var CHIP_OF_MANY = {
+    "b-done": "Success",
+    "b-fail": "Failed",
+    "b-run": "Running",
+    "b-taken": "Pending",
+    "b-cut": "Cut off",
+    "b-part": "Goes on later",
+  };
+  var PILL_OF = {
+    "b-done": "s-done",
+    "b-fail": "s-fail",
+    "b-run": "s-run",
+    "b-taken": "s-pend",
+    "b-cut": "s-cut",
+    "b-part": "s-paus",
+    "b-wait": "s-wait",
+  };
+
+  function element(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function stored(key) {
+    try {
+      return global.sessionStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  }
+  function store(key, value) {
+    try {
+      if (value === null) global.sessionStorage.removeItem(key);
+      else global.sessionStorage.setItem(key, value);
+    } catch (_) {
+      // No storage: the choice holds for this page only.
+    }
+  }
+  function shortId(id) {
+    return id.length > 9 ? id.slice(0, 4) + "…" + id.slice(-4) : id;
+  }
+  function took(ms) {
+    if (ms < 1) return "<1 ms";
+    if (ms < 1000) return Math.round(ms) + " ms";
+    if (ms < 60000) return (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + " s";
+    if (ms < 5400000) return (ms / 60000).toFixed(1) + " min";
+    return (ms / 3600000).toFixed(1) + " h";
+  }
+  function here() {
+    return new URL(global.location.href);
+  }
 
   function start() {
     var box = document.getElementById("timeline-container");
@@ -23,6 +96,7 @@
     var axis = box.querySelector(".axis .p");
     var from = Date.parse(box.dataset.timelineStart);
     var to = Date.parse(box.dataset.timelineEnd);
+    var panel = document.getElementById("run-panel");
 
     // --- Places and times ---------------------------------------------------
 
@@ -39,15 +113,18 @@
       return new Date(ms).toISOString().slice(0, 23);
     }
     function clock(ms) {
-      return new Date(ms).toISOString().slice(11, 23) + " UTC";
+      return new Date(ms).toISOString().slice(11, 23);
+    }
+    function between(left, right) {
+      return (
+        clock(left) + " to " + clock(right) + " UTC, " + took(right - left)
+      );
     }
 
-    var over = document.createElement("div");
-    over.className = "over";
+    var over = element("div", "over");
     box.appendChild(over);
     function area(className) {
-      var node = document.createElement("i");
-      node.className = className;
+      var node = element("i", className);
       node.hidden = true;
       over.appendChild(node);
       return node;
@@ -58,22 +135,87 @@
       node.hidden = false;
     }
 
+    // --- The time under the mouse, here and in the chart below ----------------
+
+    var cursor = area("cursor");
+    var flag = element("b", "at");
+    flag.hidden = true;
+    axis.appendChild(flag);
+
+    function cursorAt(ms) {
+      if (ms === null || isNaN(ms) || to <= from || ms < from || ms > to) {
+        cursor.hidden = true;
+        flag.hidden = true;
+        return;
+      }
+      var part = (ms - from) / (to - from);
+      put(cursor, part, part);
+      flag.textContent = clock(ms);
+      flag.hidden = false;
+      var x = part * width - flag.offsetWidth / 2;
+      flag.style.left =
+        Math.max(0, Math.min(width - flag.offsetWidth, x)) + "px";
+    }
+    var toTell;
+    var telling = 0;
+    function tellTime(ms) {
+      toTell = ms;
+      cursorAt(ms);
+      if (telling) return;
+      telling = global.requestAnimationFrame(function () {
+        telling = 0;
+        document.dispatchEvent(
+          new CustomEvent("rustvello:time", {
+            detail: { ms: toTell, source: "timeline" },
+          }),
+        );
+      });
+    }
+    document.addEventListener("rustvello:time", function (event) {
+      var detail = event.detail || {};
+      if (detail.source !== "timeline")
+        cursorAt(typeof detail.ms === "number" ? detail.ms : null);
+    });
+
     // --- Tip ----------------------------------------------------------------
 
-    var tip = document.createElement("div");
-    tip.className = "tl-tip";
+    var tip = element("div", "tl-tip");
     tip.hidden = true;
     document.body.appendChild(tip);
-    var pointed = null;
 
-    function placeTip(x, y) {
-      var left = Math.min(x + 12, global.innerWidth - tip.offsetWidth - 8);
-      var top = y + 16;
-      if (top + tip.offsetHeight > global.innerHeight - 8)
-        top = y - tip.offsetHeight - 10;
-      tip.style.left = Math.max(8, left) + "px";
-      tip.style.top = Math.max(8, top) + "px";
+    function placeAt(node, x, y) {
+      var left = Math.min(x + 14, global.innerWidth - node.offsetWidth - 8);
+      var top = y + 18;
+      if (top + node.offsetHeight > global.innerHeight - 8)
+        top = y - node.offsetHeight - 12;
+      node.style.left = Math.max(8, left) + "px";
+      node.style.top = Math.max(8, top) + "px";
     }
+    function pill(word, className) {
+      var node = element("span", "pill " + className);
+      node.append(element("i"), word);
+      return node;
+    }
+    // { pill: [word, class], title, id, lines, bad, hint }
+    function card(what, x, y) {
+      tip.replaceChildren();
+      var head = element("p", "head");
+      if (what.pill) head.appendChild(pill(what.pill[0], what.pill[1]));
+      if (what.title) head.appendChild(element("b", "", what.title));
+      if (what.id) head.appendChild(element("span", "id", shortId(what.id)));
+      if (head.firstChild) tip.appendChild(head);
+      (what.lines || []).forEach(function (line, index) {
+        if (line) tip.appendChild(element("p", index ? "q" : "", line));
+      });
+      if (what.bad) tip.appendChild(element("p", "bad", what.bad));
+      if (what.hint) tip.appendChild(element("p", "hint", what.hint));
+      // A click opened the panel and the rows moved under the pointer: no new tip
+      // before the reader looks elsewhere.
+      if (Date.now() < quietUntil) return;
+      tip.hidden = false;
+      placeAt(tip, x, y);
+    }
+    var quietUntil = 0;
     function hideTip() {
       tip.hidden = true;
       pointAt(null);
@@ -85,40 +227,63 @@
         if (node.matches("a")) node.setAttribute("aria-label", node.title);
         node.removeAttribute("title");
       }
-      return node.dataset.tip || "";
+      return (node.dataset.tip || "").split("\n");
     }
-    function showTip(node, x, y, withTime) {
+    function barClass(node) {
+      return node.classList[1] || "";
+    }
+    // The lines of a bar: task; state and how long; from and to; worker; error.
+    function cardOfBar(node) {
       var words = wordsOf(node);
-      if (withTime) words += "\n" + clock(timeAt(share(x)));
-      if (tip.textContent !== words) tip.textContent = words;
-      tip.hidden = false;
-      placeTip(x, y);
-    }
-    function barsOf(id) {
-      return box.querySelectorAll(
-        '.bar[data-invocation-id="' + CSS.escape(id) + '"]',
-      );
-    }
-    // Every stretch of one run is marked together, on all workers, with its lines.
-    function pointAt(id) {
-      id = id || null;
-      if (pointed === id) return;
-      box.querySelectorAll(".bar.same").forEach(function (bar) {
-        bar.classList.remove("same");
+      var state = node.dataset.state;
+      var lasted = words[1] || "";
+      if (lasted.startsWith(state + ", "))
+        lasted = lasted.slice(state.length + 2);
+      var worker = words.find(function (line, index) {
+        return index > 2 && line.startsWith("worker ");
       });
-      pointed = id;
-      if (id)
-        barsOf(id).forEach(function (bar) {
-          bar.classList.add("same");
-        });
-      drawChosen();
-      markTree(id);
+      var rest = words.slice(3).filter(function (line) {
+        return line !== worker;
+      });
+      return {
+        pill: [
+          state,
+          node.classList.contains("again")
+            ? "s-retry"
+            : PILL_OF[barClass(node)] || "s-off",
+        ],
+        title: words[0],
+        id: node.dataset.invocationId,
+        lines: [
+          state === "Waiting" ? lasted : (words[2] || "") + ", " + lasted,
+          state === "Waiting" ? words[2] : "",
+          worker,
+        ],
+        bad: rest.join(" "),
+        hint: "click for details",
+      };
     }
-    function markRun(node) {
-      pointAt(node.dataset.invocationId);
+    function cardOfOther(node, x) {
+      var words = wordsOf(node);
+      var last = words[words.length - 1];
+      var hint = "";
+      if (last === "Click to zoom in") {
+        hint = "click to zoom in";
+        words.pop();
+      } else if (node.dataset.invocationId || node.dataset.eventId) {
+        hint = "click for details";
+      }
+      var lines = words.slice(1);
+      if (node.closest(".strip")) lines = [clock(timeAt(share(x))) + " UTC"];
+      return { title: words[0], lines: lines, hint: hint };
+    }
+    function cardOf(node, x) {
+      return node.matches(".bar[data-invocation-id]")
+        ? cardOfBar(node)
+        : cardOfOther(node, x);
     }
 
-    // --- Points and lines ---------------------------------------------------
+    // --- Runs, events and what joins them ------------------------------------
 
     var data = { statuses: [], tasks: [], runs: [], links: [] };
     try {
@@ -135,56 +300,285 @@
       children.get(run.parent).push(index);
     });
     var linksOf = new Map();
+    var linksOfEvent = new Map();
+    function join(map, key, link) {
+      if (key === undefined) return;
+      if (!map.has(key)) map.set(key, new Set());
+      map.get(key).add(link);
+    }
     data.links.forEach(function (link) {
-      [link.from.run, link.to.run].forEach(function (run) {
-        if (run === undefined) return;
-        if (!linksOf.has(run)) linksOf.set(run, new Set());
-        linksOf.get(run).add(link);
-      });
+      join(linksOf, link.from.run, link);
+      join(linksOf, link.to.run, link);
+      join(linksOfEvent, link.event, link);
     });
 
-    var SVG = "http://www.w3.org/2000/svg";
-    var drawing = document.createElementNS(SVG, "svg");
-    drawing.setAttribute("class", "ways");
-    drawing.setAttribute("aria-hidden", "true");
-    var everyone = document.createElementNS(SVG, "g");
-    everyone.setAttribute("class", "everyone");
-    var chosenOnes = document.createElementNS(SVG, "g");
-    drawing.append(everyone, chosenOnes);
-    box.appendChild(drawing);
+    // The bars by row, with what does not change: places in percent, names.
+    var rows = [];
+    var barsById = new Map();
+    box.querySelectorAll(".ln[data-row]").forEach(function (row) {
+      var bars = Array.from(row.querySelectorAll(".bar"), function (node) {
+        var id = node.dataset.invocationId;
+        if (id && !barsById.has(id)) barsById.set(id, []);
+        if (id) barsById.get(id).push(node);
+        var many = node.classList.contains("many");
+        return {
+          node: node,
+          left: parseFloat(node.style.left) / 100,
+          width: parseFloat(node.style.width) / 100,
+          name: many
+            ? ""
+            : (node.dataset.taskKey || "").split("::").pop().split(".").pop(),
+          chip: many
+            ? CHIP_OF_MANY[barClass(node)]
+            : CHIP_OF[node.dataset.state] || node.dataset.state,
+          alsoFailed: node.classList.contains("has-fail"),
+          away: false,
+          beside: null,
+          look: "",
+        };
+      });
+      bars.sort(function (a, b) {
+        return a.left - b.left;
+      });
+      var cross = row.querySelector(".cross");
+      rows.push({
+        key: Number(row.dataset.row),
+        node: row,
+        bars: bars,
+        cross: cross ? parseFloat(cross.style.left) / 100 : null,
+      });
+    });
+    function barsOf(id) {
+      return barsById.get(id) || [];
+    }
+
+    // --- Names, times and marks that never lie on each other -------------------
+
+    var pen = document.createElement("canvas").getContext("2d");
+    var family = global.getComputedStyle(box).fontFamily;
+    var widths = new Map();
+    function widthOf(text) {
+      var known = widths.get(text);
+      if (known === undefined) {
+        pen.font = "500 11px " + family;
+        known = Math.ceil(pen.measureText(text).width) + 1;
+        widths.set(text, known);
+      }
+      return known;
+    }
+
+    // A name stands in its bar between two points, else beside the bar, else only in
+    // the tip. `dots` are the places of the points of the row, from left to right.
+    function placeName(bar, next, dots, first) {
+      var left = bar.left * width;
+      var right = left + Math.max(2, bar.width * width);
+      var need = widthOf(bar.name);
+      var at = left + INDENT;
+      var index = first;
+      while (index < dots.length && dots[index] < right - ON_PX) {
+        if (dots[index] - ON_PX - 1 >= at + need) break;
+        if (dots[index] > left + ON_PX) at = dots[index] + ON_PX + 2;
+        index += 1;
+      }
+      if (at + need + ON_PX <= right) return ["in", Math.round(at - left)];
+      while (index < dots.length && dots[index] <= right + 1) index += 1;
+      var limit = Math.min(
+        next,
+        index < dots.length ? dots[index] - ON_PX : Infinity,
+        width,
+      );
+      if (right + BESIDE + 6 + need <= limit - 2)
+        return ["beside", Math.round(right + BESIDE)];
+      if (INDENT + need + ON_PX <= right - left) return ["in", INDENT];
+      return ["", 0];
+    }
+    function writeName(bar, place) {
+      var look = place[0] + place[1];
+      if (look === bar.look) return;
+      bar.look = look;
+      bar.node.textContent = place[0] === "in" ? bar.name : "";
+      bar.node.style.textIndent = place[0] === "in" ? place[1] + "px" : "";
+      if (place[0] === "beside") {
+        if (!bar.beside) {
+          bar.beside = element("span", "nm", bar.name);
+          bar.node.after(bar.beside);
+        }
+        bar.beside.style.left = place[1] + "px";
+        bar.beside.hidden = false;
+      } else if (bar.beside) {
+        bar.beside.hidden = true;
+      }
+    }
+    function writeNames() {
+      rows.forEach(function (row) {
+        if (!row.bars.length) return;
+        var dots = (byRow.get(row.key) || []).map(function (dot) {
+          return dot.x;
+        });
+        var first = 0;
+        var shown = row.bars.filter(function (bar) {
+          return !bar.away;
+        });
+        shown.forEach(function (bar, index) {
+          if (!bar.name) return;
+          var left = bar.left * width;
+          while (first < dots.length && dots[first] < left - 1) first += 1;
+          var next = shown[index + 1] ? shown[index + 1].left * width : width;
+          if (row.cross !== null && row.cross * width > left)
+            next = Math.min(next, row.cross * width - 6);
+          writeName(bar, placeName(bar, next, dots, first));
+        });
+        row.bars.forEach(function (bar) {
+          if (bar.away && bar.beside) {
+            bar.beside.hidden = true;
+            bar.look = "";
+          }
+        });
+      });
+    }
+
+    var ticks = Array.from(axis.querySelectorAll(".ax"), function (node) {
+      return { node: node, left: parseFloat(node.style.left) / 100 };
+    });
+    function thinTicks() {
+      var free = -Infinity;
+      ticks.forEach(function (tick) {
+        var need = widthOf(tick.node.textContent);
+        var left = tick.left * width;
+        if (tick.node.classList.contains("last")) left -= need;
+        else if (!tick.node.classList.contains("first")) left -= need / 2;
+        var fits = left >= free && left >= 0 && left + need <= width + 4;
+        tick.node.style.visibility = fits ? "" : "hidden";
+        if (fits) free = left + need + 12;
+      });
+    }
+
+    // The numbers of a strip: its peak first, then from left to right.
+    var strips = Array.from(box.querySelectorAll(".p.strip"), function (strip) {
+      return Array.from(strip.querySelectorAll(".num"), function (node) {
+        var place = /([\d.]+)%/.exec(node.style.left);
+        return {
+          node: node,
+          left: place ? Number(place[1]) / 100 : 0,
+          top: node.classList.contains("top"),
+        };
+      }).sort(function (a, b) {
+        return b.top - a.top || a.left - b.left;
+      });
+    });
+    function thinNumbers() {
+      strips.forEach(function (numbers) {
+        var taken = [];
+        numbers.forEach(function (number) {
+          var need = widthOf(number.node.textContent) + 9;
+          var left = Math.min(number.left * width, width - need);
+          number.node.style.left = Math.max(0, left) + "px";
+          number.node.hidden = taken.some(function (other) {
+            return left < other[1] + 3 && left + need + 3 > other[0];
+          });
+          if (!number.node.hidden) taken.push([left, left + need]);
+        });
+      });
+    }
+
+    // As `side_by_side` in src/timeline/events.rs, for the real width.
+    var markRows = new Map();
+    box.querySelectorAll(".ln .ev").forEach(function (node) {
+      if (!markRows.has(node.parentNode)) markRows.set(node.parentNode, []);
+      markRows.get(node.parentNode).push({
+        node: node,
+        at: Number(node.dataset.at) / 100,
+        long: node.dataset.long,
+        short: node.dataset.short,
+        left: 0,
+      });
+    });
+    function placeMarks() {
+      markRows.forEach(function (marks) {
+        var room = function (text) {
+          return text ? widthOf(text) + 14 : 8;
+        };
+        // Too many for the width, as on a phone: coloured signs without words.
+        var tiny =
+          marks.reduce(function (sum, mark) {
+            return sum + room(mark.short);
+          }, 0) > width;
+        var free = 0;
+        marks.forEach(function (mark, index) {
+          mark.left = Math.max(mark.at * width, free);
+          var next = marks[index + 1] ? marks[index + 1].at * width : width;
+          mark.text =
+            mark.left + room(mark.long) <= next ? mark.long : mark.short;
+          if (tiny) mark.text = "";
+          mark.node.classList.toggle("tiny", tiny);
+          free = mark.left + room(mark.text);
+        });
+        var limit = width;
+        for (var index = marks.length - 1; index >= 0; index--) {
+          var most = limit - room(marks[index].text) + 2;
+          if (marks[index].left <= most) break;
+          marks[index].left = Math.max(0, most);
+          limit = marks[index].left;
+        }
+        marks.forEach(function (mark) {
+          mark.node.style.left = mark.left.toFixed(1) + "px";
+          if (mark.node.textContent !== mark.text)
+            mark.node.textContent = mark.text;
+        });
+      });
+    }
+
+    // --- Points and lines ---------------------------------------------------
+
+    function drawing(className) {
+      var node = document.createElementNS(SVG, "svg");
+      node.setAttribute("class", className);
+      node.setAttribute("aria-hidden", "true");
+      var groups = [0, 1].map(function () {
+        return node.appendChild(document.createElementNS(SVG, "g"));
+      });
+      box.appendChild(node);
+      return groups;
+    }
+    // Of all runs, and over them of the run that is pointed at or open.
+    var ways = drawing("ways");
+    var points = drawing("dots");
 
     var height = {};
     var width = 0;
-    // The drawn points by place, to find the one under the mouse.
-    var drawn = new Map();
+    // The visible points of each row from left to right, to find those under the mouse.
+    var byRow = new Map();
+    var hiddenStatus = new Set();
     var lines = document.getElementById("timeline-lines");
 
     function measure() {
       var top = box.getBoundingClientRect().top + box.clientTop;
       height = {};
-      box.querySelectorAll("[data-row]").forEach(function (row) {
-        var rect = row.getBoundingClientRect();
-        if (rect.height)
-          height[row.dataset.row] = rect.top - top + rect.height / 2;
+      rows.forEach(function (row) {
+        var rect = row.node.getBoundingClientRect();
+        if (rect.height) height[row.key] = rect.top - top + rect.height / 2;
       });
       width = axis.getBoundingClientRect().width;
     }
     function across(ms) {
-      return EDGE + ((ms - from) / (to - from)) * width;
+      return ((ms - from) / (to - from)) * width;
     }
     function inside(ms) {
       return ms >= from && ms <= to;
     }
     function circle(x, y, r) {
+      var turn = "a" + r + " " + r + " 0 1 0 ";
       return (
         "M" +
-        (x - r).toFixed(1) +
+        (x + EDGE - r).toFixed(1) +
         " " +
         y.toFixed(1) +
-        "a" +
-        [r, r, 0, 1, 0, 2 * r, 0].join(" ") +
-        "a" +
-        [r, r, 0, 1, 0, -2 * r, 0].join(" ")
+        turn +
+        2 * r +
+        " 0" +
+        turn +
+        -2 * r +
+        " 0"
       );
     }
     function line(rowA, msA, rowB, msB) {
@@ -208,23 +602,18 @@
       var paths = new Map();
       return {
         add: function (className, part) {
-          if (part) paths.set(className, (paths.get(className) || "") + part);
+          if (!part) return;
+          if (!paths.has(className)) paths.set(className, []);
+          paths.get(className).push(part);
         },
         into: function (group) {
           group.replaceChildren();
-          // Lines first, so that the points lie on them.
-          Array.from(paths.keys())
-            .sort(function (a, b) {
-              return (
-                (b.startsWith("way") ? 1 : 0) - (a.startsWith("way") ? 1 : 0)
-              );
-            })
-            .forEach(function (className) {
-              var path = document.createElementNS(SVG, "path");
-              path.setAttribute("class", className);
-              path.setAttribute("d", paths.get(className));
-              group.appendChild(path);
-            });
+          paths.forEach(function (parts, className) {
+            var path = document.createElementNS(SVG, "path");
+            path.setAttribute("class", className);
+            path.setAttribute("d", parts.join(""));
+            group.appendChild(path);
+          });
         },
       };
     }
@@ -232,7 +621,7 @@
       for (var at = 1; at < run.points.length; at++) {
         var a = run.points[at - 1];
         var b = run.points[at];
-        // On its own bar a line would only cross out the name.
+        // While it runs, its bar shows the way.
         var onBar = data.statuses[a[2]][1] === "s-run";
         if (a[0] !== b[0] || (sameRow && !onBar))
           into.add(className, line(a[0], a[1], b[0], b[1]));
@@ -240,123 +629,183 @@
     }
     function addLink(into, link, more) {
       into.add(
-        "way w-" + (link.kind === "trigger" ? "trigger" : "event") + more,
+        (link.kind === "trigger" ? "w-trigger" : "w-event") + more,
         line(link.from.row, link.from.at, link.to.row, link.to.at),
       );
     }
     function drawEveryone() {
-      var into = layers();
-      drawn = new Map();
+      var way = layers();
       if (lines.checked && data.runs.length <= MAX_LINES) {
         data.runs.forEach(function (run) {
-          addWay(into, run, "way", false);
+          addWay(way, run, "way", false);
         });
         data.links.forEach(function (link) {
-          addLink(into, link, "");
+          addLink(way, link, "");
         });
       }
+      way.into(ways[0]);
+
+      byRow = new Map();
+      var drawn = new Map();
+      var away = data.statuses.map(function (status) {
+        return hiddenStatus.has(status[0]);
+      });
       data.runs.forEach(function (run, number) {
         run.points.forEach(function (point) {
           var y = height[point[0]];
-          if (y === undefined || !inside(point[1])) return;
-          var x = across(point[1]);
+          if (y === undefined || away[point[2]] || !inside(point[1])) return;
+          var dot = { x: across(point[1]), y: y, run: number, point: point };
+          if (!byRow.has(point[0])) byRow.set(point[0], []);
+          byRow.get(point[0]).push(dot);
           // One point where many would lie on each other: the last one, but a
           // failure is never hidden.
-          var place = point[0] + ":" + Math.round(x / 3);
+          var place = point[0] * 100000 + Math.round(dot.x / 3);
           var before = drawn.get(place);
-          var kind = data.statuses[point[2]][1];
-          if (before && before.kind === "s-fail") return;
-          drawn.set(place, {
-            x: x,
-            y: y,
-            row: point[0],
-            run: number,
-            point: point,
-            kind: kind,
-          });
+          if (before && data.statuses[before.point[2]][1] === "s-fail") return;
+          drawn.set(place, dot);
         });
       });
-      drawn.forEach(function (dot) {
-        into.add("dot " + dot.kind, circle(dot.x, dot.y, DOT));
+      byRow.forEach(function (dots) {
+        dots.sort(function (a, b) {
+          return a.x - b.x;
+        });
       });
-      into.into(everyone);
+      var into = layers();
+      // Points close to each other are smaller, so that a short bar stays in sight.
+      var rows = new Map();
+      drawn.forEach(function (dot) {
+        if (!rows.has(dot.y)) rows.set(dot.y, []);
+        rows.get(dot.y).push(dot);
+      });
+      rows.forEach(function (dots) {
+        dots.sort(function (a, b) {
+          return a.x - b.x;
+        });
+        dots.forEach(function (dot, at) {
+          var room = Math.min(
+            at ? dot.x - dots[at - 1].x : 99,
+            at + 1 < dots.length ? dots[at + 1].x - dot.x : 99,
+          );
+          var small = room < 2 * DOT + 4;
+          into.add(
+            data.statuses[dot.point[2]][1] + (small ? " small" : ""),
+            circle(dot.x, dot.y, small ? 2.5 : DOT),
+          );
+        });
+      });
+      into.into(points[0]);
     }
     function drawChosen() {
+      var way = layers();
       var into = layers();
-      var ids = [pointed, openId()].filter(function (id, at, all) {
-        return id && all.indexOf(id) === at && numberOf.has(id);
-      });
-      ids.forEach(function (id) {
-        var number = numberOf.get(id);
+      var now = openThing();
+      function strongRun(number) {
         var run = data.runs[number];
-        // Its children start on its bar: the first step of each.
-        (children.get(number) || []).slice(0, 200).forEach(function (child) {
-          var points = data.runs[child].points;
-          addWay(into, { points: points.slice(0, 3) }, "way child", false);
-        });
-        (linksOf.get(number) || []).forEach(function (link) {
-          addLink(into, link, " strong");
-        });
-        addWay(into, run, "way strong", true);
+        addWay(way, run, "strong", true);
         run.points.forEach(function (point) {
           var y = height[point[0]];
           if (y === undefined || !inside(point[1])) return;
           into.add(
-            "dot strong " + data.statuses[point[2]][1],
+            data.statuses[point[2]][1] + " strong",
             circle(across(point[1]), y, DOT + 1),
           );
         });
+      }
+      function strongLinks(links) {
+        (links || []).forEach(function (link) {
+          addLink(way, link, " strong");
+        });
+      }
+      var runs = new Set();
+      [pointed && pointed.kind === "run" && pointed.id]
+        .concat(now && now.kind === "run" && now.id)
+        .forEach(function (id) {
+          if (id && numberOf.has(id)) runs.add(numberOf.get(id));
+        });
+      runs.forEach(function (number) {
+        var parent = data.runs[number].parent;
+        if (parent !== undefined) addWay(way, data.runs[parent], "kin", true);
+        (children.get(number) || [])
+          .slice(0, MAX_KIN)
+          .forEach(function (child) {
+            addWay(way, data.runs[child], "kin", false);
+          });
+        strongLinks(linksOf.get(number));
+        strongRun(number);
       });
-      drawing.classList.toggle("quiet", ids.length > 0);
-      into.into(chosenOnes);
+      new Set(
+        [pointed, now].map(function (thing) {
+          return thing && thing.kind === "event" ? thing.id : null;
+        }),
+      ).forEach(function (id) {
+        strongLinks(id && linksOfEvent.get(id));
+      });
+      way.into(ways[1]);
+      into.into(points[1]);
     }
     function draw() {
       measure();
+      if (!width) return;
       drawEveryone();
       drawChosen();
+      writeNames();
+      thinTicks();
+      thinNumbers();
+      placeMarks();
     }
-    function dotAt(clientX, clientY) {
-      var rect = drawing.getBoundingClientRect();
-      var x = clientX - rect.left;
-      var y = clientY - rect.top;
-      var row = Object.keys(height).find(function (key) {
-        return Math.abs(height[key] - y) <= NEAR_PX;
+    var planned = 0;
+    function drawSoon() {
+      if (planned) return;
+      planned = global.requestAnimationFrame(function () {
+        planned = 0;
+        draw();
       });
-      if (row === undefined) return null;
-      var best = null;
-      var middle = Math.round(x / 3);
-      for (var step = -3; step <= 3; step++) {
-        var dot = drawn.get(row + ":" + (middle + step));
-        if (!dot) continue;
-        var far = Math.abs(dot.x - x);
-        if (far <= NEAR_PX && (!best || far < Math.abs(best.x - x))) best = dot;
-      }
-      return best;
     }
-    function dotWords(dot) {
-      var run = data.runs[dot.run];
-      return (
-        data.tasks[run.task] +
-        "\n" +
-        data.statuses[dot.point[2]][0] +
-        " at " +
-        clock(dot.point[1]) +
-        "\nrun " +
-        run.id
-      );
+    // Every run with a point near this place, the nearest first, each once.
+    function dotsAt(clientX, clientY, reach) {
+      var rect = axis.getBoundingClientRect();
+      var x = clientX - rect.left;
+      var y = clientY - box.getBoundingClientRect().top - box.clientTop;
+      var row = rows.find(function (row) {
+        return Math.abs(height[row.key] - y) <= reach;
+      });
+      var found = new Map();
+      ((row && byRow.get(row.key)) || []).forEach(function (dot) {
+        var far = Math.abs(dot.x - x);
+        if (far > reach) return;
+        var before = found.get(dot.run);
+        if (!before || far <= before.far)
+          found.set(dot.run, { far: far, dot: dot });
+      });
+      return Array.from(found.values())
+        .sort(function (a, b) {
+          return a.far - b.far;
+        })
+        .map(function (one) {
+          return one.dot;
+        });
+    }
+    // What a click at this place is about: a bar or mark, or the runs of its points.
+    function aim(event) {
+      if (!event.target.closest || !event.target.closest(".p")) return null;
+      var link = event.target.closest("a,button");
+      if (!link) {
+        var free = dotsAt(event.clientX, event.clientY, NEAR_PX);
+        return free.length ? { dots: free } : null;
+      }
+      var id = link.dataset.invocationId;
+      if (!id || !link.matches(".bar") || link.offsetWidth < 4 * ON_PX)
+        return { node: link };
+      var dots = dotsAt(event.clientX, event.clientY, ON_PX);
+      var others = dots.some(function (dot) {
+        return data.runs[dot.run].id !== id;
+      });
+      return others ? { dots: dots } : { node: link };
     }
 
-    try {
-      lines.checked = global.sessionStorage.getItem(LINES_KEY) !== "0";
-    } catch (_) {
-      // No storage: the lines are on every time.
-    }
+    lines.checked = stored(LINES_KEY) !== "0";
     lines.addEventListener("change", function () {
-      try {
-        global.sessionStorage.setItem(LINES_KEY, lines.checked ? "1" : "0");
-      } catch (_) {
-        // The choice holds for this page only.
-      }
+      store(LINES_KEY, lines.checked ? "1" : "0");
       drawEveryone();
     });
     if (data.runs.length > MAX_LINES)
@@ -364,38 +813,204 @@
         "With more than " +
         MAX_LINES +
         " runs, only the run that you point at or open has lines";
-    // The rows move when the waiting lines open and when the window changes.
-    if (global.ResizeObserver) new ResizeObserver(draw).observe(box);
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(draw);
+    // The rows move when the waiting lines open, when the panel takes room and when
+    // the window changes.
+    if (global.ResizeObserver) new ResizeObserver(drawSoon).observe(box);
+    document.addEventListener("rustvello:layout", drawSoon);
+    if (document.fonts && document.fonts.ready)
+      document.fonts.ready.then(function () {
+        widths.clear();
+        drawSoon();
+      });
 
-    // --- The open run, below the rows ---------------------------------------
+    // --- Statuses that are taken away -----------------------------------------
 
-    var panel = document.getElementById("run-panel");
+    document.querySelectorAll(".tl-chip").forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        var on = chip.getAttribute("aria-pressed") !== "true";
+        chip.setAttribute("aria-pressed", String(on));
+        if (on) hiddenStatus.delete(chip.dataset.chip);
+        else hiddenStatus.add(chip.dataset.chip);
+        rows.forEach(function (row) {
+          row.bars.forEach(function (bar) {
+            var away =
+              hiddenStatus.has(bar.chip) &&
+              (!bar.alsoFailed || hiddenStatus.has("Failed"));
+            if (away === bar.away) return;
+            bar.away = away;
+            bar.node.classList.toggle("away", away);
+          });
+        });
+        draw();
+      });
+    });
+
+    // --- What is pointed at ---------------------------------------------------
+
+    var pointed = null;
+    // Every stretch of one run is marked together, on all workers, with its lines.
+    function pointAt(id, kind) {
+      var next = id ? { id: id, kind: kind || "run" } : null;
+      if (
+        pointed === next ||
+        (pointed &&
+          next &&
+          pointed.id === next.id &&
+          pointed.kind === next.kind)
+      )
+        return;
+      marked(pointed).forEach(function (bar) {
+        bar.classList.remove("same");
+      });
+      pointed = next;
+      marked(pointed).forEach(function (bar) {
+        bar.classList.add("same");
+      });
+      drawChosen();
+      markTree(next && next.kind === "run" ? next.id : null);
+    }
+    // The bars of a run; of an event those of the runs that it came from or started.
+    function marked(thing) {
+      if (!thing) return [];
+      if (thing.kind === "run") return barsOf(thing.id);
+      var bars = [];
+      (linksOfEvent.get(thing.id) || []).forEach(function (link) {
+        [link.from.run, link.to.run].forEach(function (run) {
+          if (run !== undefined)
+            bars.push.apply(bars, barsOf(data.runs[run].id));
+        });
+      });
+      return bars;
+    }
+    function pointAtNode(node) {
+      if (node.dataset.eventId) pointAt(node.dataset.eventId, "event");
+      else pointAt(node.dataset.invocationId);
+    }
+    // The label of a worker lights up all its rows.
+    box.querySelectorAll(".wk").forEach(function (worker) {
+      var label = worker.querySelector(".group > .l");
+      label.addEventListener("mouseenter", function () {
+        worker.classList.add("lit");
+      });
+      label.addEventListener("mouseleave", function () {
+        worker.classList.remove("lit");
+      });
+    });
+
+    // A line of the status history lights up the worker it was on (panel.js).
+    document.addEventListener("rustvello:worker", function (event) {
+      var id = event.detail && event.detail.id;
+      box.querySelectorAll(".wk").forEach(function (worker) {
+        var group = worker.querySelector("[data-worker-id]");
+        worker.classList.toggle(
+          "lit",
+          Boolean(id && group && group.dataset.workerId === id),
+        );
+      });
+    });
+
+    // --- The runs that lie on one point -----------------------------------------
+
+    var pick = null;
+    var pickedFrom = null;
+    function closePick(giveFocus) {
+      if (!pick) return;
+      pick.remove();
+      pick = null;
+      if (giveFocus && pickedFrom && pickedFrom.focus)
+        pickedFrom.focus({ preventScroll: true });
+    }
+    function choose(dots, x, y) {
+      closePick(false);
+      hideTip();
+      pickedFrom = document.activeElement;
+      pick = element("div", "tl-pick");
+      pick.setAttribute("role", "dialog");
+      pick.setAttribute("aria-label", "Runs at this place");
+      pick.appendChild(element("p", "", dots.length + " runs at this place"));
+      dots.slice(0, MAX_PICK).forEach(function (dot) {
+        var run = data.runs[dot.run];
+        var status = data.statuses[dot.point[2]];
+        var choice = element("button");
+        choice.type = "button";
+        choice.title = data.tasks[run.task] + ", run " + run.id;
+        choice.append(
+          pill(status[0], status[1]),
+          element("span", "task", data.tasks[run.task]),
+          element("span", "time", clock(dot.point[1])),
+        );
+        choice.addEventListener("click", function () {
+          closePick(false);
+          open("run", run.id);
+        });
+        choice.addEventListener("mouseenter", function () {
+          pointAt(run.id);
+        });
+        choice.addEventListener("focus", function () {
+          pointAt(run.id);
+        });
+        pick.appendChild(choice);
+      });
+      if (dots.length > MAX_PICK)
+        pick.appendChild(
+          element(
+            "p",
+            "",
+            "and " + (dots.length - MAX_PICK) + " more: zoom in to part them",
+          ),
+        );
+      document.body.appendChild(pick);
+      placeAt(pick, x, y);
+      pick.querySelector("button").focus({ preventScroll: true });
+    }
+    document.addEventListener("pointerdown", function (event) {
+      if (pick && !pick.contains(event.target)) closePick(false);
+    });
+
+    // --- The open run or event, in the panel -------------------------------------
+
     var asked = 0;
 
-    function here() {
-      return new URL(global.location.href);
+    // The address names it: `open` is a run, `event` an event.
+    function openThing() {
+      var given = here().searchParams;
+      if (given.get("open")) return { kind: "run", id: given.get("open") };
+      if (given.get("event")) return { kind: "event", id: given.get("event") };
+      return null;
     }
-    function openId() {
-      return here().searchParams.get("open");
+    function name(url, thing) {
+      url.searchParams.delete("open");
+      url.searchParams.delete("event");
+      if (thing)
+        url.searchParams.set(thing.kind === "run" ? "open" : "event", thing.id);
+      return url;
     }
-    function markOpen(id) {
-      box.querySelectorAll(".bar.sel").forEach(function (bar) {
-        bar.classList.remove("sel");
+    function pageOf(thing) {
+      return (
+        (thing.kind === "run" ? "/invocations/" : "/events/") +
+        encodeURIComponent(thing.id)
+      );
+    }
+    function nodesOf(thing) {
+      if (thing.kind === "run") return barsOf(thing.id);
+      return Array.from(
+        box.querySelectorAll('[data-event-id="' + CSS.escape(thing.id) + '"]'),
+      );
+    }
+    function markOpen(thing) {
+      box.querySelectorAll(".sel").forEach(function (node) {
+        node.classList.remove("sel");
       });
-      if (id)
-        barsOf(id).forEach(function (bar) {
-          bar.classList.add("sel");
+      if (thing)
+        nodesOf(thing).forEach(function (node) {
+          node.classList.add("sel");
         });
       drawChosen();
     }
-    function say(id, words) {
-      var text = document.createElement("p");
-      text.className = "rl-none q";
-      text.textContent = words + " ";
-      var link = document.createElement("a");
-      link.href = "/invocations/" + encodeURIComponent(id);
-      link.textContent = "Open full page";
+    function say(thing, words) {
+      var text = element("p", "rl-none q", words + " ");
+      var link = element("a", "", "Open full page");
+      link.href = pageOf(thing);
       link.dataset.full = "";
       text.appendChild(link);
       panel.replaceChildren(text);
@@ -406,64 +1021,93 @@
         throw new Error("status " + response.status);
       return response.text();
     }
-    // The bar of the open run stays in sight, above the panel.
-    function reveal(id) {
-      var bar = barsOf(id)[0];
-      if (!bar) return;
-      var rect = bar.getBoundingClientRect();
-      var limit = panel.getBoundingClientRect().top - 24;
-      if (rect.bottom > limit) global.scrollBy({ top: rect.bottom - limit });
-      else if (rect.top < 0) global.scrollBy({ top: rect.top - 40 });
+    function tellPanel(thing) {
+      // On this page the button changes the time range.
+      panel
+        .querySelectorAll('a.bt[href^="/invocations/timeline"]')
+        .forEach(function (link) {
+          link.textContent = "Zoom to it";
+        });
+      document.dispatchEvent(
+        new CustomEvent("rustvello:panel", {
+          detail: { id: thing.id, kind: thing.kind },
+        }),
+      );
     }
-    async function show(id) {
+    // Its bar stays in sight: under the time axis, above a panel at the bottom.
+    function reveal(thing) {
+      var node = nodesOf(thing)[0];
+      if (!node) return;
+      var rect = node.getBoundingClientRect();
+      var room = panel.getBoundingClientRect();
+      var below = room.left < box.getBoundingClientRect().right;
+      var limit =
+        (below && !panel.hidden && room.top > 80
+          ? Math.min(room.top, global.innerHeight)
+          : global.innerHeight) - 24;
+      if (rect.bottom > limit) global.scrollBy({ top: rect.bottom - limit });
+      else if (rect.top < 32) global.scrollBy({ top: rect.top - 56 });
+    }
+    async function show(thing) {
       var number = ++asked;
-      markOpen(id);
+      quietUntil = Date.now() + 700;
+      hideTip();
+      markOpen(thing);
       if (panel.hidden) {
-        say(id, "Reading the run.");
+        say(thing, "Reading the " + thing.kind + ".");
         panel.hidden = false;
       }
       panel.setAttribute("aria-busy", "true");
-      var base = "/invocations/" + encodeURIComponent(id);
+      panel.setAttribute("aria-label", "The open " + thing.kind);
       try {
-        var html = await read(base + "/panel", true);
+        var html = await read(pageOf(thing) + "/panel", true);
         if (number !== asked) return;
-        var body = document.createElement("div");
-        body.className = "tl-run";
-        body.innerHTML = html;
-        panel.replaceChildren(body);
+        panel.innerHTML = html;
         panel.scrollTop = 0;
-        body
-          .querySelectorAll('.rl-actions a[href^="/invocations/timeline"]')
-          .forEach(function (link) {
-            link.textContent = "Zoom to this run";
-          });
-        if (body.querySelector(".rl-family")) showTree(base, number);
+        tellPanel(thing);
+        if (thing.kind === "run") showTree(thing, number);
       } catch (error) {
         if (number !== asked) return;
-        say(id, "The monitor did not answer.");
+        say(thing, "The monitor did not answer.");
       }
       panel.removeAttribute("aria-busy");
-      reveal(id);
+      draw();
+      reveal(thing);
     }
     // The whole family as a drawing; pointing at a run marks it in the rows too.
-    async function showTree(base, number) {
+    async function showTree(thing, number) {
+      if (!panel.querySelector(".rl-family, .rl-tree")) return;
+      // A place with an address is filled by panel.js.
+      var given = panel.querySelector("[data-tree]");
+      if (given && given.dataset.tree) return;
       try {
-        var svg = await read(base + "/family-tree", false);
+        var svg = await read(pageOf(thing) + "/family-tree", false);
         if (number !== asked || !svg.includes("ft-node")) return;
-        var part = document.createElement("div");
-        part.className = "tl-tree";
-        part.innerHTML = "<h3>Family tree</h3><div></div>";
-        part.lastChild.innerHTML = svg;
-        panel.appendChild(part);
+        var part = panel.querySelector(".rl-tree");
+        if (!part) {
+          part = element("section", "rl-sec rl-tree");
+          part.appendChild(element("h3", "", "Family tree"));
+          var after = panel.querySelector(".rl-actions");
+          if (after) after.before(part);
+          else panel.appendChild(part);
+        }
+        var place = part.querySelector("[data-tree]");
+        if (!place) {
+          place = element("div");
+          place.dataset.tree = "";
+          part.appendChild(place);
+        }
+        place.innerHTML = svg;
+        part.hidden = false;
+        tellPanel(thing);
       } catch (_) {
         // The list of parent and children is there.
       }
     }
     function treeNode(event) {
-      return event.target.closest && event.target.closest(".tl-tree .ft-node");
+      return event.target.closest && event.target.closest(".rl-tree .ft-node");
     }
     function markTree(id) {
-      if (!panel) return;
       var group = panel.querySelector("#ft-group");
       if (!group) return;
       var found = false;
@@ -481,15 +1125,15 @@
       });
       group.classList.toggle("ft-hover", found);
     }
-    function open(id) {
-      var url = here();
-      var before = url.searchParams.get("open");
-      if (before === id) return;
-      url.searchParams.set("open", id);
+    function open(kind, id) {
+      var thing = { kind: kind, id: id };
+      var before = openThing();
+      if (before && before.kind === kind && before.id === id) return;
+      var url = name(here(), thing);
       // One step back closes the panel, however many runs were looked at.
       if (before) global.history.replaceState(null, "", url);
       else global.history.pushState(null, "", url);
-      show(id);
+      show(thing);
     }
     function hide() {
       asked += 1;
@@ -499,9 +1143,7 @@
       markOpen(null);
     }
     function close() {
-      var url = here();
-      url.searchParams.delete("open");
-      global.history.replaceState(null, "", url);
+      global.history.replaceState(null, "", name(here(), null));
       hide();
     }
     function plain(event) {
@@ -515,32 +1157,44 @@
     }
     box.addEventListener("click", function (event) {
       if (event.defaultPrevented || !plain(event)) return;
-      var dot =
-        event.target.closest(".p") && dotAt(event.clientX, event.clientY);
-      var link = event.target.closest("a,button");
-      var id = null;
-      if (link) id = link.dataset.invocationId;
-      else if (dot) id = data.runs[dot.run].id;
-      if (!id) return;
+      var goal = aim(event);
+      if (!goal) return;
+      if (goal.node) {
+        var given = goal.node.dataset;
+        if (!given.eventId && !given.invocationId) return;
+        event.preventDefault();
+        if (given.eventId) open("event", given.eventId);
+        else open("run", given.invocationId);
+        return;
+      }
       event.preventDefault();
-      open(id);
+      if (goal.dots.length === 1) open("run", data.runs[goal.dots[0].run].id);
+      else choose(goal.dots, event.clientX, event.clientY);
     });
     panel.addEventListener("click", function (event) {
-      if (!plain(event)) return;
+      if (event.defaultPrevented || !plain(event)) return;
       if (event.target.closest("[data-close]")) {
         event.preventDefault();
         close();
         return;
       }
       var node = treeNode(event);
-      var link = event.target.closest(".rl-family a");
-      var id = node
-        ? node.dataset.invId
-        : link &&
-          decodeURIComponent(new URL(link.href).pathname.split("/").pop());
-      if (!id) return;
+      if (node) {
+        event.preventDefault();
+        open("run", node.dataset.invId);
+        return;
+      }
+      // A run or an event that the panel names opens here; a button leaves the page.
+      var link = event.target.closest("a[href]");
+      if (!link || link.matches(".bt, [data-full]")) return;
+      var url = new URL(link.href);
+      var parts = /^\/(invocations|events)\/([^/]+)$/.exec(url.pathname);
+      if (!parts || parts[2] === "timeline") return;
       event.preventDefault();
-      open(id);
+      open(
+        parts[1] === "events" ? "event" : "run",
+        decodeURIComponent(parts[2]),
+      );
     });
     panel.addEventListener("mouseover", function (event) {
       var node = treeNode(event);
@@ -550,39 +1204,174 @@
       pointAt(null);
     });
     global.addEventListener("popstate", function () {
-      var id = openId();
-      if (id) show(id);
+      var thing = openThing();
+      if (thing) show(thing);
       else hide();
     });
-    // The open run goes along to another range, zoom or filter of this page.
+
+    // --- To another time, and back to the one before zooming --------------------
+
+    function rangeOf(url) {
+      var range = {};
+      RANGE_KEYS.forEach(function (key) {
+        var value = url.searchParams.get(key);
+        if (value) range[key] = value;
+      });
+      return range;
+    }
+    // What this script kept when it zoomed to the time that is shown now.
+    function zoomed() {
+      try {
+        var kept = JSON.parse(stored(BEFORE_KEY));
+        if (kept && kept.at === JSON.stringify(rangeOf(here()))) return kept;
+      } catch (_) {
+        // Not written by this script.
+      }
+      return null;
+    }
+    function remember(next) {
+      var kept = zoomed();
+      store(
+        BEFORE_KEY,
+        JSON.stringify({
+          before: kept ? kept.before : rangeOf(here()),
+          at: JSON.stringify(rangeOf(next)),
+          scroll: global.scrollY,
+        }),
+      );
+    }
+    function goTo(left, right) {
+      left = Math.round(left);
+      right = Math.max(Math.round(right), left + 5);
+      var url = new URL(
+        global.RustvelloMonitoringLinks.timelineFromCurrent({
+          time_range: "custom",
+          start_date: written(left),
+          end_date: written(right),
+        }),
+        global.location.origin,
+      );
+      remember(url);
+      global.location.href = url.href;
+    }
+    var reset = document.getElementById("timeline-reset");
+    var kept = zoomed();
+    if (kept && reset) {
+      var back = here();
+      RANGE_KEYS.forEach(function (key) {
+        back.searchParams.delete(key);
+        if (kept.before[key]) back.searchParams.set(key, kept.before[key]);
+      });
+      reset.href = back.pathname + back.search;
+    } else if (!kept) {
+      store(BEFORE_KEY, null);
+    }
+    // The open run or event goes along to another time or filter of this page.
     document.addEventListener(
       "click",
       function (event) {
         var link = event.target.closest && event.target.closest("a[href]");
         if (!link) return;
         var url = new URL(link.href);
-        var id = openId();
+        var selected = url.searchParams.get("selected");
+        // A link to another selected run opens that one.
         if (
-          !id ||
           url.origin !== global.location.origin ||
           url.pathname !== global.location.pathname ||
-          url.searchParams.has("selected")
+          (selected && selected !== here().searchParams.get("selected"))
         )
           return;
-        url.searchParams.set("open", id);
+        var thing = openThing();
+        name(url, thing);
         link.href = url.pathname + url.search;
+        if (link === reset) {
+          store(BEFORE_KEY, null);
+          return;
+        }
+        if (
+          link.closest(".tlp") &&
+          !link.closest(".words") &&
+          JSON.stringify(rangeOf(url)) !== JSON.stringify(rangeOf(here()))
+        )
+          remember(url);
       },
       true,
     );
     document.addEventListener("submit", function (event) {
-      var id = openId();
-      if (!id || !event.target.closest(".tlp")) return;
+      var thing = openThing();
+      if (!thing || !event.target.closest(".tlp")) return;
       var field = document.createElement("input");
       field.type = "hidden";
-      field.name = "open";
-      field.value = id;
+      field.name = thing.kind === "run" ? "open" : "event";
+      field.value = thing.id;
       event.target.appendChild(field);
     });
+    function pan(direction) {
+      var step = ((to - from) / 4) * direction;
+      // Never into the future.
+      if (direction > 0) step = Math.min(step, Date.now() - to);
+      if (Math.abs(step) >= (to - from) / 100) goTo(from + step, to + step);
+    }
+    function press(id) {
+      var link = document.getElementById(id);
+      if (link) link.click();
+    }
+
+    // Ctrl or Cmd with the wheel zooms around the pointer; the page moves there when
+    // the wheel stands still.
+    var wheel = null;
+    box.addEventListener(
+      "wheel",
+      function (event) {
+        if (!event.ctrlKey && !event.metaKey) return;
+        if (!event.target.closest(".p") || drag) return;
+        event.preventDefault();
+        if (!wheel) wheel = { from: from, to: to, timer: 0 };
+        var delta = Math.max(-40, Math.min(40, event.deltaY));
+        var middle = timeAt(share(event.clientX));
+        var factor = Math.exp(delta * 0.01);
+        var left = middle - (middle - wheel.from) * factor;
+        var right = middle + (wheel.to - middle) * factor;
+        right = Math.min(right, Math.max(to, Date.now()));
+        if (right - left < 20) return;
+        wheel.from = left;
+        wheel.to = right;
+        put(
+          chosen,
+          Math.min(1, Math.max(0, (left - from) / (to - from))),
+          Math.min(1, Math.max(0, (right - from) / (to - from))),
+        );
+        card(
+          {
+            title: factor < 1 ? "Zoom in" : "Zoom out",
+            lines: [between(left, right)],
+          },
+          event.clientX,
+          event.clientY,
+        );
+        global.clearTimeout(wheel.timer);
+        wheel.timer = global.setTimeout(function () {
+          var goal = wheel;
+          wheel = null;
+          var change = Math.abs((goal.to - goal.from) / (to - from) - 1);
+          if (change > 0.02) {
+            goTo(goal.from, goal.to);
+            return;
+          }
+          chosen.hidden = true;
+          hideTip();
+        }, 320);
+      },
+      { passive: false },
+    );
+    function stopWheel() {
+      if (!wheel) return false;
+      global.clearTimeout(wheel.timer);
+      wheel = null;
+      chosen.hidden = true;
+      hideTip();
+      return true;
+    }
 
     // --- Dragging over the axis or an empty place zooms in ------------------
 
@@ -601,7 +1390,7 @@
       if (event.button !== 0 || event.pointerType === "touch") return;
       if (!event.target.closest(".p") || event.target.closest("a,button"))
         return;
-      if (dotAt(event.clientX, event.clientY)) return;
+      if (aim(event)) return;
       drag = {
         x: event.clientX,
         share: share(event.clientX),
@@ -617,44 +1406,81 @@
           box.setPointerCapture(drag.id);
           box.classList.add("dragging");
           hideTip();
+          tellTime(null);
         }
-        var here = share(event.clientX);
-        var left = Math.min(here, drag.share);
-        var right = Math.max(here, drag.share);
+        var now = share(event.clientX);
+        var left = Math.min(now, drag.share);
+        var right = Math.max(now, drag.share);
         put(chosen, left, right);
-        tip.textContent = clock(timeAt(left)) + " to " + clock(timeAt(right));
-        tip.hidden = false;
-        placeTip(event.clientX, event.clientY);
+        card(
+          {
+            title: "Zoom in",
+            lines: [between(timeAt(left), timeAt(right))],
+          },
+          event.clientX,
+          event.clientY,
+        );
         return;
       }
-      if (event.pointerType === "touch") return;
-      var node = event.target.closest("[title],[data-tip]");
-      var track = event.target.closest(".p");
-      // On a bar the bar speaks; elsewhere the point under the mouse does.
-      var dot =
-        track &&
-        !event.target.closest("a,button") &&
-        dotAt(event.clientX, event.clientY);
-      box.classList.toggle("on-dot", Boolean(dot));
-      if (dot) {
-        pointAt(data.runs[dot.run].id);
-        tip.textContent = dotWords(dot);
-        tip.hidden = false;
-        placeTip(event.clientX, event.clientY);
-        return;
-      }
-      if (!node || !box.contains(node) || !node.closest(".p")) {
+      if (event.pointerType === "touch" || wheel) return;
+      if (!event.target.closest(".p")) {
         hideTip();
+        tellTime(null);
         return;
       }
-      markRun(node);
-      showTip(
-        node,
-        event.clientX,
-        event.clientY,
-        Boolean(event.target.closest(".strip,.axis")),
-      );
+      tellTime(timeAt(share(event.clientX)));
+      var goal = pick ? null : aim(event);
+      box.classList.toggle("on-dot", Boolean(goal && goal.dots));
+      if (goal && goal.dots) {
+        cardOfDots(goal.dots, event.clientX, event.clientY);
+        return;
+      }
+      var node = event.target.closest("[title],[data-tip]");
+      if (pick || !node || !node.closest(".p") || !box.contains(node)) {
+        if (!pick) hideTip();
+        return;
+      }
+      pointAtNode(node);
+      card(cardOf(node, event.clientX), event.clientX, event.clientY);
     });
+    function cardOfDots(dots, x, y) {
+      var dot = dots[0];
+      var run = data.runs[dot.run];
+      pointAt(run.id);
+      if (dots.length > 1) {
+        var names = Array.from(
+          new Set(
+            dots.map(function (dot) {
+              return data.tasks[data.runs[dot.run].task];
+            }),
+          ),
+        );
+        card(
+          {
+            title: dots.length + " runs at this place",
+            lines: [
+              names.slice(0, 4).join(", ") +
+                (names.length > 4 ? " and others" : ""),
+            ],
+            hint: "click to choose one",
+          },
+          x,
+          y,
+        );
+        return;
+      }
+      card(
+        {
+          pill: data.statuses[dot.point[2]],
+          title: data.tasks[run.task],
+          id: run.id,
+          lines: ["at " + clock(dot.point[1]) + " UTC"],
+          hint: "click for details",
+        },
+        x,
+        y,
+      );
+    }
     box.addEventListener("pointerup", function (event) {
       if (!drag) return;
       var moved = drag.moved;
@@ -665,13 +1491,7 @@
       // The click that follows would open the waiting rows.
       skipClick = true;
       hideTip();
-      if (right - left < 5) right = left + 5;
-      global.location.href =
-        global.RustvelloMonitoringLinks.timelineFromCurrent({
-          time_range: "custom",
-          start_date: written(left),
-          end_date: written(right),
-        });
+      goTo(left, right);
     });
     box.addEventListener("pointercancel", stopDrag);
     box.addEventListener(
@@ -685,23 +1505,32 @@
       true,
     );
     box.addEventListener("pointerleave", function () {
-      if (!drag) hideTip();
+      if (drag) return;
+      if (!pick && !wheel) hideTip();
+      tellTime(null);
     });
-    global.addEventListener("scroll", hideTip, { passive: true });
+    global.addEventListener(
+      "scroll",
+      function () {
+        hideTip();
+        closePick(false);
+      },
+      { passive: true },
+    );
 
     box.addEventListener("focusin", function (event) {
       var node = event.target.closest(".p a");
       if (!node || !node.matches(":focus-visible")) return;
       var rect = node.getBoundingClientRect();
-      markRun(node);
-      showTip(node, rect.left, rect.bottom - 10, false);
+      pointAtNode(node);
+      card(cardOf(node, rect.left), rect.left, rect.bottom - 10);
     });
     box.addEventListener("focusout", hideTip);
 
-    // --- Escape: first the drag, then the open run, then the selected one -----
+    // --- Keys ------------------------------------------------------------------
 
     function clearSelection() {
-      var url = new URL(global.location.href);
+      var url = here();
       if (!url.searchParams.has("selected")) return;
       if (box.querySelector(".chosen")) {
         // The range was fitted to this run; keep what is on the screen.
@@ -716,6 +1545,9 @@
       });
       box.querySelectorAll(".chosen").forEach(function (row) {
         row.remove();
+      });
+      rows = rows.filter(function (row) {
+        return row.node.isConnected;
       });
       markOpen(null);
       document.querySelectorAll(".tlp .words a").forEach(function (word) {
@@ -735,12 +1567,39 @@
           input.remove();
         });
     }
+    // The runs with a bar, in the order of their first one.
+    var order = null;
+    function step(by) {
+      var now = openThing();
+      if (!now || now.kind !== "run") return false;
+      if (!order) {
+        var first = new Map();
+        rows.forEach(function (row) {
+          row.bars.forEach(function (bar) {
+            var id = bar.node.dataset.invocationId;
+            if (id && !(first.get(id) <= bar.left)) first.set(id, bar.left);
+          });
+        });
+        order = Array.from(first.keys()).sort(function (a, b) {
+          return first.get(a) - first.get(b);
+        });
+      }
+      var at = order.indexOf(now.id);
+      var next = order[at < 0 ? 0 : at + by];
+      if (next) open("run", next);
+      return true;
+    }
     document.addEventListener(
       "keydown",
       function (event) {
         // An open menu takes the key first (monitoring.js).
         if (event.key !== "Escape" || document.querySelector(".mn[open]"))
           return;
+        if (pick) {
+          closePick(true);
+          return;
+        }
+        if (stopWheel()) return;
         if (drag) {
           stopDrag();
           hideTip();
@@ -748,51 +1607,58 @@
           return;
         }
         hideTip();
-        if (openId()) close();
+        if (openThing()) close();
         else clearSelection();
       },
       true,
     );
+    document.addEventListener("keydown", function (event) {
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        pick ||
+        document.querySelector(".mn[open]") ||
+        event.target.isContentEditable ||
+        event.target.closest(
+          'input:not([type="checkbox"]), select, textarea, [role="separator"]',
+        )
+      )
+        return;
+      var done = true;
+      if (event.key === "+" || event.key === "=") press("timeline-zoom-in");
+      else if (event.key === "-") press("timeline-zoom-out");
+      else if (event.key === "0") press("timeline-reset");
+      else if (event.key === "ArrowLeft") pan(-1);
+      else if (event.key === "ArrowRight") pan(1);
+      else if (event.key === "j" || event.key === "ArrowDown") done = step(1);
+      else if (event.key === "k" || event.key === "ArrowUp") done = step(-1);
+      else done = false;
+      if (done) event.preventDefault();
+    });
 
     // --- The waiting rows stay as they were left ----------------------------
 
     var waiting = document.getElementById("timeline-waiting");
     if (waiting) {
-      try {
-        waiting.open = global.sessionStorage.getItem(OPEN_KEY) === "1";
-        waiting.addEventListener("toggle", function () {
-          global.sessionStorage.setItem(OPEN_KEY, waiting.open ? "1" : "0");
-        });
-      } catch (_) {
-        // No storage: they open folded every time.
-      }
+      waiting.open = stored(OPEN_KEY) === "1";
+      waiting.addEventListener("toggle", function () {
+        store(OPEN_KEY, waiting.open ? "1" : "0");
+      });
     }
 
-    // --- The histogram below shows its bucket on the rows above -------------
-
-    var cursor = area("cursor");
-    global.rustvelloSetTimeCursor = function (first, last, visible) {
-      var left = Date.parse(first);
-      var right = Date.parse(last);
-      if (!visible || isNaN(left) || isNaN(right) || to <= from) {
-        cursor.hidden = true;
-        return;
-      }
-      var part = function (at) {
-        return Math.min(1, Math.max(0, (at - from) / (to - from)));
-      };
-      put(cursor, part(left), part(right));
-    };
-
-    // --- The first drawing, and the run that the address names --------------
+    // --- The first drawing, and the run or event that the address names ----------
 
     draw();
-    var first = openId() || here().searchParams.get("selected");
+    var first = openThing();
+    if (!first && here().searchParams.get("selected"))
+      first = { kind: "run", id: here().searchParams.get("selected") };
     if (first) {
-      var address = here();
-      address.searchParams.set("open", first);
-      global.history.replaceState(null, "", address);
+      global.history.replaceState(null, "", name(here(), first));
       show(first);
+    } else if (kept && kept.scroll) {
+      global.scrollTo(0, kept.scroll);
     }
   }
 

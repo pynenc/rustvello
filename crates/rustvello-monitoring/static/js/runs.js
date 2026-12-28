@@ -1,6 +1,6 @@
-// The list of runs: a row opens in the column at the right, waiting lines open in
-// place, and the list reads itself again while no run is open. Without this script
-// every link still works, with a full page each time.
+// The list of runs: a row opens in the panel, waiting lines open in place, and the list
+// reads itself again while nothing is open. Without this script every link still works,
+// with a full page each time. panel.js has the size, the place and the tree of the panel.
 (function () {
   "use strict";
 
@@ -19,8 +19,32 @@
     return new URL(window.location.href);
   }
 
+  // The address names what is open: `open` is a run, `event` an event.
+  function openThing() {
+    var given = here().searchParams;
+    if (given.get("open")) return { kind: "run", id: given.get("open") };
+    if (given.get("event")) return { kind: "event", id: given.get("event") };
+    return null;
+  }
+
   function openId() {
-    return here().searchParams.get("open");
+    var thing = openThing();
+    return thing && thing.kind === "run" ? thing.id : null;
+  }
+
+  function name(url, thing) {
+    url.searchParams.delete("open");
+    url.searchParams.delete("event");
+    if (thing)
+      url.searchParams.set(thing.kind === "run" ? "open" : "event", thing.id);
+    return url;
+  }
+
+  function pageOf(thing) {
+    return (
+      (thing.kind === "run" ? "/invocations/" : "/events/") +
+      encodeURIComponent(thing.id)
+    );
   }
 
   function rows() {
@@ -44,43 +68,46 @@
     if (link) link.focus({ preventScroll: true });
   }
 
-  function say(place, id, words) {
+  function say(place, thing, words) {
     var text = document.createElement("p");
-    text.className = "rl-none q";
+    text.className = "rl-none";
     text.textContent = words + " ";
     var link = document.createElement("a");
-    link.href = "/invocations/" + encodeURIComponent(id);
+    link.href = pageOf(thing);
+    link.dataset.full = "";
     link.textContent = "Open full page";
     text.appendChild(link);
     place.replaceChildren(text);
   }
 
-  // Fills the column. The address is the business of the caller.
-  async function show(id) {
+  // Fills the panel. The address is the business of the caller.
+  async function show(thing) {
     var place = panel();
     var number = ++asked;
-    mark(id);
+    mark(thing.kind === "run" ? thing.id : null);
     if (place.hidden) {
-      say(place, id, "Reading the run.");
+      say(place, thing, "Reading the " + thing.kind + ".");
       place.hidden = false;
     }
     place.setAttribute("aria-busy", "true");
-    var url = here();
-    url.searchParams.delete("open");
+    place.setAttribute("aria-label", "The open " + thing.kind);
+    var url = name(here(), null);
     try {
-      var response = await fetch(
-        "/invocations/" + encodeURIComponent(id) + "/panel" + url.search,
-      );
-      // A run that does not exist has a column that says so.
+      var response = await fetch(pageOf(thing) + "/panel" + url.search);
+      // A run that does not exist has a panel that says so.
       if (!response.ok && response.status !== 404)
         throw new Error("status " + response.status);
       var html = await response.text();
       if (number !== asked) return;
       place.innerHTML = html;
-      place.scrollTop = 0;
+      document.dispatchEvent(
+        new CustomEvent("rustvello:panel", {
+          detail: { id: thing.id, kind: thing.kind },
+        }),
+      );
     } catch (error) {
       if (number !== asked) return;
-      say(place, id, "The monitor did not answer.");
+      say(place, thing, "The monitor did not answer.");
     }
     place.removeAttribute("aria-busy");
   }
@@ -94,25 +121,23 @@
     mark(null);
   }
 
-  function open(id) {
-    var url = here();
-    var before = url.searchParams.get("open");
-    if (before === id) return;
-    url.searchParams.set("open", id);
-    // One step back closes the column, however many runs were looked at.
+  function open(kind, id) {
+    var thing = { kind: kind, id: id };
+    var before = openThing();
+    if (before && before.kind === kind && before.id === id) return;
+    var url = name(here(), thing);
+    // One step back closes the panel, however many runs were looked at.
     if (before) window.history.replaceState(null, "", url);
     else window.history.pushState(null, "", url);
-    show(id);
+    show(thing);
   }
 
   function close() {
+    if (!openThing()) return;
     var id = openId();
-    if (!id) return;
-    var url = here();
-    url.searchParams.delete("open");
-    window.history.replaceState(null, "", url);
+    window.history.replaceState(null, "", name(here(), null));
     hide();
-    focusRow(rowOf(id));
+    if (id) focusRow(rowOf(id));
     readAgain();
   }
 
@@ -123,7 +148,7 @@
     });
     var next = all[at < 0 ? 0 : at + by];
     if (!next) return;
-    open(next.dataset.open);
+    open("run", next.dataset.open);
     focusRow(next);
     next.scrollIntoView({ block: "nearest" });
   }
@@ -158,7 +183,7 @@
   function busy() {
     return (
       document.hidden ||
-      openId() !== null ||
+      openThing() !== null ||
       document.querySelector("details.mn[open]") !== null
     );
   }
@@ -189,8 +214,7 @@
 
   async function toggleGroup(link) {
     var url = new URL(link.href);
-    var id = openId();
-    if (id) url.searchParams.set("open", id);
+    name(url, openThing());
     try {
       var html = await read(url);
       window.history.replaceState(null, "", url);
@@ -224,6 +248,7 @@
       toggleGroup(group);
       return;
     }
+    if (!other && openInPanel(event)) return;
     var row = event.target.closest("#runs-list tr[data-open]");
     if (!row) return;
     var link = event.target.closest("a, button");
@@ -236,19 +261,44 @@
     // Selecting a text to copy it is not a click on the row.
     if (!link && String(window.getSelection())) return;
     event.preventDefault();
-    open(row.dataset.open);
+    open("run", row.dataset.open);
     focusRow(row);
   });
+
+  // A run or an event that the panel names opens in the panel; a button leaves the page.
+  function openInPanel(event) {
+    if (!event.target.closest("#run-panel")) return false;
+    var node = event.target.closest(".ft-node");
+    if (node && node.dataset.invId) {
+      event.preventDefault();
+      open("run", node.dataset.invId);
+      return true;
+    }
+    var link = event.target.closest("a[href]");
+    if (!link || link.matches(".bt, [data-full]")) return false;
+    var parts = /^\/(invocations|events)\/([^/]+)$/.exec(
+      new URL(link.href).pathname,
+    );
+    if (!parts || parts[2] === "timeline") return false;
+    event.preventDefault();
+    open(parts[1] === "events" ? "event" : "run", decodeURIComponent(parts[2]));
+    return true;
+  }
 
   document.addEventListener(
     "keydown",
     function (event) {
-      if (!openId() || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.target.closest("input, select, textarea")) return;
+      if (!openThing() || event.metaKey || event.ctrlKey || event.altKey)
+        return;
+      // The handle of the panel and the drawing of the family use the arrows too.
+      if (event.target.closest("input, select, textarea, [role=separator]"))
+        return;
       if (event.key === "Escape") {
         // An open menu closes first.
         if (!document.querySelector("details.mn[open]")) close();
       } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        // A part of the panel that scrolls keeps its arrows.
+        if (event.target.closest("#run-panel [tabindex='0']")) return;
         event.preventDefault();
         step(event.key === "ArrowDown" ? 1 : -1);
       }
@@ -257,9 +307,9 @@
   );
 
   window.addEventListener("popstate", function () {
-    var id = openId();
-    if (id) {
-      show(id);
+    var thing = openThing();
+    if (thing) {
+      show(thing);
     } else {
       hide();
       readAgain();
@@ -267,6 +317,10 @@
   });
 
   document.addEventListener("DOMContentLoaded", function () {
-    if (list()) plan();
+    if (!list()) return;
+    plan();
+    // The server fills the panel with a run; an event is read here.
+    var thing = openThing();
+    if (thing && thing.kind === "event") show(thing);
   });
 })();

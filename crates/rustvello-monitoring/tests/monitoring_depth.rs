@@ -234,10 +234,8 @@ async fn test_log_explorer_analyze_structured() {
         "analysis should render a histogram for the resolved invocation scope"
     );
     assert!(
-        body.contains("data-timeline-left=\"420.0\"")
-            && body.contains("data-histogram-left=\"420\"")
-            && body.contains("data-histogram-right=\"1956\""),
-        "log timeline and histogram should share the same plot bounds"
+        body.contains("lx-times") && body.contains("--hg-label"),
+        "the chart should get the label column of the drawing above it"
     );
 
     handle_keep_alive(server).await;
@@ -481,7 +479,7 @@ async fn test_workflows_detail_by_type() {
         "detail page should show the workflow type"
     );
     assert!(
-        body.contains("Selected Run Comparison") && body.contains("data-histogram-panel"),
+        body.contains("Compared runs") && body.contains("data-histogram-panel"),
         "workflow detail should render selected run histograms"
     );
 
@@ -510,7 +508,7 @@ async fn test_workflows_all_runs() {
         .expect("all runs");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
-    assert!(body.contains("Workflow Runs"), "should have heading");
+    assert!(body.contains("Workflow runs"), "should have heading");
     // There are 5 grandparent families, each is a workflow root
     assert!(
         body.contains("grandparent_task"),

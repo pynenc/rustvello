@@ -6,79 +6,79 @@
     <title>{% block title %}Rustvello{% endblock %}</title>
     <link rel="icon" type="image/png" href="/static/logo.png" />
 
-    <!-- Bootstrap CSS -->
-    <link
-      href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css"
-      rel="stylesheet"
-    />
-
-    <!-- Material Design Icons -->
-    <link
-      href="https://fonts.googleapis.com/icon?family=Material+Icons"
-      rel="stylesheet"
-    />
-
-    <!-- Rustvello Monitor CSS -->
-    <link href="/static/css/rustvello.css" rel="stylesheet" />
+    <link href="/static/css/dense.css" rel="stylesheet" />
     <link href="/static/css/timeline.css" rel="stylesheet" />
-    <link href="/static/css/arguments.css" rel="stylesheet" />
-    <link href="/static/css/invocations.css" rel="stylesheet" />
     <link href="/static/css/histogram.css" rel="stylesheet" />
     <link href="/static/css/rate_limits.css" rel="stylesheet" />
-    <link href="/static/css/dense.css" rel="stylesheet" />
+    <link href="/static/css/panel.css" rel="stylesheet" />
+    <link href="/static/css/views.css" rel="stylesheet" />
+    <link href="/static/css/pages.css" rel="stylesheet" />
+    <link href="/static/css/system.css" rel="stylesheet" />
     {% block extra_css %}{% endblock %}
 
-    <!-- HTMX for dynamic updates -->
-    <script src="https://unpkg.com/htmx.org@1.9.12"></script>
     <script src="/static/js/monitoring.js"></script>
+    <script src="/static/js/panel.js" defer></script>
+    <script>
+      // Before the first drawing: the menu as the reader left it, small in a narrow window.
+      (function () {
+        var kept = null;
+        try { kept = localStorage.getItem("rustvello-menu"); } catch (_) {}
+        if (kept ? kept === "small" : innerWidth < 1180)
+          document.documentElement.classList.add("small-menu");
+      })();
+    </script>
     {% block extra_head %}{% endblock %}
   </head>
   <body>
-    <header class="tb">
-      <a class="br" href="/"><img src="/static/logo.png" alt="">Rustvello</a>
+    <div class="shell">
+    <header class="side-menu">
+      <a class="br" href="/" title="Rustvello"><img src="/static/logo.png" alt=""><span class="word">Rustvello</span></a>
       <nav aria-label="Pages">
-        <a href="/" data-keeps-range{% if nav_path == "dashboard" %} class="on" aria-current="page"{% endif %}>Overview</a>
-        <a href="/invocations" data-keeps-range{% if nav_path == "invocations" %} class="on" aria-current="page"{% endif %}>Runs</a>
-        <a href="/invocations/timeline" data-keeps-range{% if nav_path == "timeline" %} class="on" aria-current="page"{% endif %}>Timeline</a>
-        <a href="/tasks" data-keeps-range{% if nav_path == "tasks" %} class="on" aria-current="page"{% endif %}>Tasks</a>
-        <a href="/workflows"{% if nav_path == "workflows" %} class="on" aria-current="page"{% endif %}>Workflows</a>
-        <a href="/broker"{% if nav_path == "broker" %} class="on" aria-current="page"{% endif %}>Queues</a>
-        <a href="/rate-limits"{% if nav_path == "rate_limits" %} class="on" aria-current="page"{% endif %}>Rate limits</a>
-        <a href="/runners"{% if nav_path == "runners" %} class="on" aria-current="page"{% endif %}>Workers</a>
-        <a href="/events"{% if nav_path == "events" %} class="on" aria-current="page"{% endif %}>Events</a>
-        <a href="/log-explorer"{% if nav_path == "log_explorer" %} class="on" aria-current="page"{% endif %}>Logs</a>
-        <details class="mn{% if nav_path == "settings" || nav_path == "orchestrator" || nav_path == "atomic_service" || nav_path == "state_backend" || nav_path == "payloads" %} on{% endif %}">
-          <summary>System</summary>
-          <div>
-            <a href="/settings"{% if nav_path == "settings" %} class="on" aria-current="page"{% endif %}>Settings</a>
-            <a href="/orchestrator"{% if nav_path == "orchestrator" %} class="on" aria-current="page"{% endif %}>Orchestrator</a>
-            <a href="/atomic-service"{% if nav_path == "atomic_service" %} class="on" aria-current="page"{% endif %}>Atomic service</a>
-            <a href="/state-backend"{% if nav_path == "state_backend" %} class="on" aria-current="page"{% endif %}>State backend</a>
-            <a href="/payloads"{% if nav_path == "payloads" %} class="on" aria-current="page"{% endif %}>Payloads</a>
-          </div>
-        </details>
+        <div>
+          <h2>Watch</h2>
+          <a href="/" title="Overview" data-keeps-range{% if nav_path == "dashboard" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 9.5h4v4h-4zM2.5 2.5h4v4.5h-4zM9.5 2.5h4v4h-4zM9.5 9h4v4.5h-4z"/></svg><span class="word">Overview</span></a>
+          <a href="/invocations" title="Runs" data-keeps-range{% if nav_path == "invocations" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.01M2.5 8h.01M2.5 12h.01"/></svg><span class="word">Runs</span></a>
+          <a href="/invocations/timeline" title="Timeline" data-keeps-range{% if nav_path == "timeline" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h6M5 8h7M8.5 12.5H14"/></svg><span class="word">Timeline</span></a>
+          <a href="/log-explorer" title="Logs"{% if nav_path == "log_explorer" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2.5h10v11H3zM5.5 5.5h5M5.5 8h5M5.5 10.5h3"/></svg><span class="word">Logs</span></a>
+        </div>
+        <div>
+          <h2>Work</h2>
+          <a href="/tasks" title="Tasks" data-keeps-range{% if nav_path == "tasks" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4 4 5.5 6.5 2.5M2.5 11 4 12.5l2.5-3M9 4.5h4.5M9 11.5h4.5"/></svg><span class="word">Tasks</span></a>
+          <a href="/workflows" title="Workflows"{% if nav_path == "workflows" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5h4v3H6zM1.5 10.5h4v3h-4zM10.5 10.5h4v3h-4zM8 5.5V8M3.5 10.5V8h9v2.5"/></svg><span class="word">Workflows</span></a>
+          <a href="/events" title="Events"{% if nav_path == "events" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9 1.8 3.5 9H8l-1 5.2L12.5 7H8z"/></svg><span class="word">Events</span></a>
+          <a href="/broker" title="Queues"{% if nav_path == "broker" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h12M2 8h12M2 11.5h7M11.5 9.8l2 1.7-2 1.7"/></svg><span class="word">Queues</span></a>
+          <a href="/rate-limits" title="Rate limits"{% if nav_path == "rate_limits" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 11.5a5.8 5.8 0 1 1 11 0M8 10.5l2.8-3.8"/></svg><span class="word">Rate limits</span></a>
+        </div>
+        <div>
+          <h2>System</h2>
+          <a href="/runners" title="Workers"{% if nav_path == "runners" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM5 5h.01M5 11h.01"/></svg><span class="word">Workers</span></a>
+          <a href="/orchestrator" title="Orchestrator"{% if nav_path == "orchestrator" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 5.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4zM8 2v2M8 12v2M2 8h2M12 8h2M3.8 3.8l1.4 1.4M10.8 10.8l1.4 1.4M12.2 3.8l-1.4 1.4M5.2 10.8l-1.4 1.4"/></svg><span class="word">Orchestrator</span></a>
+          <a href="/atomic-service" title="Atomic service"{% if nav_path == "atomic_service" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2a6 6 0 1 0 6 6M8 4.8V8l2.3 1.6M11.3 1.8 14 3.2l-1.6 2.4"/></svg><span class="word">Atomic service</span></a>
+          <a href="/state-backend" title="State backend"{% if nav_path == "state_backend" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4c0-2.6 11-2.6 11 0s-11 2.6-11 0zM2.5 4v8c0 2.6 11 2.6 11 0V4M2.5 8c0 2.6 11 2.6 11 0"/></svg><span class="word">State backend</span></a>
+          <a href="/payloads" title="Payloads"{% if nav_path == "payloads" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5 8 2l5.5 3v6L8 14l-5.5-3zM2.5 5 8 8l5.5-3M8 8v6"/></svg><span class="word">Payloads</span></a>
+          <a href="/settings" title="Settings"{% if nav_path == "settings" %} class="on" aria-current="page"{% endif %}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h6M12 4.5h2M10 2.7v3.6M2 11.5h2M8 11.5h6M6 9.7v3.6"/></svg><span class="word">Settings</span></a>
+        </div>
       </nav>
-      <div class="side">
-        <details class="mn">
-          <summary>app: {{ app_id }}</summary>
+      <div class="foot">
+        <details class="mn app">
+          <summary title="App {{ app_id }}: click to change"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6.5h11v7h-11zM2.5 6.5 4 2.5h8l1.5 4M6.5 13.5v-4h3v4"/></svg><span class="word">{{ app_id }}</span></summary>
           <div>
             {% for name in app_ids %}
-            <a href="/switch-app/{{ name }}"{% if *name == app_id %} class="on" aria-current="true"{% endif %}>{{ name }}</a>
+            <a href="/switch-app/{{ name }}" title="{{ name }}"{% if *name == app_id %} class="on" aria-current="true"{% endif %}>{{ name }}</a>
             {% endfor %}
           </div>
         </details>
-        {% block range %}{% endblock %}
+        <button type="button" class="fold-menu" data-fold-menu title="Make the menu small or wide"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.5 4 3.5 8l4 4M12.5 4l-4 4 4 4"/></svg><span class="word">Smaller menu</span></button>
       </div>
     </header>
 
-    <main class="container-fluid app-shell">
+    <main class="app-shell">
       <p class="stale-note" role="status">The monitor did not answer the last refresh. These numbers are old.</p>
+      <div class="range-place">{% block range %}{% endblock %}</div>
       {% block content %}{% endblock %}
     </main>
+    </div>
 
-    <script
-      src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"
-    ></script>
     {% include "partials/histogram_scripts.html" %}
   </body>
 </html>

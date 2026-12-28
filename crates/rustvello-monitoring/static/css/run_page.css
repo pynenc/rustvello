@@ -1,0 +1,273 @@
+/* The page of one run (invocations/detail.html). The family tree uses panel.css. */
+
+.rp-id {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+/* ===== The whole life ===== */
+.rp-life {
+  container: life / inline-size;
+  padding: 8px 12px;
+}
+.rp-life .marks {
+  position: relative;
+  height: 20px;
+  font-size: var(--fs-s);
+}
+.rp-life .marks span {
+  position: absolute;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+.rp-life .marks .first {
+  transform: none;
+}
+.rp-life .marks .last {
+  transform: translateX(-100%);
+}
+.rp-life .times {
+  height: 16px;
+  margin-top: 4px;
+  line-height: 16px;
+  color: var(--quiet);
+}
+/* The words over the bar are measured for 1000 px; every bar has them in its title. */
+@container life (max-width: 1019px) {
+  .rp-life .words,
+  .rp-life .times span:not(:nth-child(3n + 1)) {
+    display: none;
+  }
+}
+@container life (max-width: 460px) {
+  .rp-life .times span:not(:first-child, :last-child) {
+    display: none;
+  }
+}
+
+/* ===== Tables whose columns are as wide as their words ===== */
+.rp-box {
+  container: box / inline-size;
+  padding: 0 0 4px;
+}
+.rp-states,
+.rp-family {
+  display: grid;
+  column-gap: 12px;
+  width: 100%;
+}
+:is(.rp-states, .rp-family) :is(thead, tbody, tr) {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+:is(.rp-states, .rp-family) tr {
+  align-items: center;
+  padding: 3px 12px;
+}
+:is(.rp-states, .rp-family) :is(th, td) {
+  min-width: 0;
+  padding: 0;
+  font-weight: 400;
+  line-height: 20px;
+  text-align: left;
+}
+:is(.rp-states, .rp-family) th {
+  color: var(--quiet);
+  font-size: var(--fs-s);
+}
+:is(.rp-states, .rp-family) .r {
+  text-align: right;
+}
+:is(.rp-states, .rp-family) tbody tr {
+  border-top: 1px solid var(--line-soft);
+}
+:is(.rp-states, .rp-family) tbody tr:not(.gap, .sel):hover {
+  background: var(--band);
+}
+:is(.rp-states, .rp-family) .gap {
+  background: var(--band);
+  color: var(--quiet);
+  font-size: var(--fs-s);
+}
+:is(.rp-states, .rp-family) .gap td {
+  grid-column: 1 / -1;
+}
+
+/* --- Status history --- */
+.rp-states {
+  grid-template-columns:
+    max-content fit-content(220px) max-content max-content minmax(24px, 88px)
+    minmax(0, 1fr);
+}
+.rp-states .st {
+  align-items: baseline;
+  white-space: normal;
+}
+.rp-states td:nth-child(3),
+.rp-states td:nth-child(4) {
+  white-space: nowrap;
+}
+.rp-states .bar i {
+  display: block;
+  height: 6px;
+  min-width: 1px;
+  border-radius: 3px;
+  background: var(--s);
+}
+.rp-states .who {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rp-states .who > a {
+  color: var(--ink);
+}
+.rp-states .who > a:hover {
+  color: var(--link);
+}
+/* The reason stands under its state. */
+.rp-states .why {
+  grid-area: 2 / 2 / auto / -1;
+  color: var(--quiet);
+  overflow-wrap: anywhere;
+}
+.rp-states td.why {
+  padding-left: 14px;
+}
+.rp-states thead .why,
+.rp-states td.why:empty {
+  display: none;
+}
+/* A stronger line where an attempt begins */
+.rp-states tbody .begins {
+  border-top-color: var(--edge);
+}
+@container box (min-width: 960px) {
+  .rp-states {
+    grid-template-columns:
+      max-content fit-content(220px) max-content max-content minmax(24px, 88px)
+      fit-content(280px) minmax(0, 1fr);
+  }
+  .rp-states .why,
+  .rp-states thead .why {
+    display: block;
+    grid-area: 1 / 7;
+    padding: 0;
+  }
+  .rp-states td.why {
+    padding: 0;
+  }
+}
+@container box (max-width: 619px) {
+  .rp-states {
+    grid-template-columns: fit-content(180px) minmax(0, 1fr) max-content;
+  }
+  .rp-states tr:not(.gap) > :is(:first-child, .bar),
+  .rp-states thead th:nth-child(6) {
+    display: none;
+  }
+  .rp-states td.who {
+    grid-area: 2 / 1 / auto / -1;
+    padding-left: 14px;
+  }
+  .rp-states .why {
+    grid-area: 3 / 1 / auto / -1;
+  }
+}
+
+/* --- Parent and children --- */
+.rp-family {
+  grid-template-columns: minmax(0, 1.2fr) max-content max-content max-content minmax(
+      120px,
+      1fr
+    );
+}
+.rp-family td:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rp-family .d1 {
+  padding-left: 14px;
+}
+.rp-family .d2 {
+  padding-left: 28px;
+}
+.rp-family :is(.id, .r) {
+  white-space: nowrap;
+}
+.rp-family .sel {
+  background: var(--pick);
+  box-shadow: inset 3px 0 0 var(--sel);
+}
+@container box (max-width: 619px) {
+  .rp-family {
+    grid-template-columns: minmax(0, 1fr) max-content max-content;
+  }
+  .rp-family :is(.id, .life) {
+    display: none;
+  }
+}
+
+/* ===== Values and words ===== */
+.rp .js {
+  max-height: 420px;
+  overflow: auto;
+}
+.rp .js.rp-error {
+  background: var(--fail-soft);
+}
+.rp .foot {
+  margin: 0;
+  padding: 6px 12px;
+  overflow-wrap: anywhere;
+}
+.rp .one {
+  display: block;
+}
+.rp .fold > summary {
+  min-height: 28px;
+  padding: 4px 12px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.rp .kv :is(dt, dd) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.rp .kv dd.long summary {
+  min-height: 24px;
+  cursor: pointer;
+}
+.rp-tree > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
+  min-height: 36px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+.rp-tree > summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: solid var(--quiet);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.rp-tree[open] > summary::before {
+  transform: translateY(-2px) rotate(45deg);
+}
+.rp-tree > .rl-tools {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 12px 8px;
+}
+.rp-tree > .rl-draw {
+  max-height: 640px;
+  margin: 0 12px 12px;
+}

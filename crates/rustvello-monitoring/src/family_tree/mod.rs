@@ -1,4 +1,4 @@
-//! Invocation family tree: tree building and SVG rendering.
+//! Family tree of a run: which runs are in it, and its picture.
 
 pub mod render;
 pub mod tree;

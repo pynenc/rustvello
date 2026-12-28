@@ -169,6 +169,8 @@ struct TimelineTemplate {
     longer: Vec<(&'static str, String)>,
     zoom_in: Option<String>,
     zoom_out: Option<String>,
+    /// The page with the usual time; `None` when it shows it already.
+    reset: Option<String>,
     filters: Vec<FilterSummaryItem>,
     task_ids: Vec<String>,
     workflow_types: Vec<String>,
@@ -262,6 +264,13 @@ pub(crate) async fn timeline(
     let range = window.range.clone();
     let zoom = |wider| timeline::zoom(&range, wider, now).map(|range| scope.link(&range));
     let (zoom_in, zoom_out) = (zoom(false), zoom(true));
+    let reset = (!query.range_pairs().is_empty()).then(|| {
+        if base.is_empty() {
+            PATH.to_owned()
+        } else {
+            format!("{PATH}?{base}")
+        }
+    });
     let longer = if window.runs.is_empty() {
         longer_ranges(&range)
             .map(|(value, words)| {
@@ -301,7 +310,7 @@ pub(crate) async fn timeline(
         })
         .map(|(key, value)| (key, value.to_owned()))
         .collect();
-    let histogram = histogram(&window, &query);
+    let histogram = histogram(&app, &window, &query);
     Ok(HtmlTemplate(TimelineTemplate {
         app_id: app.app_id.clone(),
         app_ids: state.app_ids().unwrap_or_default(),
@@ -313,6 +322,7 @@ pub(crate) async fn timeline(
         longer,
         zoom_in,
         zoom_out,
+        reset,
         filters: query.words(),
         task_ids: task_ids.into_iter().collect(),
         workflow_types: workflow_types.into_iter().collect(),
@@ -570,7 +580,7 @@ fn starts_of(views: &[RateLimitView], key: Option<&str>) -> Option<String> {
 }
 
 /// "Task occupancy", with the same axis as the timeline above it.
-fn histogram(window: &RunWindow, query: &TimelineQuery) -> HistogramPanel {
+fn histogram(app: &AppInstance, window: &RunWindow, query: &TimelineQuery) -> HistogramPanel {
     let entries: Vec<HistogramEntry> = window
         .runs
         .iter()
@@ -608,6 +618,7 @@ fn histogram(window: &RunWindow, query: &TimelineQuery) -> HistogramPanel {
             width: Some(HISTOGRAM_WIDTH),
             plot_left: Some(0.0),
             plot_right: Some(HISTOGRAM_WIDTH),
+            known_tasks: app.task_ids.iter().map(ToString::to_string).collect(),
             ..HistogramPanelOptions::default()
         },
     )

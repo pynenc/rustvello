@@ -5,6 +5,8 @@
 //! row per key and never reads the waiting runs. The other pages take their part
 //! about rate limits from here too.
 
+mod chart;
+
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -20,12 +22,11 @@ use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::rate::RateLimit;
 use rustvello_proto::status::InvocationStatus;
 
-use crate::query::{PageRequest, TotalCount};
+use self::chart::{LineChart, StartsChart};
+use crate::query::PageRequest;
+use crate::runs::words;
 use crate::state::AppState;
-use crate::svg::rate_chart;
-use crate::util::formatting::format_duration_secs;
 use crate::util::view_helpers::{get_active_app, render_error, AppResult, HtmlTemplate};
-use crate::view::{FilterSummaryItem, PaginationView};
 use crate::AppInstance;
 
 const PATH: &str = "/rate-limits";
@@ -79,7 +80,16 @@ fn utc(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%d %H:%M:%S UTC").to_string()
 }
 
-/// A time to come, as people read it (`in 1m 30s`) and in full.
+/// `6.7 s`, `1 min 30 s`, `6 d 22 h`.
+fn time_left(seconds: f64) -> String {
+    if (0.9995..59.95).contains(&seconds) {
+        format!("{seconds:.1} s")
+    } else {
+        words::duration(seconds)
+    }
+}
+
+/// A time to come, as people read it (`in 1 min 30 s`) and in full.
 struct Moment {
     relative: String,
     utc: String,
@@ -90,11 +100,8 @@ impl Moment {
         let seconds = (time - now).num_milliseconds() as f64 / 1000.0;
         let relative = if seconds < 0.05 {
             "now".to_owned()
-        } else if seconds < 172_800.0 {
-            format!("in {}", format_duration_secs(seconds))
         } else {
-            let hours = (seconds / 3600.0) as i64;
-            format!("in {}d {}h", hours / 24, hours % 24)
+            format!("in {}", time_left(seconds))
         };
         Self {
             relative,
@@ -147,21 +154,13 @@ impl Pressure {
         }
     }
 
-    fn icon(self) -> &'static str {
-        match self {
-            Self::HoldsBack => "hourglass_top",
-            Self::Ready => "play_circle",
-            Self::AtLimit => "pause_circle",
-            Self::Free => "check_circle",
-        }
-    }
-
+    /// The classes of its pill: the colour, and its own name.
     fn class(self) -> &'static str {
         match self {
-            Self::HoldsBack => "rate-state-holds",
-            Self::Ready => "rate-state-ready",
-            Self::AtLimit => "rate-state-limit",
-            Self::Free => "rate-state-free",
+            Self::HoldsBack => "s-wait rate-state-holds",
+            Self::Ready => "s-run rate-state-ready",
+            Self::AtLimit => "s-pend rate-state-limit",
+            Self::Free => "s-done rate-state-free",
         }
     }
 }
@@ -190,6 +189,8 @@ fn limit_url(path: &str, task_id: &str, key: Option<&str>) -> String {
 
 pub(crate) struct WaitingTask {
     pub task_id: String,
+    /// The last part of the id.
+    pub name: String,
     pub waiting: u64,
     pub url: String,
     /// Of the longest line.
@@ -225,6 +226,7 @@ impl WaitingTasks {
                     WaitingTask {
                         url: limit_url(PATH, &task_id, None),
                         percent: visible_percent(waiting, longest),
+                        name: words::task(&task_id).to_owned(),
                         task_id,
                         waiting,
                     }
@@ -416,6 +418,8 @@ pub(crate) struct RateLimitsQuery {
 /// One key, ready to be shown.
 struct LimitRow {
     task_id: String,
+    /// The last part of the task id.
+    name: String,
     label: String,
     partition_key: String,
     url: String,
@@ -440,6 +444,7 @@ impl LimitRow {
         let moment = |time| Moment::new(time, now);
         Self {
             url: limit_url(KEY_PATH, &view.task_id, Some(&view.partition_key)),
+            name: words::task(&view.task_id).to_owned(),
             task_id: view.task_id.clone(),
             label: view.label.clone(),
             partition_key: view.partition_key.clone(),
@@ -461,6 +466,17 @@ impl LimitRow {
             last_start: view.last_start.map(moment),
         }
     }
+
+    /// The runs that share this limit: `{customer: 42}`, or `whole task`.
+    fn shared_by(&self) -> &str {
+        if !self.label.is_empty() {
+            &self.label
+        } else if !self.partition_key.is_empty() {
+            &self.partition_key
+        } else {
+            "whole task"
+        }
+    }
 }
 
 struct Overview {
@@ -469,6 +485,13 @@ struct Overview {
     waiting: Option<WaitingTasks>,
     rows: Vec<LimitRow>,
     read_at: String,
+    /// Only the limits of this task.
+    task_id: Option<String>,
+    /// The address of this part of the page alone.
+    refresh_url: String,
+    page: usize,
+    previous_url: Option<String>,
+    next_url: Option<String>,
 }
 
 #[derive(Template)]
@@ -478,21 +501,13 @@ struct OverviewTemplate {
     app_id: String,
     app_ids: Vec<String>,
     nav_path: &'static str,
-    refresh_url: String,
-    filter_summary: Vec<FilterSummaryItem>,
     content: Overview,
-    pagination: PaginationView,
-    pagination_path: &'static str,
-    pagination_query: String,
 }
 
 #[derive(Template)]
 #[template(path = "rate_limits/partials/overview_content.html")]
 struct OverviewPartial {
     content: Overview,
-    pagination: PaginationView,
-    pagination_path: &'static str,
-    pagination_query: String,
 }
 
 fn parse_task(raw: Option<&str>) -> Result<Option<TaskId>, String> {
@@ -522,13 +537,14 @@ fn page_query(task_id: Option<&TaskId>, limit: usize) -> String {
     query.finish()
 }
 
-async fn load_overview(app: &AppInstance, query: &RateLimitsQuery) -> AppResult<OverviewPartial> {
+async fn load_overview(app: &AppInstance, query: &RateLimitsQuery) -> AppResult<Overview> {
     let task_id = parse_task(query.task_id.as_deref()).map_err(bad_request)?;
     let request = PageRequest::new(
         query.page,
         Some(query.limit.unwrap_or(RATE_PAGE).min(MAX_RATE_PAGE)),
     );
-    let pagination_query = page_query(task_id.as_ref(), request.limit);
+    let kept = page_query(task_id.as_ref(), request.limit);
+    let page_url = |page: usize| format!("{PATH}?{kept}&page={page}");
 
     let now = Utc::now();
     let mut content = Overview {
@@ -536,8 +552,12 @@ async fn load_overview(app: &AppInstance, query: &RateLimitsQuery) -> AppResult<
         waiting: None,
         rows: Vec::new(),
         read_at: now.format("%H:%M:%S UTC").to_string(),
+        task_id: task_id.as_ref().map(ToString::to_string),
+        refresh_url: format!("{PATH}/refresh?{kept}&page={}", request.page),
+        page: request.page,
+        previous_url: (request.page > 1).then(|| page_url(request.page - 1)),
+        next_url: None,
     };
-    let mut has_next = false;
     if let Some(store) = app.orchestrator.rate_limits() {
         let page = store
             .list_rate_limits(&RateLimitQuery {
@@ -556,14 +576,9 @@ async fn load_overview(app: &AppInstance, query: &RateLimitsQuery) -> AppResult<
             .map(|view| LimitRow::new(view, longest, now))
             .collect();
         content.waiting = load_waiting_tasks(app).await;
-        has_next = page.has_more;
+        content.next_url = page.has_more.then(|| page_url(request.page + 1));
     }
-    Ok(OverviewPartial {
-        content,
-        pagination: PaginationView::new(request, TotalCount::Unknown, has_next),
-        pagination_path: PATH,
-        pagination_query,
-    })
+    Ok(content)
 }
 
 async fn overview(
@@ -571,31 +586,11 @@ async fn overview(
     Query(query): Query<RateLimitsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
-    let partial = load_overview(&app, &query).await?;
-    let filter_summary = query
-        .task_id
-        .filter(|task_id| !task_id.is_empty())
-        .map(|task_id| FilterSummaryItem {
-            label: "Task".to_owned(),
-            value: task_id,
-            remove_url: PATH.to_owned(),
-            removable: true,
-        })
-        .into_iter()
-        .collect();
     Ok(HtmlTemplate(OverviewTemplate {
+        content: load_overview(&app, &query).await?,
         app_id: app.app_id.clone(),
         app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "rate_limits",
-        refresh_url: format!(
-            "{PATH}/refresh?{}&page={}",
-            partial.pagination_query, partial.pagination.page
-        ),
-        filter_summary,
-        content: partial.content,
-        pagination: partial.pagination,
-        pagination_path: partial.pagination_path,
-        pagination_query: partial.pagination_query,
     }))
 }
 
@@ -604,7 +599,9 @@ async fn overview_refresh(
     Query(query): Query<RateLimitsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
-    Ok(HtmlTemplate(load_overview(&app, &query).await?))
+    Ok(HtmlTemplate(OverviewPartial {
+        content: load_overview(&app, &query).await?,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -632,11 +629,15 @@ struct WindowRow {
 
 struct KeyContent {
     row: LimitRow,
-    starts_chart: String,
-    line_chart: Option<String>,
+    starts: StartsChart,
+    line: Option<LineChart>,
     /// Newest first.
     windows: Vec<WindowRow>,
     read_at: String,
+    /// The address of this part of the page alone.
+    refresh_url: String,
+    /// The limits of its task.
+    task_url: String,
 }
 
 #[derive(Template)]
@@ -646,8 +647,6 @@ struct KeyTemplate {
     app_id: String,
     app_ids: Vec<String>,
     nav_path: &'static str,
-    refresh_url: String,
-    task_url: String,
     content: KeyContent,
 }
 
@@ -671,11 +670,11 @@ async fn load_key(app: &AppInstance, key: &RateKey) -> AppResult<KeyContent> {
         .map_err(|error| unavailable(&error))?
         .ok_or_else(not_found)?;
     let now = Utc::now();
-    let format = rate_chart::window_format(view.window);
+    let format = chart::window_format(view.window);
     Ok(KeyContent {
         row: LimitRow::new(&view, view.waiting, now),
-        starts_chart: rate_chart::render_starts(&view),
-        line_chart: rate_chart::render_line(&view, now),
+        starts: StartsChart::new(&view),
+        line: LineChart::new(&view, now),
         windows: view
             .starts
             .iter()
@@ -686,6 +685,8 @@ async fn load_key(app: &AppInstance, key: &RateKey) -> AppResult<KeyContent> {
             })
             .collect(),
         read_at: now.format("%H:%M:%S UTC").to_string(),
+        refresh_url: limit_url("/rate-limits/key/refresh", &view.task_id, Some(&key.key)),
+        task_url: limit_url(PATH, &view.task_id, None),
     })
 }
 
@@ -695,14 +696,11 @@ async fn key_page(
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let key = query.key().map_err(bad_request)?;
-    let task_id = key.task_id.to_string();
     Ok(HtmlTemplate(KeyTemplate {
         content: load_key(&app, &key).await?,
         app_id: app.app_id.clone(),
         app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "rate_limits",
-        refresh_url: limit_url("/rate-limits/key/refresh", &task_id, Some(&key.key)),
-        task_url: limit_url(PATH, &task_id, None),
     }))
 }
 
@@ -840,9 +838,9 @@ mod tests {
         assert_eq!(row.limit, "10 per minute");
         assert_eq!((row.used.as_str(), row.used_percent), ("7", 70));
         assert_eq!((row.line.as_str(), row.line_percent), ("100,000", 50));
-        assert_eq!(row.next_start.unwrap().relative, "in 6.0s");
+        assert_eq!(row.next_start.unwrap().relative, "in 6.0 s");
         // 99,999 gaps of 6 s after the first start.
-        assert_eq!(row.last_start.unwrap().relative, "in 6d 22h");
+        assert_eq!(row.last_start.unwrap().relative, "in 6 d 22 h");
         assert_eq!(
             row.url,
             "/rate-limits/key?task_id=rust%3A%3Ashop.send&key=k%261"

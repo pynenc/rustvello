@@ -1,24 +1,54 @@
-<section id="{{ histogram.panel_id }}" class="histogram-panel{% if histogram.compact %} histogram-panel-compact{% endif %}" data-histogram-panel data-histogram-data="{{ histogram.panel_id }}-data"{% if !histogram.form_id.is_empty() %} data-histogram-form="{{ histogram.form_id }}"{% endif %}>
-  <div class="histogram-toolbar">
-    <span class="histogram-title">Task occupancy</span>
-    <div class="histogram-status-selector" role="group" aria-label="Histogram statuses">
-      {% for category in &histogram.categories %}
-      <label class="histogram-status-option">
-        <input type="checkbox" value="{{ category.value }}" class="histogram-status-toggle"{% if category.selected %} checked{% endif %} />
-        <span>{{ category.label }}</span>
-      </label>
-      {% endfor %}
+<section id="{{ histogram.panel_id }}" class="hg{% if histogram.compact %} hg-low{% endif %}{% if histogram.relative %} hg-bare{% endif %}{% if histogram.plot.is_none() %} hg-none{% endif %}" aria-label="Task occupancy" data-histogram-panel data-histogram-data="{{ histogram.panel_id }}-data"{% if !histogram.style.is_empty() %} style="{{ histogram.style }}"{% endif %}{% if histogram.relative %} data-histogram-relative{% endif %}{% if !histogram.form_id.is_empty() %} data-histogram-form="{{ histogram.form_id }}"{% endif %}>
+  <div class="hg-body">
+    <div class="hg-side">
+      <div class="hg-title" role="heading" aria-level="2">Task occupancy</div>
+      {% if let Some(plot) = histogram.plot.as_ref() %}
+      <p class="hg-sub" title="One column is {{ plot.column_time }} of time">Runs at the same time, by task</p>
+      {% else %}
+      <p class="hg-sub">{{ histogram.empty_reason }}</p>
+      {% endif %}
+      <div class="hg-chips" role="group" aria-label="Statuses to count">
+        {% for category in &histogram.categories %}
+        <label class="hg-chip" title="{{ category.title }}"><input type="checkbox" value="{{ category.value }}" class="histogram-status-toggle"{% if category.selected %} checked{% endif %}><span>{{ category.label }}</span></label>
+        {% endfor %}
+      </div>
     </div>
-  </div>
-  {% if !histogram.svg.is_empty() %}
-  <div class="histogram-layout">
-    {% if !histogram.legend_html.is_empty() %}
-    <aside class="histogram-legend">{{ histogram.legend_html|safe }}</aside>
+    {% if let Some(plot) = histogram.plot.as_ref() %}
+    <div class="hg-main">
+      <div class="hg-plot" tabindex="0" data-histogram-start="{{ plot.start }}" data-histogram-end="{{ plot.end }}" data-histogram-left="{{ plot.left }}" data-histogram-right="{{ plot.right }}" data-statuses="{{ plot.statuses }}">
+        {% for time in &plot.times %}<i class="hg-v" style="left:{{ time.left }}%"></i>{% endfor %}
+        {% for line in &plot.counts %}<i class="hg-h" style="bottom:{{ line.bottom }}%"></i><span class="hg-n n" style="bottom:{{ line.bottom }}%">{{ line.count }}</span>{% endfor %}
+        <svg viewBox="{{ plot.view_box }}" preserveAspectRatio="none" aria-hidden="true">
+          {% for task in &plot.series %}
+          <path class="histogram-task-segment {{ task.class }}" data-task-id="{{ task.id }}" d="{{ task.path }}"/>
+          {% endfor %}
+          {% for slots in &plot.slots %}
+          <path class="histogram-worker-line hg-halo" data-runtime="{{ slots.runtime }}" d="{{ slots.path }}"/>
+          <path class="histogram-worker-line {{ slots.class }}" data-runtime="{{ slots.runtime }}" d="{{ slots.path }}"/>
+          {% endfor %}
+        </svg>
+        {% for column in &plot.columns %}<a class="histogram-bucket" href="{{ column.href }}" tabindex="-1" draggable="false" aria-label="{{ column.words }}" data-bucket-index="{{ column.index }}" data-bucket-start="{{ column.start }}" data-bucket-end="{{ column.end }}" style="left:{{ column.left }}%;width:{{ column.width }}%"></a>{% endfor %}
+        <i class="hg-cursor" hidden></i>
+      </div>
+      <div class="hg-times">{% for time in &plot.times %}<span class="n {{ time.class }}" style="left:{{ time.left }}%">{{ time.label }}</span>{% endfor %}</div>
+    </div>
     {% endif %}
-    <div class="histogram-svg-container">{{ histogram.svg|safe }}</div>
+  </div>
+  {% if let Some(plot) = histogram.plot.as_ref() %}
+  <div class="hg-legend" role="group" aria-label="Tasks and busy slots">
+    <span class="hg-lead" title="The number is the most runs of the task in one column of {{ plot.column_time }}">Peak of each task</span>
+    {% for task in &plot.legend %}
+    <button type="button" class="hg-key {{ task.class }}" aria-pressed="true" data-histogram-task-id="{{ task.id }}" title="{% if task.class == "hg-other" %}All tasks without a colour of their own{% else %}{{ task.id }}{% endif %}: at most {{ task.peak }} at the same time. Click to hide or show"{% if task.folded %} data-histogram-rest hidden{% endif %}><i></i><span>{{ task.name }}</span><b class="n">{{ task.peak }}</b></button>
+    {% endfor %}
+    {% for task in &plot.others %}
+    <span class="hg-key {{ task.class }}" title="{{ task.id }}: at most {{ task.peak }} at the same time, part of Other" data-histogram-rest hidden><i></i><span>{{ task.name }}</span><b class="n">{{ task.peak }}</b></span>
+    {% endfor %}
+    {% if plot.unnamed > 0 %}<span class="hg-lead" data-histogram-rest hidden>and {{ plot.unnamed }} more tasks in Other</span>{% endif %}
+    {% if plot.more > 0 %}<button type="button" class="hg-more" aria-expanded="false" data-histogram-more="{{ plot.more }} more">{{ plot.more }} more</button>{% endif %}
+    {% for slots in &plot.slots %}
+    <button type="button" class="hg-key hg-line" aria-pressed="true" data-histogram-slots="{{ slots.runtime }}" title="{{ slots.name }}: slots of the workers that run a task, at most {{ slots.peak }} at the same time. Click to hide or show"><svg viewBox="0 0 20 4" aria-hidden="true"><path class="histogram-worker-line {{ slots.class }}" d="M0 2H20"/></svg><span>{{ slots.name }}</span><b class="n">{{ slots.peak }}</b></button>
+    {% endfor %}
   </div>
   <script id="{{ histogram.panel_id }}-data" type="application/json">{{ histogram.data_json|safe }}</script>
-  {% else %}
-  <div class="histogram-empty">{{ histogram.empty_reason }}</div>
   {% endif %}
 </section>

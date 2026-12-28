@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{% if let Some(run) = run %}{{ run.task }} {{ run.short }}{% else %}Run {{ id }}{% endif %} · Rustvello{% endblock %}
+{% block extra_css %}<link href="/static/css/run_page.css" rel="stylesheet" />{% endblock %}
 {% block extra_head %}<script src="/static/js/run_page.js" defer></script>{% endblock %}
 {% block content %}
 {% if let Some(problem) = problem %}
@@ -13,9 +14,9 @@
   <div class="hd">
     <a href="/invocations">Runs</a><span class="q">/</span>
     <h1><a href="/tasks/{{ run.task_id }}" title="{{ run.task_id }}">{{ run.task }}</a></h1>
-    <span class="st {{ run.state_class }}" title="{{ run.stored }}"><i></i>{{ run.state }}</span>
+    <span class="pill {{ run.state_class }}" title="{{ run.stored }}"><i></i>{{ run.state }}</span>
+    <span class="rp-id"><span class="m" title="{{ run.id }}">{{ run.short }}</span><button type="button" class="cp" data-copy="{{ run.id }}" title="Copy {{ run.id }}" aria-label="Copy the id">⧉</button></span>
     <span class="f">{{ run.fact }}</span>
-    <span class="m" title="{{ run.id }}">{{ run.short }}</span><button type="button" class="cp" data-copy="{{ run.id }}" title="Copy {{ run.id }}">⧉</button>
     <span class="sp"></span>
     <a class="bt" href="{{ run.timeline_url }}">Show in timeline</a>
     <a class="bt" href="/log-explorer?log=invocation:{{ run.id }}" title="This run in the log page; paste its log lines there">Logs</a>
@@ -39,84 +40,25 @@
   {% endfor %}
 
   {% if let Some(life) = run.life %}
-  <div class="cd tw life">
-    <div>
-      <div class="marks">
-        {% for mark in life.labels %}<span class="{{ mark.edge }}" style="left:{{ mark.left }}%">{{ mark.text }}</span>{% endfor %}
-      </div>
-      <div class="trk big" role="img" aria-label="The whole life of the run: {{ run.fact }}">
-        {% for bar in life.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}
-      </div>
-      <div class="marks times">
-        {% for mark in life.times %}<span class="{{ mark.edge }}" style="left:{{ mark.left }}%">{{ mark.text }}</span>{% endfor %}
-      </div>
+  <section class="cd rp-life" aria-label="The whole life of the run">
+    <div class="marks words">
+      {% for mark in life.labels %}<span class="{{ mark.edge }}" style="left:{{ mark.left }}%">{{ mark.text }}</span>{% endfor %}
     </div>
-  </div>
+    <div class="trk big" role="img" aria-label="The whole life of the run: {{ run.fact }}">
+      {% for bar in life.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}
+    </div>
+    <div class="marks times n">
+      {% for mark in life.times %}<span class="{{ mark.edge }}" style="left:{{ mark.left }}%">{{ mark.text }}</span>{% endfor %}
+    </div>
+  </section>
   {% endif %}
 
   <div class="cols">
     <div class="main">
-      <div class="cd">
-        <h2>Status history <span class="q">{{ run.history_fact }}</span></h2>
-        {% if run.rows.is_empty() %}
-        <p class="empty">No state is stored yet.</p>
-        {% else %}
-        <div class="tw">
-          <table class="t states">
-            <colgroup><col><col><col><col><col><col></colgroup>
-            <thead><tr><th>#</th><th>State</th><th>Time</th><th>Stayed</th><th>Worker</th><th>Why</th></tr></thead>
-            <tbody>
-              {% for row in run.rows %}
-              {% if row.gap > 0 %}
-              <tr class="gr"><td colspan="6">{{ row.gap }} states are left out here. <a href="/invocations/{{ run.id }}/history">All of them as JSON</a></td></tr>
-              {% endif %}
-              <tr>
-                <td class="q n">{{ row.number }}</td>
-                <td><span class="st {{ row.class }}" title="{{ row.stored }}"><i></i>{{ row.word }}</span></td>
-                <td class="m">{{ row.time }}</td>
-                <td><span class="stay n">{{ row.stayed }}</span>{% if loop.last && run.is_open %} <span class="q">so far</span>{% else %}{% if let Some(bar) = row.bar %}<i class="stay {{ bar.0 }}" style="width:{{ bar.1 }}px"></i>{% endif %}{% endif %}</td>
-                <td>{% if let Some(worker) = row.worker %}<span title="{{ worker.title }}">{{ worker.host }} <span class="q">{{ worker.place }}</span></span>{% if worker.has_page %} <a class="m" href="/runners/{{ worker.id }}" title="{{ worker.title }}">{{ worker.short }}</a><button type="button" class="cp" data-copy="{{ worker.id }}" title="Copy {{ worker.id }}">⧉</button>{% endif %}{% endif %}</td>
-                <td title="{{ row.why_title }}">{{ row.why }}{% if let Some(link) = row.started_by %} <a href="/invocations/{{ link.id }}">{{ link.task }} <span class="m" title="{{ link.id }}">{{ link.short }}</span></a><button type="button" class="cp" data-copy="{{ link.id }}" title="Copy {{ link.id }}">⧉</button>{% endif %}</td>
-              </tr>
-              {% endfor %}
-            </tbody>
-          </table>
-        </div>
-        {% endif %}
-      </div>
-
-      <div class="cd">
-        <h2>Parent and children <span class="q">{{ run.family.fact }}</span></h2>
-        {% if !run.family.rows.is_empty() %}
-        <div class="tw">
-          <table class="t relatives">
-            <colgroup><col><col><col><col><col></colgroup>
-            <thead><tr><th>Run</th><th>State</th><th>Id</th><th class="r">Took</th><th></th></tr></thead>
-            <tbody>
-              {% for row in run.family.rows %}
-              <tr{% if row.is_this %} class="sel" aria-current="true"{% endif %}>
-                <td title="{{ row.task_id }} {{ row.arguments }}">{% if row.depth > 0 %}<span class="q{% if row.depth > 1 %} deep{% endif %}">└ </span>{% endif %}{% if row.is_this %}{{ row.link.task }}{% else %}<a href="/invocations/{{ row.link.id }}">{{ row.link.task }}</a>{% endif %} <span class="q">{{ row.arguments }}</span></td>
-                <td><span class="st {{ row.state_class }}"><i></i>{{ row.state }}</span></td>
-                <td><span class="m" title="{{ row.link.id }}">{{ row.link.short }}</span><button type="button" class="cp" data-copy="{{ row.link.id }}" title="Copy {{ row.link.id }}">⧉</button></td>
-                <td class="r n">{{ row.took }}</td>
-                <td><div class="trk">{% for bar in row.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div></td>
-              </tr>
-              {% endfor %}
-              {% if let Some(rest) = run.family.rest %}
-              <tr class="gr"><td colspan="5"><a href="{{ rest.1 }}">{{ rest.0 }}</a></td></tr>
-              {% endif %}
-            </tbody>
-          </table>
-        </div>
-        {% endif %}
-      </div>
-    </div>
-
-    <div class="aside">
       {% if let Some(error) = run.error %}
-      <div class="cd">
+      <section class="cd">
         <h2>Error</h2>
-        <div class="js bad"><b>{{ error.kind }}</b>
+        <div class="js bad rp-error"><b>{{ error.kind }}</b>
 {{ error.message }}</div>
         {% if let Some(traceback) = error.traceback %}
         <details class="fold" id="traceback">
@@ -125,11 +67,11 @@
         </details>
         {% endif %}
         <p class="foot q">{{ error.from }}. <a href="{{ error.others_url }}">Failed runs of this task</a></p>
-      </div>
+      </section>
       {% endif %}
 
       {% if !run.waits.is_empty() %}
-      <div class="cd" id="waits-now">
+      <section class="cd" id="waits-now">
         <h2>Waits now</h2>
         {% for line in run.waits %}
         <p class="foot">{{ line.text }}{% if let Some(link) = line.link %} <a href="{{ link.1 }}">{{ link.0 }}</a>{% endif %}</p>
@@ -142,11 +84,111 @@
           {% if run.waited_more > 0 %}<a href="/invocations/{{ run.id }}/api">and {{ run.waited_more }} more, as JSON</a>{% endif %}
         </p>
         {% endif %}
-      </div>
+      </section>
+      {% endif %}
+
+      <section class="cd">
+        <h2>Status history <span class="q">{{ run.history_fact }}</span></h2>
+        {% if run.rows.is_empty() %}
+        <p class="empty">No state is stored yet.</p>
+        {% else %}
+        <div class="rp-box">
+          <table class="rp-states">
+            <thead><tr><th class="r">#</th><th>Status</th><th title="UTC">Time</th><th class="r">Stayed</th><th class="bar"><span class="visually-hidden">Share</span></th><th>Worker</th><th class="why">Why</th></tr></thead>
+            <tbody>
+              {% for row in run.rows %}
+              {% if row.gap > 0 %}
+              <tr class="gap"><td>{{ row.gap }} states are left out here. <a href="/invocations/{{ run.id }}/history">All of them as JSON</a></td></tr>
+              {% endif %}
+              <tr{% if row.begins %} class="begins"{% endif %}>
+                <td class="q n r">{{ row.number }}</td>
+                <td><span class="st {{ row.class }}" title="{{ row.stored }}"><i></i>{{ row.word }}</span></td>
+                <td class="n" title="{{ row.time_full }}">{{ row.time }}</td>
+                <td class="n r">{{ row.stayed }}{% if loop.last && run.is_open %} <span class="q">so far</span>{% endif %}</td>
+                <td class="bar">{% if let Some(width) = row.bar %}<i class="{{ row.class }}" style="width:{{ width }}%"></i>{% endif %}</td>
+                <td class="who"{% if let Some(worker) = row.worker %} title="{{ worker.title }}"{% endif %}>{% if let Some(worker) = row.worker %}{% if worker.has_page %}<a href="/runners/{{ worker.id }}">{% if worker.host.is_empty() %}{{ worker.short }}{% else %}{{ worker.host }} {{ worker.place }}{% endif %}</a> <span class="m q" title="{{ worker.slot }}">{{ worker.short }}</span><button type="button" class="cp" data-copy="{{ worker.id }}" title="Copy {{ worker.id }}" aria-label="Copy the id">⧉</button>{% else %}{{ worker.host }} {{ worker.place }}{% endif %}{% else %}<span class="q">–</span>{% endif %}</td>
+                <td class="why" title="{{ row.why_title }}">{{ row.why }}{% if let Some(link) = row.started_by %} <a href="/invocations/{{ link.id }}">{{ link.task }} <span class="m" title="{{ link.id }}">{{ link.short }}</span></a><button type="button" class="cp" data-copy="{{ link.id }}" title="Copy {{ link.id }}" aria-label="Copy the id">⧉</button>{% endif %}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+
+      <section class="cd">
+        <h2>Parent and children <span class="q">{{ run.family.fact }}</span></h2>
+        {% if !run.family.rows.is_empty() %}
+        <div class="rp-box">
+          <table class="rp-family">
+            <thead><tr><th>Run</th><th>State</th><th class="id">Id</th><th class="r">Took</th><th class="life">Life</th></tr></thead>
+            <tbody>
+              {% for row in run.family.rows %}
+              <tr{% if row.is_this %} class="sel" aria-current="true"{% endif %}>
+                <td class="d{{ row.depth }}" title="{{ row.task_id }} {{ row.arguments }}">{% if row.is_this %}<b>{{ row.link.task }}</b>{% else %}<a href="/invocations/{{ row.link.id }}">{{ row.link.task }}</a>{% endif %} <span class="q">{{ row.arguments }}</span></td>
+                <td><span class="st {{ row.state_class }}"><i></i>{{ row.state }}</span></td>
+                <td class="id"><span class="m" title="{{ row.link.id }}">{{ row.link.short }}</span><button type="button" class="cp" data-copy="{{ row.link.id }}" title="Copy {{ row.link.id }}" aria-label="Copy the id">⧉</button></td>
+                <td class="r n">{{ row.took }}</td>
+                <td class="life"><div class="trk">{% for bar in row.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div></td>
+              </tr>
+              {% endfor %}
+              {% if let Some(rest) = run.family.rest %}
+              <tr class="gap"><td><a href="{{ rest.1 }}">{{ rest.0 }}</a></td></tr>
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+    </div>
+
+    <div class="aside">
+      {% if let Some(arguments) = run.arguments %}
+      <section class="cd">
+        <h2>Arguments</h2>
+        {% if arguments.is_empty() %}
+        <p class="empty">none</p>
+        {% else %}
+        <dl class="kv">
+          {% for value in arguments %}
+          <dt title="{{ value.name }}">{{ value.name }}</dt>
+          {% if let Some(full) = value.full %}
+          <dd class="long"><details id="argument-{{ value.name }}"><summary class="m">{{ value.text }}</summary><pre class="js">{{ full }}</pre></details></dd>
+          {% else %}
+          <dd class="m" title="{{ value.text }}">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</dd>
+          {% endif %}
+          {% endfor %}
+        </dl>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      {% if let Some(value) = run.result %}
+      <section class="cd">
+        <h2>Result <span class="q">{{ value.size }}</span></h2>
+        {% if let Some(full) = value.full %}
+        <details class="fold" id="result"><summary class="m">{{ value.text }}</summary><pre class="js">{{ full }}</pre></details>
+        {% else %}
+        <pre class="js">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</pre>
+        {% endif %}
+      </section>
+      {% else if run.state == "Success" %}
+      <section class="cd"><h2>Result</h2><p class="empty">No result is stored.</p></section>
+      {% endif %}
+
+      {% if let Some(value) = run.carry %}
+      <section class="cd">
+        <h2>Kept for the next attempt <span class="q">{{ value.size }}</span></h2>
+        {% if let Some(full) = value.full %}
+        <details class="fold" id="carry"><summary class="m">{{ value.text }}</summary><pre class="js">{{ full }}</pre></details>
+        {% else %}
+        <pre class="js">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</pre>
+        {% endif %}
+      </section>
       {% endif %}
 
       {% if !run.steps.before.is_empty() || !run.steps.next.is_empty() %}
-      <div class="cd">
+      <section class="cd">
         <h2>Steps <span class="q">joined with then or when_all</span></h2>
         {% if !run.steps.before.is_empty() %}
         <p class="foot"><span class="q">{{ run.steps.before_word }}</span>
@@ -164,54 +206,10 @@
           {% if run.steps.more_next > 0 %}<span class="q">and {{ run.steps.more_next }} more</span>{% endif %}
         </p>
         {% endif %}
-      </div>
+      </section>
       {% endif %}
 
-      {% if let Some(arguments) = run.arguments %}
-      <div class="cd">
-        <h2>Arguments</h2>
-        {% if arguments.is_empty() %}
-        <p class="empty">none</p>
-        {% else %}
-        <dl class="kv">
-          {% for value in arguments %}
-          <dt title="{{ value.name }}">{{ value.name }}</dt>
-          {% if let Some(full) = value.full %}
-          <dd class="long"><details id="argument-{{ value.name }}"><summary class="m">{{ value.text }}</summary><pre class="js">{{ full }}</pre></details></dd>
-          {% else %}
-          <dd class="m" title="{{ value.text }}">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</dd>
-          {% endif %}
-          {% endfor %}
-        </dl>
-        {% endif %}
-      </div>
-      {% endif %}
-
-      {% if let Some(value) = run.result %}
-      <div class="cd">
-        <h2>Result <span class="q">{{ value.size }}</span></h2>
-        {% if let Some(full) = value.full %}
-        <details class="fold" id="result"><summary class="m">{{ value.text }}</summary><pre class="js">{{ full }}</pre></details>
-        {% else %}
-        <pre class="js">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</pre>
-        {% endif %}
-      </div>
-      {% else if run.state == "Success" %}
-      <div class="cd"><h2>Result</h2><p class="empty">No result is stored.</p></div>
-      {% endif %}
-
-      {% if let Some(value) = run.carry %}
-      <div class="cd">
-        <h2>Kept for the next attempt <span class="q">{{ value.size }}</span></h2>
-        {% if let Some(full) = value.full %}
-        <details class="fold" id="carry"><summary class="m">{{ value.text }}</summary><pre class="js">{{ full }}</pre></details>
-        {% else %}
-        <pre class="js">{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">load {{ value.size }}</a>{% endif %}</pre>
-        {% endif %}
-      </div>
-      {% endif %}
-
-      <div class="cd">
+      <section class="cd">
         <h2>Task options</h2>
         {% if let Some(options) = run.options %}
         <dl class="kv">
@@ -222,9 +220,9 @@
         {% else %}
         <p class="empty">not known here: the monitor was started without the options of this task</p>
         {% endif %}
-      </div>
+      </section>
 
-      <div class="cd">
+      <section class="cd">
         <h2>Ids</h2>
         <dl class="kv">
           <dt>Run</dt>
@@ -240,16 +238,17 @@
           <dd><a class="m" href="{{ call.url }}" title="{{ call.id }}">{{ call.short }}</a><button type="button" class="cp" data-copy="{{ call.id }}" title="Copy {{ call.id }}">⧉</button> <span class="q">same task, same arguments</span></dd>
           {% endif %}
         </dl>
-      </div>
+      </section>
     </div>
   </div>
 </div>
 
-{# Not in the part that refreshes: an open drawing stays as it is. #}
+{# Not in the part that refreshes: an open drawing stays as it is. panel.js loads it. #}
 <div class="dn rp">
-  <details class="cd fold" id="family-tree" data-src="/invocations/{{ run.id }}/family-tree">
-    <summary>Family tree <span class="q">from the first run of the family, as a drawing</span></summary>
-    <div class="tw tree"><a href="/invocations/{{ run.id }}/family-tree">Open the drawing</a></div>
+  <details class="cd rp-tree" id="family-tree">
+    <summary><b>Family tree</b> <span class="q">from the first run of the family, as a drawing</span></summary>
+    <div class="rl-tools" data-tree-tools></div>
+    <div class="rl-draw" data-tree="/invocations/{{ run.id }}/family-tree"><a href="/invocations/{{ run.id }}/family-tree">Open the drawing</a></div>
   </details>
 </div>
 {% endif %}

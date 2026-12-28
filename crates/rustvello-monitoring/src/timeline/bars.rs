@@ -3,13 +3,16 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use rustvello_core::history_note::HistoryNote;
+use rustvello_proto::status::InvocationStatus;
 
 use super::Scope;
-use crate::runs::{words, Activity, Outcome, Run, RunWindow, Segment, TimeRange};
+use crate::runs::{history_note, words, Activity, Outcome, Run, RunWindow, Segment, TimeRange};
 
 /// Width the layout assumes for a track. The browser may make it wider or
 /// narrower: the bars are placed in percent, only "too close to tell apart" and
-/// "wide enough for a name" are decided with it.
+/// "wide enough for a name" are decided with it. `static/js/timeline.js` decides the
+/// names again for the real width, and writes a name beside its bar where it can.
 const TRACK_PX: f64 = 1_100.0;
 /// A bar is never drawn narrower.
 const MIN_PX: f64 = 2.0;
@@ -17,12 +20,21 @@ const MIN_PX: f64 = 2.0;
 const SMALL_PX: f64 = 3.0;
 /// Small bars closer than this join.
 const GAP_PX: f64 = 1.5;
-/// From here on a bar shows the name of its task, cut if needed.
-const NAME_PX: f64 = 40.0;
+/// Width of a character of a name, and of the room around it. The room at the left
+/// is for the point where the run starts.
+const CHAR_PX: f64 = 6.3;
+const ROOM_PX: f64 = 16.0;
+/// Characters of an error in the tip.
+const MAX_ERROR: usize = 160;
 
 /// Pixels of the assumed track as percent.
 pub(super) fn px(pixels: f64) -> f64 {
     pixels * 100.0 / TRACK_PX
+}
+
+/// Whether a name fits in a bar of this width, in percent of the assumed track.
+pub(super) fn holds(width: f64, name: &str) -> bool {
+    width >= px(name.chars().count() as f64 * CHAR_PX + ROOM_PX)
 }
 
 /// A place on a track as CSS, in percent.
@@ -153,7 +165,7 @@ impl Look<'_> {
             class,
             href: format!("/invocations/{}", run.id),
             title: self.tip(run, segment),
-            text: if piece.width >= px(NAME_PX) {
+            text: if holds(piece.width, run.task()) {
                 run.task().to_owned()
             } else {
                 String::new()
@@ -263,8 +275,39 @@ impl Look<'_> {
                 .map_or_else(|| words::id(slot), crate::runs::Worker::name);
             lines.push(format!("worker {worker}"));
         }
+        lines.extend(error_of(run, segment));
         lines.join("\n")
     }
+}
+
+/// The first line of the error that ended a stretch, when its history tells it. The
+/// whole error is in the panel of the run.
+fn error_of(run: &Run, segment: &Segment) -> Option<String> {
+    if !matches!(
+        segment.activity,
+        Activity::Runs(Outcome::Failed | Outcome::WillRetry)
+    ) {
+        return None;
+    }
+    let entry = run.history.iter().rev().find(|entry| {
+        let record = &entry.status_record;
+        record.timestamp == segment.end
+            && matches!(
+                record.status,
+                InvocationStatus::Failed | InvocationStatus::Retry
+            )
+    })?;
+    let error = match history_note(entry) {
+        Some(HistoryNote::NextAttempt { error, .. }) => error?,
+        Some(_) => return None,
+        None => entry.message.clone()?,
+    };
+    let line = error.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if line.chars().count() <= MAX_ERROR {
+        return Some(line.to_owned());
+    }
+    let cut: String = line.chars().take(MAX_ERROR).collect();
+    Some(format!("{cut}…"))
 }
 
 /// `start..end` with a little room around it.

@@ -1,61 +1,55 @@
-<div class="small text-muted mb-2">{{ total_count }} pending invocations</div>
-
-{% if queues.is_empty() %}
-<div class="alert alert-info small mb-0">
-  <span class="material-icons align-middle me-1" style="font-size: 16px"
-    >info</span
-  >
-  No logical queues configured.
+{% for note in view.notes %}<p class="note">{{ note }}</p>{% endfor %}
+<div class="cols qu-cols">
+  <section class="cd main" aria-label="Queues">
+    <h2>Queues <span class="q n">{{ view.head }}</span>{% if let Some(workers) = view.workers %} <span class="sp"></span>{% if view.no_worker %}<span class="st s-fail"><i></i>{{ workers }}</span>{% else %}<a class="wf-act" href="/runners">{{ workers }}</a>{% endif %}{% endif %}</h2>
+    {% if view.queues.is_empty() %}
+    <p class="empty">This app has no queue in its settings. <a href="/settings">See the settings</a></p>
+    {% else %}
+    <div class="tw">
+      <table class="t qu-table">
+        <colgroup><col class="c-name"><col class="c-num"><col class="c-bar"><col><col class="c-took"><col class="c-order"><col class="c-taken"><col class="c-tasks"></colgroup>
+        <thead><tr><th>Queue</th><th class="r">Waiting</th><th aria-label="Compared with the fullest queue"></th><th>Waits longest</th><th class="r" title="How long that run waits by now">For</th><th>Next in line</th><th title="From the setting runner_queues of this app. A worker can be started with other queues">Workers take from it</th><th title="Tasks with this queue in their options, as far as the app gave them to the monitor">Tasks</th></tr></thead>
+        <tbody>
+          {% for queue in view.queues %}
+          <tr>
+            <td class="m" title="{{ queue.name }}">{{ queue.name }}</td>
+            <td class="r n">{{ queue.waiting }}</td>
+            <td><div class="qu-bar">{% if queue.percent > 0 %}<i class="b-wait-now" style="width:{{ queue.percent }}%"></i>{% endif %}</div></td>
+            {% if let Some(run) = queue.oldest %}
+            <td title="{{ run.task_id }}, {{ run.id }}, since {{ run.since_full }}"><a href="/invocations/{{ run.id }}">{{ run.task }}</a></td>
+            <td class="r n">{{ run.lasts }}</td>
+            {% else %}
+            <td class="q">–</td><td class="r q">–</td>
+            {% endif %}
+            <td title="The highest priority goes first, then the oldest">by priority, then age</td>
+            <td>{% if queue.consumed %}yes{% else if queue.stuck %}<span class="st s-fail"><i></i>no, they stay</span>{% else %}no{% endif %}</td>
+            <td title="{{ queue.all_tasks }}">{% if queue.tasks.is_empty() %}<span class="q">–</span>{% endif %}{% for task in queue.tasks %}{% if !loop.first %}, {% endif %}<a class="wf-ink" href="/tasks/{{ task.task_id }}">{{ task.name }}</a>{% endfor %}{% if queue.more_tasks > 0 %} <span class="q">and {{ queue.more_tasks }} more</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </section>
+  {% if let Some(waiting) = rate_waiting %}{% if waiting.total > 0 %}
+  <section class="cd aside" aria-label="Waiting for a rate limit">
+    <h2>Waiting for a rate limit</h2>
+    <div class="tw">
+      <table class="t qu-rates">
+        <colgroup><col><col class="c-num"><col class="c-bar"></colgroup>
+        <thead><tr><th>Task</th><th class="r">In line</th><th aria-label="Compared with the longest line"></th></tr></thead>
+        <tbody>
+          {% for task in view.rate_rows %}
+          <tr data-href="{{ task.url }}">
+            <td title="{{ task.task_id }}"><a href="{{ task.url }}">{{ task.task }}</a></td>
+            <td class="r n">{{ task.count }}</td>
+            <td><div class="qu-bar"><i class="b-wait-now" style="width:{{ task.percent }}%"></i></div></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="qu-more">{{ waiting.text() }} {{ waiting.verb() }}. No worker is offered them before their time. The next to start are already called, and count in their queue too.</p>
+  </section>
+  {% endif %}{% endif %}
 </div>
-{% else %}
-<div class="table-responsive">
-  <table class="table table-hover table-sm mb-0">
-    <thead>
-      <tr>
-        <th>Queue</th>
-        <th>Pending</th>
-        <th>Runner consumption</th>
-        <th>Ordering</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for queue in queues %}
-      <tr>
-        <td><code>{{ queue.name }}</code></td>
-        <td><span class="badge bg-secondary">{{ queue.pending_count }}</span></td>
-        <td>{% if queue.consumed %}<span class="badge bg-success">Enabled</span>{% else %}<span class="badge bg-warning text-dark">Disabled</span>{% endif %}</td>
-        <td>Priority, then FIFO</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-</div>
-{% endif %}
-{% if let Some(waiting) = rate_waiting %}{% if waiting.total > 0 %}
-<h6 class="section-title mt-3">
-  <span class="rate-swatch" aria-hidden="true"></span>
-  Waiting for a rate limit
-</h6>
-<div class="small text-muted mb-2">
-  {{ waiting.text() }} {{ waiting.verb() }}. No worker is offered them before
-  their time. The next to start are already called, and count in their queue too.
-</div>
-<div class="table-responsive">
-  <table class="table table-hover table-sm mb-0">
-    <thead>
-      <tr>
-        <th>Task</th>
-        <th>Runs in line</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for task in waiting.tasks %}
-      <tr>
-        <td><a href="{{ task.url }}" class="text-decoration-none"><code>{{ task.task_id }}</code></a></td>
-        <td class="rate-number">{{ task.count() }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-</div>
-{% endif %}{% endif %}

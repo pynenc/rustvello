@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Runs · Rustvello{% endblock %}
 {% block range %}{% include "components/range.html" %}{% endblock %}
+{% block extra_css %}<link href="/static/css/runs.css" rel="stylesheet" />{% endblock %}
 {% block extra_head %}<script src="/static/js/runs.js" defer></script>{% endblock %}
 {% block content %}
 <div class="dn">
@@ -13,12 +14,13 @@
     </div>
     {% for note in notes %}<p class="note">{{ note }}</p>{% endfor %}
   </div>
-  <div class="rl-cols">
-    <div class="rl-main" id="runs-list"{% if live %} data-live="5"{% endif %}>
-      <section class="cd rl-card" aria-label="Runs">
-        <div class="rl-bar">
+  <div class="wp" data-panel-place>
+    <div class="wp-main">
+    <div id="runs-list"{% if live %} data-live="5"{% endif %}>
+      <section class="cd rn-card" aria-label="Runs">
+        <div class="rn-bar">
           <details class="mn">
-            <summary class="rl-pick">Filters</summary>
+            <summary class="bt">Filters{% if !filters.is_empty() %} <span class="n">{{ filters.len() }}</span>{% endif %}</summary>
             <div>
               <form action="/invocations" method="get">
                 {% for (name, value) in form.hidden %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
@@ -56,43 +58,42 @@
               </form>
             </div>
           </details>
-          <nav class="rl-tabs" aria-label="State">
-            {% for tab in tabs %}<a href="{{ tab.url }}"{% if tab.on %} class="on" aria-current="true"{% endif %}>{% if let Some(class) = tab.class %}<span class="st {{ class }}"><i></i>{{ tab.word }}</span>{% else %}{% if tab.recovered %}↻ {% endif %}{{ tab.word }}{% endif %} <span class="q n">{{ tab.count }}</span></a>{% endfor %}
+          <nav class="rn-tabs" aria-label="State">
+            {% for tab in tabs %}<a href="{{ tab.url }}"{% if tab.on %} class="on" aria-current="true"{% endif %}>{% if let Some(class) = tab.class %}<span class="st {{ class }}"><i></i>{{ tab.word }}</span>{% else %}{% if tab.recovered %}<span aria-hidden="true">↻</span> {% endif %}{{ tab.word }}{% endif %} <span class="q n">{{ tab.count }}</span></a>{% endfor %}
           </nav>
           <details class="mn right">
-            <summary class="rl-pick q">order: {{ order_words }}</summary>
+            <summary class="bt" title="The order of the runs">{{ order_words }}</summary>
             <div>{% for order in orders %}<a href="{{ order.url }}"{% if order.on %} class="on" aria-current="true"{% endif %}>{{ order.words }}</a>{% endfor %}</div>
           </details>
         </div>
         {% if !filters.is_empty() %}
-        <div class="rl-words" aria-label="Filters">
-          {% for filter in filters %}<span class="rl-word" title="{{ filter.title }}"><span class="q">{{ filter.label }}</span> {{ filter.value }}<a href="{{ filter.remove_url }}" aria-label="Remove the filter {{ filter.label }}" title="Remove this filter">×</a></span>{% endfor %}
+        <div class="rn-words" role="group" aria-label="Filters">
+          {% for filter in filters %}<span class="rn-word" title="{{ filter.title }}"><span class="q">{{ filter.label }}</span> {{ filter.value }}<a href="{{ filter.remove_url }}" aria-label="Remove the filter {{ filter.label }}" title="Remove this filter">×</a></span>{% endfor %}
         </div>
         {% endif %}
         {% if lines.is_empty() %}
         <p class="empty">{{ empty }}{% if !larger.is_empty() %} Look at {% for choice in larger %}{% if !loop.first %} · {% endif %}<a href="{{ choice.url }}">{{ choice.words }}</a>{% endfor %}{% endif %}</p>
         {% else %}
-        <div class="rl-graph">
-          <span class="q">Runs submitted per {{ graph.per }}, failures in red</span>
-          <div class="rl-plot">
-            {% for bar in graph.bars %}<span class="rl-col" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"><i style="height:{{ bar.height }}%"></i>{% if let Some(failed) = bar.failed %}<i class="b-fail" style="height:{{ failed }}%"></i>{% endif %}</span>{% endfor %}
-            {% if let Some(peak) = graph.peak %}<span class="rl-peak q"{% if let Some(left) = graph.peak_left %} style="left:{{ left }}%"{% endif %}{% if let Some(right) = graph.peak_right %} style="right:{{ right }}%"{% endif %}>{{ peak }}</span>{% endif %}
+        <div class="rn-graph">
+          <div class="rn-plot" role="img" aria-label="Runs submitted per {{ graph.per }}{% if let Some(peak) = graph.peak %}, at most {{ peak }}{% endif %}">
+            {% for bar in graph.bars %}<span class="rn-col" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"><i style="height:{{ bar.height }}%"></i>{% if let Some(failed) = bar.failed %}<i class="b-fail" style="height:{{ failed }}%"></i>{% endif %}</span>{% endfor %}
+            {% if let Some(peak) = graph.peak %}<span class="rn-peak q n"{% if let Some(left) = graph.peak_left %} style="left:{{ left }}%"{% endif %}{% if let Some(right) = graph.peak_right %} style="right:{{ right }}%"{% endif %}>{{ peak }}</span>{% endif %}
           </div>
-          <div class="rl-ticks">{% for (left, word) in graph.ticks %}<span style="left:{{ left }}%">{{ word }}</span>{% endfor %}</div>
+          <div class="rn-ticks n">{% for (left, word) in graph.ticks %}<span style="left:{{ left }}%">{{ word }}</span>{% endfor %}</div>
+          <p class="rn-key q"><span>Runs submitted per {{ graph.per }}</span><span class="rn-failed">failed</span></p>
         </div>
         <div class="tw">
-          <table class="t rl-table">
-            <colgroup><col class="c-state"><col class="c-task"><col class="c-args"><col class="c-time"><col><col class="c-ran"><col class="c-tries"><col class="c-worker"><col class="c-why"></colgroup>
-            <thead><tr><th>State</th><th>Task</th><th>Arguments</th><th title="UTC">Submitted</th><th>Life in this time range</th><th class="r" title="Seconds in the task body, all attempts together">Ran</th><th class="r" title="Times a worker started it">Tries</th><th title="Process number of the worker">Worker</th><th>Error, or why it waits</th></tr></thead>
+          <table class="t rn-table">
+            <thead><tr><th>State</th><th>Task</th><th>Arguments</th><th title="UTC">Submitted</th><th title="Its life in this time range">Life</th><th class="r" title="Time in the task body, all attempts together">Ran</th><th class="r" title="Times a worker started it">Tries</th><th title="Host and process of the worker">Worker</th><th title="The error, or why it waits">Error or reason</th></tr></thead>
             <tbody>
               {% for line in lines %}
               {% if let Some(heading) = line.heading %}<tr class="gr"><td colspan="9">{{ heading }}</td></tr>{% endif %}
               {% if let Some(group) = line.group %}
-              <tr class="rl-group">
+              <tr class="rn-group">
                 <td><span class="st s-wait"><i></i>Waiting</span></td>
                 <td title="{{ group.row.task_id }}">{{ group.row.task }}</td>
                 <td><a href="{{ group.url }}" data-group aria-expanded="{{ group.row.open }}"><b>{% if group.row.open %}▾{% else %}▸{% endif %} {{ group.row.count }} runs</b></a></td>
-                <td class="m" title="{{ group.row.submitted_full }}">{{ group.row.submitted }}</td>
+                <td class="n" title="{{ group.row.submitted_full }}">{{ group.row.submitted }}</td>
                 <td><div class="trk">{% for bar in group.row.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div></td>
                 <td class="r">–</td><td class="r">–</td><td>–</td>
                 <td title="{{ group.row.remark }}">{{ group.row.remark }}</td>
@@ -100,10 +101,10 @@
               {% endif %}
               {% if let Some(run) = line.run %}
               <tr data-open="{{ run.row.id }}"{% if run.open %} class="sel"{% endif %}>
-                <td{% if run.member %} class="rl-member"{% endif %}><span class="st {{ run.row.class }}"><i></i>{{ run.row.state }}</span>{% if run.row.recovered %} <span title="Recovered from a dead worker">↻</span>{% endif %}</td>
+                <td{% if run.member %} class="rn-member"{% endif %}><span class="st {{ run.row.class }}"><i></i>{{ run.row.state }}</span>{% if run.row.recovered %} <span title="Recovered from a dead worker">↻</span>{% endif %}</td>
                 <td title="{{ run.row.task_id }}"><a href="/invocations/{{ run.row.id }}">{{ run.row.task }}</a></td>
                 <td title="{{ run.arguments.full }}">{{ run.arguments.short }}</td>
-                <td class="m" title="{{ run.row.submitted_full }}">{{ run.row.submitted }}</td>
+                <td class="n" title="{{ run.row.submitted_full }}">{{ run.row.submitted }}</td>
                 <td><div class="trk">{% for bar in run.row.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div></td>
                 <td class="r n">{{ run.row.ran }}</td>
                 <td class="r n">{{ run.row.tries }}</td>
@@ -115,9 +116,10 @@
             </tbody>
           </table>
         </div>
-        <div class="rl-foot"><span class="q n">{{ page_words }}</span>{% if let Some(url) = previous_url %} <a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %} <a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
+        <div class="rn-foot"><span class="q n">{{ page_words }}</span><span class="q rn-keys">Click a run to open it here; <kbd>↑</kbd> <kbd>↓</kbd> go to the next one</span><span class="sp"></span>{% if let Some(url) = previous_url %} <a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %} <a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
         {% endif %}
       </section>
+    </div>
     </div>
     <aside class="rl-panel" id="run-panel" aria-label="The open run"{% if panel.is_none() %} hidden{% endif %}>
       {% if let Some(panel) = panel %}{% include "invocations/partials/run_panel.html" %}{% endif %}

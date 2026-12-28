@@ -20,7 +20,7 @@ use rustvello_proto::trigger::{EventRecord, TriggerRunRecord};
 
 pub use bars::Bar;
 pub use events::Mark;
-pub use path::Paths;
+pub use path::{Paths, Used};
 pub use waits::{waits, Number, Piece as StripPart, StripRow, Waits, MAX_REASONS};
 
 use self::bars::{place, px, Look, Piece};
@@ -125,6 +125,14 @@ pub struct Story {
     pub turn: bool,
 }
 
+impl Story {
+    /// Its place, and the room up to the other end of the track.
+    pub fn style(&self) -> String {
+        let side = if self.turn { "right" } else { "left" };
+        format!("{side}:{:.3}%;max-width:{:.3}%", self.at, 100.0 - self.at)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Group {
     pub row: usize,
@@ -132,6 +140,12 @@ pub struct Group {
     pub name: String,
     pub state: &'static str,
     pub state_class: &'static str,
+    /// Empty when nobody recorded it.
+    pub language: String,
+    /// `4 slots`.
+    pub slots: String,
+    /// `231 runs`.
+    pub runs: String,
     /// `python, 4 slots, 231 runs`.
     pub about: String,
     pub story: Option<Story>,
@@ -148,8 +162,11 @@ pub struct Timeline {
     pub emitted: Vec<Mark>,
     /// The points and lines over the rows.
     pub paths: Paths,
-    /// Whether a run was submitted from outside the shown workers.
-    pub callers: bool,
+    /// The statuses that occur, with their runs, and the two kinds of bar that are
+    /// no status.
+    pub legend: Vec<Used>,
+    /// Runs that were submitted from outside the shown workers.
+    pub callers: usize,
     /// The selected run first, then runs of a filtered page that no worker had.
     pub runs: Vec<RunRow>,
     /// Such runs without a row.
@@ -254,13 +271,34 @@ pub fn layout(window: &RunWindow, scope: &Scope<'_>) -> Timeline {
         ticks: ticks(&window.range),
         marks: events::marks(window, &died),
         emitted: events::emitted(window, scope),
-        callers: paths.has_callers(window),
+        callers: paths.callers(window),
+        legend: legend(window, &paths),
         paths,
         runs,
         more_runs,
         groups,
         other_service,
     }
+}
+
+/// What the page lets you hide: the statuses, and bars that have a look of their own.
+fn legend(window: &RunWindow, paths: &Paths) -> Vec<Used> {
+    let range = &window.range;
+    let bars = [
+        (Outcome::CutOff, "Cut off", "s-cut"),
+        (Outcome::Suspended, "Goes on later", "s-paus"),
+    ];
+    let bars = bars.into_iter().filter_map(|(outcome, word, class)| {
+        let has_one = |run: &&Run| {
+            run.segments.iter().any(|segment| {
+                segment.activity == Activity::Runs(outcome)
+                    && segment.place(range.start, range.end).is_some()
+            })
+        };
+        let runs = window.runs.iter().filter(has_one).count();
+        (runs > 0).then_some(Used { word, class, runs })
+    });
+    paths.used.iter().cloned().chain(bars).collect()
 }
 
 /// When a worker that does not answer was last seen, if that is known.
@@ -351,7 +389,7 @@ fn group<'a>(
     // Which of the lent slots it was says nothing, so they share rows.
     for (index, lane) in pack(take(&mut pieces, &lent)).iter().enumerate() {
         let words = if index == 0 {
-            "lent slots, while a run waits for its children"
+            "lent slots"
         } else {
             "lent slot"
         };
@@ -365,12 +403,13 @@ fn group<'a>(
         });
     }
 
-    let mut about = Vec::new();
-    if !worker.language.is_empty() {
-        about.push(worker.language.clone());
-    }
-    about.push(words::count(worker.own_slots(), "slot", "slots"));
-    about.push(words::count(started, "run", "runs"));
+    let slots = words::count(worker.own_slots(), "slot", "slots");
+    let runs = words::count(started, "run", "runs");
+    let about = if worker.language.is_empty() {
+        format!("{slots}, {runs}")
+    } else {
+        format!("{}, {slots}, {runs}", worker.language)
+    };
     let (state, state_class) = match worker.state {
         WorkerState::Answers => ("answers", "s-done"),
         WorkerState::Died => ("no sign of life", "s-fail"),
@@ -383,7 +422,10 @@ fn group<'a>(
         name: worker.name(),
         state,
         state_class,
-        about: about.join(", "),
+        language: worker.language.clone(),
+        slots,
+        runs,
+        about,
         story: silent_since
             .zip(position)
             .map(|(at, left)| story(look, worker, at, left)),

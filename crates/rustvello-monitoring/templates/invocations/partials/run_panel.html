@@ -1,52 +1,159 @@
-{# One run in the column at the right of the list. Needs `panel: PanelPlace`. #}
+{# One run in the panel. Needs `panel: PanelPlace`. Styles: panel.css, tools: panel.js. #}
 {% if let Some(run) = panel.run %}
-<div class="rl-top">
-  <b class="rl-name" title="{{ run.task_id }}">{{ run.task }}</b>
-  <span class="st {{ run.class }}"><i></i>{{ run.state }}</span>{% if run.recovered %}<span title="Recovered from a dead worker">↻</span>{% endif %}
-  <span class="m" title="{{ run.id }}">{{ run.id_short }}</span><button class="cp" type="button" data-copy="{{ run.id }}" title="Copy the id" aria-label="Copy the id">⧉</button>
-  <span class="rl-space"></span>
-  <span class="q" title="The arrow keys go to the next run">↑ ↓</span>
-  <a class="bt" href="{{ panel.close_url }}" data-close title="Close (Escape)" aria-label="Close">×</a>
+<div class="rl-body" data-panel-kind="run" data-panel-id="{{ run.id }}">
+<header class="rl-top">
+  <div class="rl-line">
+    <span class="pill {{ run.class }}"><i></i>{{ run.state }}</span>
+    <h2 class="rl-name" tabindex="-1" title="{{ run.task_id }}">{{ run.task }}</h2>
+    <span class="rl-id"><span class="m" title="{{ run.id }}">{{ run.id_short }}</span><button class="cp" type="button" data-copy="{{ run.id }}" title="Copy the id" aria-label="Copy the id">⧉</button></span>
+    <span class="rl-tools" data-panel-tools></span>
+    <a class="bt rl-close" href="{{ panel.close_url }}" data-close title="Close (Escape)" aria-label="Close">×</a>
+  </div>
+  <p class="rl-facts n">
+    <span>{{ run.took }}</span>
+    {% if !run.waited.is_empty() %}<span>waited {{ run.waited }}</span>{% endif %}
+    {% if !run.ran.is_empty() %}<span>ran {{ run.ran }}</span>{% endif %}
+    {% if !run.attempts.is_empty() %}<span>{{ run.attempts }}</span>{% endif %}
+    {% if let Some(worker) = run.worker %}<span class="rl-who">on {% if let Some(id) = worker.id %}<a href="/runners/{{ id }}" title="{{ worker.title }}" data-worker-id="{{ id }}">{{ worker.name }}</a>{% else %}<span title="{{ worker.title }}">{{ worker.name }}</span>{% endif %}</span>{% endif %}
+  </p>
+  <div class="rl-actions">
+    <a class="bt p" href="/invocations/{{ run.id }}" data-full>Open full page</a>
+    <a class="bt" href="{{ run.timeline_url }}">Show in timeline</a>
+    <a class="bt" href="/log-explorer?log=invocation:{{ run.id }}" title="This run in the log page">Logs</a>
+  </div>
+</header>
+<div class="rl-parts">
+  <section class="rl-sec rl-life">
+    <h3>Life{% if !run.remark.text.is_empty() %} <span class="{% if run.remark.bad %}bad{% else %}q{% endif %}" title="{{ run.remark.full }}">{{ run.remark.text }}</span>{% endif %}</h3>
+    <div class="trk big">{% for bar in run.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div>
+    <div class="rl-ends n"><span title="Submitted, UTC">{{ run.from }}</span><span title="{% if run.took.starts_with("took") %}Ended, UTC{% else %}Now, UTC{% endif %}">{{ run.to }}</span></div>
+  </section>
+
+  <div class="rl-left">
+  <div class="rl-a">
+    {% if let Some(error) = run.error %}
+    <section class="rl-sec">
+      <h3>Error</h3>
+      <pre class="js bad rl-error" tabindex="0">{{ error }}</pre>
+    </section>
+    {% endif %}
+    <section class="rl-sec">
+      <h3>Arguments</h3>
+      {% if run.arguments.is_empty() %}
+      <p class="rl-none">{{ run.arguments_note }}</p>
+      {% else %}
+      <dl class="rl-values">
+        {% for (name, value) in run.arguments %}
+        <div><dt title="{{ name }}">{{ name }}</dt><dd>{{ value.text }}{% if let Some(link) = value.link %} <a href="{{ link }}" target="_blank" rel="noopener">all of it</a>{% endif %}</dd></div>
+        {% endfor %}
+      </dl>
+      {% endif %}
+    </section>
+    {% if run.result.is_some() || !run.result_note.is_empty() %}
+    <section class="rl-sec">
+      <h3>Result</h3>
+      {% if let Some(result) = run.result %}
+      <pre class="js" tabindex="0">{{ result.text }}{% if let Some(link) = result.link %} <a href="{{ link }}" target="_blank" rel="noopener">all of it</a>{% endif %}</pre>
+      {% else %}
+      <p class="rl-none">{{ run.result_note }}</p>
+      {% endif %}
+    </section>
+    {% endif %}
+  </div>
+
+  <div class="rl-c">
+    <section class="rl-sec">
+      <h3>What started it</h3>
+      <dl class="rl-values rl-origin">
+        {% if let Some(parent) = run.origin.parent %}
+        <div><dt>Run</dt><dd><a href="/invocations/{{ parent.id }}" title="{{ parent.id }}">{% if let Some((task, state, class)) = parent.known %}{{ task }} <span class="m">{{ parent.id_short }}</span></a> <span class="st {{ class }}"><i></i>{{ state }}</span>{% else %}<span class="m">{{ parent.id_short }}</span></a> <span class="q">not stored any more</span>{% endif %}</dd></div>
+        {% else if !run.origin.steps.is_empty() %}
+        <div><dt>After</dt><dd>{% for (id, short) in run.origin.steps %}<a class="m" href="/invocations/{{ id }}" title="{{ id }}">{{ short }}</a> {% endfor %}{% if run.origin.more_steps > 0 %}<span class="q">and {{ run.origin.more_steps }} more </span>{% endif %}<span class="q">ended</span></dd></div>
+        {% else if let Some(trigger) = run.origin.trigger %}
+        <div><dt>Trigger run</dt><dd><a class="m" href="{{ trigger.url }}" title="{{ trigger.id }}">{{ trigger.id_short }}</a></dd></div>
+        {% if !trigger.events.is_empty() %}
+        <div><dt>Event</dt><dd>{% for (id, short) in trigger.events %}<a class="m" href="/events/{{ id }}" title="{{ id }}">{{ short }}</a> {% endfor %}</dd></div>
+        {% endif %}
+        {% if !trigger.runs.is_empty() %}
+        <div><dt>Because of</dt><dd>{% for (id, short) in trigger.runs %}<a class="m" href="/invocations/{{ id }}" title="{{ id }}">{{ short }}</a> {% endfor %}</dd></div>
+        {% endif %}
+        {% else if let Some(client) = run.origin.client %}
+        <div><dt>Client</dt><dd title="{{ client.title }}">submitted by {{ client.name }}</dd></div>
+        {% else %}
+        <div><dt>By</dt><dd class="q">no run, client or trigger is stored</dd></div>
+        {% endif %}
+        {% if let Some(workflow) = run.workflow %}
+        <div><dt>Workflow</dt><dd><a href="/workflows/{{ workflow.task_id }}/{{ workflow.id }}" title="{{ workflow.id }}">{{ workflow.task }} <span class="m">{{ workflow.id_short }}</span></a>{% if workflow.is_root %} <span class="q">this run is its root</span>{% endif %}</dd></div>
+        {% endif %}
+      </dl>
+    </section>
+    {% if !run.family.is_empty() %}
+    <section class="rl-sec">
+      <h3>Family{% if run.more_family > 0 %} <span class="q n">{{ run.more_family }} more on the full page</span>{% endif %}</h3>
+      <ul class="rl-family">
+        {% for member in run.family %}
+        <li class="d{{ member.depth }}{% if member.this %} this{% endif %}">
+          <span class="st {{ member.class }}" title="{{ member.state }}"><i></i><span class="rl-word">{{ member.state }}</span></span>
+          <span class="rl-cut" title="{{ member.task }} {{ member.arguments.full }}">{% if member.this %}<b>{{ member.task }}</b>{% else %}<a href="/invocations/{{ member.id }}">{{ member.task }}</a>{% endif %} <span class="q">{{ member.arguments.short }}</span></span>
+          <span class="q n">{{ member.took }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
+    {% if let Some(options) = run.options %}
+    <section class="rl-sec">
+      <details class="rl-more">
+        <summary><h3>Task options <span class="q" title="{{ run.option_words }}">{{ run.option_words }}</span></h3></summary>
+        <dl class="rl-values">
+          {% for (name, value) in options %}
+          <div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>
+          {% endfor %}
+        </dl>
+      </details>
+    </section>
+    {% endif %}
+  </div>
+  </div>
+
+  <div class="rl-right">
+  <section class="rl-sec rl-states">
+    <h3>Status history <span class="q n">{{ run.states }}{% if run.earlier > 0 %}, the last {{ run.history.len() }} here{% endif %}</span></h3>
+    <table class="rl-history">
+      <thead><tr><th>Status</th><th title="UTC">Time</th><th class="r">Lasted</th><th class="rl-bar-cell"><span class="visually-hidden">Share</span></th><th>Worker</th><th class="rl-why">Reason</th></tr></thead>
+      <tbody>
+        {% for state in run.history %}
+        <tr{% if state.plain %} class="plain"{% endif %}{% if let Some(worker) = state.worker %}{% if let Some(id) = worker.id %} data-worker-id="{{ id }}" data-slot-id="{{ state.slot }}"{% endif %}{% endif %}>
+          <td><span class="st {{ state.class }}" title="{{ state.stored }}"><i></i>{{ state.word }}</span></td>
+          <td class="n" title="{{ state.at_full }}">{{ state.at }}<span class="ms">{{ state.ms }}</span></td>
+          <td class="r n">{{ state.lasted }}</td>
+          <td class="rl-bar-cell"><i class="{{ state.class }}" style="width:{{ state.width }}%"></i></td>
+          <td class="rl-worker">{% if let Some(worker) = state.worker %}{% if let Some(id) = worker.id %}<a href="/runners/{{ id }}" title="{{ worker.title }}">{{ worker.name }}</a>{% else %}<span title="{{ worker.title }}">{{ worker.name }}</span>{% endif %}{% else %}<span class="q">–</span>{% endif %}</td>
+          <td class="rl-why">{{ state.reason }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% if !run.family.is_empty() %}
+  <section class="rl-sec rl-tree">
+    <h3>Family tree <span class="rl-tools" data-tree-tools></span></h3>
+    <div class="rl-draw" data-tree="/invocations/{{ run.id }}/family-tree"><p class="rl-none">Reading the tree.</p></div>
+  </section>
+  {% endif %}
+  </div>
 </div>
-<div class="rl-life">
-  <div class="rl-ends"><span class="rl-cut{% if run.remark.bad %} bad{% endif %}" title="{{ run.remark.full }}">{{ run.remark.text }}</span><span class="q">{{ run.took }}</span></div>
-  <div class="trk big">{% for bar in run.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div>
-  <div class="rl-ends q"><span>{{ run.from }}</span><span>{{ run.to }}</span></div>
-</div>
-{% if let Some(error) = run.error %}<h3>Error</h3><pre class="js bad">{{ error }}</pre>{% endif %}
-<h3>Status history <span class="q">{{ run.states }}{% if run.earlier > 0 %}, the first {{ run.earlier }} not shown{% endif %}</span></h3>
-<table class="t rl-history">
-  <colgroup><col class="c-word"><col class="c-at"><col class="c-lasted"><col><col class="c-slot"></colgroup>
-  <tbody>
-    {% for line in run.history %}<tr><td title="{{ line.stored }}"><span class="st {{ line.class }}"><i></i>{{ line.word }}</span></td><td class="m" title="{{ line.at }}">{{ line.at }}</td><td class="n r">{{ line.lasted }}</td><td><div class="rl-lasted {{ line.class }}"><i style="width:{{ line.width }}%"></i></div></td><td class="n" title="{{ line.worker_id }}">{{ line.worker }}</td></tr>{% endfor %}
-  </tbody>
-</table>
-<h3>Arguments</h3>
-{% if run.arguments.is_empty() %}<p class="rl-none q">{{ run.arguments_note }}</p>{% else %}
-<dl class="kv">{% for (name, value) in run.arguments %}<dt title="{{ name }}">{{ name }}</dt><dd class="m" title="{{ value.text }}">{% if let Some(link) = value.link %}<a href="{{ link }}">{{ value.text }}</a>{% else %}{{ value.text }}{% endif %}</dd>{% endfor %}</dl>
-{% endif %}
-{% if let Some(result) = run.result %}<h3>Result</h3><pre class="js">{% if let Some(link) = result.link %}<a href="{{ link }}">{{ result.text }}</a>{% else %}{{ result.text }}{% endif %}</pre>{% endif %}
-{% if !run.result_note.is_empty() %}<h3>Result</h3><p class="rl-none q">{{ run.result_note }}</p>{% endif %}
-{% if !run.family.is_empty() %}
-<h3>Parent and children{% if let Some(workflow) = run.workflow %} <span class="q">workflow {{ workflow }}</span>{% endif %}</h3>
-<div class="rl-family">
-  {% for line in run.family %}<div class="d{{ line.depth }}" title="{{ line.arguments.full }}">{% if line.depth > 0 %}<span class="q">└</span> {% endif %}{% if line.this %}<b>{{ line.task }}</b>{% else %}<a href="/invocations/{{ line.id }}">{{ line.task }}</a>{% endif %} {{ line.arguments.short }} <span class="st {{ line.class }}"><i></i>{{ line.state }}</span> <span class="q">{{ line.took }}</span></div>{% endfor %}
-  {% if run.more_family > 0 %}<div class="q">and {{ run.more_family }} more, on the full page</div>{% endif %}
-</div>
-{% endif %}
-<h3>Task options</h3>
-{% if let Some(options) = run.options %}<dl class="kv">{% for (name, value) in options %}<dt>{{ name }}</dt><dd title="{{ value }}">{{ value }}</dd>{% endfor %}</dl>
-{% else %}<p class="rl-none q">not known here</p>{% endif %}
-<div class="rl-actions">
-  <a class="bt p" href="/invocations/{{ run.id }}">Open full page</a>
-  <a class="bt" href="{{ run.timeline_url }}">Show in timeline</a>
-  <a class="bt" href="/log-explorer?log=invocation:{{ run.id }}" title="This run in the log page; paste its log lines there">Logs</a>
 </div>
 {% else %}
-<div class="rl-top">
-  <b class="rl-name">Run</b> <span class="m" title="{{ panel.id }}">{{ panel.id }}</span>
-  <span class="rl-space"></span>
-  <a class="bt" href="{{ panel.close_url }}" data-close title="Close (Escape)" aria-label="Close">×</a>
+<div class="rl-body" data-panel-kind="run" data-panel-id="{{ panel.id }}">
+<header class="rl-top">
+  <div class="rl-line">
+    <h2 class="rl-name" tabindex="-1">Run</h2>
+    <span class="rl-tools" data-panel-tools></span>
+    <a class="bt rl-close" href="{{ panel.close_url }}" data-close title="Close (Escape)" aria-label="Close">×</a>
+  </div>
+</header>
+<p class="rl-none">{{ panel.problem }}</p>
+<p class="rl-none m rl-wrap">{{ panel.id }}</p>
 </div>
-<p class="rl-none q">{{ panel.problem }}</p>
 {% endif %}

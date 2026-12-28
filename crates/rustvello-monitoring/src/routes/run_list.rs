@@ -7,21 +7,26 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use futures_util::{stream, StreamExt};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::config::ArgumentPrintMode;
-use rustvello_proto::identifiers::{CallId, InvocationId};
+use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId};
 use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::status::{InvocationStatus, ALL_STATUSES};
+use rustvello_proto::trigger::TriggerRunQuery;
 
 use crate::navigation::{MonitoringDestination, MonitoringLink, MonitoringScope, TimeWindow};
+use crate::routes::calls::{full_time, path_part};
+use crate::routes::invocations::{load_steps_around, StepsAround};
 use crate::routes::payloads::PayloadView;
 use crate::runs::overview::{self, Arguments};
 use crate::runs::table::{
     self, Bar, Graph, GroupRow, LineKind, Order, PageOf, Remark, RunFilter, RunRow, Section, Tab,
 };
-use crate::runs::task_stats::option_list;
+use crate::runs::task_stats::{option_list, option_words};
+use crate::runs::why::{Facts, Origin};
 use crate::runs::words::{self, seconds_between};
 use crate::runs::{self, why, RangeParams, Run, RunState, RunWindow, TimeRange, PRESETS};
 use crate::state::AppState;
@@ -37,6 +42,8 @@ const PANEL_HISTORY: usize = 40;
 const PANEL_FAMILY: usize = 12;
 /// Characters of one value in the column of one run. The run page has all of it.
 const PANEL_VALUE: usize = 2_000;
+/// The class of a program that submits runs and works on none.
+const EXTERNAL_RUNNER: &str = "ExternalRunner";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -937,9 +944,13 @@ struct RunPanel {
     task_id: String,
     state: &'static str,
     class: &'static str,
-    recovered: bool,
     remark: Remark,
     took: String,
+    /// Empty when it did not wait, or did not run.
+    waited: String,
+    ran: String,
+    attempts: String,
+    worker: Option<WorkerName>,
     bars: Vec<Bar>,
     from: String,
     to: String,
@@ -952,11 +963,96 @@ struct RunPanel {
     result: Option<PayloadView>,
     result_note: String,
     error: Option<String>,
-    workflow: Option<String>,
+    origin: OriginView,
+    workflow: Option<WorkflowName>,
     family: Vec<FamilyLine>,
     more_family: usize,
     options: Option<Vec<(&'static str, String)>>,
+    /// The options that are not the usual ones.
+    option_words: String,
     timeline_url: String,
+}
+
+/// A worker process as the panel names it.
+#[derive(Clone)]
+struct WorkerName {
+    /// `web-1 · 3826`
+    name: String,
+    title: String,
+    /// The id of its page and of its lane in the timeline; a client has none.
+    id: Option<String>,
+}
+
+impl WorkerName {
+    fn of_slot(window: &RunWindow, slot: &str) -> Self {
+        match window.worker_of_slot(slot) {
+            Some(worker) => Self {
+                name: worker.name(),
+                title: format!("{}, worker {}, slot {slot}", worker.name(), worker.id),
+                id: Some(worker.id.clone()),
+            },
+            None => Self {
+                name: words::id(slot),
+                title: format!("{slot}: no record of this worker"),
+                id: Some(slot.to_owned()),
+            },
+        }
+    }
+
+    /// Who submitted a run, when it is no worker of the window.
+    fn of_caller(context: &StoredRunnerContext) -> Self {
+        let name = format!("{} · {}", context.hostname, context.pid);
+        let is_client = context.runner_cls == EXTERNAL_RUNNER;
+        let worker = context
+            .parent_runner_id
+            .as_ref()
+            .unwrap_or(&context.runner_id);
+        Self {
+            title: if is_client {
+                format!("{name}, a client: {}", context.runner_id)
+            } else {
+                format!("{name}, worker {worker}, slot {}", context.runner_id)
+            },
+            id: (!is_client).then(|| worker.clone()),
+            name,
+        }
+    }
+}
+
+struct WorkflowName {
+    id: String,
+    id_short: String,
+    task: String,
+    task_id: String,
+    /// This run is the first one of it.
+    is_root: bool,
+}
+
+/// What started the run. At most one of the four is given.
+#[derive(Default)]
+struct OriginView {
+    parent: Option<ParentView>,
+    /// Ids of the runs before a step, with their short form.
+    steps: Vec<(String, String)>,
+    more_steps: usize,
+    trigger: Option<TriggerView>,
+    client: Option<WorkerName>,
+}
+
+struct ParentView {
+    id: String,
+    id_short: String,
+    /// Its task, state and class, when it is still stored.
+    known: Option<(String, &'static str, &'static str)>,
+}
+
+struct TriggerView {
+    url: String,
+    id: String,
+    id_short: String,
+    /// Events and runs that met its conditions, with their short form.
+    events: Vec<(String, String)>,
+    runs: Vec<(String, String)>,
 }
 
 struct HistoryLine {
@@ -964,12 +1060,19 @@ struct HistoryLine {
     class: &'static str,
     /// The stored name.
     stored: String,
+    /// `08:26:28`, its milliseconds `.884`, and the whole time.
     at: String,
+    ms: String,
+    at_full: String,
     lasted: String,
     /// Percent of the longest one.
     width: String,
-    worker: String,
-    worker_id: String,
+    worker: Option<WorkerName>,
+    slot: String,
+    /// Why it got the state; empty when nothing is known.
+    reason: String,
+    /// The reason says nothing new: a narrow panel leaves it out.
+    plain: bool,
 }
 
 struct FamilyLine {
@@ -1035,6 +1138,112 @@ fn took(run: &Run, window: &RunWindow) -> String {
     words::duration(seconds_between(run.submitted, end))
 }
 
+/// The slot that wrote an entry, or the client.
+fn slot_of(entry: &InvocationHistory) -> Option<&str> {
+    let slot = entry.status_record.runner_id.as_ref();
+    slot.or(entry.runner_id.as_ref()).map(RunnerId::as_str)
+}
+
+/// The client or the older worker that submitted a run, when the window has no
+/// worker for it.
+async fn read_caller(
+    app: &AppInstance,
+    window: &RunWindow,
+    run: &Run,
+) -> Option<StoredRunnerContext> {
+    let slot = run.history.first().and_then(slot_of)?;
+    if window.worker_of_slot(slot).is_some() {
+        return None;
+    }
+    app.state_backend
+        .get_runner_context(slot)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The trigger run that started a run, with what met its conditions.
+async fn read_trigger(app: &AppInstance, run: &Run) -> Option<TriggerView> {
+    let query = TriggerRunQuery {
+        triggered_invocation_id: Some(InvocationId::from(run.id.as_str())),
+        // It is claimed right before it submits the run.
+        start: Some(run.submitted - Duration::minutes(10)),
+        end: Some(run.submitted + Duration::minutes(1)),
+        limit: Some(1),
+        ..TriggerRunQuery::default()
+    };
+    let store = app.trigger_store.as_ref()?;
+    let found = store.get_trigger_runs(&query).await.unwrap_or_default();
+    let trigger = found.into_iter().next()?;
+    let id = trigger.trigger_run_id.to_string();
+    let named = |ids: BTreeSet<String>| -> Vec<(String, String)> {
+        ids.into_iter()
+            .take(PANEL_FAMILY)
+            .map(|id| {
+                let short = words::id(&id);
+                (id, short)
+            })
+            .collect()
+    };
+    let events = trigger.participants.iter();
+    let events = events.filter_map(|participant| participant.event_id.clone());
+    let runs = trigger.participants.iter();
+    let runs = runs.filter_map(|participant| participant.source_invocation_id.as_ref());
+    Some(TriggerView {
+        url: format!("/trigger-runs/{}", path_part(&id)),
+        id_short: words::id(&id),
+        events: named(events.collect()),
+        runs: named(runs.map(ToString::to_string).collect()),
+        id,
+    })
+}
+
+/// What started the run. The trigger runs are only read when nothing else is known:
+/// a store may have to look through all of them.
+async fn read_origin(
+    app: &AppInstance,
+    run: &Run,
+    steps: StepsAround,
+    family: &[FamilyLine],
+    caller: Option<&WorkerName>,
+) -> OriginView {
+    if !steps.before.is_empty() {
+        return OriginView {
+            more_steps: steps.more_before,
+            steps: steps
+                .before
+                .into_iter()
+                .map(|id| {
+                    let short = words::id(&id);
+                    (id, short)
+                })
+                .collect(),
+            ..OriginView::default()
+        };
+    }
+    if let Some(parent) = &run.identity.parent {
+        let stored = family.iter().find(|line| line.id == *parent);
+        return OriginView {
+            parent: Some(ParentView {
+                id: parent.clone(),
+                id_short: words::id(parent),
+                known: stored.map(|line| (line.task.clone(), line.state, line.class)),
+            }),
+            ..OriginView::default()
+        };
+    }
+    if let Some(client) = caller.filter(|caller| caller.id.is_none()) {
+        return OriginView {
+            client: Some(client.clone()),
+            ..OriginView::default()
+        };
+    }
+    OriginView {
+        trigger: read_trigger(app, run).await,
+        ..OriginView::default()
+    }
+}
+
 async fn read_panel(
     state: &AppState,
     app: &AppInstance,
@@ -1044,7 +1253,7 @@ async fn read_panel(
     let run = window.run(id)?;
     let typed = InvocationId::from(id);
     let failed = run.state == RunState::Failed;
-    let ((arguments, arguments_note), result, error, (family, more_family)) = tokio::join!(
+    let ((arguments, arguments_note), result, error, (family, more_family), steps, caller) = tokio::join!(
         read_values(app, &run.identity.call_id),
         app.state_backend.get_result(&typed),
         async {
@@ -1055,7 +1264,12 @@ async fn read_panel(
             }
         },
         read_family(state, app, run),
+        load_steps_around(app, &typed),
+        read_caller(app, window, run),
     );
+    let caller = caller.as_ref().map(WorkerName::of_caller);
+    let before = steps.before.len() + steps.more_before;
+    let origin = read_origin(app, run, steps, &family, caller.as_ref()).await;
     let (result, result_note) = match result {
         Ok(Some(payload)) => (Some(PayloadView::of(&payload, PANEL_VALUE)), String::new()),
         Ok(None) if run.state == RunState::Done => (None, "No result is stored.".to_owned()),
@@ -1067,6 +1281,40 @@ async fn read_panel(
     let took = took(run, window);
     let end = window.as_of();
     let timeline = TimeWindow::fit_default(run.submitted, end);
+    let app_recoveries = app.config.max_invocation_recoveries;
+    let process = |slot: &str| window.slot_name(slot);
+    let facts = Facts {
+        worker: &process,
+        dead_after: app.config.runner_dead_after_seconds as f64,
+        origin: if before > 0 {
+            Origin::Steps(before)
+        } else if origin.parent.is_some() {
+            Origin::Run
+        } else if origin.client.is_some() {
+            Origin::Outside
+        } else {
+            Origin::Unknown
+        },
+        waiting: None,
+        config: options,
+        max_recoveries: options.and_then(|options| {
+            options
+                .max_recoveries
+                .or_else(|| (app_recoveries > 0).then_some(app_recoveries))
+        }),
+        result_size: result.as_ref().map(|result| result.size),
+        error_type: error
+            .as_deref()
+            .and_then(|error| error.split_once(": "))
+            .map(|(kind, _)| kind),
+    };
+    let some_time = |seconds: f64| {
+        if seconds < 0.001 {
+            String::new()
+        } else {
+            words::duration(seconds)
+        }
+    };
     Some(RunPanel {
         id: run.id.clone(),
         id_short: words::id(&run.id),
@@ -1074,7 +1322,6 @@ async fn read_panel(
         task_id: run.task_id().to_owned(),
         state: run.state.word(),
         class: run.state.class(),
-        recovered: run.recovered > 0,
         // The whole error stands below.
         remark: if failed { Remark::default() } else { remark },
         took: if run.state.is_final() {
@@ -1082,10 +1329,18 @@ async fn read_panel(
         } else {
             format!("submitted {took} ago")
         },
+        waited: some_time(run.waited()),
+        ran: some_time(run.ran()),
+        attempts: attempts_in_words(run.attempts, run.recovered),
+        // Nobody has a run that waits.
+        worker: run
+            .last_slot()
+            .filter(|_| !matches!(run.state, RunState::Waiting(_)))
+            .map(|slot| WorkerName::of_slot(window, slot)),
         bars: table::bars(&run.segments, run.submitted, end),
         from: words::clock_ms(run.submitted, end),
         to: words::clock_ms(end, end),
-        history: history_lines(run, window),
+        history: history_lines(run, window, &facts, caller.as_ref()),
         states: words::count(run.history.len(), "state", "states"),
         earlier: run.history.len().saturating_sub(PANEL_HISTORY),
         arguments,
@@ -1093,14 +1348,25 @@ async fn read_panel(
         result,
         result_note,
         error,
+        origin,
         workflow: run
             .identity
             .workflow
             .as_ref()
-            .map(|(_, task)| words::task(task).to_owned()),
+            .map(|(workflow, task)| WorkflowName {
+                id: workflow.clone(),
+                id_short: words::id(workflow),
+                task: words::task(task).to_owned(),
+                task_id: task.clone(),
+                is_root: *workflow == run.id,
+            }),
         family,
         more_family,
         options: options.map(|options| option_list(options, &app.config)),
+        option_words: options
+            .map(option_words)
+            .filter(|words| words != "–")
+            .unwrap_or_else(|| "the usual ones".to_owned()),
         timeline_url: MonitoringLink::new(MonitoringDestination::Timeline)
             .with_scope(
                 MonitoringScope::default()
@@ -1112,7 +1378,24 @@ async fn read_panel(
     })
 }
 
-fn history_lines(run: &Run, window: &RunWindow) -> Vec<HistoryLine> {
+/// `5 attempts, 1 after a dead worker`; empty for a run that never ran.
+fn attempts_in_words(attempts: usize, recovered: usize) -> String {
+    match (attempts, recovered) {
+        (0, _) => String::new(),
+        (_, 0) => words::count(attempts, "attempt", "attempts"),
+        _ => format!(
+            "{}, {recovered} after a dead worker",
+            words::count(attempts, "attempt", "attempts")
+        ),
+    }
+}
+
+fn history_lines(
+    run: &Run,
+    window: &RunWindow,
+    facts: &Facts<'_>,
+    caller: Option<&WorkerName>,
+) -> Vec<HistoryLine> {
     let time_of = |entry: &InvocationHistory| entry.status_record.timestamp;
     let now = window.as_of();
     let lasted: Vec<f64> = run
@@ -1139,16 +1422,23 @@ fn history_lines(run: &Run, window: &RunWindow) -> Vec<HistoryLine> {
                 words::status(status)
             };
             let ended = index == last && run.state.is_final();
-            let slot = entry
-                .status_record
-                .runner_id
-                .as_ref()
-                .or(entry.runner_id.as_ref());
+            let slot = slot_of(entry);
+            let worker = slot.map(|slot| match caller {
+                Some(caller) if index == 0 => caller.clone(),
+                _ => WorkerName::of_slot(window, slot),
+            });
+            let mut reason = table::state_reason(run, index, facts);
+            if index == 0 && facts.origin == Origin::Run {
+                // Its name stands under "What started it".
+                reason = reason.replacen("started by", "started by another run", 1);
+            }
             HistoryLine {
                 word,
                 class: words::status_class(status),
                 stored: format!("{status:?}"),
-                at: words::clock_ms(time_of(entry), now),
+                at: words::clock(time_of(entry), now),
+                ms: time_of(entry).format("%.3f").to_string(),
+                at_full: full_time(time_of(entry)),
                 lasted: if ended {
                     "end".to_owned()
                 } else {
@@ -1159,11 +1449,23 @@ fn history_lines(run: &Run, window: &RunWindow) -> Vec<HistoryLine> {
                 } else {
                     lasted[index] / longest * 100.0
                 }),
-                worker: slot.map_or_else(|| "–".to_owned(), |slot| window.slot_name(slot.as_str())),
-                worker_id: slot.map(ToString::to_string).unwrap_or_default(),
+                worker,
+                slot: slot.unwrap_or_default().to_owned(),
+                plain: says_nothing_new(status, &reason),
+                reason,
             }
         })
         .collect()
+}
+
+/// Whether the state, its time and the other parts of the panel already say it.
+fn says_nothing_new(status: InvocationStatus, reason: &str) -> bool {
+    match status {
+        InvocationStatus::Registered | InvocationStatus::Success => true,
+        InvocationStatus::Pending => !reason.starts_with("waited"),
+        InvocationStatus::Running => !reason.contains(", "),
+        _ => reason.is_empty(),
+    }
 }
 
 /// The arguments one by one, or a note in their place.
@@ -1328,6 +1630,51 @@ mod tests {
         let text = "b, a\nb\tc".to_owned();
         assert_eq!(listed(Some(&text)), ["a", "b", "c"]);
         assert!(listed(Some(&" ,\n".to_owned())).is_empty());
+    }
+
+    #[test]
+    fn attempts_name_the_dead_worker_and_plain_reasons_are_known() {
+        assert_eq!(attempts_in_words(0, 1), "");
+        assert_eq!(attempts_in_words(1, 0), "1 attempt");
+        assert_eq!(attempts_in_words(5, 1), "5 attempts, 1 after a dead worker");
+
+        use InvocationStatus as S;
+        assert!(says_nothing_new(S::Pending, "left queue media after 3 ms"));
+        assert!(!says_nothing_new(
+            S::Pending,
+            "waited 2 min for its rate limit"
+        ));
+        assert!(says_nothing_new(S::Running, "attempt 1"));
+        assert!(!says_nothing_new(
+            S::Running,
+            "attempt 1, cut off: its worker died"
+        ));
+        assert!(!says_nothing_new(
+            S::Failed,
+            "attempt 2 of 2 failed, none left"
+        ));
+    }
+
+    #[test]
+    fn a_caller_is_a_client_or_the_worker_above_its_slot() {
+        let mut context: StoredRunnerContext = serde_json::from_value(serde_json::json!({
+            "runner_cls": EXTERNAL_RUNNER,
+            "runner_id": "slot-1",
+            "pid": 4711,
+            "hostname": "web-1",
+            "thread_id": 1,
+            "started_at": "2026-01-01T12:00:00Z",
+            "parent_runner_id": null,
+            "parent_runner_cls": null,
+        }))
+        .unwrap();
+        let client = WorkerName::of_caller(&context);
+        assert_eq!(client.name, "web-1 · 4711");
+        assert!(client.id.is_none());
+        context.runner_cls = "PythonWorker".to_owned();
+        context.parent_runner_id = Some("worker-1".to_owned());
+        let worker = WorkerName::of_caller(&context);
+        assert_eq!(worker.id.as_deref(), Some("worker-1"));
     }
 
     #[test]

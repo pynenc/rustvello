@@ -44,7 +44,7 @@
                 <td title="{{ row.place_title }}">{{ row.place }}</td>
                 <td title="{{ row.follows }}">{{ row.follows }}</td>
                 <td class="r n">{{ row.last }}</td>
-                <td><a href="{{ row.href }}">{{ row.link }}</a></td>
+                <td><a class="act" href="{{ row.href }}">{{ row.link }}</a></td>
               </tr>
               {% endfor %}
             </tbody>
@@ -103,7 +103,7 @@
         <div class="tw">
           <table class="t ov-running">
             <colgroup><col><col><col><col><col><col></colgroup>
-            <thead><tr><th>Task</th><th>Arguments</th><th>Worker</th><th class="r">Runs for</th><th>Against its usual longest time (the mark, p95)</th><th class="r" title="95 of 100 attempts of the task took less">p95</th></tr></thead>
+            <thead><tr><th>Task</th><th>Arguments</th><th>Worker</th><th class="r">Runs for</th><th title="The black mark is the time that 95 of 100 attempts of the task stay under (p95)">Against its usual longest time</th><th class="r" title="95 of 100 attempts of the task took less">p95</th></tr></thead>
             <tbody>
               {% for row in view.running.rows %}
               <tr data-href="/invocations/{{ row.id }}">
@@ -185,7 +185,7 @@
           <dt>Database</dt><dd{% if system.refuses %} class="bad"{% endif %} title="{{ system.database }}">{{ system.database }}</dd>
           <dt>Finished runs</dt><dd>{{ system.finished_runs }}</dd>
           <dt>Dead worker</dt><dd>{{ system.dead_worker }}</dd>
-          <dt>Settings</dt><dd><a href="/settings">System › Settings</a></dd>
+          <dt>Settings</dt><dd><a href="/settings">all settings</a></dd>
         </dl>
       </section>
     </div>

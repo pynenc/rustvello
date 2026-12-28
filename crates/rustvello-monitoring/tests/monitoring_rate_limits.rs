@@ -187,7 +187,7 @@ async fn test_page_of_one_limit() {
     let body = get_text(&server, &format!("/rate-limits/key{path}")).await;
     assert_eq!(body.matches("class=\"rate-window\"").count(), 60);
     assert!(body.contains("rate-column-current"));
-    assert!(body.contains(">quota 10</text>"));
+    assert!(body.contains(">quota 10</span>"));
     assert!(body.contains("5 runs in line now. If no run joins"));
     assert!(body.contains("Holds back work"));
     let part = get_text(&server, &format!("/rate-limits/key/refresh{path}")).await;

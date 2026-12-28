@@ -1,106 +1,46 @@
-{% if !runners.is_empty() %}
-<div class="table-responsive">
-  <table class="table table-sm table-hover mb-0">
-    <thead>
-      <tr>
-        <th>Runner ID</th>
-        <th>Type</th>
-        <th>Language</th>
-        <th>Executor</th>
-        <th>Parent</th>
-        <th>Host / PID</th>
-        <th>Started At</th>
-        <th>Last Heartbeat</th>
-        <th>Atomic Service</th>
-        <th>Actions</th>
+{% if list.workers.is_empty() %}
+<p class="empty">No worker gave a sign of life. Start one with <code>python -m rustvello.worker shop:app</code>.</p>
+{% else %}
+<div class="tw">
+  <table class="t wk-table">
+    <colgroup><col class="c-name"><col class="c-state"><col class="c-lang"><col class="c-kind"><col><col class="c-runs"><col class="c-seen"><col class="c-started"><col class="c-service"><col class="c-link"></colgroup>
+    <thead><tr>
+      <th>Worker</th><th>State</th><th>Language</th><th class="c-kind">Type</th><th>Slots, and what they do</th>
+      <th class="r" title="Runs it had in the last 15 min">Runs</th><th class="r">Sign of life</th><th class="r c-started" title="UTC">Started</th>
+      <th title="One worker at a time does the shared work">Atomic service</th><th><span class="visually-hidden">Timeline</span></th>
+    </tr></thead>
+    {% for worker in list.workers %}
+    {% if let Some(heading) = worker.heading %}<tbody><tr class="gr"><td colspan="8">{{ heading }}</td><td class="c-kind"></td><td class="c-started"></td></tr></tbody>{% endif %}
+    <tbody data-worker="{{ worker.id }}">
+      <tr data-href="/runners/{{ worker.id }}">
+        <td title="{{ worker.name }}, {{ worker.id }}, started {{ worker.started_title }}"><div class="wk-name">{% if worker.slots.is_empty() %}<span class="wk-fold"></span>{% else %}<button type="button" class="wk-fold" aria-expanded="{{ worker.open }}" aria-label="Slots of {{ worker.name }}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg></button>{% endif %}<a href="/runners/{{ worker.id }}">{{ worker.name }}</a></div></td>
+        <td><span class="st {{ worker.class }}{% if worker.died %} bad{% endif %}"><i></i>{{ worker.word }}</span></td>
+        <td title="{{ worker.language }}, {{ worker.executor }}, {{ worker.kind }}">{% if !worker.language.is_empty() %}<span class="lang {{ worker.language }}">{{ worker.language }}</span>{% endif %} <span class="q">{{ worker.executor }}</span></td>
+        <td class="c-kind q" title="{{ worker.kind }}">{{ worker.kind }}</td>
+        <td title="{{ worker.slots_words }}"><div class="wk-slots">{% if !worker.squares.is_empty() %}<span class="wk-squares" aria-hidden="true">{% for square in worker.squares %}<i class="wk-{{ square }}"></i>{% endfor %}</span>{% endif %}{% if worker.more_squares > 0 %}<span class="q">+{{ worker.more_squares }}</span>{% endif %}<span>{{ worker.slots_words }}</span></div></td>
+        <td class="r n">{{ worker.runs }}</td>
+        <td class="r n" title="{{ worker.seen_title }}">{{ worker.seen }}</td>
+        <td class="r n c-started" title="{{ worker.started_title }}">{{ worker.started }}</td>
+        <td class="n" title="{{ worker.service_title }}">{{ worker.service }}</td>
+        <td><a href="{{ worker.timeline_url }}" title="{{ worker.name }} on the timeline">Timeline</a></td>
       </tr>
-    </thead>
-    <tbody>
-      {% for runner in runners %}
-      <tr>
-        <td>
-          <a
-            href="/runners/{{ runner.runner_id }}"
-            class="text-decoration-none"
-          >
-            <code class="small text-primary">{{ runner.short_id }}</code>
-          </a>
-        </td>
-        <td>
-          <span class="badge bg-light text-dark">{{ runner.runner_cls }}</span>
-          {% if runner.parent_runner_id.is_some() %}
-          <span
-            class="material-icons align-middle text-muted"
-            style="font-size: 14px"
-            title="Child worker"
-            >subdirectory_arrow_right</span
-          >
-          {% endif %} {% if runner.lent_slots > 0 %}
-          <span
-            class="badge bg-info text-dark"
-            title="Extra slots lent to task bodies that wait for other runs"
-            >{{ runner.lent_slots }} lent</span
-          >
-          {% endif %}
-        </td>
-        <td><span class="badge language-badge language-{{ runner.runner_language }}">{{ runner.runner_language }}</span></td>
-        <td><code class="small">{{ runner.executor_kind }}</code></td>
-        <td>
-          {% if let Some(pid) = runner.parent_runner_id %}
-          <a href="/runners/{{ pid }}" class="text-decoration-none">
-            <code class="small">{{ pid }}</code>
-          </a>
-          {% else %}
-          <span class="text-muted">—</span>
-          {% endif %}
-        </td>
-        <td>
-          <small class="text-muted"
-            >{{ runner.hostname }}<span class="text-primary">:</span>{{
-            runner.pid }}</small
-          >
-        </td>
-        <td>
-          <small class="text-muted">{{ runner.started_at }}</small>
-        </td>
-        <td>
-          {% if runner.last_heartbeat_secs_ago < 60 %}
-          <span class="badge bg-success"
-            >{{ runner.last_heartbeat_secs_ago }}s ago</span
-          >
-          {% else %}
-          <span class="badge bg-warning text-dark"
-            >{{ runner.last_heartbeat_secs_ago }}s ago</span
-          >
-          {% endif %} {% if !runner.is_active %}
-          <span class="badge bg-danger ms-1">Stale</span>
-          {% endif %}
-        </td>
-        <td>
-          {% if runner.is_atomic_eligible %}
-          <span class="badge bg-success">Eligible</span>
-          {% if runner.has_execution_history %}
-          <span class="badge bg-info">H</span>
-          {% endif %} {% else %}
-          <span class="badge bg-secondary">No</span>
-          {% endif %}
-        </td>
-        <td>
-          <a
-            href="/runners/{{ runner.runner_id }}"
-            class="btn btn-sm btn-outline-primary"
-            title="View details"
-          >
-            <span class="material-icons" style="font-size: 14px">info</span>
-          </a>
-        </td>
+      {% for slot in worker.slots %}
+      <tr class="wk-slot" data-href="/runners/{{ slot.id }}"{% if !worker.open %} hidden{% endif %}>
+        <td title="{{ slot.id }}"><div class="wk-name"><span class="wk-branch" aria-hidden="true"></span><a class="m" href="/runners/{{ slot.id }}">{{ slot.short }}</a>{% if slot.lent %}<span class="q" title="An extra slot, lent to a run that waits for other runs">lent</span>{% endif %}</div></td>
+        <td><span class="st {{ slot.class }}"><i></i>{{ slot.word }}</span></td>
+        <td class="q" title="{{ slot.executor }}, {{ slot.kind }}">{{ slot.executor }}</td>
+        <td class="c-kind q" title="{{ slot.kind }}">{{ slot.kind }}</td>
+        <td{% if let Some(work) = slot.work %} title="{{ work.title }}"{% endif %}><div class="wk-slots"><span class="wk-squares" aria-hidden="true"><i class="wk-{{ slot.square }}"></i></span>{% if let Some(work) = slot.work %}<a href="/invocations/{{ work.id }}">{{ work.task }}</a>{% else %}<span class="q">–</span>{% endif %}</div></td>
+        <td class="r n">{{ slot.runs }}</td>
+        <td class="r n" title="{{ slot.seen_title }}">{{ slot.seen }}</td>
+        <td class="r n c-started" title="{{ slot.started_title }}">{{ slot.started }}</td>
+        <td class="q" title="The worker takes part, not its slots">–</td>
+        <td></td>
       </tr>
       {% endfor %}
     </tbody>
+    {% endfor %}
   </table>
 </div>
-{% else %}
-<div class="text-center py-4">
-  <p class="text-muted mb-0">No active runners</p>
-</div>
+{% if list.more_silent > 0 %}<p class="sys-more">{{ list.more_silent }} more silent workers. The <a href="/invocations/timeline">timeline</a> shows all of them.</p>{% endif %}
 {% endif %}

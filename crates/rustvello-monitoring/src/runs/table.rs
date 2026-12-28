@@ -12,6 +12,7 @@ use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::status::{InvocationStatus, ALL_STATUSES};
 
 use super::overview::{RUNNING_STATUSES, WAITING_STATUSES};
+use super::why::{self, Facts};
 use super::words::{self, position};
 use super::{
     history_note, Activity, Outcome, Run, RunState, RunWindow, Segment, TimeRange, WaitReason,
@@ -692,6 +693,40 @@ fn limit_words(run: &Run, reason: &WaitReason, options: Option<&TaskConfig>) -> 
     }
 }
 
+/// Why a run got its state at `index`, for the panel and the run page.
+///
+/// Both count an attempt that a dead worker cut off. [`why::why`] counts the used
+/// retries, so beside "attempt 5" it says "attempt 4 of 4": here the number of the
+/// attempt stands alone and the retries are named as retries.
+pub fn state_reason(run: &Run, index: usize, facts: &Facts<'_>) -> String {
+    retries_used(run, index, facts).unwrap_or_else(|| why::why(run, index, facts))
+}
+
+fn retries_used(run: &Run, index: usize, facts: &Facts<'_>) -> Option<String> {
+    use InvocationStatus as S;
+    let entry = run.history.get(index)?;
+    let before = run.history.get(index.checked_sub(1)?)?;
+    let most = facts.config?.max_retries as usize;
+    let failed =
+        entry.status_record.status == S::Failed && before.status_record.status == S::Running;
+    if !failed || run.recovered == 0 || most == 0 || entry.message.is_some() {
+        return None;
+    }
+    let used = run.history[..index]
+        .iter()
+        .filter(|entry| matches!(history_note(entry), Some(HistoryNote::NextAttempt { .. })))
+        .count();
+    if used < most {
+        return None;
+    }
+    let number = why::attempt(run, index);
+    Some(if most == 1 {
+        format!("attempt {number} failed, its one retry is used")
+    } else {
+        format!("attempt {number} failed, all {most} retries are used")
+    })
+}
+
 /// One run as the list shows it. The arguments come from the page.
 #[derive(Debug, Clone)]
 pub struct RunRow {
@@ -725,6 +760,11 @@ impl RunRow {
         let slot = run
             .last_slot()
             .filter(|_| !matches!(run.state, RunState::Waiting(_)));
+        let worker = slot.map(|slot| {
+            window
+                .worker_of_slot(slot)
+                .map_or_else(|| words::id(slot), super::Worker::name)
+        });
         let or_nothing = |value: String| {
             if run.attempts == 0 {
                 NOTHING.to_owned()
@@ -744,11 +784,11 @@ impl RunRow {
             bars: bars(&run.segments, window.range.start, window.range.end),
             ran: or_nothing(words::duration(run.ran())),
             tries: or_nothing(run.attempts.to_string()),
-            worker: slot.map_or_else(|| NOTHING.to_owned(), |slot| window.slot_name(slot)),
-            worker_full: slot.map_or_else(String::new, |slot| {
-                let worker = window.worker_of_slot(slot);
-                worker.map_or_else(|| slot.to_owned(), super::Worker::name)
-            }),
+            worker_full: match (slot, &worker) {
+                (Some(slot), Some(name)) => format!("{name}, slot {slot}"),
+                _ => String::new(),
+            },
+            worker: worker.unwrap_or_else(|| NOTHING.to_owned()),
             remark: Remark::of(run, window, options, error),
         }
     }
@@ -920,7 +960,7 @@ impl Graph {
             bars,
             ticks: words::ticks(range.start, range.end, 8)
                 .into_iter()
-                .filter(|at| position(*at, range.start, range.end) < 97.0)
+                .filter(|at| position(*at, range.start, range.end) < 92.0)
                 .map(|at| {
                     (
                         percent(position(at, range.start, range.end)),
@@ -1243,6 +1283,56 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_recovered_run_that_fails_names_the_attempt_and_the_retries_apart() {
+        let next = || {
+            Some(HistoryNote::NextAttempt {
+                at: None,
+                error: None,
+            })
+        };
+        let entries = [
+            (S::Registered, 0, None),
+            (S::Running, 1_000, None),
+            (S::RunningRecovery, 20_000, None),
+            (S::Rerouted, 20_001, None),
+            (S::Running, 21_000, None),
+            (S::Retry, 22_000, next()),
+            (S::Running, 23_000, None),
+            (S::Failed, 24_000, None),
+        ];
+        let reason = |run: &Run, max_retries| {
+            let mut config = TaskConfig::default();
+            config.max_retries = max_retries;
+            let facts = Facts {
+                worker: &words::id,
+                dead_after: 16.0,
+                origin: why::Origin::Unknown,
+                waiting: None,
+                config: Some(&config),
+                max_recoveries: None,
+                result_size: None,
+                error_type: None,
+            };
+            state_reason(run, run.history.len() - 1, &facts)
+        };
+        let recovered = run("a", "pay", &entries);
+        assert_eq!(recovered.attempts, 3);
+        assert_eq!(
+            reason(&recovered, 1),
+            "attempt 3 failed, its one retry is used"
+        );
+        assert_eq!(
+            reason(&recovered, 3),
+            "attempt 3 failed and is not tried again"
+        );
+        let plain: Vec<_> = [0, 1, 5, 6, 7].map(|index| entries[index].clone()).to_vec();
+        assert_eq!(
+            reason(&run("b", "pay", &plain), 1),
+            "attempt 2 of 2 failed, none left"
+        );
+    }
+
+    #[test]
     fn a_waiting_run_has_no_worker_and_no_numbers() {
         let window = window(Vec::new());
         let row = RunRow::new(&waits("a", "media", 0), &window, None, None);
@@ -1253,9 +1343,9 @@ pub(super) mod tests {
         let row = RunRow::new(&ended("b", S::Success, 5_000), &window, None, None);
         assert_eq!(
             (row.ran.as_str(), row.tries.as_str(), row.worker.as_str()),
-            ("100 ms", "1", "3826")
+            ("100 ms", "1", "web-1 · 3826")
         );
-        assert_eq!(row.worker_full, "web-1 · 3826");
+        assert_eq!(row.worker_full, "web-1 · 3826, slot slot-1");
         assert_eq!(row.bars.last().unwrap().class, "b-done");
     }
 

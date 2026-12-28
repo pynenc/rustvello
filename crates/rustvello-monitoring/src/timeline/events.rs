@@ -14,18 +14,27 @@ use crate::runs::{words, RunState, RunWindow, Worker};
 const CLOSE_PX: f64 = 26.0;
 /// Width of a character of a mark, and of its border and padding.
 const CHAR_PX: f64 = 6.2;
-const EDGE_PX: f64 = 12.0;
+const EDGE_PX: f64 = 14.0;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Mark {
+    /// Where it stands, in percent: moved aside when another one is in the way.
     pub left: f64,
+    /// Where it belongs. The browser places the marks again for its own width.
+    pub at: f64,
     /// `ev-fail`, `ev-dead`, `ev-back` or `ev-emit`.
     pub class: String,
     pub text: String,
+    /// The whole text.
+    pub long: String,
+    /// What stays of the text where there is no room.
+    pub short: String,
     pub title: String,
     pub href: String,
     /// The run it is about, if it is one: a click opens it in the page.
     pub run: String,
+    /// The event it is, if it is one: a click opens it in the page.
+    pub event: String,
 }
 
 /// Runs of one kind of event that happened at almost the same time.
@@ -98,27 +107,26 @@ impl Cluster<'_> {
 pub(super) fn marks(window: &RunWindow, died: &[(&Worker, DateTime<Utc>)]) -> Vec<Mark> {
     let range = &window.range;
     let now = window.as_of();
-    // Each with its short text.
-    let mut marks: Vec<(Mark, String)> = Vec::new();
+    let mut marks: Vec<Mark> = Vec::new();
     for (worker, at) in died {
         let name = if worker.pid == 0 {
             worker.name()
         } else {
             worker.pid.to_string()
         };
-        let mark = Mark {
+        marks.push(Mark {
             left: words::position(*at, range.start, range.end),
             class: "ev-dead".to_owned(),
             text: format!("✕ worker {name} died"),
+            short: "✕".to_owned(),
             title: format!(
                 "{} died, last sign of life at {} UTC",
                 worker.name(),
                 words::clock_ms(*at, now)
             ),
             href: format!("/runners/{}", worker.id),
-            run: String::new(),
-        };
-        marks.push((mark, "✕".to_owned()));
+            ..Mark::default()
+        });
     }
     let recovered = window
         .runs
@@ -135,7 +143,7 @@ pub(super) fn marks(window: &RunWindow, died: &[(&Worker, DateTime<Utc>)]) -> Ve
     for cluster in clusters(window, recovered) {
         let count = cluster.runs.len();
         let text = format!("{} recovered", words::count(count, "run", "runs"));
-        let mark = Mark {
+        marks.push(Mark {
             left: cluster.left,
             class: "ev-back".to_owned(),
             title: format!(
@@ -143,10 +151,11 @@ pub(super) fn marks(window: &RunWindow, died: &[(&Worker, DateTime<Utc>)]) -> Ve
                 cluster.time(window)
             ),
             text: format!("↻ {text}"),
+            short: format!("↻ {count}"),
             href: cluster.href("status=PendingRecovery,RunningRecovery&status_mode=history&"),
             run: cluster.only_run(),
-        };
-        marks.push((mark, format!("↻ {count}")));
+            ..Mark::default()
+        });
     }
     let failed = window
         .runs
@@ -157,10 +166,11 @@ pub(super) fn marks(window: &RunWindow, died: &[(&Worker, DateTime<Utc>)]) -> Ve
     for cluster in clusters(window, failed) {
         let count = cluster.runs.len();
         let text = format!("! {count}");
-        let mark = Mark {
+        marks.push(Mark {
             left: cluster.left,
             class: "ev-fail".to_owned(),
             text: text.clone(),
+            short: text,
             title: format!(
                 "{} failed {}",
                 words::count(count, "run", "runs"),
@@ -168,8 +178,8 @@ pub(super) fn marks(window: &RunWindow, died: &[(&Worker, DateTime<Utc>)]) -> Ve
             ),
             href: cluster.href("status=Failed&"),
             run: cluster.only_run(),
-        };
-        marks.push((mark, text));
+            ..Mark::default()
+        });
     }
     side_by_side(marks)
 }
@@ -197,7 +207,7 @@ pub(super) fn emitted(window: &RunWindow, scope: &Scope<'_>) -> Vec<Mark> {
         .map(|cluster| {
             let count = cluster.runs.len();
             let one = cluster.runs.first().and_then(|id| codes.get(id));
-            let (text, about, href) = match one.filter(|_| count == 1) {
+            let (text, about, href, id) = match one.filter(|_| count == 1) {
                 Some(event) => {
                     let started = event.triggered_invocation_ids.len();
                     let about = if started == 0 {
@@ -206,7 +216,8 @@ pub(super) fn emitted(window: &RunWindow, scope: &Scope<'_>) -> Vec<Mark> {
                         format!("it started {}", words::count(started, "run", "runs"))
                     };
                     let href = format!("/events/{}", event.event_id);
-                    (event.event_code.clone(), about, href)
+                    let id = event.event_id.clone();
+                    (event.event_code.clone(), about, href, id)
                 }
                 None => {
                     let names: BTreeSet<&str> = cluster
@@ -219,18 +230,20 @@ pub(super) fn emitted(window: &RunWindow, scope: &Scope<'_>) -> Vec<Mark> {
                         format!("{count} events"),
                         format!("{}\nClick to zoom in", names.join(", ")),
                         scope.link(&zoom_to(cluster.first, cluster.last)),
+                        String::new(),
                     )
                 }
             };
-            let mark = Mark {
+            Mark {
                 left: cluster.left,
                 class: "ev-emit".to_owned(),
                 title: format!("Event {text} {}\n{about}", cluster.time(window)),
                 text: format!("◆ {text}"),
+                short: "◆".to_owned(),
                 href,
-                run: String::new(),
-            };
-            (mark, "◆".to_owned())
+                event: id,
+                ..Mark::default()
+            }
         })
         .collect();
     side_by_side(marks)
@@ -238,24 +251,26 @@ pub(super) fn emitted(window: &RunWindow, scope: &Scope<'_>) -> Vec<Mark> {
 
 /// Sort the marks and move them apart, so that none covers another one. A mark
 /// takes its short text when the long one does not fit before the next mark.
-fn side_by_side(mut marks: Vec<(Mark, String)>) -> Vec<Mark> {
+fn side_by_side(mut marks: Vec<Mark>) -> Vec<Mark> {
     let width = |text: &str| px(text.chars().count() as f64 * CHAR_PX + EDGE_PX);
-    marks.sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
-    let lefts: Vec<f64> = marks.iter().map(|(mark, _)| mark.left).collect();
+    for mark in &mut marks {
+        mark.at = mark.left;
+        mark.long.clone_from(&mark.text);
+    }
+    marks.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let lefts: Vec<f64> = marks.iter().map(|mark| mark.at).collect();
     let mut taken = 0.0_f64;
-    let mut placed: Vec<Mark> = Vec::with_capacity(marks.len());
-    for (index, (mut mark, short)) in marks.into_iter().enumerate() {
-        mark.left = mark.left.max(taken);
+    for (index, mark) in marks.iter_mut().enumerate() {
+        mark.left = mark.at.max(taken);
         let next = lefts.get(index + 1).copied().unwrap_or(f64::INFINITY);
         if mark.left + width(&mark.text) > next {
-            mark.text = short;
+            mark.text.clone_from(&mark.short);
         }
         taken = mark.left + width(&mark.text);
-        placed.push(mark);
     }
     // What went over the right end moves back, from the last one on.
     let mut limit = 100.0_f64;
-    for mark in placed.iter_mut().rev() {
+    for mark in marks.iter_mut().rev() {
         let room = limit - width(&mark.text);
         if mark.left <= room {
             break;
@@ -263,5 +278,5 @@ fn side_by_side(mut marks: Vec<(Mark, String)>) -> Vec<Mark> {
         mark.left = room.max(0.0);
         limit = mark.left;
     }
-    placed
+    marks
 }

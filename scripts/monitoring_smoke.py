@@ -74,7 +74,7 @@ def check_asset(page_url: str, asset_path: str, expected_type: str) -> list[str]
             f"{asset_path} returned content-type {content_type!r}, "
             f"expected {expected_type!r}"
         )
-    if asset_path.endswith("rustvello.css") and b"--nav-bg" not in body:
+    if asset_path.endswith("dense.css") and b"--link" not in body:
         problems.append(f"{asset_path} does not contain rustvello design variables")
     if asset_path.endswith(".js") and b"timelineFromCurrent" not in body:
         problems.append(f"{asset_path} does not contain shared monitoring JavaScript")
@@ -106,10 +106,9 @@ def main() -> int:
     parser_html.feed(body.decode("utf-8", errors="replace"))
 
     required_assets = {
-        "/static/css/rustvello.css": "text/css",
+        "/static/css/dense.css": "text/css",
         "/static/css/timeline.css": "text/css",
-        "/static/css/arguments.css": "text/css",
-        "/static/css/invocations.css": "text/css",
+        "/static/css/panel.css": "text/css",
         "/static/css/histogram.css": "text/css",
         "/static/js/monitoring.js": "text/javascript",
         "/static/logo.png": "image/png",

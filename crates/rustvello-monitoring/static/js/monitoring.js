@@ -1,21 +1,6 @@
 (function (global) {
   "use strict";
 
-  document.addEventListener("click", function (event) {
-    var target = event.target;
-    if (!target || !target.closest) return;
-    var header = target.closest(".monitor-filter-header");
-    if (
-      !header ||
-      target.closest(
-        "a, button, input, select, textarea, label, .monitor-filter-chip",
-      )
-    )
-      return;
-    var toggle = header.querySelector('[data-bs-toggle="collapse"]');
-    if (toggle) toggle.click();
-  });
-
   function apply(url, values) {
     Object.keys(values || {}).forEach(function (key) {
       var value = values[key];
@@ -109,7 +94,7 @@
       }
       if (push !== false) history.pushState(null, "", url);
       workflowUrl = null;
-      document.body.dispatchEvent(new Event("htmx:afterSwap"));
+      document.dispatchEvent(new Event("rustvello:refreshed"));
     } catch (error) {
       if (error.name !== "AbortError") {
         page.querySelector("[data-workflow-error]").textContent = error.message;
@@ -314,6 +299,18 @@
       menu.open = false;
       menu.querySelector("summary").focus();
     });
+  });
+
+  // The menu at the left: signs with words, or signs only.
+  document.addEventListener("click", function (event) {
+    if (!event.target.closest("[data-fold-menu]")) return;
+    var small = document.documentElement.classList.toggle("small-menu");
+    try {
+      global.localStorage.setItem("rustvello-menu", small ? "small" : "wide");
+    } catch (_) {
+      // Without storage the choice lasts for this page.
+    }
+    document.dispatchEvent(new Event("rustvello:layout"));
   });
 
   // <div id="…" data-refresh="5"> is read again from the same address every N

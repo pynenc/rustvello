@@ -1,109 +1,60 @@
+<div class="hd">
+  <h1>Rate limits</h1>
+  {% if let Some(waiting) = content.waiting %}<span class="f">{% if waiting.total > 0 %}{{ waiting.text() }} in line{% else %}No run waits for a rate limit{% endif %}</span>{% endif %}
+  {% if let Some(task_id) = content.task_id %}<span class="rate-only"><span title="{{ task_id }}">only {{ task_id }}</span><a href="/rate-limits" title="Show the limits of all tasks" aria-label="Show the limits of all tasks">×</a></span>{% endif %}
+  <span class="sp"></span>
+  <span class="f n">Read at {{ content.read_at }}</span>
+  <button class="bt" type="button" data-read-again="rate-limits-content" data-url="{{ content.refresh_url }}">Refresh</button>
+</div>
 {% if !content.supported %}
-<div class="alert alert-info mb-0">This backend has no rate limits.</div>
+<section class="cd" aria-label="Rate limits"><p class="empty">This backend has no rate limits. A run starts as soon as a slot is free. <a href="/settings">See the backends of this app</a></p></section>
 {% else %}
 
-<!-- What is held back -->
-{% if let Some(waiting) = content.waiting %}
-<div class="metric-card rate-summary mb-3">
-  {% if waiting.total > 0 %}
-  <div class="rate-summary-total">
-    <div class="rate-figure">{{ waiting.text() }}</div>
-    <div class="text-muted small">in line for a rate limit</div>
-  </div>
-  <div class="rate-tasks" role="list" aria-label="Runs in line by task">
+<div class="vw">
+{% if let Some(waiting) = content.waiting %}{% if waiting.total > 0 %}
+<section class="cd rate-sum">
+  <h2>Runs in line <span class="q">by task, the longest line first</span></h2>
+  <div class="rate-tasks">
     {% for task in waiting.shown() %}
-    <a role="listitem" class="rate-task" href="{{ task.url }}" title="Show the limits of this task">
-      <span class="rate-task-name">{{ task.task_id }}</span>
-      <span class="rate-line-track"
-        ><span class="rate-line-fill" style="width: {{ task.percent }}%"></span
-      ></span>
-      <span class="rate-number">{{ task.count() }}</span>
-    </a>
+    <a class="rate-task" href="{{ task.url }}" title="{{ task.task_id }}: show its limits"><span class="rate-task-name">{{ task.name }}</span><span class="rate-track"><i style="width:{{ task.percent }}%"></i></span><span class="n">{{ task.count() }}</span></a>
     {% endfor %}
-    {% if waiting.not_shown() > 0 %}
-    <div class="text-muted small">and {{ waiting.not_shown() }} more tasks</div>
-    {% endif %}
   </div>
-  {% else %}
-  <div class="rate-state rate-state-free">
-    <span class="material-icons" aria-hidden="true">check_circle</span>No run
-    waits for a rate limit
-  </div>
-  {% endif %}
-</div>
-{% endif %}
+  {% if waiting.not_shown() > 0 %}<p class="vw-more">and {{ waiting.not_shown() }} more tasks</p>{% endif %}
+</section>
+{% endif %}{% endif %}
 
-<div class="card pynmon-card">
-  <div class="card-header pynmon-card-header d-flex justify-content-between">
-    <span class="compact-header">One row per limit, the longest lines first</span>
-    <span class="metadata-text">Read at {{ content.read_at }}</span>
-  </div>
+<section class="cd">
+  <h2>Limits <span class="q">one row each, the longest line first</span></h2>
   {% if content.rows.is_empty() %}
-  <div class="card-body pynmon-card-body text-muted">
-    No limit to show. A limit appears here once a run of its task was submitted,
-    and leaves after a quiet hour.
-  </div>
+  <p class="empty">No limit to show. A limit appears here once a run of its task was submitted, and leaves after a quiet hour. {% if content.task_id.is_some() %}<a href="/rate-limits">Show the limits of all tasks</a>{% else %}<a href="/tasks">See which tasks have a limit</a>{% endif %}</p>
   {% else %}
-  <div class="table-responsive">
-    <table class="table table-hover pynmon-table rate-table mb-0">
-      <thead>
-        <tr>
-          <th>State</th>
-          <th>Task and partition key</th>
-          <th>Quota</th>
-          <th>Used in this window</th>
-          <th>Remaining</th>
-          <th>Runs in line</th>
-          <th>Next start</th>
-          <th>Last start</th>
-        </tr>
-      </thead>
+  <div class="tw">
+    <table class="t rate-table">
+      <colgroup><col class="c-state"><col><col class="c-quota"><col class="c-used"><col class="c-left"><col class="c-moment"><col class="c-line"><col class="c-moment"><col class="c-last"></colgroup>
+      <thead><tr>
+        <th>State</th><th title="The task, and the runs that share the limit">Task and key</th><th class="c-quota" title="Starts allowed in one window">Quota</th><th>Used in this window</th><th title="Starts allowed at this moment, of the burst">Remaining</th><th class="r" title="When the whole burst is free again">Reset</th><th>Runs in line</th><th class="r" title="When the next run in line can start">Next start</th><th class="r" title="When the last run in line starts, if no other joins">Last start</th>
+      </tr></thead>
       <tbody>
         {% for row in content.rows %}
-        <tr>
+        <tr data-href="{{ row.url }}">
           <td>{% include "rate_limits/partials/state.html" %}</td>
-          <td>
-            <a href="{{ row.url }}" class="text-decoration-none"><strong>{{ row.task_id }}</strong></a>
-            <div class="metadata-text">
-              {% if !row.label.is_empty() %}{{ row.label }}{% else if !row.partition_key.is_empty() %}{{ row.partition_key }}{% else %}whole task{% endif %}
-            </div>
-          </td>
-          <td>
-            {{ row.limit }}
-            <div class="metadata-text">burst {{ row.burst }}</div>
-          </td>
-          <td class="rate-meter-cell">
-            {% include "rate_limits/partials/meter.html" %}
-            <div class="metadata-text">{{ row.used }} of {{ row.quota }}{% if row.used_percent == 100 %}, quota used{% endif %}</div>
-          </td>
-          <td>
-            <span class="rate-number">{{ row.remaining }}</span>
-            <div class="metadata-text" title="{{ row.reset.utc }}">reset {{ row.reset.relative }}</div>
-          </td>
-          <td class="rate-line-cell">
-            <span class="rate-number">{{ row.line }}</span>
-            {% if row.waiting > 0 %}
-            <span class="rate-line-track"
-              ><span class="rate-line-fill" style="width: {{ row.line_percent }}%"></span
-            ></span>
-            {% endif %}
-          </td>
-          <td>
-            {% if let Some(time) = row.next_start %}{{ time.relative }}
-            <div class="metadata-text">{{ time.utc }}</div>
-            {% else %}<span class="text-muted">—</span>{% endif %}
-          </td>
-          <td>
-            {% if let Some(time) = row.last_start %}<strong>{{ time.relative }}</strong>
-            <div class="metadata-text">{{ time.utc }}</div>
-            {% else %}<span class="text-muted">—</span>{% endif %}
-          </td>
+          <td title="{{ row.task_id }}, {{ row.shared_by() }}"><a href="{{ row.url }}"><b>{{ row.name }}</b></a> <span class="q rate-key">{{ row.shared_by() }}</span><span class="rate-under">{{ row.limit }}, {{ row.shared_by() }}</span></td>
+          <td class="n c-quota" title="{{ row.limit }}, burst {{ row.burst }}">{{ row.limit }}</td>
+          <td title="{{ row.used }} of {{ row.quota }}{% if row.used_percent == 100 %}, quota used{% endif %}"><span class="rate-pair">{% include "rate_limits/partials/meter.html" %}<span class="n">{{ row.used }} of {{ row.quota }}</span></span></td>
+          <td class="n" title="{{ row.remaining }} of burst {{ row.burst }}">{{ row.remaining }} <span class="q">of {{ row.burst }}</span></td>
+          <td class="r n q" title="{{ row.reset.utc }}">{{ row.reset.relative }}</td>
+          <td title="{{ row.line }} in line"><span class="rate-pair line"><span class="n">{{ row.line }}</span>{% if row.waiting > 0 %}<span class="rate-track"><i style="width:{{ row.line_percent }}%"></i></span>{% endif %}</span></td>
+          {% if let Some(time) = row.next_start %}<td class="r n" title="{{ time.utc }}">{{ time.relative }}</td>{% else %}<td class="r q">–</td>{% endif %}
+          {% if let Some(time) = row.last_start %}<td class="r n" title="{{ time.utc }}"><b>{{ time.relative }}</b></td>{% else %}<td class="r q">–</td>{% endif %}
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
   {% endif %}
-  {% include "components/pagination.html" %}
+  {% if content.previous_url.is_some() || content.next_url.is_some() %}
+  <div class="vw-foot"><span class="q n">Page {{ content.page }}</span>{% if let Some(url) = content.previous_url %}<a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = content.next_url %}<a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
+  {% endif %}
+</section>
 </div>
 {% endif %}

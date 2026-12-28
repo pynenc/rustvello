@@ -9,33 +9,47 @@
   </div>
 
   <form class="cd lx-form" id="log-form" method="post" action="/log-explorer/analyze">
-    <label class="q" for="log_text">Log lines of Rustvello or pynenc, as text or JSON. A traceback stays with the line before it.</label>
+    <label for="log_text"><b>Log lines</b> <span class="q">of Rustvello or pynenc, as text or JSON. A traceback stays with the line before it.</span></label>
     <textarea id="log_text" name="log" class="m" rows="{% if analysis.is_some() %}4{% else %}10{% endif %}" spellcheck="false" autocomplete="off" placeholder="2026-12-28T14:18:21.089Z ERROR [R] shop [PTR(a86ab1f8).W(d1241003)cc6c0e34-5678-4abc-9ef0-123456789abc:rust::shop.pay] rustvello::runner Invocation status:failed permanently">
 {{ log_text }}</textarea>
     <div class="lx-actions">
       <button type="submit" class="bt p">Analyse</button>
       {% if analysis.is_some() %}<a class="bt" href="/log-explorer" id="log-clear">Clear</a>{% endif %}
-      <span class="q">Ids become links: those in <span class="m">[PTR(id).W(id)run:task]</span>, <span class="m">invocation:id</span>, <span class="m">worker_id=id</span>, and an id on its own. Times without a zone count as UTC.</span>
+      <span class="q">Ids become links. Times without a zone count as UTC.</span>
     </div>
   </form>
+
+  {% if analysis.is_none() %}
+  <section class="cd">
+    <h2>Lines it understands</h2>
+    <dl class="lx-forms">
+      <div><dt>Rustvello, text</dt><dd class="m">2026-12-28T14:18:21.089Z INFO  [R] shop <b>[PTR(a86ab1f8).W(d1241003)cc6c0e34-…:rust::shop.pay]</b> rustvello::runner Invocation completed</dd></div>
+      <div><dt>Rustvello, JSON</dt><dd class="m">{"timestamp":"2026-12-28T14:18:21.089Z","severity":"INFO","message":"Invocation completed",<b>"worker_id":"d1241003-…","invocation_id":"cc6c0e34-…"</b>}</dd></div>
+      <div><dt>Spans of tracing</dt><dd class="m">2026-12-28T14:18:21.089Z  INFO worker{<b>worker_id=d1241003-…</b>}:invocation{<b>invocation_id=cc6c0e34-…</b>}: rustvello::runner: Invocation completed</dd></div>
+      <div><dt>Any other log</dt><dd class="m">2026-12-28 14:18:21,089 INFO shop - Paid <b>invocation:cc6c0e34-…</b> on <b>worker:d1241003-…</b></dd></div>
+    </dl>
+    <p class="lx-foot q">The parts in bold become links to the run, the worker and the task. An id on its own is looked up as well.</p>
+  </section>
+  {% endif %}
 
   {% if let Some(analysis) = analysis.as_ref() %}
   {% for note in &analysis.notes %}<p class="note">{{ note }}</p>{% endfor %}
 
-  <section class="cd" aria-label="Log lines">
-    <div class="lx-line lx-head q{% if analysis.dated %} dated{% endif %}" aria-hidden="true"><span>Time, UTC</span><span>Level</span><span>Worker</span><span>Run and task</span><span>Message</span></div>
+  <section class="cd lx-card">
+    <h2>Lines <span class="q">{{ analysis.lines.len() }}</span></h2>
+    <div class="lx-line lx-head{% if analysis.dated %} dated{% endif %}" aria-hidden="true"><span>Time, UTC</span><span>Level</span><span>Worker</span><span>Run and task</span><span>Message</span></div>
     <ol class="lx-lines{% if analysis.dated %} dated{% endif %}">
       {% for line in &analysis.lines %}
       <li class="lx-line {{ line.level_class }}{% if line.plain %} lx-plain{% endif %}">
         {% if !line.plain %}
-        <span class="lx-time m" title="{{ line.time_title }}">{{ line.time }}</span>
-        <span class="lx-level">{{ line.level }}</span>
+        <span class="lx-time n" title="{{ line.time_title }}">{{ line.time }}</span>
+        <span class="lx-level"><span>{{ line.level }}</span></span>
         <span class="lx-workers">
           {% for worker in &line.workers %}<span class="lx-mark" data-runner-id="{{ worker.id }}" title="{{ worker.title }}">{{ worker.label }} {% if let Some(url) = worker.url.as_ref() %}<a class="m" href="{{ url }}">{{ worker.short }}</a>{% else %}<span class="m">{{ worker.short }}</span>{% endif %}</span>{% if loop.last && !worker.host.is_empty() %} <span class="q" title="{{ worker.title }}">{{ worker.host }}</span>{% endif %}{% endfor %}
         </span>
         <span class="lx-run">
           {% if let Some(run) = line.run.as_ref() %}
-          <span class="lx-mark" data-invocation-id="{{ run.id }}" title="{{ run.title }}">{% if let Some(url) = run.url.as_ref() %}<a class="m lx-open" data-invocation-id="{{ run.id }}" href="{{ url }}">{{ run.short }}</a>{% else %}<span class="m lx-none">{{ run.short }}</span>{% endif %}{% if let Some(status) = run.status.as_ref() %} <span class="st"><i style="background:{{ status.1 }}"></i>{{ status.0 }}</span>{% endif %}{% if !run.note.is_empty() %} <span class="lx-tag">{{ run.note }}</span>{% endif %}</span>
+          <span class="lx-mark" data-invocation-id="{{ run.id }}" title="{{ run.title }}">{% if let Some(url) = run.url.as_ref() %}<a class="m lx-open" data-invocation-id="{{ run.id }}" href="{{ url }}">{{ run.short }}</a>{% else %}<span class="m lx-none">{{ run.short }}</span>{% endif %}{% if let Some(status) = run.status.as_ref() %} <span class="st {{ crate::log_explorer::render::status_class(status.0) }}"><i></i>{{ status.0 }}</span>{% endif %}{% if !run.note.is_empty() %} <span class="lx-tag">{{ run.note }}</span>{% endif %}</span>
           {% if let Some(task) = run.task.as_ref() %}<a class="lx-task" data-task-key="{{ task.id }}" href="{{ task.url }}" title="{{ task.id }}">{{ task.name }}</a>{% endif %}
           {% endif %}
           {% if let Some(task) = line.task.as_ref() %}<a class="lx-task" data-task-key="{{ task.id }}" href="{{ task.url }}" title="{{ task.id }}">{{ task.name }}</a>{% endif %}
@@ -49,11 +63,17 @@
   </section>
 
   {% if let Some(picture) = analysis.picture.as_ref() %}
-  <section class="cd" aria-label="Timeline of these runs">
-    <h2>Timeline of these runs <span class="q">{{ picture.fact }}</span> <a class="log-svg-timeline-link" href="{{ picture.timeline_url }}" title="The same runs and time on the timeline page">open full</a></h2>
+  <section class="cd">
+    <h2>Timeline of these runs <span class="q">{{ picture.fact }}</span><span class="sp"></span><a class="log-svg-timeline-link" href="{{ picture.timeline_url }}" title="The same runs and time on the timeline page">Open in the timeline</a></h2>
+    <ul class="lx-legend" aria-label="Statuses in the drawing">{% for status in &picture.legend %}<li class="st {{ status.1 }}"><i></i>{{ status.0 }}</li>{% endfor %}</ul>
     <div class="tw">
       <div class="lx-wide">
-        <div class="log-svg-container" id="log-svg-container">{{ picture.svg|safe }}</div>
+        <div class="lx-times" aria-hidden="true">{% for time in &picture.times %}<span class="n" style="left:{{ time.left }}%">{{ time.label }}</span>{% endfor %}</div>
+        <div class="log-svg-container" id="log-svg-container">{{ picture.svg|safe }}
+          {% for label in &picture.labels %}
+          <div class="lx-label{% if label.inner %} lx-inner{% endif %}" data-runner-id="{{ label.id }}" title="{{ label.title }}" style="top:{{ label.top }}%;height:{{ label.height }}%"><span class="lx-cut">{{ label.class }}{% if let Some(url) = label.url.as_ref() %} <a class="m" href="{{ url }}">{{ label.short }}</a>{% else if !label.short.is_empty() %} <span class="m">{{ label.short }}</span>{% endif %}{% if !label.host.is_empty() %} <span class="q">{{ label.host }}</span>{% endif %}{% if !label.rows.is_empty() %} <span class="q">{{ label.rows }}</span>{% endif %}</span>{% if !label.language.is_empty() %}<span class="lang {{ label.language }}">{{ label.language }}</span>{% endif %}</div>
+          {% endfor %}
+        </div>
         {% let histogram = picture.histogram %}
         {% include "partials/histogram.html" %}
       </div>
@@ -61,9 +81,10 @@
   </section>
   {% endif %}
 
+  {% if !analysis.runs.is_empty() || !analysis.workers.is_empty() || !analysis.tasks.is_empty() || !analysis.names.is_empty() %}
   <div class="lx-references">
     {% if !analysis.runs.is_empty() %}
-    <section class="cd lx-of-runs">
+    <section class="cd">
       <h2>Runs <span class="q">{{ analysis.runs.len() }}</span></h2>
       <div class="tw">
         <table class="t">
@@ -73,9 +94,9 @@
             {% for run in &analysis.runs %}
             <tr data-invocation-id="{{ run.id }}">
               <td title="{{ run.title }}">{% if let Some(url) = run.url.as_ref() %}<a class="m lx-open" data-invocation-id="{{ run.id }}" href="{{ url }}">{{ run.short }}</a>{% else %}<span class="m lx-none">{{ run.short }}</span>{% endif %}<button type="button" class="cp" data-copy="{{ run.id }}" title="Copy {{ run.id }}" aria-label="Copy the id">⧉</button></td>
-              <td>{% if let Some(status) = run.status.as_ref() %}<span class="st"><i style="background:{{ status.1 }}"></i>{{ status.0 }}</span>{% else %}<span class="q">{{ run.note }}</span>{% endif %}</td>
-              <td>{% if let Some(task) = run.task.as_ref() %}<a data-task-key="{{ task.id }}" href="{{ task.url }}" title="{{ task.id }}">{{ task.name }}</a>{% endif %}</td>
-              <td class="r">{% if run.url.is_some() %}<a href="{{ run.timeline_url }}" title="Show this run in the timeline">timeline</a>{% endif %}</td>
+              <td{% if let Some(status) = run.status.as_ref() %} title="{{ status.0 }}"><span class="st {{ crate::log_explorer::render::status_class(status.0) }}"><i></i>{{ status.0 }}</span>{% else %} title="{{ run.note }}"><span class="q">{{ run.note }}</span>{% endif %}</td>
+              <td{% if let Some(task) = run.task.as_ref() %} title="{{ task.id }}"><a data-task-key="{{ task.id }}" href="{{ task.url }}">{{ task.name }}</a>{% else %}>{% endif %}</td>
+              <td class="r">{% if run.url.is_some() %}<a class="act" href="{{ run.timeline_url }}" title="Show this run in the timeline">Timeline</a>{% endif %}</td>
             </tr>
             {% endfor %}
           </tbody>
@@ -84,7 +105,7 @@
     </section>
     {% endif %}
     {% if !analysis.workers.is_empty() %}
-    <section class="cd lx-of-workers">
+    <section class="cd">
       <h2>Workers <span class="q">{{ analysis.workers.len() }}</span></h2>
       <div class="tw">
         <table class="t">
@@ -94,7 +115,7 @@
             {% for worker in &analysis.workers %}
             <tr data-runner-id="{{ worker.id }}">
               <td title="{{ worker.title }}">{% if let Some(url) = worker.url.as_ref() %}<a class="m" href="{{ url }}">{{ worker.short }}</a>{% else %}<span class="m lx-none">{{ worker.short }}</span>{% endif %}<button type="button" class="cp" data-copy="{{ worker.id }}" title="Copy {{ worker.id }}" aria-label="Copy the id">⧉</button></td>
-              <td title="{{ worker.class }}">{% if worker.class.is_empty() %}<span class="q">{{ worker.note }}</span>{% else %}{{ worker.class }}{% endif %}</td>
+              {% if worker.class.is_empty() %}<td class="q" title="{{ worker.note }}">{{ worker.note }}</td>{% else %}<td title="{{ worker.class }}">{{ worker.class }}</td>{% endif %}
               <td title="{{ worker.host }}">{{ worker.host }}</td>
               <td class="r n">{{ worker.process }}</td>
             </tr>
@@ -117,6 +138,7 @@
     </section>
     {% endif %}
   </div>
+  {% endif %}
   {% endif %}
 
   <aside class="rl-panel" id="log-run" tabindex="-1" aria-label="The open run" hidden></aside>
@@ -244,6 +266,9 @@
         if (number !== asked) return;
         panel.innerHTML = html;
         panel.scrollTop = 0;
+        document.dispatchEvent(
+          new CustomEvent("rustvello:panel", { detail: { id: id, kind: "run" } }),
+        );
       } catch (error) {
         if (number !== asked) return;
         say(id, "The monitor did not answer.");

@@ -601,7 +601,7 @@ fn workers_tile(window: &RunWindow) -> Tile {
         }
     };
     Tile {
-        label: "Worker processes that answer".to_owned(),
+        label: "Workers that answer".to_owned(),
         value: if all == 0 {
             "0".to_owned()
         } else {

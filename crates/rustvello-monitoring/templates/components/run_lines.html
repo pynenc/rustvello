@@ -1,0 +1,20 @@
+{# A small table of runs. Needs `lines`, see run_lines() in routes/calls.rs. #}
+<div class="tw">
+  <table class="t wf-lines">
+    <colgroup><col class="c-id"><col><col class="c-state"><col class="c-time"><col class="c-num"><col class="c-tries"><col class="c-act"></colgroup>
+    <thead><tr><th>Run</th><th>Task</th><th>State</th><th title="UTC">Submitted</th><th class="r" title="From its submission to its end, or to now">Duration</th><th class="r" title="Times a worker started it">Tries</th><th class="r" aria-label="Links"></th></tr></thead>
+    <tbody>
+      {% for line in lines %}
+      <tr data-href="/invocations/{{ line.id }}">
+        <td title="{{ line.id }}"><a class="m" href="/invocations/{{ line.id }}">{{ line.short }}</a><button type="button" class="cp" data-copy="{{ line.id }}" title="Copy {{ line.id }}" aria-label="Copy the id">⧉</button></td>
+        <td title="{{ line.task_id }}">{% if line.task_id.is_empty() %}<span class="q">{{ line.task }}</span>{% else %}<a class="wf-ink" href="/tasks/{{ line.task_id }}">{{ line.task }}</a>{% endif %}{% if line.root %} <span class="q" title="The first run of its workflow">workflow</span>{% endif %}</td>
+        <td title="{{ line.state }}"><span class="st {{ line.class }}"><i></i>{{ line.state }}</span></td>
+        <td class="n" title="{{ line.submitted_full }}">{{ line.submitted }}</td>
+        <td class="r n">{{ line.took }}</td>
+        <td class="r n">{{ line.tries }}</td>
+        <td class="r"><a class="wf-act" href="{{ line.timeline_url }}">Timeline</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>

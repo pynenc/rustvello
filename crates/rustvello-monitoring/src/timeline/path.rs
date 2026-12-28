@@ -68,10 +68,22 @@ pub struct End {
 /// What led to what: a run emitted an event, an event or a run triggered a run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Link {
+    /// The id of the event at one of its ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
     /// `emits`, `event` or `trigger`.
     pub kind: &'static str,
     pub from: End,
     pub to: End,
+}
+
+/// One entry of the legend: a status that occurs in the range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Used {
+    pub word: &'static str,
+    pub class: &'static str,
+    /// How many runs had it.
+    pub runs: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -83,7 +95,7 @@ pub struct Paths {
     pub links: Vec<Link>,
     /// The statuses that occur, for the legend.
     #[serde(skip)]
-    pub used: Vec<(&'static str, &'static str)>,
+    pub used: Vec<Used>,
     /// Older runs without points.
     #[serde(skip)]
     pub left_out: usize,
@@ -97,13 +109,19 @@ impl Paths {
             .replace('<', "\\u003c")
     }
 
-    /// Whether a run came from outside the rows of the workers.
-    pub fn has_callers(&self, window: &RunWindow) -> bool {
+    /// How many runs came from outside the rows of the workers.
+    pub fn callers(&self, window: &RunWindow) -> usize {
         let start = window.range.start.timestamp_millis();
+        let from_outside = |point: &Point| point.0 == CALLERS_ROW && point.1 >= start;
         self.runs
             .iter()
-            .flat_map(|run| &run.points)
-            .any(|point| point.0 == CALLERS_ROW && point.1 >= start)
+            .filter(|run| run.points.iter().any(from_outside))
+            .count()
+    }
+
+    /// Whether there is a line of this kind.
+    pub fn has(&self, kind: &str) -> bool {
+        self.links.iter().any(|link| link.kind == kind)
     }
 }
 
@@ -239,7 +257,7 @@ pub(super) fn paths(window: &RunWindow, scope: &Scope<'_>, places: &Places<'_>) 
         .collect();
     let mut tasks: Vec<String> = Vec::new();
     let mut task_at: HashMap<&str, usize> = HashMap::new();
-    let mut used = [false; STATUSES.len()];
+    let mut counts = [0_usize; STATUSES.len()];
     let runs: Vec<RunPath> = shown
         .iter()
         .map(|run| {
@@ -251,6 +269,7 @@ pub(super) fn paths(window: &RunWindow, scope: &Scope<'_>, places: &Places<'_>) 
             let parent_run = parent.and_then(|parent| window.run(parent));
             let own_row = places.runs.get(run.id.as_str()).copied();
             let mut before = None;
+            let mut had = [false; STATUSES.len()];
             let points = run
                 .history
                 .iter()
@@ -258,15 +277,20 @@ pub(super) fn paths(window: &RunWindow, scope: &Scope<'_>, places: &Places<'_>) 
                     let status = STATUSES
                         .iter()
                         .position(|status| *status == entry.status_record.status)?;
-                    if let Some(used) = used.get_mut(status) {
-                        *used = true;
+                    let time = entry.status_record.timestamp;
+                    if time >= window.range.start && time <= window.range.end {
+                        if let Some(had) = had.get_mut(status) {
+                            *had = true;
+                        }
                     }
                     let row = own_row.unwrap_or_else(|| places.of_entry(entry, parent_run, before));
                     before = Some(row);
-                    let at = entry.status_record.timestamp.timestamp_millis();
-                    Some(Point(row, at, status))
+                    Some(Point(row, time.timestamp_millis(), status))
                 })
                 .collect();
+            for (count, had) in counts.iter_mut().zip(had) {
+                *count += usize::from(had);
+            }
             RunPath {
                 id: run.id.clone(),
                 task,
@@ -304,6 +328,7 @@ pub(super) fn paths(window: &RunWindow, scope: &Scope<'_>, places: &Places<'_>) 
                 ..from
             };
             links.push(Link {
+                event: Some(event.event_id.clone()),
                 kind: "emits",
                 from,
                 to: mark,
@@ -320,17 +345,22 @@ pub(super) fn paths(window: &RunWindow, scope: &Scope<'_>, places: &Places<'_>) 
         };
         for cause in &fired.participants {
             let source = cause.source_invocation_id.as_ref();
-            let event = cause.event_id.as_deref().and_then(|id| events.get(id));
-            if let Some(from) = event {
+            let event = cause
+                .event_id
+                .as_deref()
+                .and_then(|id| Some((id, *events.get(id)?)));
+            if let Some((id, from)) = event {
                 links.push(Link {
+                    event: Some(id.to_owned()),
                     kind: "event",
-                    from: *from,
+                    from,
                     to,
                 });
             } else if let Some(from) =
                 source.and_then(|id| end_of(id.as_str(), Some(fired.claimed_at)))
             {
                 links.push(Link {
+                    event: None,
                     kind: "trigger",
                     from,
                     to,
@@ -342,9 +372,9 @@ pub(super) fn paths(window: &RunWindow, scope: &Scope<'_>, places: &Places<'_>) 
     Paths {
         used: statuses
             .iter()
-            .zip(used)
-            .filter(|(_, used)| *used)
-            .map(|(status, _)| *status)
+            .zip(counts)
+            .filter(|(_, runs)| *runs > 0)
+            .map(|(&(word, class), runs)| Used { word, class, runs })
             .collect(),
         statuses: statuses.to_vec(),
         tasks,

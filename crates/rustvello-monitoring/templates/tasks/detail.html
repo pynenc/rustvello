@@ -5,7 +5,7 @@
 <div class="dn">
   <div class="hd">
     <h1 title="{{ task_id }}">{{ name }}</h1>
-    <span class="f m">{{ task_id }}</span><button class="cp" type="button" data-copy="{{ task_id }}" title="Copy the id" aria-label="Copy the id">⧉</button>
+    <span class="tk-id"><span class="f m">{{ task_id }}</span><button class="cp" type="button" data-copy="{{ task_id }}" title="Copy the id" aria-label="Copy the id">⧉</button></span>
     <span class="sp"></span>
     <a class="bt" href="{{ list_url }}">All tasks</a>
     <a class="bt" href="{{ invocations_url }}">Runs in this time range</a>
@@ -13,7 +13,7 @@
   </div>
   {% for note in notes %}<p class="note">{{ note }}</p>{% endfor %}
   {% if let Some(numbers) = numbers %}
-  <div class="tiles">
+  <div class="tiles vw-tiles">
     <div class="tile"><div class="k">Runs in this time range</div><div class="v">{{ numbers.runs }}</div><div class="d" title="{{ numbers.states }}">{{ numbers.states }}</div></div>
     <div class="tile"><div class="k">Failed</div><div class="v">{% if numbers.failed > 0 %}<a class="bad" href="{{ numbers.failed_url }}">{{ numbers.failed }}</a>{% else %}0{% endif %}</div><div class="d">of the runs in this time range</div></div>
     <div class="tile"><div class="k">One attempt, p50</div><div class="v">{{ numbers.p50 }}</div><div class="d" title="{{ numbers.attempts }}">{{ numbers.attempts }}</div></div>
@@ -21,32 +21,59 @@
     <div class="tile"><div class="k">Last start, UTC</div><div class="v">{{ numbers.last }}</div><div class="d">in this time range</div></div>
   </div>
   {% endif %}
-  <div class="cols">
-    <section class="cd main">
-      <h2>Stored runs <span class="q">{{ invocation_count }}, whenever they ran</span></h2>
-      {% if !invocations.is_empty() %}
-      {% include "components/invocation_table.html" %}
-      {% include "components/pagination.html" %}
-      {% else %}
-      <p class="empty">No stored run of this task on this page.</p>
-      {% endif %}
-    </section>
-    <section class="cd aside">
-      <h2>Task options</h2>
-      {% if let Some(options) = options %}
-      <dl class="kv">{% for (name, value) in options %}<dt>{{ name }}</dt><dd title="{{ value }}">{{ value }}</dd>{% endfor %}</dl>
-      {% else %}
-      <p class="empty">not known here: the app did not give them to the monitor</p>
-      {% endif %}
-      {% if let Some(parts) = parts %}
-      <h2 class="tk-second">Where it is</h2>
-      <dl class="kv">
-        <dt>Language</dt><dd>{{ parts.language }}</dd>
-        <dt>Module</dt><dd class="m" title="{{ parts.module }}">{{ parts.module }}</dd>
-        <dt>Function</dt><dd class="m" title="{{ parts.function }}">{{ parts.function }}</dd>
-      </dl>
-      {% endif %}
-    </section>
+  <div class="vw">
+    <div class="tk-parts">
+      <section class="cd">
+        <h2>Recent runs <span class="q">{{ stored_count }} stored, whenever they ran</span></h2>
+        {% if stored.is_empty() %}
+        <p class="empty">No stored run of this task on this page. <a href="{{ list_url }}">See the other tasks</a></p>
+        {% else %}
+        <div class="tw">
+          <table class="t tk-runs">
+            <colgroup><col class="c-state"><col class="c-id"><col class="c-submitted"><col class="c-ran"><col class="c-tries"><col class="c-worker"><col><col class="c-link"></colgroup>
+            <thead><tr><th>State</th><th>Run</th><th title="UTC">Submitted</th><th class="r" title="Seconds in the task body, all attempts together">Ran</th><th class="r" title="Times a worker started it">Tries</th><th title="Process number of the worker">Worker</th><th>Error, or why it waits</th><th></th></tr></thead>
+            <tbody>
+              {% for run in stored %}
+              <tr data-href="/invocations/{{ run.row.id }}">
+                <td title="{{ run.row.state }}"><span class="st {{ run.row.class }}"><i></i>{{ run.row.state }}</span>{% if run.row.recovered %} <span title="Recovered from a dead worker">↻</span>{% endif %}</td>
+                <td title="{{ run.row.id }}"><a class="m" href="/invocations/{{ run.row.id }}">{{ run.short }}</a><button class="cp" type="button" data-copy="{{ run.row.id }}" title="Copy {{ run.row.id }}" aria-label="Copy the id">⧉</button></td>
+                <td class="n" title="{{ run.row.submitted_full }}">{{ run.row.submitted }}</td>
+                <td class="r n" title="{{ run.row.ran }}">{{ run.row.ran }}</td>
+                <td class="r n">{{ run.row.tries }}</td>
+                <td class="n" title="{{ run.row.worker_full }}">{{ run.row.worker }}</td>
+                <td title="{{ run.row.remark.full }}"{% if run.row.remark.bad %} class="bad"{% endif %}>{{ run.row.remark.text }}</td>
+                <td class="r"><a class="act view-in-timeline-link" href="{{ run.timeline_url }}" title="Show this run in the timeline">Timeline</a></td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+        {% if previous_url.is_some() || next_url.is_some() %}
+        <div class="vw-foot"><span class="q n">Page {{ page }} of the stored runs</span>{% if let Some(url) = previous_url %}<a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %}<a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
+        {% endif %}
+      </section>
+      <div class="tk-about">
+        <section class="cd">
+          <h2>Task options</h2>
+          {% if let Some(options) = options %}
+          <dl class="kv vw-whole">{% for (name, value) in options %}<dt>{{ name }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+          {% else %}
+          <p class="empty">Not known here: the app did not give them to the monitor.</p>
+          {% endif %}
+        </section>
+        {% if let Some(parts) = parts %}
+        <section class="cd">
+          <h2>Where it is</h2>
+          <dl class="kv vw-whole">
+            <dt>Language</dt><dd><span class="lang {{ parts.language }}">{{ parts.language }}</span></dd>
+            <dt>Module</dt><dd class="m">{{ parts.module }}</dd>
+            <dt>Function</dt><dd class="m">{{ parts.function }}</dd>
+          </dl>
+        </section>
+        {% endif %}
+      </div>
+    </div>
   </div>
 </div>
 {% endblock %}

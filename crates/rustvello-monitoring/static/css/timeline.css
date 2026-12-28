@@ -1,60 +1,239 @@
 /* ===== Timeline page =====
    Every place is in percent of the track, so any width works without a new layout.
-   This file is on every page: the rules below start with .tl, .tlp or .tl-hist. */
-.tlp {
-  --label: 360px;
-  --right: 20px;
-}
-.tlp .bt.off {
-  color: var(--off);
-  cursor: default;
-}
+   This file is on every page: the rules below start with .tl, .tlp or .tl-. */
 .tlp .words {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 6px;
+  gap: 4px 8px;
   margin: 0 0 8px;
 }
 .tlp .words .bt {
+  display: block;
+  line-height: 26px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .tlp .filters {
-  width: min(340px, 86vw);
-  border-top: 0;
-}
-.tlp .filters select {
-  font: inherit;
-  width: 100%;
-  border: 1px solid var(--edge);
-  border-radius: 3px;
-  padding: 3px 4px;
-  color: var(--ink);
-  background: #fff;
-}
-.tlp .help {
-  margin: -6px 0 12px;
-  font-size: 11px;
+  width: min(340px, calc(100vw - 32px));
 }
 
-/* Rows: a fixed label and a track that takes the rest */
-.tl {
+/* The help: mouse, keys, signs */
+.tlp .tl-help > summary::after {
+  display: none;
+}
+.tl-help > div {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 24px;
+  width: min(760px, calc(100vw - 32px));
+  padding: 12px 16px;
+}
+.tl-help h3 {
+  margin: 0 0 4px;
+  font-size: var(--fs);
+  font-weight: 600;
+  line-height: 20px;
+}
+.tl-help dl {
+  display: grid;
+  grid-template-columns: 124px minmax(0, 1fr);
+  gap: 4px 8px;
+  margin: 0;
+  font-size: var(--fs-s);
+  line-height: 18px;
+}
+.tl-help dt,
+.tl-help dd {
+  margin: 0;
+  font-weight: 400;
+}
+.tl-help dt {
+  color: var(--quiet);
+}
+.tl-help kbd {
+  display: inline-block;
+  min-width: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--edge);
+  border-radius: 3px;
+  background: var(--band);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--fs-s);
+  line-height: 16px;
+  text-align: center;
+}
+.tl-help .steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+.tl-help .steps span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.tl-help .steps i {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+}
+.tl-help .round {
+  display: inline-block;
+  width: 8px;
+  height: 4px;
+  background: var(--off);
+}
+@media (max-width: 640px) {
+  .tl-help > div {
+    grid-template-columns: minmax(0, 1fr);
+    max-height: 70vh;
+    overflow-y: auto;
+  }
+  /* The menus hang from the whole head, so that they stay on the screen */
+  .tlp .hd {
+    position: relative;
+    clear: both;
+  }
+  .tlp .hd .mn {
+    position: static;
+  }
+}
+
+/* What the colours mean. A click takes a status away and brings it back */
+.tl-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  margin: 0 0 8px;
+  font-size: var(--fs-s);
+}
+.tl-chips {
+  display: flex;
+  flex-wrap: wrap;
+  flex: 1 1 auto;
+  gap: 4px;
+  min-width: 0;
+}
+.tl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  line-height: 22px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.tl-chip:hover {
+  border-color: var(--edge);
+  background: var(--band);
+}
+.dn .tl-chip:focus-visible {
+  border-radius: 12px;
+}
+.tl-chip i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--s);
+}
+.tl-chip .n {
+  color: var(--quiet);
+}
+.tl-chip[aria-pressed="false"] {
+  background: transparent;
+  color: var(--quiet);
+  text-decoration: line-through;
+}
+.tl-chip[aria-pressed="false"] i {
+  background: none;
+  box-shadow: inset 0 0 0 1.5px var(--s);
+}
+.s-cut {
+  --s: repeating-linear-gradient(135deg, var(--run) 0 2px, var(--fail) 2px 4px);
+  --s-ink: var(--fail-ink);
+  --s-soft: var(--fail-soft);
+}
+.tl-chip.s-cut[aria-pressed="false"] i {
+  box-shadow: inset 0 0 0 1.5px var(--fail);
+}
+.tl-ways {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--quiet);
+}
+.tl-ways span,
+.tl-ways label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  margin: 0;
+  white-space: nowrap;
+}
+.tl-ways label {
+  color: var(--ink);
+  cursor: pointer;
+}
+.tl-ways i {
+  width: 20px;
+  border-top: 2px dashed var(--faint);
+}
+.tl-ways .w-event i {
+  border-color: var(--link);
+}
+.tl-ways .w-trigger i {
+  border-color: var(--retry);
+}
+
+/* The rows and the chart below them share one label column and one track */
+.tl-box {
+  container: tl-box / inline-size;
+}
+.tl-in {
+  --label: 264px;
+  --right: 24px;
+}
+@container tl-box (max-width: 899.98px) {
+  .tl-in {
+    --label: 200px;
+    --right: 16px;
+  }
+}
+@container tl-box (max-width: 559.98px) {
+  .tl-in {
+    --label: 120px;
+    --right: 8px;
+  }
+}
+
+/* Rows: a fixed label and a track that takes the rest. From the back to the front:
+   tints, lines of the axis and of the runs (1), bars and names (2), points (4), what
+   the mouse draws (5), the time axis (6). */
+.tl.cd {
   position: relative;
+  isolation: isolate;
+  /* Not hidden: the time axis sticks to the top of the window */
+  overflow: clip;
 }
 .tl .ln {
   display: flex;
-  height: 20px;
-  line-height: 19px;
-  border-bottom: 1px solid #f4eeea;
-}
-.tl .ln.thin {
-  height: 18px;
-  line-height: 17px;
+  height: 24px;
+  line-height: 23px;
+  border-bottom: 1px solid rgb(29 27 32 / 0.05);
 }
 .tl summary.ln {
-  height: 19px;
-  line-height: 18px;
   cursor: pointer;
   list-style: none;
 }
@@ -63,12 +242,11 @@
 }
 .tl .l {
   flex: none;
-  box-sizing: border-box;
   width: var(--label);
-  padding: 0 10px 0 12px;
+  padding: 0 10px 0 14px;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   overflow: hidden;
   white-space: nowrap;
   border-right: 1px solid var(--line);
@@ -81,311 +259,244 @@
   margin-right: var(--right);
   user-select: none;
 }
+.tl .l > b {
+  flex: none;
+}
 /* The words of a label that may be cut */
 .tl .w {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Facts in the order of their weight. One without room goes to a second line that
+   nobody sees: a fact is there whole or not at all */
+.tl .facts {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 23px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+  gap: 0 8px;
+  overflow: hidden;
+  font-size: var(--fs-s);
+}
+/* So that the first fact too can go to the second line */
+.tl .facts::before {
+  content: "";
+  width: 0;
+  height: 23px;
+  margin-right: -8px;
+}
+.tl .facts > * {
+  flex: none;
+  line-height: 23px;
+}
+.tl .facts > .lang {
+  height: 16px;
+  margin: 3.5px 0 4px;
+  line-height: 16px;
+}
 .tl .now {
   flex: none;
   min-width: 22px;
+  margin-left: auto;
   text-align: right;
 }
 .tl .lim {
   flex: none;
 }
-.tl .kind {
-  flex: none;
-  width: 74px;
-}
-.tl .fold::before {
-  content: "▸";
-  color: var(--link);
-}
-.tl details[open] > summary .fold::before {
-  content: "▾";
-}
-.tl .key {
-  height: auto;
-  min-height: 22px;
-  flex-wrap: wrap;
-  align-items: center;
-  padding: 1px 0;
-}
-.tl .gap {
-  height: 5px;
-  background: #f0e9e4;
-  border-bottom: 1px solid var(--line);
-}
-.tl .group {
-  background: var(--band);
-}
-.tl .group .name {
-  flex: none;
-  max-width: 60%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: 500;
-  color: var(--ink);
-}
-.tl .group .st i {
-  border-radius: 50%;
-}
-.tl .slot .l {
-  padding-left: 32px;
-}
-.tl .chosen .l {
-  background: var(--pick);
-}
-
-/* The rows of one worker share a tint */
-.tl .tint0 {
-  background: #f3f8fc;
-}
-.tl .tint1 {
-  background: #f4f9f3;
-}
-.tl .tint2 {
-  background: #fcf7ee;
-}
-.tl .tint3 {
-  background: #f8f4fb;
-}
-.tl .tint4 {
-  background: #fbf3f2;
-}
-.tl .tint5 {
-  background: #f0f8f7;
-}
-.tl .group .l {
-  background: rgb(44 26 20 / 0.04);
-}
-
-/* Points of the status changes and the lines between them (timeline.js) */
-.tl .ways {
-  position: absolute;
-  top: 0;
-  left: calc(var(--label) - 5px);
-  width: calc(100% - var(--label) - var(--right) + 10px);
-  height: 100%;
-  overflow: hidden;
-  pointer-events: none;
-  z-index: 4;
-}
-.tl .ways path {
-  fill: none;
-  stroke: none;
-}
-.tl .ways .way {
-  stroke: #6f7d7e;
-  stroke-width: 1;
-  stroke-dasharray: 4 3;
-  opacity: 0.65;
-}
-.tl .ways .w-event {
-  stroke: var(--link);
-  opacity: 0.85;
-}
-.tl .ways .w-trigger {
-  stroke: #8e4bab;
-  opacity: 0.85;
-}
-.tl .ways .child {
-  stroke: var(--run);
-}
-.tl .ways .way.strong {
-  stroke-width: 1.8;
-  opacity: 1;
-}
-.tl .ways .way.strong:not(.w-event, .w-trigger) {
-  stroke: var(--ink);
-}
-.tl .ways .dot {
-  stroke: #fff;
-  stroke-width: 1;
-}
-.tl .ways .dot.strong {
-  stroke: var(--ink);
-}
-.tl .ways.quiet .everyone {
-  opacity: 0.35;
-}
-.tl .dot.s-reg {
-  fill: #7b8b8c;
-}
-.tl .dot.s-pend {
-  fill: var(--pend);
-}
-.tl .dot.s-run {
-  fill: var(--run);
-}
-.tl .dot.s-done {
-  fill: var(--done);
-}
-.tl .dot.s-fail {
-  fill: var(--fail);
-}
-.tl .dot.s-retry {
-  fill: var(--retry);
-}
-.tl .dot.s-rero {
-  fill: var(--rero);
-}
-.tl .dot.s-paus {
-  fill: var(--paus);
-}
-.tl .dot.s-rec {
-  fill: var(--rec);
-}
-.tl .dot.s-off,
-.tl .dot.s-wait {
-  fill: var(--off);
-}
-.tl.on-dot {
-  cursor: pointer;
-}
-.tl .callers {
-  background: #fff;
-}
-
-/* What the colours and lines mean */
-.tl-key {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px 12px;
-  margin: -6px 0 8px;
-  font-size: 12px;
-}
-.tl-key .sp {
-  flex: 1;
-}
-.tl-key .lg {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin: 0;
-}
-.tl-key .lg i {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  margin: 0;
-}
-.tl-key .lg .box {
-  width: 16px;
-  border: 1px solid;
-  border-radius: 2px;
-}
-.tl-key .lg .way {
-  width: 20px;
-  height: 0;
-  border-radius: 0;
-  border-top: 2px dashed #6f7d7e;
-}
-.tl-key .lg .w-event {
-  border-color: var(--link);
-}
-.tl-key .lg .w-trigger {
-  border-color: #8e4bab;
-}
-.tl-key .s-reg {
-  background: #7b8b8c;
-}
-.tl-key .s-pend {
-  background: var(--pend);
-}
-.tl-key .s-run {
-  background: var(--run);
-}
-.tl-key .s-done {
-  background: var(--done);
-}
-.tl-key .s-fail {
-  background: var(--fail);
-}
-.tl-key .s-retry {
-  background: var(--retry);
-}
-.tl-key .s-rero {
-  background: var(--rero);
-}
-.tl-key .s-paus {
-  background: var(--paus);
-}
-.tl-key .s-rec {
-  background: var(--rec);
-}
-.tl-key .s-off,
-.tl-key .s-wait {
-  background: var(--off);
-}
-
-/* The open run stands below the rows, always in sight */
-.tlp .tl-panel {
-  position: sticky;
-  top: auto;
-  right: auto;
-  bottom: 0;
-  z-index: 20;
-  width: auto;
-  max-height: 46vh;
-  border-radius: 4px 4px 0 0;
-  box-shadow: 0 -6px 18px rgb(44 26 20 / 0.16);
-}
-.tl-run {
-  columns: 3 360px;
-  column-gap: 0;
-  column-rule: 1px solid var(--line-soft);
-}
-.tl-run .rl-top {
-  column-span: all;
-}
-.tl-run .rl-top .m {
-  user-select: all;
-}
-/* The arrow keys belong to the list of runs. */
-.tl-run .rl-top .q {
+.tl .lim:empty {
   display: none;
 }
-.tl-run h3 {
-  break-after: avoid;
+.tl .kind {
+  flex: none;
+  min-width: 68px;
 }
-.tl-run tr,
-.tl-run .rl-life,
-.tl-run .rl-actions,
-.tl-run pre,
-.tl-run .rl-family > div {
-  break-inside: avoid;
+.tl .why {
+  font-size: var(--fs-s);
+  background: var(--band);
 }
-.tl-run .rl-actions {
-  position: static;
+.tl .why .l {
+  padding-left: 28px;
 }
-.tl-tree {
-  border-top: 1px solid var(--line);
+.tl .fold {
+  width: 6px;
+  height: 6px;
+  margin: 0 2px 0 1px;
+  border: solid var(--quiet);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
 }
-.tl-tree > div {
-  overflow: auto;
-  max-height: 60vh;
-  padding: 4px 12px 10px;
+.tl details[open] > summary .fold {
+  transform: translateY(-2px) rotate(45deg);
 }
-.tl-tree .ft-node {
-  cursor: pointer;
+.tl summary:hover .fold {
+  border-color: var(--link);
 }
-@media (max-width: 640px) {
-  .tlp .tl-panel {
-    max-height: 60vh;
-    border: 1px solid var(--line);
-  }
+.tl .gap {
+  height: 4px;
+  background: var(--band);
+  border-bottom: 1px solid var(--line);
 }
 
-/* Lines of the axis, behind the rows */
+/* Workers: one colour for each, six in turn. No colour here means a status */
+.lane0 {
+  --lane: #8098dd;
+  --lane-ink: #3853a4;
+  --tint: #f0f3fd;
+  --tint-head: #dfe6fa;
+}
+.lane1 {
+  --lane: #a5bf5c;
+  --lane-ink: #4b6810;
+  --tint: #f5f9ea;
+  --tint-head: #e8f0d2;
+}
+.lane2 {
+  --lane: #d892c9;
+  --lane-ink: #94357f;
+  --tint: #fcf1f9;
+  --tint-head: #f6dff0;
+}
+.lane3 {
+  --lane: #62b4bf;
+  --lane-ink: #0e6470;
+  --tint: #ebf6f8;
+  --tint-head: #d5ebef;
+}
+.lane4 {
+  --lane: #dcab5f;
+  --lane-ink: #805000;
+  --tint: #fdf6e9;
+  --tint-head: #f9e8c9;
+}
+.lane5 {
+  --lane: #ab97de;
+  --lane-ink: #6247a8;
+  --tint: #f5f1fd;
+  --tint-head: #e8e0fa;
+}
+.tl .wk {
+  position: relative;
+  background: var(--tint);
+}
+.tl .wk::before {
+  content: "";
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 4px;
+  background: var(--lane);
+}
+.tl .group {
+  background: var(--tint-head);
+}
+.tl .group .name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  color: var(--lane-ink);
+}
+.tl .group .st {
+  flex: none;
+}
+.tl .slot .l {
+  padding-left: 28px;
+}
+.tl .slot .m {
+  color: var(--quiet);
+}
+.tl .one .w {
+  flex: 0 1 auto;
+  color: var(--ink);
+}
+.tl .one .w:hover {
+  color: var(--link);
+}
+.tl .cp {
+  flex: none;
+  margin-left: auto;
+  opacity: 0;
+}
+.tl .ln:hover .cp,
+.tl .cp:focus-visible {
+  opacity: 1;
+}
+/* The row under the mouse, the whole worker under its label, the selected run */
+.tl .ln:not(.axis):hover > .l,
+.tl .wk.lit .l {
+  background: rgb(29 27 32 / 0.06);
+}
+.tl .slot:hover .m,
+.tl .wk.lit .m {
+  color: var(--ink);
+}
+.tl .wk.lit {
+  background: var(--tint-head);
+}
+.tl .chosen > .l {
+  background: var(--pick);
+  box-shadow: inset 4px 0 0 var(--sel);
+}
+
+/* The time axis stays in sight while the rows scroll */
+.tl .axis {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: var(--card);
+  border-bottom-color: var(--line);
+  font-size: var(--fs-s);
+}
+.tl .axis .p {
+  cursor: col-resize;
+}
+.tl .ax {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+.tl .ax.first {
+  transform: none;
+}
+.tl .ax.last {
+  transform: translateX(-100%);
+}
+/* The time under the mouse */
+.tl .axis .at {
+  position: absolute;
+  z-index: 1;
+  top: 3px;
+  padding: 0 6px;
+  border-radius: 3px;
+  background: var(--ink);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 17px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.tl .axis .at[hidden] {
+  display: none;
+}
 .tl .grid {
   display: block;
   position: absolute;
-  top: 20px;
+  z-index: 1;
+  top: 24px;
   bottom: 0;
   left: var(--label);
   right: var(--right);
@@ -396,130 +507,190 @@
   top: 0;
   bottom: 0;
   width: 1px;
-  background: #efe7e2;
+  background: rgb(29 27 32 / 0.06);
 }
-.tl .axis {
-  font-size: 11px;
-}
-.tl .axis .p {
-  cursor: col-resize;
-}
-.tl .ax {
+
+/* Lines behind the bars, points on them (timeline.js). The points have a little more
+   room at both ends of the track */
+.tl .ways,
+.tl .dots {
   position: absolute;
   top: 0;
-  transform: translateX(-50%);
-  color: var(--quiet);
-  white-space: nowrap;
-  user-select: none;
+  height: 100%;
+  pointer-events: none;
 }
-.tl .ax.first {
-  transform: none;
+.tl .ways {
+  z-index: 1;
+  left: var(--label);
+  width: calc(100% - var(--label) - var(--right));
+  overflow: hidden;
 }
-.tl .ax.last {
-  transform: translateX(-100%);
+.tl .dots {
+  z-index: 4;
+  left: calc(var(--label) - 6px);
+  width: calc(100% - var(--label) - var(--right) + 12px);
+  overflow: hidden;
+}
+.tl .ways path {
+  fill: none;
+  stroke: var(--quiet);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  opacity: 0.34;
+}
+.tl .ways .w-event {
+  stroke: var(--link);
+  opacity: 0.4;
+}
+.tl .ways .w-trigger {
+  stroke: var(--retry);
+  opacity: 0.4;
+}
+.tl .ways .kin {
+  stroke: var(--sel);
+  opacity: 0.5;
+}
+.tl .ways .strong {
+  stroke-width: 2;
+  opacity: 1;
+}
+.tl .ways .strong:not(.w-event, .w-trigger) {
+  stroke: var(--sel);
+}
+.tl .dots path {
+  fill: var(--s);
+  stroke: #fff;
+  /* Half of it lies under the point: a ring of 1.5 px, and points that touch are one
+     shape with one ring */
+  stroke-width: 3;
+  paint-order: stroke;
+}
+.tl .dots .small {
+  stroke-width: 2;
+}
+.tl .dots .strong {
+  stroke: var(--sel);
+  stroke-width: 4;
+}
+.tl.on-dot {
+  cursor: pointer;
 }
 
 /* Bars */
-.tlp .bar {
+.tl .bar {
   position: absolute;
-  top: 2px;
-  height: 15px;
+  z-index: 2;
+  top: 4px;
+  height: 16px;
   min-width: 2px;
-  box-sizing: border-box;
-  border: 1px solid;
-  border-radius: 2px;
-  padding: 0;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px rgb(29 27 32 / 0.12);
   font-size: 11px;
-  line-height: 13px;
+  font-weight: 500;
+  line-height: 16px;
+  text-indent: 9px;
   overflow: hidden;
   text-overflow: ellipsis;
-  text-indent: 7px;
   white-space: nowrap;
 }
-.tlp .bar:hover {
+.tl a.bar:hover {
   text-decoration: none;
 }
-/* The colours of the statuses, dark enough for the white name on them */
-.tlp .b-done {
-  background: #23864b;
-  border-color: #1b6a3b;
-  color: #fff;
+.tl .bar.away {
+  display: none;
 }
-.tlp .b-run {
+/* The name of a bar that is too small for it. Its ground hides the lines behind it */
+.tl .nm {
+  position: absolute;
+  z-index: 2;
+  top: 4px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--tint, var(--card));
+  color: var(--quiet);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.tl .nm[hidden] {
+  display: none;
+}
+.tl .wk.lit .nm {
+  background: var(--tint-head);
+}
+/* Most runs end well, so that colour is calm. The others stand out */
+.tl .b-done {
+  background: #a3d9b5;
+  color: #114a28;
+}
+.tl .b-run {
   background: repeating-linear-gradient(
     135deg,
-    #2a76b4 0 7px,
-    #2469a2 7px 14px
+    #2a74c1 0 7px,
+    #256ab3 7px 14px
   );
-  border-color: #1f5c8f;
   color: #fff;
 }
-.tlp .b-fail {
+.tl .b-fail {
   background: var(--fail);
-  border-color: var(--fail-text);
   color: #fff;
 }
-.tlp .b-cut {
-  background: repeating-linear-gradient(135deg, #cfe2f2 0 5px, #f6d3cd 5px 9px);
-  border-color: var(--run);
-  color: #1b4a70;
+.tl .b-fail.again {
+  background: var(--retry);
 }
-.tlp .b-wait {
-  background: #e9ecec;
-  border-color: var(--reg);
+.tl .b-cut {
+  background: repeating-linear-gradient(135deg, #c4dbf3 0 5px, #f7c9c5 5px 9px);
   color: var(--ink);
 }
-.tlp .b-taken {
+.tl .b-wait {
+  background: var(--reg-soft);
+  color: var(--reg-ink);
+}
+.tl .b-taken {
   background: var(--pend);
-  border-color: #b8730a;
   color: var(--ink);
 }
-.tlp .b-off {
-  background: #ece2dc;
-  border-color: var(--off);
+.tl .b-off {
+  background: #d9d7df;
   color: var(--ink);
 }
-.tlp .b-silent {
-  border-color: #d9a396;
-  color: var(--fail-text);
+.tl .b-silent {
+  color: var(--fail-ink);
 }
-.tlp .again {
-  background: #8e4bab;
-  border-color: #6f3888;
-  color: #fff;
+.tl .b-part {
+  background: #a9ddd6;
+  color: var(--paus-ink);
 }
-.tlp .goes-on {
-  background: #12836d;
-  border-color: #0d6655;
-  color: #fff;
-}
-/* Many short runs as one: no sides, so that it does not look like one run */
-.tlp .many {
-  border-left: 0;
-  border-right: 0;
+/* Many short runs as one: no round ends, so that it does not look like one run */
+.tl .many {
   border-radius: 0;
   cursor: zoom-in;
 }
-.tlp .many.b-done {
-  background: #4fa573;
+.tl .many.b-done {
+  background: #8bcaa1;
 }
-.tlp .has-fail {
-  border-bottom: 3px solid var(--fail);
+.tl .has-fail {
+  box-shadow: inset 0 -4px 0 var(--fail);
 }
-.tlp .bar.sel,
-.tlp .bar.same {
-  outline: 2px solid var(--ink);
-  outline-offset: 0;
+/* The open run, and lighter the run under the mouse */
+.tl .bar.same {
+  outline: 2px solid rgb(37 99 235 / 0.65);
   z-index: 3;
 }
-.tlp .bar.par {
-  outline: 2px dashed var(--ink);
-  outline-offset: 0;
-  z-index: 2;
+.tl .bar.par {
+  outline: 2px dashed var(--sel);
+  z-index: 3;
 }
-.dn.tlp a.bar:focus-visible,
-.dn.tlp a.ev:focus-visible {
-  outline: 2px solid #f28a5e;
+.tl .bar.sel,
+.tl .ev.sel {
+  outline: 2px solid var(--sel);
+  box-shadow: 0 0 0 5px rgb(37 99 235 / 0.22);
+  z-index: 3;
+}
+.dn .tl a:is(.bar, .ev):focus-visible {
+  outline: 2px solid var(--sel);
   outline-offset: 1px;
   z-index: 4;
 }
@@ -527,42 +698,47 @@
 /* A worker without a sign of life */
 .tl .hatch {
   position: absolute;
+  z-index: 1;
   top: 0;
   bottom: 0;
   right: 0;
   background: repeating-linear-gradient(
     135deg,
-    #ece2dc 0 2px,
+    rgb(217 58 50 / 0.14) 0 2px,
     transparent 2px 7px
   );
 }
 .tl .cross {
   position: absolute;
+  z-index: 3;
   top: 0;
   transform: translateX(-50%);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--fs-s);
   color: var(--fail);
   pointer-events: none;
-  z-index: 3;
 }
 .tl .story {
   position: absolute;
+  z-index: 5;
+  top: 3px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   padding: 0 6px;
+  border-radius: 3px;
+  background: var(--fail-soft);
+  color: var(--fail-ink);
   font-size: 11px;
-  color: #8f1d16;
-  background: var(--band);
-  z-index: 5;
+  line-height: 17px;
 }
 .tl .atomic-service-window {
   position: absolute;
-  bottom: 1px;
+  z-index: 2;
+  bottom: 2px;
   height: 4px;
   min-width: 3px;
+  border-radius: 1px;
   background: var(--off);
 }
 .tl .atomic-service-window:hover {
@@ -570,226 +746,251 @@
 }
 
 /* What happened */
-.tl .ev {
-  position: absolute;
-  top: 2px;
-  height: 15px;
-  box-sizing: border-box;
-  padding: 0 4px;
+.tl .ev,
+.tl-help .ev {
+  display: inline-block;
+  height: 17px;
+  padding: 0 5px;
   border: 1px solid;
-  border-left-width: 2px;
+  border-radius: 3px;
   font-size: 11px;
-  line-height: 13px;
+  font-weight: 500;
+  line-height: 15px;
   white-space: nowrap;
 }
-.tl .ev:hover {
-  text-decoration: none;
+.tl .ev {
+  position: absolute;
   z-index: 2;
+  top: 3px;
 }
-.tl .ev-fail {
-  background: #fbe4e2;
+.tl .ev.tiny {
+  width: 7px;
+  padding: 0;
+}
+.tl a.ev:hover {
+  text-decoration: none;
+  z-index: 3;
+  box-shadow: 0 0 0 3px rgb(37 99 235 / 0.18);
+}
+.tlp .ev-fail {
+  background: var(--fail-soft);
   border-color: var(--fail);
-  color: #8f1d16;
+  color: var(--fail-ink);
 }
-.tl .ev-dead {
+.tlp .ev-dead {
   background: var(--fail);
-  border-color: var(--fail-text);
+  border-color: var(--fail);
   color: #fff;
 }
-.tl .ev-emit {
-  background: #fdf1ea;
-  border-color: var(--link);
-  color: #7d3012;
+.tlp .ev-emit {
+  background: #fdefe8;
+  border-color: var(--accent);
+  color: var(--link);
 }
-.tl .ev-back {
-  background: #fff;
-  border-color: var(--ink);
-  color: var(--ink);
-}
-
-/* On a phone only the sign of an event has room, and every second time. */
-@media (max-width: 640px) {
-  .tl .ax:nth-child(even) {
-    display: none;
-  }
-  .tl .callers b {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .tl .callers .q {
-    display: none;
-  }
-  .tl .ev {
-    width: 13px;
-    padding: 0 2px;
-    overflow: hidden;
-  }
+.tlp .ev-back {
+  background: var(--rec-soft);
+  border-color: var(--rec);
+  color: var(--rec-ink);
 }
 
-/* Strips */
+/* Strips: how many at the same time */
 .tl .strip {
   height: 100%;
 }
 .tl .strip i {
-  top: 2px;
-  bottom: 2px;
+  top: 4px;
+  bottom: 4px;
 }
 .tl .strip .num {
   position: absolute;
-  top: 2px;
-  bottom: 2px;
-  padding: 0 2px;
+  z-index: 2;
+  top: 4px;
+  bottom: 4px;
+  padding: 0 4px;
   font-size: 11px;
-  line-height: 14px;
-  color: #231a52;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+  /* On the colour of its own value, whatever comes after it */
+  color: var(--ink);
   pointer-events: none;
 }
-.tl .strip .num.u1,
-.tl .strip .num.u2,
-.tl .strip .num.u3 {
-  color: #12385a;
-}
-.tl .strip .num.w4,
-.tl .strip .num.w5,
-.tl .strip .num.u4,
-.tl .strip .num.u5 {
+.tl .strip .num:is(.w4, .w5, .u5) {
   color: #fff;
 }
 .tl .strip .num.top {
   font-weight: 600;
-  z-index: 1;
+}
+.tl .strip .num[hidden] {
+  display: none;
 }
 
-/* Drawn by timeline.js: the part to zoom to, the time under the histogram, the tip */
+/* Drawn by timeline.js: the part to zoom to, the time under the mouse */
 .tl .over {
   position: absolute;
-  top: 0;
+  z-index: 5;
+  top: 24px;
   bottom: 0;
   left: var(--label);
   right: var(--right);
   pointer-events: none;
-  z-index: 5;
 }
 .tl .over i {
   position: absolute;
   top: 0;
   bottom: 0;
-  min-width: 1px;
+}
+.tl .over i[hidden] {
+  display: none;
 }
 .tl .over .drag {
-  background: rgb(176 68 26 / 0.14);
-  border: solid var(--link);
+  min-width: 1px;
+  background: rgb(37 99 235 / 0.12);
+  border: solid var(--sel);
   border-width: 0 1px;
 }
 .tl .over .cursor {
-  background: rgb(44 26 20 / 0.08);
-  border-left: 1px dashed var(--quiet);
+  min-width: 1px;
+  background: rgb(29 27 32 / 0.07);
+  border-left: 1px solid rgb(29 27 32 / 0.55);
 }
 .tl.dragging {
   cursor: col-resize;
   user-select: none;
 }
-.tl-tip {
+
+/* The tip, and the list of the runs that lie on one point */
+.tl-tip,
+.tl-pick {
   position: fixed;
-  z-index: 70;
-  max-width: min(420px, calc(100vw - 16px));
-  padding: 5px 9px;
-  border-radius: 4px;
-  background: var(--ink);
-  color: #fff;
-  font-size: 12px;
-  line-height: 17px;
-  white-space: pre-line;
-  overflow-wrap: anywhere;
+  z-index: 80;
+  max-width: min(440px, calc(100vw - 16px));
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+  font-size: var(--fs-s);
+  line-height: 18px;
+}
+.tl-tip {
+  padding: 8px 12px;
   pointer-events: none;
 }
-
-/* The histogram below shares the track of the rows above it */
-.tl-hist .histogram-panel {
-  border-color: var(--line);
-  border-radius: 4px;
-  margin: 0 0 12px;
-  overflow: hidden;
+.tl-tip[hidden] {
+  display: none;
 }
-.tl-hist .histogram-title {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--ink);
+.tl-tip p {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
-.tl-hist .histogram-layout {
+.tl-tip .head {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
+  margin-bottom: 2px;
 }
-/* The room at its right holds the numbers of the vertical axis */
-.tl-hist .histogram-legend {
-  position: static;
-  flex: none;
-  box-sizing: border-box;
-  width: var(--label);
-  max-height: 260px;
-  padding-right: 34px;
-  border-right: 0;
-  background: none;
+.tl-tip b {
+  font-weight: 600;
 }
-.tl-hist .histogram-svg-container {
-  flex: 1;
-  width: auto;
-  min-width: 0;
-  margin-right: var(--right);
-  overflow: visible;
+.tl-tip .id,
+.tl-pick .id {
+  font-family: var(--mono);
+  color: var(--quiet);
 }
-.tl-hist .histogram-svg-container svg {
+.tl-tip .q {
+  color: var(--quiet);
+}
+.tl-tip .bad {
+  color: var(--fail-ink);
+}
+.tl-tip .hint {
+  margin-top: 4px;
+  color: var(--quiet);
+}
+.tl-pick {
+  width: 360px;
+  max-height: min(360px, 70vh);
+  overflow-y: auto;
+  padding: 4px;
+}
+.tl-pick p {
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--quiet);
+}
+.tl-pick button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-s);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tl-pick button:hover {
+  background: var(--band);
+}
+.tl-pick button:focus-visible {
+  outline: 2px solid var(--sel);
+  outline-offset: -2px;
+}
+.tl-pick .task {
+  flex: 1;
   min-width: 0;
-  overflow: visible;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.tl-pick .time {
+  flex: none;
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 1100px) {
-  .tlp {
-    --label: 250px;
-  }
-  .tl .axis .w {
-    visibility: hidden;
-  }
-}
-@media (max-width: 640px) {
-  .tlp {
-    --label: 128px;
-    --right: 8px;
-  }
+/* Little room for the labels: the kind of a wait is in its tip, its name stays */
+@container tl-box (max-width: 899.98px) {
   .tl .l {
-    padding: 0 4px 0 6px;
-    gap: 4px;
+    padding: 0 8px 0 12px;
+    gap: 6px;
   }
-  .tl .slot .l {
-    padding-left: 14px;
-  }
-  .tl .lim,
-  .tl .cp,
-  .tl .group .q,
-  .tl summary .q,
-  .tl .chosen .l > b {
-    display: none;
-  }
-  .tl summary .now {
-    margin-left: auto;
-  }
-  .tl .group .name {
-    max-width: none;
-    flex: 1;
+  .tl .slot .l,
+  .tl .why .l {
+    padding-left: 20px;
   }
   .tl .kind {
-    width: auto;
+    min-width: 0;
   }
-  .tl-hist .histogram-layout {
-    flex-direction: column-reverse;
+}
+@container tl-box (max-width: 559.98px) {
+  .tl .kind:not(.only),
+  .tl .kind.only + .w,
+  .tl .lim,
+  .tl .cp,
+  .tl summary .facts,
+  .tl .axis .now {
+    display: none;
   }
-  .tl-hist .histogram-legend {
-    width: 100%;
-    max-height: 180px;
-    padding-right: 0.55rem;
+  .tl .slot .l,
+  .tl .why .l {
+    padding-left: 12px;
   }
-  .tl-hist .histogram-svg-container {
-    margin-left: 34px;
+  .tl .axis .l {
+    font-size: 11px;
+  }
+  .tl .group .l {
+    padding: 0 4px 0 10px;
+    gap: 5px;
+    font-size: var(--fs-s);
   }
 }
 

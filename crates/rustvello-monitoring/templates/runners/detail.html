@@ -1,373 +1,122 @@
-{% extends "base.html" %} {% block title %}Runner: {{ runner_id }} — Rustvello
-Monitor{% endblock %} {% block content %}
-<div class="container-fluid">
-  <!-- Page Header -->
-  <div class="d-flex justify-content-between align-items-center mb-4">
-    <div>
-      <h2 class="h4 mb-0 text-primary">Runner Details</h2>
-      <small class="text-muted">{{ runner_id }}</small>
-    </div>
-    <a href="/runners" class="btn btn-sm btn-outline-secondary">
-      <span class="material-icons align-middle" style="font-size: 16px"
-        >arrow_back</span
-      >
-      Back to Runners
-    </a>
+{% extends "base.html" %}
+{% block title %}{% if parent.is_some() %}Slot of {% endif %}{{ name }} · Rustvello{% endblock %}
+{% block content %}
+<div class="dn">
+  <div class="hd">
+    <h1>{% if parent.is_some() %}Slot of {% endif %}{{ name }}</h1>
+    <span class="pill {{ class }}"><i></i>{{ word }}</span>
+    <span class="f">{% if parent.is_some() %}a slot runs one run at a time{% else %}worker process{% endif %}</span>
+    <span class="sp"></span>
+    <a class="bt p" href="{{ timeline_url }}">Timeline</a>
+    <a class="bt" href="{{ runs_url }}">Runs list</a>
+    <a class="bt" href="{{ logs_url }}" title="This worker in the log page; paste its log lines there">Logs</a>
+    <a class="bt" href="/runners">All workers</a>
   </div>
+  {% if !known %}<p class="note">Nothing is stored about this worker: it never wrote its record, or the record was deleted.</p>{% endif %}
 
-  <!-- Runner Context + Parent Context -->
-  <div class="row mb-4">
-    <div
-      class="{% if parent_runner_id.is_some() %}col-md-6{% else %}col-12{% endif %}"
-    >
-      <div class="card">
-        <div class="card-header">
-          <h6 class="mb-0">Runner Context</h6>
-        </div>
-        <div class="card-body">
-          <table class="table table-sm mb-0">
+  <section class="cd" aria-label="Facts">
+    <h2>Facts</h2>
+    <dl class="sys-facts">
+      <div class="wide"><dt>Worker id</dt><dd class="m">{{ runner_id }}<button type="button" class="cp" data-copy="{{ runner_id }}" title="Copy the id" aria-label="Copy the id">⧉</button></dd></div>
+      <div><dt>Type</dt><dd>{{ kind }}</dd></div>
+      <div><dt>Language</dt><dd>{% if language.is_empty() %}–{% else %}<span class="lang {{ language }}">{{ language }}</span>{% endif %} {{ executor }}</dd></div>
+      <div><dt>Host</dt><dd>{{ hostname }}</dd></div>
+      <div><dt>Process, thread</dt><dd class="n">{{ pid }}, {{ thread }}</dd></div>
+      <div title="{{ started_title }}"><dt>Started</dt><dd class="n">{{ started }}</dd></div>
+      <div title="{{ seen_title }}"><dt>Last sign of life</dt><dd class="n">{{ seen }}</dd></div>
+      <div><dt>Takes part in the atomic service</dt><dd>{% if takes_part %}yes{% else %}no{% endif %}</dd></div>
+      {% if let Some(parent) = parent %}
+      <div class="wide"><dt>Its worker</dt><dd><a href="/runners/{{ parent.id }}" title="{{ parent.id }}">{{ parent.name }}</a> <span class="q">{{ parent.kind }}{% if let Some(thread) = parent.thread %}, thread {{ thread }}{% endif %}</span></dd></div>
+      {% endif %}
+    </dl>
+  </section>
+
+  {% if !slots.is_empty() || takes_part || !rounds.is_empty() %}
+  <div class="cols">
+    {% if !slots.is_empty() %}
+    <div class="main">
+      <section class="cd" aria-label="Slots">
+        <h2>Slots <span class="q">{{ slots_words }}</span></h2>
+        <div class="tw">
+          <table class="t wk-children">
+            <colgroup><col class="c-id"><col class="c-state"><col><col class="c-executor"><col class="c-process"><col class="c-seen"></colgroup>
+            <thead><tr><th>Slot</th><th>State</th><th>Type</th><th>Runs with</th><th>Process</th><th class="r">Sign of life</th></tr></thead>
             <tbody>
-              <tr>
-                <td class="text-muted" style="width: 150px">Runner Class</td>
-                <td><span class="badge bg-primary">{{ runner_cls }}</span></td>
+              {% for slot in slots %}
+              <tr data-href="/runners/{{ slot.id }}">
+                <td title="{{ slot.id }}"><a class="m" href="/runners/{{ slot.id }}">{{ slot.short }}</a>{% if slot.lent %} <span class="q">lent</span>{% endif %}</td>
+                <td><span class="st {{ slot.class }}"><i></i>{{ slot.word }}</span></td>
+                <td class="q" title="{{ slot.kind }}">{{ slot.kind }}</td>
+                <td class="q" title="{{ slot.executor }}">{{ slot.executor }}</td>
+                <td title="{{ slot.process }}">{{ slot.process }}</td>
+                <td class="r n" title="{{ slot.seen_title }}">{{ slot.seen }}</td>
               </tr>
-              <tr>
-                <td class="text-muted">Language</td>
-                <td><span class="badge language-badge language-{{ runner_language }}">{{ runner_language }}</span></td>
-              </tr>
-              <tr>
-                <td class="text-muted">Executor</td>
-                <td><code class="small">{{ executor_kind }}</code></td>
-              </tr>
-              <tr>
-                <td class="text-muted">Runner ID</td>
-                <td><code class="small">{{ runner_id }}</code></td>
-              </tr>
-              <tr>
-                <td class="text-muted">Hostname</td>
-                <td><code class="small">{{ hostname }}</code></td>
-              </tr>
-              <tr>
-                <td class="text-muted">Process ID</td>
-                <td><code class="small">{{ pid }}</code></td>
-              </tr>
-              <tr>
-                <td class="text-muted">Thread ID</td>
-                <td><code class="small">{{ thread_id }}</code></td>
-              </tr>
-              <tr>
-                <td class="text-muted">Started At</td>
-                <td><small class="text-muted">{{ started_at }}</small></td>
-              </tr>
+              {% endfor %}
             </tbody>
           </table>
         </div>
-      </div>
+      </section>
     </div>
-
-    {% if let Some(pcls) = parent_runner_cls %}
-    <div class="col-md-6">
-      <div class="card">
-        <div class="card-header">
-          <h6 class="mb-0">Parent Context</h6>
-        </div>
-        <div class="card-body">
-          <table class="table table-sm mb-0">
+    {% endif %}
+    {% if takes_part || !rounds.is_empty() %}
+    <div class="aside">
+      <section class="cd" aria-label="Rounds of the atomic service">
+        <h2>Its turns at the atomic service<span class="sp"></span><a href="/atomic-service">All rounds</a></h2>
+        {% if rounds.is_empty() %}
+        <p class="empty">It takes part and had no round among those that are kept.</p>
+        {% else %}
+        <div class="tw">
+          <table class="t wk-rounds">
+            <colgroup><col class="c-at"><col class="c-took"><col></colgroup>
+            <thead><tr><th>Started</th><th class="r">Took</th><th><span class="visually-hidden">Took, as a bar</span></th></tr></thead>
             <tbody>
-              <tr>
-                <td class="text-muted" style="width: 150px">
-                  Parent Runner Class
-                </td>
-                <td><span class="badge bg-secondary">{{ pcls }}</span></td>
+              {% for round in rounds %}
+              <tr data-href="{{ round.detail_url }}">
+                <td class="n" title="{{ round.start_title }}"><a href="{{ round.detail_url }}">{{ round.start }}</a></td>
+                <td class="r n">{{ round.took }}</td>
+                <td><div class="trk"><i class="b-run" style="left:0;width:{{ round.width }}%"></i></div></td>
               </tr>
-              {% if let Some(prid) = parent_runner_id %}
-              <tr>
-                <td class="text-muted">Parent Runner ID</td>
-                <td>
-                  <a href="/runners/{{ prid }}" class="text-decoration-none"
-                    ><code class="small">{{ prid }}</code></a
-                  >
-                </td>
-              </tr>
-              {% endif %} {% if let Some(ph) = parent_hostname %}
-              <tr>
-                <td class="text-muted">Parent Hostname</td>
-                <td><code class="small">{{ ph }}</code></td>
-              </tr>
-              {% endif %} {% if let Some(pp) = parent_pid %}
-              <tr>
-                <td class="text-muted">Parent PID</td>
-                <td><code class="small">{{ pp }}</code></td>
-              </tr>
-              {% endif %} {% if let Some(pt) = parent_thread_id %}
-              <tr>
-                <td class="text-muted">Parent Thread ID</td>
-                <td><code class="small">{{ pt }}</code></td>
-              </tr>
-              {% endif %}
+              {% endfor %}
             </tbody>
           </table>
         </div>
-      </div>
+        {% endif %}
+      </section>
     </div>
     {% endif %}
   </div>
-
-  <!-- Heartbeat & Atomic Service Status -->
-  <div class="row mb-4">
-    <div class="col-md-6">
-      <div class="card">
-        <div class="card-header">
-          <h6 class="mb-0">Heartbeat Status</h6>
-        </div>
-        <div class="card-body">
-          <table class="table table-sm mb-0">
-            <tbody>
-              <tr>
-                <td class="text-muted" style="width: 200px">Status</td>
-                <td>
-                  {% if is_active %}
-                  <span class="badge bg-success">Active</span>
-                  {% else %}
-                  <span class="badge bg-danger">Stale</span>
-                  {% endif %}
-                </td>
-              </tr>
-              <tr>
-                <td class="text-muted">Started At</td>
-                <td><small>{{ started_at }}</small></td>
-              </tr>
-              <tr>
-                <td class="text-muted">Time Since Last Heartbeat</td>
-                <td>
-                  {% if last_heartbeat_secs_ago < 60 %}
-                  <span class="badge bg-success"
-                    >{{ last_heartbeat_secs_ago }}s ago</span
-                  >
-                  {% else %}
-                  <span class="badge bg-warning text-dark"
-                    >{{ last_heartbeat_secs_ago }}s ago</span
-                  >
-                  {% endif %}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-    <div class="col-md-6">
-      <div class="card">
-        <div class="card-header">
-          <h6 class="mb-0">Atomic Service Status</h6>
-        </div>
-        <div class="card-body">
-          <table class="table table-sm mb-0">
-            <tbody>
-              <tr>
-                <td class="text-muted" style="width: 200px">Eligible to Run</td>
-                <td>
-                  {% if is_atomic_eligible %}
-                  <span class="badge bg-success">Yes</span>
-                  {% else %}
-                  <span class="badge bg-secondary">No</span>
-                  {% endif %}
-                </td>
-              </tr>
-              {% if has_execution_history %}
-              <tr>
-                <td class="text-muted">Last Service Start</td>
-                <td><small>{{ last_service_start }}</small></td>
-              </tr>
-              <tr>
-                <td class="text-muted">Last Execution Duration</td>
-                <td>
-                  <span class="badge bg-info"
-                    >{{ last_service_duration_secs }}</span
-                  >
-                </td>
-              </tr>
-              {% else %}
-              <tr>
-                <td colspan="2">
-                  <div class="alert alert-info mb-0 py-1 px-2">
-                    <small>No atomic service execution history available</small>
-                  </div>
-                </td>
-              </tr>
-              {% endif %}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Workers (child runners) -->
-  {% if !workers.is_empty() %}
-  <div class="row mb-4">
-    <div class="col-12">
-      <div class="card">
-        <div class="card-header">
-          <h6 class="mb-0">
-            Workers ({{ workers.len() }}){% if lent_slots > 0 %}
-            <span
-              class="badge bg-info text-dark ms-1"
-              title="Extra slots lent to task bodies that wait for other runs, with a recent heartbeat"
-              >{{ lent_slots }} lent</span
-            >{% endif %}
-          </h6>
-        </div>
-        <div class="card-body p-0">
-          <div class="table-responsive">
-            <table class="table table-sm table-hover mb-0">
-              <thead>
-                <tr>
-                  <th>Worker ID</th>
-                  <th>Type</th>
-                  <th>Host / PID</th>
-                  <th>Status</th>
-                  <th>Last Heartbeat</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {% for w in workers %}
-                <tr>
-                  <td>
-                    <a
-                      href="/runners/{{ w.runner_id }}"
-                      class="text-decoration-none"
-                    >
-                      <code class="small text-primary">{{ w.short_id }}</code>
-                    </a>
-                  </td>
-                  <td>
-                    <span class="badge bg-light text-dark"
-                      >{{ w.runner_cls }}</span
-                    >
-                    <span class="badge language-badge language-{{ w.runner_language }}">{{ w.runner_language }}</span>
-                    <code class="small ms-1">{{ w.executor_kind }}</code>
-                  </td>
-                  <td>
-                    <small class="text-muted"
-                      >{{ w.hostname }}:{{ w.pid }}</small
-                    >
-                  </td>
-                  <td>
-                    {% if w.is_active %}
-                    <span class="badge bg-success">Active</span>
-                    {% else %}
-                    <span class="badge bg-danger">Stale</span>
-                    {% endif %}
-                  </td>
-                  <td>
-                    {% if w.last_heartbeat_secs_ago < 60 %}
-                    <span class="badge bg-success"
-                      >{{ w.last_heartbeat_secs_ago }}s ago</span
-                    >
-                    {% else %}
-                    <span class="badge bg-warning text-dark"
-                      >{{ w.last_heartbeat_secs_ago }}s ago</span
-                    >
-                    {% endif %}
-                  </td>
-                  <td>
-                    <a
-                      href="/runners/{{ w.runner_id }}"
-                      class="btn btn-sm btn-outline-primary"
-                      title="View worker details"
-                    >
-                      <span class="material-icons" style="font-size: 14px"
-                        >info</span
-                      >
-                    </a>
-                  </td>
-                </tr>
-                {% endfor %}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
   {% endif %}
 
-  <!-- Statistics -->
-  <div class="row mb-4">
-    <div class="col-12">
-      <div class="card">
-        <div class="card-header">
-          <h6 class="mb-0">Statistics</h6>
-        </div>
-        <div class="card-body">
-          <table class="table table-sm mb-0">
-            <tbody>
-              <tr>
-                <td class="text-muted" style="width: 200px">
-                  Invocations Processed
-                </td>
-                <td>
-                  <span class="badge bg-primary">{{ invocation_count }}</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
+  <section class="cd" aria-label="Runs">
+    <h2>Runs <span class="q">{{ run_total }} that it{% if !slots.is_empty() %} or its slots{% endif %} had</span></h2>
+    {% if runs.is_empty() && runs_missing == 0 %}
+    <p class="empty">It had no run{% if pages.page > 1 %} on this page{% else %} yet, or its runs were deleted{% endif %}. The <a href="/invocations">runs list</a> has the runs of all workers.</p>
+    {% else if !runs.is_empty() %}
+    <div class="tw">
+      <table class="t wk-runs">
+        <colgroup><col class="c-status"><col><col class="c-id"><col class="c-call"><col class="c-at"><col class="c-took"><col class="c-took"><col class="c-tries"><col class="c-slot"><col class="c-link"></colgroup>
+        <thead><tr><th>Status</th><th>Task</th><th>Run</th><th class="c-call">Call</th><th class="r" title="UTC">Submitted</th><th class="r" title="From the submission to the first start">Waited</th><th class="r" title="All attempts together">Ran</th><th class="r">Attempts</th><th>Last slot</th><th><span class="visually-hidden">Timeline</span></th></tr></thead>
+        <tbody>
+          {% for run in runs %}
+          <tr data-href="/invocations/{{ run.id }}">
+            <td title="{{ run.word }}"><span class="pill {{ run.class }}"><i></i>{{ run.word }}</span></td>
+            <td title="{{ run.task_id }}"><a href="/tasks/{{ run.task_id }}">{{ run.task }}</a>{% if run.is_workflow %} <span class="q">workflow</span>{% endif %}</td>
+            <td title="{{ run.id }}"><a class="m" href="/invocations/{{ run.id }}">{{ run.short }}</a><button type="button" class="cp" data-copy="{{ run.id }}" title="Copy the id" aria-label="Copy the id">⧉</button></td>
+            <td class="c-call" title="{{ run.call_id }}"><a class="m" href="/calls/{{ run.call_id }}">{{ run.call_short }}</a></td>
+            <td class="r n" title="{{ run.submitted_title }}">{{ run.submitted }}</td>
+            <td class="r n">{{ run.waited }}</td>
+            <td class="r n">{{ run.ran }}</td>
+            <td class="r n">{{ run.attempts }}</td>
+            <td title="{{ run.slot_id }}">{% if run.slot_id.is_empty() %}<span class="q">–</span>{% else %}<a class="m" href="/runners/{{ run.slot_id }}">{{ run.slot }}</a>{% endif %}</td>
+            <td><a href="{{ run.timeline_url }}" title="This run on the timeline">Timeline</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
     </div>
-  </div>
-
-  <!-- Invocations processed by this runner -->
-  <div class="row">
-    <div class="col-12">
-      <div class="card">
-        <div class="card-header">
-          <h6 class="mb-0">Invocations Processed</h6>
-        </div>
-        <div class="card-body p-0">
-          {% if !invocations.is_empty() %}
-          {% include "components/invocation_table.html" %}
-          {% else %}
-          <div class="text-center py-4">
-            <p class="text-muted mb-0">No invocations found for this runner</p>
-          </div>
-          {% endif %}
-        </div>
-        {% include "components/pagination.html" %}
-      </div>
-    </div>
-  </div>
-
-  <!-- Quick Links -->
-  <div class="row mt-3">
-    <div class="col-12">
-      <div class="info-card">
-        <h6 class="section-title">Quick Actions</h6>
-        <div class="d-flex gap-2 flex-wrap">
-          <a href="/invocations" class="btn btn-sm btn-outline-primary">
-            <span
-              class="material-icons align-middle me-1"
-              style="font-size: 16px"
-              >list_alt</span
-            >
-            View All Invocations
-          </a>
-          <a
-            href="{{ timeline_url }}"
-            class="btn btn-sm btn-outline-secondary"
-          >
-            <span
-              class="material-icons align-middle me-1"
-              style="font-size: 16px"
-              >timeline</span
-            >
-            View Timeline
-          </a>
-        </div>
-      </div>
-    </div>
-  </div>
+    {% endif %}
+    {% if runs_missing > 0 %}<p class="sys-more">{{ runs_missing }} more on this page have no history any more.</p>{% endif %}
+    {% include "runners/partials/pages.html" %}
+  </section>
 </div>
 {% endblock %}

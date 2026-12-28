@@ -126,15 +126,15 @@ async fn test_event_and_trigger_run_monitoring_views() {
     assert_eq!(response.status(), 200);
     let list = response.text().await.unwrap();
     assert!(list.contains("event-monitor-1"));
-    assert!(list.contains("1 matched"));
-    assert!(list.contains("1 triggered"));
+    assert!(list.contains("1 condition met"));
+    assert!(list.contains("1 run started"));
     assert!(list.contains("name=\"triggered\""));
-    assert!(list.contains("monitor-filter-chip"));
-    assert!(list.contains("monitor-stats-row"));
+    assert!(list.contains("Remove the filter Code payment_received"));
+    assert!(list.contains("1 on this page"));
     assert!(list.contains("/events/event-monitor-1/trace"));
     assert!(list.contains("/invocations/timeline?"));
     assert!(list.contains("inv_ids=source-invocation%2Ctriggered-invocation"));
-    assert!(list.contains("--time-left:"));
+    assert!(list.contains("class=\"evt-at\""));
 
     let filtered_response = client
         .get(format!(
@@ -146,8 +146,8 @@ async fn test_event_and_trigger_run_monitoring_views() {
         .unwrap();
     assert_eq!(filtered_response.status(), 200);
     let filtered_list = filtered_response.text().await.unwrap();
-    assert!(filtered_list.contains("Only triggered"));
-    assert!(filtered_list.contains("Only matched"));
+    assert!(filtered_list.contains("Remove the filter Only started a run"));
+    assert!(filtered_list.contains("Remove the filter Only met a condition"));
 
     let response = client
         .get(format!("{}/events/event-monitor-1", server.url))
@@ -502,7 +502,7 @@ async fn test_broker_page() {
         .expect("broker request");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
-    assert!(body.contains("Broker"), "should have broker heading");
+    assert!(body.contains("<h1>Queues</h1>"), "should have its heading");
 
     // Test broker queue endpoint
     let resp = client
@@ -512,10 +512,7 @@ async fn test_broker_page() {
         .expect("broker queue request");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("queue body");
-    assert!(
-        body.contains("pending invocations"),
-        "should show pending count"
-    );
+    assert!(body.contains("no run waits"), "should show pending count");
 
     handle_keep_alive(server).await;
 }
@@ -538,20 +535,20 @@ async fn test_orchestrator_page() {
         "should have orchestrator heading"
     );
     assert!(
-        body.contains("Orchestrator Type"),
-        "should show type banner"
+        body.contains("In-Memory: it knows the status"),
+        "should name the backend"
     );
     assert!(
-        body.contains("Invocation Status"),
-        "should show invocation status section"
+        body.contains("Runs by status"),
+        "should show the runs by status"
     );
     assert!(
-        body.contains("Active Runners"),
-        "should show active runners card"
+        body.contains("Workers that answer"),
+        "should count the workers"
     );
     assert!(
-        body.contains("Recovery"),
-        "should show recovery & atomic services card"
+        body.contains("Recovers runs of dead workers"),
+        "should show the settings of the recovery"
     );
 
     handle_keep_alive(server).await;
@@ -571,17 +568,14 @@ async fn test_state_backend_page() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
     assert!(
-        body.contains("State Backend"),
-        "should have State Backend heading"
+        body.contains("<h1>State backend</h1>"),
+        "should have its heading"
     );
     assert!(
         body.contains("In-Memory") || body.contains("MemStateBackend"),
         "should show backend type name"
     );
-    assert!(
-        body.contains("Danger Zone"),
-        "should show Danger Zone purge section"
-    );
+    assert!(body.contains("Danger zone"), "should offer the purge");
 
     handle_keep_alive(server).await;
 }
@@ -600,17 +594,17 @@ async fn test_payloads_page() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
     assert!(body.contains("Payloads"), "should have Payloads heading");
-    assert!(body.contains("Payload Store"), "should show type banner");
-    assert!(body.contains("Inline Threshold"), "should show config");
+    assert!(body.contains("LocalPayloadStore"), "should name the store");
+    assert!(
+        body.contains("Kept here from"),
+        "should say from which size a value is stored"
+    );
     assert!(
         body.contains("zstd level"),
         "should show compression config"
     );
-    assert!(body.contains("Sweep Now"), "should offer a sweep");
-    assert!(
-        body.contains("Danger Zone"),
-        "should show Danger Zone purge section"
-    );
+    assert!(body.contains("Sweep now"), "should offer a sweep");
+    assert!(body.contains("Danger zone"), "should offer the purge");
 
     let resp = client
         .get(format!("{}/payloads/{}", server.url, "0".repeat(64)))
@@ -758,8 +752,9 @@ async fn test_tasks_detail() {
         "should show the options and what the task did in the time range"
     );
     assert!(
-        body.contains("monitor-table-compact") && body.contains("view-in-timeline-link"),
-        "task detail should reuse the canonical invocation table"
+        body.contains("2 stored, whenever they ran")
+            && body.matches("view-in-timeline-link").count() == 2,
+        "should show the stored runs, each with its place in the timeline"
     );
     assert!(
         body.contains("task_id=rust%3A%3Atest.process_order"),
@@ -1326,16 +1321,16 @@ async fn test_timeline_renders_complete_invocation_history() {
         "timeline filters should start as a small closed menu"
     );
     assert!(
-        body.contains("/static/js/timeline.js") && body.contains("rustvelloSetTimeCursor"),
+        body.contains("/static/js/timeline.js") && body.contains("/static/js/histogram.js"),
         "the histogram should show its time on the timeline"
     );
     assert!(
-        body.contains("data-statuses=\"pending,running\"") && body.contains("stroke=\"#e9ecef\""),
+        body.contains("data-statuses=\"pending,running\""),
         "default occupancy should show pending/running with a visible scale"
     );
     assert!(
-        body.contains(">Rust workers</text>")
-            && body.contains(">Python workers</text>")
+        body.contains(">Busy Rust slots<")
+            && body.contains(">Busy Python slots<")
             && body.contains("python, 1 slot, 1 run,")
             && body.contains("rust, 1 slot, 1 run,"),
         "timeline groups should identify the executing runtimes"
@@ -1661,8 +1656,8 @@ async fn test_timeline_workflow_type_filter() {
         .await
         .expect("workflow comparison body");
     assert!(
-        workflow_page.contains("Workflow Details")
-            && workflow_page.contains("Workflow Runs")
+        workflow_page.contains("Workflow runs")
+            && workflow_page.contains("Compared runs")
             && workflow_page.contains("workflow-selection-form"),
         "workflow detail should provide summary, paginated runs, and selection controls"
     );
@@ -1671,8 +1666,8 @@ async fn test_timeline_workflow_type_filter() {
         "workflow comparison should communicate its shared scale"
     );
     assert!(
-        workflow_page.contains("Run ID (Main Invocation ID)")
-            && workflow_page.contains(">Invocations<")
+        workflow_page.contains(&format!("href=\"/invocations/{}\"", grandparent_ids[0]))
+            && workflow_page.contains(">Show runs<")
             && workflow_page.contains("/invocations/timeline?"),
         "workflow runs should separate main invocation, run list, and timeline actions"
     );
@@ -1765,20 +1760,16 @@ async fn test_runners_page() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
     assert!(
-        body.contains("Active Runners"),
-        "should have Active Runners heading"
+        body.contains("<h1>Workers</h1>") && body.contains("0 workers, 0 slots"),
+        "should have its heading and say how many there are"
     );
     assert!(
-        body.contains("Total Runners"),
-        "should show Total Runners stat card"
+        body.contains("No worker gave a sign of life"),
+        "should say why the table is empty"
     );
     assert!(
-        body.contains("Heartbeat Timeout"),
-        "should show Heartbeat Timeout stat"
-    );
-    assert!(
-        body.contains("Runner Configuration"),
-        "should show Runner Configuration panel"
+        body.contains("Counts as dead after") && body.contains("5 min of silence"),
+        "should show the settings with readable units"
     );
 
     handle_keep_alive(server).await;
@@ -1908,7 +1899,7 @@ async fn test_workflow_comparison_pages() {
         .unwrap();
     assert_eq!(empty.matches("data-workflow-id=").count(), 10);
     assert!(
-        empty.contains("26.0s"),
+        empty.contains("26.0 s"),
         "root duration must follow status history, not DTO updated_at"
     );
     assert!(!empty.contains("class=\"workflow-comparison-run\""));
@@ -2001,14 +1992,14 @@ async fn test_static_css_served() {
     let client = server.client();
 
     let resp = client
-        .get(format!("{}/static/css/rustvello.css", server.url))
+        .get(format!("{}/static/css/dense.css", server.url))
         .send()
         .await
         .expect("static css request");
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("body");
     assert!(
-        body.contains("--nav-bg"),
+        body.contains("--link"),
         "should serve CSS with rustvello design variables"
     );
 
@@ -2229,7 +2220,9 @@ async fn test_read_only_monitor_refuses_writes_and_hides_purge() {
     assert!(settings.contains("Read-only monitor"), "says read-only");
     let home = page("/").await.expect("dashboard");
     let home = home.text().await.expect("html");
-    for body in [settings, home] {
+    let queues = page("/broker").await.expect("queues");
+    let queues = queues.text().await.expect("html");
+    for body in [settings, home, queues] {
         assert!(!body.contains("/purge"), "no purge button");
     }
 
@@ -2723,8 +2716,8 @@ async fn test_hierarchical_timeline() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.expect("runners body");
     assert!(
-        body.contains("Active Runners"),
-        "runners page should have table heading"
+        body.contains("Slots, and what they do"),
+        "the page of the workers should have its table"
     );
 
     // 7. EVERY history entry must have runner_id — no exceptions.
@@ -2983,7 +2976,7 @@ async fn test_no_unknown_workers_in_timeline() {
         "timeline should have a group per worker process"
     );
     assert_eq!(
-        body.matches("<span class=\"q w\">rust, ").count(),
+        body.matches("<div class=\"l\" title=\"rust, ").count(),
         groups,
         "every worker process should have a stored context"
     );
@@ -3073,24 +3066,24 @@ async fn test_runner_detail_page() {
 
     // Should show runner context sections
     assert!(
-        body.contains("Runner Context"),
-        "detail should show Runner Context card"
+        body.contains("Worker id") && body.contains("Process, thread"),
+        "detail should show the facts"
     );
     assert!(
         body.contains("Language") && body.contains("rust"),
         "detail should show runner language"
     );
     assert!(
-        body.contains("language-rust"),
+        body.contains("class=\"lang rust\""),
         "runner detail should use the Rust language badge"
     );
     assert!(
-        body.contains("Heartbeat Status"),
-        "detail should show Heartbeat Status card"
+        body.contains("Last sign of life") && body.contains("Answers"),
+        "detail should say whether it answers"
     );
     assert!(
-        body.contains("Atomic Service Status"),
-        "detail should show Atomic Service Status card"
+        body.contains("Its turns at the atomic service"),
+        "detail should show its rounds of the atomic service"
     );
     assert!(
         body.contains("PersistentTokioRunner"),
@@ -3117,8 +3110,8 @@ async fn test_runner_detail_with_parent() {
     let body = resp.text().await.expect("body");
 
     assert!(
-        body.contains("Parent Context"),
-        "worker detail should show Parent Context card"
+        body.contains("Its worker") && body.contains("Slot of test-host"),
+        "the page of a slot should name its worker"
     );
     assert!(
         body.contains("PersistentTokioRunner"),
@@ -3147,8 +3140,8 @@ async fn test_runner_detail_with_workers() {
     let body = resp.text().await.expect("body");
 
     assert!(
-        body.contains("Workers"),
-        "parent detail should show Workers section"
+        body.contains("1 of 1 answer"),
+        "parent detail should show its slots"
     );
     assert!(
         body.contains(&worker_id),

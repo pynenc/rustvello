@@ -43,7 +43,8 @@ struct SettingsTemplate {
     app_ids: Vec<String>,
     nav_path: &'static str,
     components: Vec<ComponentRow>,
-    groups: Vec<Group>,
+    /// The groups at the left and at the right.
+    sides: [Vec<Group>; 2],
     read_only: bool,
     tasks: usize,
     version: &'static str,
@@ -61,7 +62,7 @@ async fn settings(State(state): State<AppState>) -> AppResult<impl IntoResponse>
         app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "settings",
         components: components(&app, &health),
-        groups: groups(&app.config),
+        sides: sides(groups(&app.config)),
         read_only: state.read_only(),
         tasks: app.task_ids.len(),
         version: env!("CARGO_PKG_VERSION"),
@@ -143,6 +144,15 @@ fn list(values: &[String], none: &str) -> String {
     } else {
         values.join(", ")
     }
+}
+
+/// Two columns of about the same height: the components stand above the left one,
+/// the facts about the monitor above the right one.
+fn sides(groups: Vec<Group>) -> [Vec<Group>; 2] {
+    let (left, right) = groups
+        .into_iter()
+        .partition(|group| ["Workers", "Logs"].contains(&group.title));
+    [left, right]
 }
 
 fn groups(config: &AppConfig) -> Vec<Group> {
@@ -392,6 +402,14 @@ mod tests {
             .find(|setting| setting.option == option)
             .unwrap_or_else(|| panic!("no {option}"))
             .value
+    }
+
+    #[test]
+    fn both_sides_are_about_as_long() {
+        let [left, right] = sides(groups(&AppConfig::new("shop")));
+        let rows = |side: &[Group]| -> usize { side.iter().map(|g| g.settings.len()).sum() };
+        // Five components at the left, three facts at the right.
+        assert!((rows(&left) + 5).abs_diff(rows(&right) + 3) <= 1);
     }
 
     #[test]

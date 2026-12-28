@@ -126,7 +126,7 @@ pub fn waits(window: &RunWindow, filtered: bool) -> Waits {
         "nothing waited".to_owned()
     } else {
         format!(
-            "all reasons, peak {} at {}",
+            "peak {} at {}",
             all.peak,
             words::clock(all.peak_at, window.as_of())
         )
