@@ -413,7 +413,6 @@ async fn full_typed_lifecycle_greet() {
 #[rustvello::task(
     concurrency = "task",
     key_arguments = ["order_id"],
-    cache_results = true,
     on_concurrency_limit = "wait",
     max_retries = 5,
 )]
@@ -433,7 +432,6 @@ fn macro_all_config_attributes() {
     assert_eq!(config.max_retries, 5);
     assert_eq!(config.concurrency_control, ConcurrencyControlType::Task);
     assert_eq!(config.key_arguments, vec!["order_id"]);
-    assert!(config.cache_results);
     assert!(!config.is_workflow_task);
     assert_eq!(
         config.on_concurrency_limit,
@@ -448,7 +446,6 @@ fn macro_concurrency_none() {
     assert_eq!(config.concurrency_control, ConcurrencyControlType::None);
     // Other fields should be defaults
     assert_eq!(config.max_retries, 0);
-    assert!(!config.cache_results);
     assert!(config.key_arguments.is_empty());
     assert!(!config.is_workflow_task);
     assert_eq!(
@@ -845,7 +842,6 @@ fn resolve_task_config_per_task_overrides_defaults() {
         "my_func".to_string(),
         TaskConfigOverride {
             max_retries: Some(5),
-            cache_results: Some(true),
             ..Default::default()
         },
     );
@@ -863,7 +859,6 @@ fn resolve_task_config_per_task_overrides_defaults() {
     // The per-task override (5) should take precedence over the global default (10)
     let resolved = app.resolve_task_config(&TaskId::new("mod", "my_func"), &base);
     assert_eq!(resolved.max_retries, 5);
-    assert!(resolved.cache_results);
 }
 
 #[test]

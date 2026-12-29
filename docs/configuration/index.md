@@ -178,33 +178,30 @@ them in code.
 Per-task settings. Apply globally via `[task_defaults]` or per-task via `[tasks.<name>]`
 in a TOML file, or via env vars.
 
-| Field                        | Type                     | Default            | Description                                                                 |
-| ---------------------------- | ------------------------ | ------------------ | --------------------------------------------------------------------------- |
-| `max_retries`                | `u32`                    | `0`                | Maximum retry attempts on failure                                           |
-| `queue`                      | `String`                 | `"default"`        | Logical queue used for this task                                            |
-| `priority`                   | `f64`                    | `0.0`              | Priority within the queue, from `-100.0` through `100.0`                    |
-| `concurrency_control`        | `ConcurrencyControlType` | `Unlimited`        | Execution-time concurrency mode                                             |
-| `running_concurrency`        | `Option<u32>`            | `None` (unlimited) | Max simultaneous running instances                                          |
-| `key_arguments`              | `Vec<String>`            | `[]`               | Arg names used as the concurrency key for `Keys` mode                       |
-| `cache_results`              | `bool`                   | `false`            | Cache and return previous result for identical args                         |
-| `disable_cache_args`         | `Vec<String>`            | `[]`               | Args excluded from cache key computation                                    |
-| `retry_for_errors`           | `Vec<String>`            | `[]`               | Error type names that trigger a retry (exact names)                         |
-| `on_diff_non_key_args_raise` | `bool`                   | `false`            | Raise if a duplicate is found with different non-key args                   |
-| `is_workflow_task`           | `bool`                   | `false`            | Internal marker set by `#[rustvello::workflow]` or language adapters        |
-| `parallel_batch_size`        | `usize`                  | `100`              | Batch size used by `parallelize()`                                          |
-| `blocking`                   | `bool`                   | `false`            | Run on a blocking (OS) thread rather than Tokio                             |
-| `retry_delay_ms`             | `u64`                    | `0`                | First retry delay; `0` retries immediately (previous behaviour)             |
-| `retry_max_delay_ms`         | `u64`                    | `300000`           | Cap of the exponential retry delay, before jitter                           |
-| `retry_backoff`              | `f64`                    | `2.0`              | Delay growth factor per retry (values below `1.0` act as `1.0`)             |
-| `retry_jitter`               | `RetryJitter`            | `equal`            | `equal`, `full` or `none`                                                   |
-| `timeout_ms`                 | `Option<u64>`            | `None`             | Execution deadline of one attempt; `TaskTimeoutError` is raised in the body |
-| `retry_on_timeout`           | `bool`                   | `true`             | Whether a timed-out attempt may be retried                                  |
-| `timeout_grace_ms`           | `u64`                    | `10000`            | Time a body may run after its deadline before it is abandoned or killed     |
-| `max_recoveries`             | `Option<u32>`            | `None` (app value) | Recoveries after a dead worker; `0` runs the body at most once              |
-| `on_concurrency_limit`       | `OnConcurrencyLimit`     | `skip`             | A run refused by the limit: `skip` drops it, `wait` parks it                |
-| `rate_limit`                 | `Option<RateLimit>`      | `None`             | Most starts per period over all workers, for example `"10/m"`               |
-| `rate_limit_by`              | `RateLimitBy`            | `task`             | `task`: one limit; `keys`: one per value of `key_arguments`                 |
-| `rate_limit_burst`           | `Option<u32>`            | `None`             | Starts at once after a quiet time, 1 to 1000; `None`: one second's worth    |
+| Field                  | Type                     | Default            | Description                                                                 |
+| ---------------------- | ------------------------ | ------------------ | --------------------------------------------------------------------------- |
+| `max_retries`          | `u32`                    | `0`                | Maximum retry attempts on failure                                           |
+| `queue`                | `String`                 | `"default"`        | Logical queue used for this task                                            |
+| `priority`             | `f64`                    | `0.0`              | Priority within the queue, from `-100.0` through `100.0`                    |
+| `concurrency_control`  | `ConcurrencyControlType` | `Unlimited`        | Execution-time concurrency mode                                             |
+| `running_concurrency`  | `Option<u32>`            | `None` (unlimited) | Max simultaneous running instances                                          |
+| `key_arguments`        | `Vec<String>`            | `[]`               | Arg names used as the concurrency key for `Keys` mode                       |
+| `retry_for_errors`     | `Vec<String>`            | `[]`               | Error type names that trigger a retry (exact names)                         |
+| `is_workflow_task`     | `bool`                   | `false`            | Internal marker set by `#[rustvello::workflow]` or language adapters        |
+| `parallel_batch_size`  | `usize`                  | `100`              | Batch size used by `parallelize()`                                          |
+| `blocking`             | `bool`                   | `false`            | Run on a blocking (OS) thread rather than Tokio                             |
+| `retry_delay_ms`       | `u64`                    | `0`                | First retry delay; `0` retries immediately (previous behaviour)             |
+| `retry_max_delay_ms`   | `u64`                    | `300000`           | Cap of the exponential retry delay, before jitter                           |
+| `retry_backoff`        | `f64`                    | `2.0`              | Delay growth factor per retry (values below `1.0` act as `1.0`)             |
+| `retry_jitter`         | `RetryJitter`            | `equal`            | `equal`, `full` or `none`                                                   |
+| `timeout_ms`           | `Option<u64>`            | `None`             | Execution deadline of one attempt; `TaskTimeoutError` is raised in the body |
+| `retry_on_timeout`     | `bool`                   | `true`             | Whether a timed-out attempt may be retried                                  |
+| `timeout_grace_ms`     | `u64`                    | `10000`            | Time a body may run after its deadline before it is abandoned or killed     |
+| `max_recoveries`       | `Option<u32>`            | `None` (app value) | Recoveries after a dead worker; `0` runs the body at most once              |
+| `on_concurrency_limit` | `OnConcurrencyLimit`     | `skip`             | A run refused by the limit: `skip` drops it, `wait` parks it                |
+| `rate_limit`           | `Option<RateLimit>`      | `None`             | Most starts per period over all workers, for example `"10/m"`               |
+| `rate_limit_by`        | `RateLimitBy`            | `task`             | `task`: one limit; `keys`: one per value of `key_arguments`                 |
+| `rate_limit_burst`     | `Option<u32>`            | `None`             | Starts at once after a quiet time, 1 to 1000; `None`: one second's worth    |
 
 Retry delays are stored in the backend, not slept in a worker; see
 {doc}`../retries-timeouts-cancellation` for the backoff formula, per-backend
@@ -402,8 +399,6 @@ SCREAMING_SNAKE_CASE:
 RUSTVELLO__APP_ID=my-app
 RUSTVELLO__MAX_PENDING_SECONDS=600
 RUSTVELLO__HEARTBEAT_INTERVAL_SECONDS=15
-RUSTVELLO__REDIS_URL=redis://localhost:6379
-RUSTVELLO__DB_PATH=./tasks.db
 ```
 
 Per-task overrides use the pattern `RUSTVELLO__TASK__<TASK_NAME>__<FIELD>`:
@@ -460,7 +455,6 @@ concurrency_control = "arguments"
 [tasks.send_welcome_email]
 concurrency_control = "keys"
 key_arguments = ["user_id"]
-cache_results = true
 ```
 
 Load with the builder:
@@ -476,29 +470,23 @@ let app = Rustvello::builder()
 
 ## Backend Connection Settings
 
-Backend-specific URLs and paths are set via builder methods or environment variables:
+The program chooses its backend in the builder. There is no environment variable for
+it: read the address from wherever you keep it.
 
 ````{tab} SQLite
 ```rust
-// Programmatic
-Rustvello::builder().db_path("./tasks.db").build().await?;
-```
-```bash
-# Environment
-RUSTVELLO__DB_PATH=./tasks.db rustvello run
+Rustvello::builder().sqlite("./tasks.db", "my-app").build().await?;
 ```
 ````
 
 ````{tab} Redis
 ```rust
-// Programmatic
-Rustvello::builder().redis_url("redis://localhost:6379").build().await?;
-```
-```bash
-# Environment
-RUSTVELLO__REDIS_URL=redis://prod-redis:6379 rustvello run
+let url = std::env::var("REDIS_URL").expect("REDIS_URL is not set");
+Rustvello::builder().redis(&url, "my-app").build().await?;
 ```
 ````
+
+The second value is the app ID. Every process of one application must use the same one.
 
 ---
 

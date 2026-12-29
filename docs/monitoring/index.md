@@ -496,10 +496,10 @@ configuration, and integration with ELK/Datadog/Loki — see {doc}`logging`.
 
 ### Quick Setup
 
-For the Rust CLI:
+For a Rust worker:
 
 ```bash
-RUST_LOG=info rustvello run --app-id my-app
+RUST_LOG=info cargo run --bin worker
 ```
 
 For Python/pynenc:

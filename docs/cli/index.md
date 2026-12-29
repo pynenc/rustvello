@@ -1,7 +1,7 @@
 # Rustvello CLI
 
-The `rustvello` binary provides command-line utilities for running workers, inspecting
-invocations, and managing application data.
+The `rustvello` program shows and changes what a SQLite database holds: runs, their
+history, signals and queued work.
 
 ## Installation
 
@@ -11,41 +11,9 @@ cargo install rustvello-cli
 
 ## Commands
 
-### `run` — Start a Worker
-
-Start a `TaskRunner` that processes queued invocations:
-
-```bash
-rustvello run [OPTIONS]
-```
-
-| Option                 | Description                       | Default       |
-| ---------------------- | --------------------------------- | ------------- |
-| `-a, --app-id <ID>`    | Application ID                    | `rustvello`   |
-| `-d, --db-path <PATH>` | SQLite database path              | _(in-memory)_ |
-| `-c, --config <FILE>`  | TOML configuration file           | —             |
-| `--memory`             | Force in-memory backends          | —             |
-| `--idle-sleep-ms <MS>` | Worker idle sleep in milliseconds | `100`         |
-
-**Examples:**
-
-```bash
-# Development — in-memory backends
-rustvello run --memory
-
-# Single-host production — SQLite persistence
-rustvello run --app-id my-app --db-path ./tasks.db
-
-# From config file (Redis, Postgres, etc.)
-rustvello run --config config.toml
-```
-
-Tasks are discovered from `#[rustvello::task]` and `#[rustvello::workflow]`
-registrations linked into the binary through `inventory`. The CLI does not scan
-Rust or Python files for an application object. `--app-id` selects the logical
-application namespace; it is not an import path.
-
----
+There is no command that starts a worker: a worker needs your tasks compiled in. For Rust,
+start it from your own program ({doc}`../getting_started`, step 4). For Python, use the
+[launcher](#python-worker-launcher) below.
 
 ### `status` — Check Invocation Status
 
@@ -140,6 +108,7 @@ rustvello list [OPTIONS]
 | ----------------------- | ----------------------------------------------------------------------------------------------- |
 | `-s, --status <STATUS>` | Filter by status: `REGISTERED`, `PENDING`, `RUNNING`, `SUCCESS`, `FAILED`, `RETRY`, `CANCELLED` |
 | `-t, --task <TASK_ID>`  | Filter by task ID (format: `module.name`)                                                       |
+| `-a, --app-id <ID>`     | Application namespace (default `rustvello`)                                                     |
 | `-d, --db-path <PATH>`  | SQLite database path                                                                            |
 
 **Example:**
@@ -157,13 +126,14 @@ rustvello list --task my_crate.process_order --db-path ./tasks.db
 rustvello purge [OPTIONS]
 ```
 
-| Option                 | Description              |
-| ---------------------- | ------------------------ |
-| `-d, --db-path <PATH>` | SQLite database path     |
-| `-y, --yes`            | Skip confirmation prompt |
+| Option                 | Description                                 |
+| ---------------------- | ------------------------------------------- |
+| `-a, --app-id <ID>`    | Application namespace (default `rustvello`) |
+| `-d, --db-path <PATH>` | SQLite database path                        |
+| `-y, --yes`            | Skip confirmation prompt                    |
 
 ```{warning}
-`purge` deletes all broker queues, invocations, results, and heartbeat records.
+`purge` deletes all of one application: broker queues, invocations, results, and heartbeat records.
 This action is irreversible.
 ```
 
@@ -190,7 +160,7 @@ rustvello config [OPTIONS]
 | `-c, --config <FILE>` | TOML configuration file |
 | `-a, --app-id <ID>`   | Application ID          |
 
-Prints the resolved `AppConfig` as TOML, merging all sources (file, env, defaults).
+Prints the resolved `AppConfig`, merging all sources (file, env, defaults).
 Useful for debugging configuration priority issues.
 
 ---
@@ -248,15 +218,7 @@ Exits `1` when a backend refuses the monitor's credentials, unless `--no-check`.
 
 ## Environment Variables
 
-The `run` and `config` commands load `RUSTVELLO__*` application configuration
-through `RustvelloBuilder::from_env()`. Command-only flags such as `--db-path`
-and `--yes` remain CLI arguments:
-
-```bash
-export RUSTVELLO__APP_ID=my-app
-export RUSTVELLO__DB_PATH=./tasks.db
-
-rustvello run   # picks up env vars automatically
-```
+The `config` command reads the `RUSTVELLO__*` variables, as `RustvelloBuilder::from_env()`
+does in a program. The other commands take only their options.
 
 See {doc}`../configuration/index` for the full environment variable reference.

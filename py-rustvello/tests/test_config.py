@@ -9,7 +9,6 @@ class TestTaskConfig:
     def test_defaults(self):
         cfg = TaskConfig()
         assert cfg.max_retries == 0
-        assert cfg.cache_results is False
         assert cfg.running_concurrency is None
         assert cfg.queue == "default"
         assert cfg.priority == 0.0
@@ -19,12 +18,10 @@ class TestTaskConfig:
             max_retries=3,
             concurrency_control="task",
             running_concurrency=5,
-            cache_results=True,
             queue="critical",
             priority=12.5,
         )
         assert cfg.max_retries == 3
-        assert cfg.cache_results is True
         assert cfg.running_concurrency == 5
         assert cfg.queue == "critical"
         assert cfg.priority == 12.5
@@ -39,10 +36,9 @@ class TestTaskConfig:
             TaskConfig(concurrency_control="invalid")
 
     def test_repr(self):
-        cfg = TaskConfig(max_retries=2, cache_results=True)
+        cfg = TaskConfig(max_retries=2)
         r = repr(cfg)
         assert "max_retries=2" in r
-        assert "cache_results=true" in r
 
 
 class TestAppConfig:

@@ -12,6 +12,12 @@ readme.workspace = true
 keywords = ["task-queue", "distributed", "workflow", "cli", "celery"]
 categories = ["command-line-utilities", "asynchronous"]
 
+# No docs: the library crate has the same name.
+[[bin]]
+name = "rustvello"
+path = "src/main.rs"
+doc = false
+
 [dependencies]
 rustvello = { workspace = true, features = ["full"] }
 rustvello-core = { workspace = true }

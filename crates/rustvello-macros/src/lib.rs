@@ -88,10 +88,7 @@ use syn::{
 /// | `module`        | `&str`     | Override module in TaskId                        |
 /// | `concurrency`   | `&str`     | Concurrency control: "unlimited"|"task"|"argument"|"none" |
 /// | `key_arguments` | `[&str]`   | Parameter names used as concurrency keys        |
-/// | `cache_results` | `bool`     | Cache results for identical arguments            |
-/// | `disable_cache_args` | `[&str]` | Arg names to exclude from cache key          |
 /// | `retry_for_errors` | `[&str]` | Error type names that trigger retries            |
-/// | `on_diff_non_key_args_raise` | `bool` | Raise on non-key arg mismatch          |
 /// | `parallel_batch_size` | `usize` | Batch size for parallelize()                   |
 /// | `blocking`      | `bool`     | Run on a blocking thread                         |
 /// | `queue`         | `&str`     | Logical broker queue                             |
@@ -146,10 +143,7 @@ struct TaskAttrs {
     module: Option<String>,
     concurrency: Option<String>,
     key_arguments: Option<Vec<String>>,
-    cache_results: Option<bool>,
-    disable_cache_args: Option<Vec<String>>,
     retry_for_errors: Option<Vec<String>>,
-    on_diff_non_key_args_raise: Option<bool>,
     parallel_batch_size: Option<usize>,
     blocking: Option<bool>,
     queue: Option<String>,
@@ -186,10 +180,7 @@ impl Parse for TaskAttrs {
         let mut module = None;
         let mut concurrency = None;
         let mut key_arguments = None;
-        let mut cache_results = None;
-        let mut disable_cache_args = None;
         let mut retry_for_errors = None;
-        let mut on_diff_non_key_args_raise = None;
         let mut parallel_batch_size = None;
         let mut blocking = None;
         let mut queue = None;
@@ -240,11 +231,6 @@ impl Parse for TaskAttrs {
                         Punctuated::parse_terminated(&content)?;
                     key_arguments = Some(items.iter().map(LitStr::value).collect());
                 }
-                "cache_results" => {
-                    check_dup!(cache_results);
-                    let lit: LitBool = input.parse()?;
-                    cache_results = Some(lit.value());
-                }
                 "blocking" => {
                     check_dup!(blocking);
                     let lit: LitBool = input.parse()?;
@@ -278,14 +264,6 @@ impl Parse for TaskAttrs {
                     }
                     priority = Some(value);
                 }
-                "disable_cache_args" => {
-                    check_dup!(disable_cache_args);
-                    let content;
-                    syn::bracketed!(content in input);
-                    let items: Punctuated<LitStr, Token![,]> =
-                        Punctuated::parse_terminated(&content)?;
-                    disable_cache_args = Some(items.iter().map(LitStr::value).collect());
-                }
                 "retry_for_errors" => {
                     check_dup!(retry_for_errors);
                     let content;
@@ -293,11 +271,6 @@ impl Parse for TaskAttrs {
                     let items: Punctuated<LitStr, Token![,]> =
                         Punctuated::parse_terminated(&content)?;
                     retry_for_errors = Some(items.iter().map(LitStr::value).collect());
-                }
-                "on_diff_non_key_args_raise" => {
-                    check_dup!(on_diff_non_key_args_raise);
-                    let lit: LitBool = input.parse()?;
-                    on_diff_non_key_args_raise = Some(lit.value());
                 }
                 "parallel_batch_size" => {
                     check_dup!(parallel_batch_size);
@@ -406,10 +379,7 @@ impl Parse for TaskAttrs {
                         "module",
                         "concurrency",
                         "key_arguments",
-                        "cache_results",
-                        "disable_cache_args",
                         "retry_for_errors",
-                        "on_diff_non_key_args_raise",
                         "parallel_batch_size",
                         "blocking",
                         "queue",
@@ -465,10 +435,7 @@ impl Parse for TaskAttrs {
             module,
             concurrency,
             key_arguments,
-            cache_results,
-            disable_cache_args,
             retry_for_errors,
-            on_diff_non_key_args_raise,
             parallel_batch_size,
             blocking,
             queue,
@@ -678,7 +645,7 @@ fn validate_function(func: &ItemFn) -> syn::Result<()> {
     Ok(())
 }
 
-/// Validate key_arguments and disable_cache_args against actual function parameters.
+/// Validate key_arguments against actual function parameters.
 fn validate_attrs_against_params(attrs: &TaskAttrs, func: &ItemFn) -> syn::Result<()> {
     let param_name_strs: Vec<String> = extract_params(func)?
         .iter()
@@ -700,20 +667,6 @@ fn validate_attrs_against_params(attrs: &TaskAttrs, func: &ItemFn) -> syn::Resul
         }
     }
 
-    if let Some(ref args) = attrs.disable_cache_args {
-        for arg in args {
-            if !param_name_strs.contains(arg) {
-                return Err(syn::Error::new(
-                    func.sig.ident.span(),
-                    format!(
-                        "disable_cache_args entry `{arg}` does not match any function parameter. \
-                         Valid parameters: {}",
-                        param_name_strs.join(", ")
-                    ),
-                ));
-            }
-        }
-    }
     validate_rate(attrs).map_err(|error| syn::Error::new(func.sig.ident.span(), error))
 }
 
@@ -972,10 +925,6 @@ fn build_config(
         });
     }
 
-    if let Some(cache) = attrs.cache_results {
-        setters.push(quote! { config.cache_results = #cache; });
-    }
-
     if let Some(blocking) = attrs.blocking {
         setters.push(quote! { config.blocking = #blocking; });
     }
@@ -998,20 +947,10 @@ fn build_config(
         });
     }
 
-    if let Some(ref args) = attrs.disable_cache_args {
-        setters.push(quote! {
-            config.disable_cache_args = vec![#(#args.to_string()),*];
-        });
-    }
-
     if let Some(ref errors) = attrs.retry_for_errors {
         setters.push(quote! {
             config.retry_for_errors = vec![#(#errors.to_string()),*];
         });
-    }
-
-    if let Some(raise) = attrs.on_diff_non_key_args_raise {
-        setters.push(quote! { config.on_diff_non_key_args_raise = #raise; });
     }
 
     if let Some(batch) = attrs.parallel_batch_size {

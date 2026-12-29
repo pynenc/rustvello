@@ -63,7 +63,7 @@ repos:
         language: system
         files: '(\.md|llms\.txt)$'
       - id: doc-versions
-        name: Cargo snippets in the docs name the current version
+        name: Install lines in the docs name the current version
         entry: python3 scripts/check_doc_versions.py
         language: system
         files: '(\.md|llms\.txt|^Cargo\.toml)$'

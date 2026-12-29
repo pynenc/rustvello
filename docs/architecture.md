@@ -85,7 +85,7 @@ rustvello                     Application layer — RustvelloApp, RustvelloBuild
     │
     ├── rustvello-python      PyO3 #[pyclass] wrappers (Rust → Python bridge)
     │
-    └── rustvello-cli         CLI binary (rustvello run / status / list / purge / info / config)
+    └── rustvello-cli         CLI binary (rustvello status / list / purge / info / config)
 
 py-rustvello/ (Python wheel — cdylib built with maturin)
     └── rustvello Python package — exposes PyO3-wrapped Rust backends
@@ -231,11 +231,11 @@ Mermaid source: [`_static/invocation-status-fsm.mmd`](_static/invocation-status-
 
 ### Configuration
 
-| Struct          | Key Fields                                                                                                                                              |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AppConfig`     | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`    |
-| `TaskConfig`    | `max_retries`, `concurrency_control`, `running_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `on_concurrency_limit`, `rate_limit` |
-| `PayloadConfig` | `inline_threshold`, `max_payload_size`, `cache_bytes`, `compression_level`, `sweep_grace_secs` (see {doc}`payloads`)                                    |
+| Struct          | Key Fields                                                                                                                                           |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AppConfig`     | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds` |
+| `TaskConfig`    | `max_retries`, `concurrency_control`, `running_concurrency`, `key_arguments`, `is_workflow_task`, `on_concurrency_limit`, `rate_limit`               |
+| `PayloadConfig` | `inline_threshold`, `max_payload_size`, `cache_bytes`, `compression_level`, `sweep_grace_secs` (see {doc}`payloads`)                                 |
 
 ---
 
@@ -449,7 +449,6 @@ Supported attributes:
 | `module`               | `&str`   | Override the module component of `TaskId`                            |
 | `concurrency`          | `&str`   | `"unlimited"` \| `"task"` \| `"argument"` \| `"none"`                |
 | `key_arguments`        | `[&str]` | Argument names used as concurrency key                               |
-| `cache_results`        | `bool`   | Cache results for identical args                                     |
 | `is_workflow_task`     | `bool`   | Workflow marker set by the workflow macro or adapters                |
 | `blocking`             | `bool`   | Move potentially blocking synchronous work off Tokio runtime threads |
 | `on_concurrency_limit` | `&str`   | `"skip"` (default) or `"wait"`; see {doc}`configuration/index`       |

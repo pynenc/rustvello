@@ -265,15 +265,8 @@ pub struct TaskConfig {
     pub concurrency_control: ConcurrencyControlType,
     /// Maximum number of concurrent invocations (when using Task concurrency)
     pub running_concurrency: Option<u32>,
-    /// Whether to cache results for identical arguments
-    pub cache_results: bool,
     /// Parameter names used as concurrency keys (when using Task concurrency)
     pub key_arguments: Vec<String>,
-    /// Argument names to exclude from cache key computation
-    pub disable_cache_args: Vec<String>,
-    /// Raise an error when a call with matching key args but different
-    /// non-key args is registered (prevents silent overwrites)
-    pub on_diff_non_key_args_raise: bool,
     /// Batch size for `parallelize()` — how many calls to submit at once
     pub parallel_batch_size: usize,
     /// Whether this task explicitly defines a workflow or sub-workflow root.
@@ -410,10 +403,7 @@ impl Default for TaskConfig {
             retry_for_errors: Vec::new(),
             concurrency_control: ConcurrencyControlType::Unlimited,
             running_concurrency: None,
-            cache_results: false,
             key_arguments: Vec::new(),
-            disable_cache_args: Vec::new(),
-            on_diff_non_key_args_raise: false,
             parallel_batch_size: 100,
             is_workflow_task: false,
             blocking: false,
@@ -712,7 +702,6 @@ mod tests {
         assert_eq!(tc.max_retries, 0);
         assert_eq!(tc.concurrency_control, ConcurrencyControlType::Unlimited);
         assert!(tc.running_concurrency.is_none());
-        assert!(!tc.cache_results);
         assert!(tc.key_arguments.is_empty());
         assert!(!tc.is_workflow_task);
         assert_eq!(tc.on_concurrency_limit, OnConcurrencyLimit::Skip);
@@ -771,10 +760,7 @@ mod tests {
             retry_for_errors: vec!["TimeoutError".to_string()],
             concurrency_control: ConcurrencyControlType::Task,
             running_concurrency: Some(5),
-            cache_results: true,
             key_arguments: vec!["order_id".to_string()],
-            disable_cache_args: vec!["timestamp".to_string()],
-            on_diff_non_key_args_raise: true,
             parallel_batch_size: 50,
             is_workflow_task: true,
             blocking: false,
@@ -798,7 +784,6 @@ mod tests {
         assert_eq!(back.max_retries, 3);
         assert_eq!(back.concurrency_control, ConcurrencyControlType::Task);
         assert_eq!(back.running_concurrency, Some(5));
-        assert!(back.cache_results);
         assert_eq!(back.key_arguments, vec!["order_id"]);
         assert!(back.is_workflow_task);
         assert_eq!(back.on_concurrency_limit, OnConcurrencyLimit::Wait);

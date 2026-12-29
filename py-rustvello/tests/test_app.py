@@ -38,7 +38,7 @@ class TestRustvelloApp:
 
     def test_register_with_task_config(self):
         app = Rustvello()
-        cfg = TaskConfig(max_retries=3, cache_results=True)
+        cfg = TaskConfig(max_retries=3)
         app.register_task("mod", "fn", lambda args: "ok", config=cfg)
         inv_id = app.submit("mod", "fn")
         status = app.get_status(inv_id)

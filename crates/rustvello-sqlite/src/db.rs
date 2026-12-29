@@ -142,6 +142,15 @@ impl Database {
                 message: "SQLite busy timeout must be in (0, 60s]".into(),
             });
         }
+        // SQLite's own name for a database without a file. The app ID goes into the
+        // file name, so it would become a real file called `:memory:_<app_id>`.
+        if path.as_ref() == Path::new(":memory:") {
+            return Err(RustvelloError::Configuration {
+                message: "SQLite needs a file that every process can open, not \":memory:\"; use \
+                          the memory backend for a single process"
+                    .into(),
+            });
+        }
         // Lowercase avoids app aliases on case-insensitive local filesystems.
         if app_id.is_empty()
             || app_id.len() > 64

@@ -289,7 +289,7 @@ class TestTriggerBuilder:
         assert app.queue_depth("packing") == 1
         assert app.queue_depth("default") == 0
 
-    @pytest.mark.parametrize("option", ["max_retries", "cache_results"])
+    @pytest.mark.parametrize("option", ["max_retries", "timeout"])
     def test_foreign_task_refuses_what_the_other_side_decides(self, sync_app: App, option: str) -> None:
         with pytest.raises(TypeError, match=option):
             sync_app.foreign_task(TaskLanguage.Rust, module="rust_side", **{option: 1})

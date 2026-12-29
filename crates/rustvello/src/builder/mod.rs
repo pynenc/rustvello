@@ -538,9 +538,6 @@ pub(super) fn parse_task_config_override(
             o.running_concurrency = Some(Some(n));
         }
     }
-    if let Some(toml::Value::Boolean(v)) = table.get("cache_results") {
-        o.cache_results = Some(*v);
-    }
     if let Some(toml::Value::Array(arr)) = table.get("key_arguments") {
         let keys: Vec<String> = arr
             .iter()
@@ -564,18 +561,6 @@ pub(super) fn parse_task_config_override(
         if !errs.is_empty() {
             o.retry_for_errors = Some(errs);
         }
-    }
-    if let Some(toml::Value::Array(arr)) = table.get("disable_cache_args") {
-        let args: Vec<String> = arr
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-        if !args.is_empty() {
-            o.disable_cache_args = Some(args);
-        }
-    }
-    if let Some(toml::Value::Boolean(v)) = table.get("on_diff_non_key_args_raise") {
-        o.on_diff_non_key_args_raise = Some(*v);
     }
     if let Some(toml::Value::Integer(v)) = table.get("parallel_batch_size") {
         if let Ok(n) = usize::try_from(*v) {

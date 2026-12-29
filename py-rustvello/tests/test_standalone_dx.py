@@ -36,7 +36,7 @@ class TestDecorator:
         """@app.task(max_retries=3) returns a TaskHandle."""
         from rustvello.app import TaskHandle
 
-        @sync_app.task(max_retries=3, cache_results=True)
+        @sync_app.task(max_retries=3)
         def resilient(x: int) -> int:
             return x + 1
 
@@ -55,14 +55,13 @@ class TestDecorator:
         key = f"{serial._language}::{serial._module}.{serial._name}"
         assert sync_app._task_configs[key]["running_concurrency"] == 1
 
-    def test_runner_config_retains_retry_and_cache_settings(self, sync_app: App) -> None:
-        @sync_app.task(max_retries=3, cache_results=True)
+    def test_runner_config_retains_retry_settings(self, sync_app: App) -> None:
+        @sync_app.task(max_retries=3)
         def configured(x: int) -> int:
             return x
 
         key = f"{configured._language}::{configured._module}.{configured._name}"
         assert sync_app._task_configs[key]["max_retries"] == 3
-        assert sync_app._task_configs[key]["cache_results"] is True
 
     def test_async_task_is_awaited(self, sync_app: App) -> None:
         """``async def`` tasks are accepted; dev mode awaits the coroutine inline."""

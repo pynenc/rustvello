@@ -694,6 +694,15 @@ fn unavailable_local_backend_fails_visibly() {
 }
 
 #[test]
+fn sqlite_refuses_a_path_that_is_not_a_file() {
+    let error = rustvello_sqlite::db::Database::open(":memory:", "app")
+        .err()
+        .map(|error| error.to_string());
+    assert!(error.is_some_and(|text| text.contains("memory backend")));
+    assert!(!std::path::Path::new(":memory:_app").exists());
+}
+
+#[test]
 fn sqlite_rejects_unsafe_or_aliasing_app_ids_before_file_creation() {
     let fixture = Fixture::new();
     for id in [
