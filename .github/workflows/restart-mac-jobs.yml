@@ -1,0 +1,32 @@
+# GitHub cancels a job that got no macOS machine in about 15 minutes, and the run
+# ends there until someone restarts it. This does it, up to ten times. A release
+# needs it most: the wheel for Macs is built after the merge.
+name: Restart jobs that got no Mac
+
+on:
+  workflow_run:
+    workflows: [Mac tests, Release Python]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  restart:
+    name: Restart
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 10
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Restart the jobs that got no machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: bash scripts/restart_mac_jobs.sh "$RUN" "$ATTEMPT"

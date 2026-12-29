@@ -449,10 +449,9 @@ jobs:
     permissions:
       actions: read
     steps:
-      # A job that gets no macOS machine is cancelled after about 15 minutes and
-      # Main CI ends as failed, until someone re-runs that job. So: any job that
-      # really failed ends the wait, only cancelled jobs keep it waiting for the
-      # re-run, and nothing but a Main CI that passed lets the build through.
+      # Any job that really failed ends the wait, only cancelled jobs keep it
+      # waiting for a re-run, and nothing but a Main CI that passed lets the build
+      # through. The macOS tests are not in Main CI, so this never waits for them.
       - name: Wait for Main CI on this commit
         env:
           GH_TOKEN: ${{ github.token }}

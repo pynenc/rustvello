@@ -21,11 +21,8 @@ def macos(monkeypatch: pytest.MonkeyPatch):
 
     def versions(changed: list[str]) -> list[str]:
         found = ci_matrix.outputs(VERSIONS, changed=changed)
-        cells = json.loads(found["matrix"])["include"]
-        assert [c["python-version"] for c in cells if c["os"] == ci_matrix.LINUX] == VERSIONS
-        on_macos = [c["python-version"] for c in cells if c["os"] == ci_matrix.MACOS]
-        assert (ci_matrix.MACOS in json.loads(found["systems"])) == bool(on_macos)
-        return on_macos
+        assert json.loads(found["linux"]) == VERSIONS
+        return json.loads(found["macos"])
 
     return versions
 

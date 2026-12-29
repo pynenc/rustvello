@@ -1,3 +1,5 @@
+# Everything a merge or a release waits for, on Linux. The same tests on macOS are
+# in mac-tests.yml: those machines are scarce, and 0.20.0 waited 1 h 40 min for one.
 name: Main CI
 
 on:
@@ -7,8 +9,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
-# A new push to a pull request cancels its older run: macOS runners are the
-# scarce resource, and a superseded run would hold them for 30+ minutes.
+# A new push to a pull request cancels its older run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -18,8 +19,7 @@ jobs:
     name: Read supported Python versions
     runs-on: ubuntu-latest
     outputs:
-      systems: ${{ steps.versions.outputs.systems }}
-      matrix: ${{ steps.versions.outputs.matrix }}
+      linux: ${{ steps.versions.outputs.linux }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -29,24 +29,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Every supported Python on Ubuntu. macOS runners are scarce: the oldest and
-      # newest, none on a pull request that changes only text (scripts/ci_matrix.py).
-      # If the changed files cannot be read, macOS runs.
-      - name: Choose the systems and Python versions
+      - name: Read the Python versions
         id: versions
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PULL_REQUEST: ${{ github.event.pull_request.number }}
-        run: |
-          changed="$RUNNER_TEMP/changed.txt"
-          if [ -n "$PULL_REQUEST" ]; then
-            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
-              --jq '.[] | .filename, (.previous_filename // empty)' > "$changed.part" \
-              && mv "$changed.part" "$changed" || echo "::warning::could not list the changed files"
-            python scripts/ci_matrix.py --changed "$changed" >> "$GITHUB_OUTPUT"
-          else
-            python scripts/ci_matrix.py >> "$GITHUB_OUTPUT"
-          fi
+        run: python scripts/ci_matrix.py >> "$GITHUB_OUTPUT"
 
   quality:
     name: Code quality (lint, format, clippy)
@@ -89,16 +74,10 @@ jobs:
       - name: Run code quality checks
         run: make check
 
-  # The Rust workspace does not depend on the Python version: test it once
-  # per system instead of once per matrix cell.
+  # The Rust workspace does not depend on the Python version: test it once.
   rust-tests:
-    name: Rust tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    needs: python-compatibility
-    strategy:
-      matrix:
-        os: ${{ fromJSON(needs.python-compatibility.outputs.systems) }}
-      fail-fast: false
+    name: Rust tests (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -125,17 +104,16 @@ jobs:
       # Fault suites kill SQLite processes; Linux is enough, the release gate
       # runs them again before a release.
       - name: Run the fault-injection suites
-        if: ${{ matrix.os == 'ubuntu-24.04' }}
         run: make test-fault
 
   python-tests:
-    name: Python tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: Python tests (ubuntu-24.04, Python ${{ matrix.python-version }})
+    # A runner image setup-python fully supports for every declared Python version.
+    runs-on: ubuntu-24.04
     needs: python-compatibility
     strategy:
-      # ubuntu-24.04: a runner image setup-python fully supports for every
-      # declared Python version.
-      matrix: ${{ fromJSON(needs.python-compatibility.outputs.matrix) }}
+      matrix:
+        python-version: ${{ fromJSON(needs.python-compatibility.outputs.linux) }}
       fail-fast: false
     env:
       # Otherwise uv takes the version in .python-version for every job.
@@ -176,13 +154,13 @@ jobs:
       - name: Run the Python tests
         run: make test-python-only
 
-      - name: An older worker on the same queue (Python 3.12 on Ubuntu only)
-        if: ${{ matrix.python-version == '3.12' && matrix.os == 'ubuntu-24.04' }}
+      - name: An older worker on the same queue (Python 3.12 only)
+        if: ${{ matrix.python-version == '3.12' }}
         run: make test-mixed-versions
 
-      - name: Upload coverage reports to Codecov (Python 3.12 on Ubuntu only)
+      - name: Upload coverage reports to Codecov (Python 3.12 only)
         uses: codecov/codecov-action@v7
-        if: ${{ matrix.python-version == '3.12' && matrix.os == 'ubuntu-24.04' }}
+        if: ${{ matrix.python-version == '3.12' }}
 
   check-docs:
     name: Documentation build
