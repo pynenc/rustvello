@@ -2,6 +2,42 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
+## 0.21.0 - 2026-12-29
+
+Settings that did nothing are gone, and wrong ones are refused at the start.
+No stored data has to be migrated.
+
+### Removed
+
+- **`registration_concurrency` and `submit_with_cc`** (Rust). They looked for a waiting run and then
+  submitted, in two steps on every backend, so two callers at the same moment could both submit. Use
+  an idempotency key: it allows one run per key on every backend.
+- **`max_retries` and `cache_results` of `foreign_task`** (Python). They had no effect. Set them on the
+  function that has the code.
+
+### Changed
+
+- **`runner_dead_after_seconds` must be at least two heartbeats.** With less, living workers counted
+  as dead and their runs started a second time. The error names both settings.
+- **`App(backend="rabbitmq")`** (Python) now says to use `broker="rabbitmq"`, and with which backends.
+- **Workflows with `workflow_root()` run in synchronous dev mode** (Python). Sleeps end at once, and
+  `wait_signal` is a clear error.
+
+### Fixed
+
+- A worker that lost its run no longer starts it, and no longer replaces the retry data of the new
+  worker. A very short gap between check and write remains.
+- Two workers that take back the same run at the same moment no longer log an error.
+- The first connection to MongoDB creates all indexes of a collection with one command, which is
+  faster on slow disks.
+
+### Tests and docs
+
+- Python tasks now run in the checks on MongoDB, alone and with RabbitMQ (`make test-python-services`).
+- `make monitor-demo` keeps its data in a temporary SQLite file, so no run is lost when its worker dies.
+- The FAQ no longer recommends RabbitMQ for speed, which was never measured, and names the Python
+  backends correctly.
+
 ## 0.20.0 - 2026-12-28
 
 A new monitor: it says what is wrong, what waits and why, on pages that show much more at once.

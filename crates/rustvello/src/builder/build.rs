@@ -95,6 +95,11 @@ impl RustvelloBuilder {
                 message: "recovery_check_interval_seconds must be > 0".into(),
             });
         }
+        config
+            .check_heartbeat()
+            .map_err(|error| RustvelloError::Configuration {
+                message: error.to_string(),
+            })?;
 
         // Materialise the preset (if any) into concrete backend objects.
         let preset_backends = self.resolve_preset().await?;

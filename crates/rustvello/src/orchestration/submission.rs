@@ -12,13 +12,11 @@ use rustvello_core::publication::{PublicationRoute, SubmissionPublication, MAX_S
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_core::steps::StepSlot;
 use rustvello_core::workflow::WorkflowRoot;
-use rustvello_proto::call::{CallDTO, SerializedArguments};
+use rustvello_proto::call::CallDTO;
 use rustvello_proto::config::AppConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
-use rustvello_proto::status::{
-    ConcurrencyControlType, InvocationStatus, InvocationStatusRecord, ALL_STATUSES,
-};
+use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::task_catalog::TaskCatalog;
 
@@ -31,85 +29,7 @@ struct PreparedSubmission {
 }
 
 impl Orchestrator {
-    pub(crate) async fn submit_with_registration_control(
-        &self,
-        app_config: &AppConfig,
-        task_catalog: &TaskCatalog,
-        task_id: &TaskId,
-        args: SerializedArguments,
-    ) -> RustvelloResult<InvocationId> {
-        let task = task_catalog
-            .get(task_id)
-            .ok_or_else(|| RustvelloError::TaskNotRegistered {
-                task_id: task_id.clone(),
-            })?;
-        let config = task_catalog.resolve_config(app_config, task_id, task.config());
-
-        if config.registration_concurrency != ConcurrencyControlType::Unlimited {
-            let non_terminal: Vec<_> = ALL_STATUSES
-                .iter()
-                .copied()
-                .filter(|status| !status.is_terminal())
-                .collect();
-            let requested_key = crate::task_config::concurrency_arguments(
-                config.registration_concurrency,
-                &config.key_arguments,
-                &args,
-            );
-            // Compare digests: a stored value equals its inline text.
-            let requested_key = requested_key
-                .as_ref()
-                .map(SerializedArguments::cc_arg_pairs);
-
-            for invocation_id in self
-                .backends
-                .invocation_control
-                .get_existing_invocations(task_id, None, &non_terminal)
-                .await?
-            {
-                if config.registration_concurrency == ConcurrencyControlType::Task {
-                    return Ok(invocation_id);
-                }
-                let invocation = self
-                    .backends
-                    .state_backend
-                    .get_invocation(&invocation_id)
-                    .await?;
-                let call = self
-                    .backends
-                    .state_backend
-                    .get_call(&invocation.call_id)
-                    .await?;
-                let existing_key = crate::task_config::concurrency_arguments(
-                    config.registration_concurrency,
-                    &config.key_arguments,
-                    &call.serialized_arguments,
-                );
-                if existing_key.as_ref().map(SerializedArguments::cc_arg_pairs) == requested_key {
-                    return Ok(invocation_id);
-                }
-            }
-        }
-
-        self.submit(
-            app_config,
-            task_catalog,
-            CallDTO::new(task_id.clone(), args),
-        )
-        .await
-    }
-
     /// Submit one registered task through the complete persistence and routing use case.
-    pub(crate) async fn submit(
-        &self,
-        app_config: &AppConfig,
-        task_catalog: &TaskCatalog,
-        call: CallDTO,
-    ) -> RustvelloResult<InvocationId> {
-        self.submit_with_trace_context(app_config, task_catalog, call, None)
-            .await
-    }
-
     pub(crate) async fn submit_with_trace_context(
         &self,
         app_config: &AppConfig,

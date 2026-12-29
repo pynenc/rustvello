@@ -259,7 +259,6 @@ impl TaskCatalog {
                 .then_some(config.concurrency_control),
             running_concurrency: (config.running_concurrency != base.running_concurrency)
                 .then_some(config.running_concurrency),
-            registration_concurrency: None,
             cache_results: (config.cache_results != base.cache_results)
                 .then_some(config.cache_results),
             key_arguments: None,

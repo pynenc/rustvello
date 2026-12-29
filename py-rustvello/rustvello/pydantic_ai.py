@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from rustvello.rustvello import RustvelloError, WorkflowStepMismatch, WorkflowSuspended
-from rustvello.steps import _CURRENT_STEP, workflow_root
+from rustvello.steps import _CURRENT_STEP, _INLINE_ROOT, workflow_root
 
 try:
     from pydantic_ai import RunContext
@@ -126,7 +126,7 @@ class RustvelloDurability(BaseDurabilityCapability[AgentDepsT]):
     @property
     def in_durable_context(self) -> bool:
         """Whether this is the body of a workflow, outside its steps."""
-        if _CURRENT_STEP.get() is not None:
+        if _CURRENT_STEP.get() is not None or _INLINE_ROOT.get() is not None:
             return False
         try:
             workflow_root()

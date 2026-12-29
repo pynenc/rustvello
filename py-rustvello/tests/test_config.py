@@ -67,6 +67,15 @@ class TestAppConfig:
         assert cfg.queue_selection_strategy == "ordered"
         assert cfg.priority_rules == [("billing.*", 50.0)]
 
+    def test_dead_time_shorter_than_two_heartbeats_raises(self, monkeypatch):
+        message = "runner_dead_after_seconds is 4 and heartbeat_interval_seconds is 30"
+        with pytest.raises(ValueError, match=message):
+            AppConfig(runner_dead_after_seconds=4)
+        assert AppConfig(heartbeat_interval_seconds=2, runner_dead_after_seconds=4) is not None
+        monkeypatch.setenv("RUSTVELLO__RUNNER_DEAD_AFTER_SECONDS", "4")
+        with pytest.raises(ValueError, match=message):
+            AppConfig.from_env()
+
     def test_repr(self):
         cfg = AppConfig()
         r = repr(cfg)

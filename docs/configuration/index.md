@@ -73,7 +73,7 @@ Application-level settings that apply to the entire `RustvelloApp`.
 | `dev_mode_force_sync`                 | `bool`                    | `false`       | Execute tasks synchronously in-process (for testing)                                                                                 |
 | `max_pending_seconds`                 | `f64`                     | `300.0`       | Max seconds an invocation can stay `Pending` before recovery re-queues it                                                            |
 | `heartbeat_interval_seconds`          | `f64`                     | `30.0`        | How often a runner publishes its heartbeat                                                                                           |
-| `runner_dead_after_seconds`           | `u64`                     | `300`         | Heartbeat age threshold after which a runner is considered dead                                                                      |
+| `runner_dead_after_seconds`           | `u64`                     | `300`         | Heartbeat age after which a runner is considered dead; at least 2 times `heartbeat_interval_seconds`, or the app does not start      |
 | `recovery_check_interval_seconds`     | `f64`                     | `60.0`        | How often the management loop scans for stale invocations                                                                            |
 | `max_invocation_recoveries`           | `u32`                     | `3`           | Recoveries after which an invocation fails with `RecoveryLimitExceeded` instead of being re-queued again; `0` recovers without limit |
 | `num_workers`                         | `usize`                   | CPU count     | Number of concurrent async workers per runner                                                                                        |
@@ -185,7 +185,6 @@ in a TOML file, or via env vars.
 | `priority`                   | `f64`                    | `0.0`              | Priority within the queue, from `-100.0` through `100.0`                    |
 | `concurrency_control`        | `ConcurrencyControlType` | `Unlimited`        | Execution-time concurrency mode                                             |
 | `running_concurrency`        | `Option<u32>`            | `None` (unlimited) | Max simultaneous running instances                                          |
-| `registration_concurrency`   | `ConcurrencyControlType` | `Unlimited`        | Registration-time dedup mode                                                |
 | `key_arguments`              | `Vec<String>`            | `[]`               | Arg names used as the concurrency key for `Keys` mode                       |
 | `cache_results`              | `bool`                   | `false`            | Cache and return previous result for identical args                         |
 | `disable_cache_args`         | `Vec<String>`            | `[]`               | Args excluded from cache key computation                                    |
@@ -282,15 +281,14 @@ def fetch(url: str) -> str: ...
 | `Argument`  | The same limit for each set of arguments, or of `key_arguments` if given         |
 | `None`      | No concurrent invocations allowed                                                |
 
-Registration and execution concurrency are independent contracts:
+`concurrency_control` selects the key (`Task` or arguments), and
+`running_concurrency` sets the number of slots for that key.
 
-- `registration_concurrency` decides whether submission reuses an existing
-  non-terminal invocation.
-- `concurrency_control` selects the execution key (`Task` or arguments), while
-  `running_concurrency` sets the number of slots for that key.
+The limit is about running, not about submitting: every submission creates a new
+invocation, also while an equal one waits or runs. To get the same invocation when
+a submission is repeated, submit with a key; see {doc}`../idempotency`.
 
-Changing one does not implicitly enable or alter the other. Runners reserve a
-backend concurrency slot before claiming execution, so multiple runner
+Runners reserve a backend concurrency slot before claiming execution, so multiple runner
 instances cannot pass the same limit through a check-then-index race. A
 graceful shutdown stops retrieving new work and drains invocations that have
 already started; stale pending or running ownership is recovered by the atomic

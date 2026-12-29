@@ -14,8 +14,7 @@
 //! a release lost in a crash.
 //!
 //! Workers before 0.17 list their runs in [`CC_COL`], one document per argument
-//! pair, and so does a submission with `registration_concurrency`. Those runs
-//! count too, each once.
+//! pair, and so does `route_call` with `index_cc`. Those runs count too, each once.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;

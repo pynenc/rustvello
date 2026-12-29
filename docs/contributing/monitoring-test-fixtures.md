@@ -31,7 +31,8 @@ five seconds, so every page has something to show:
 | A wait for the next attempt        | `fetch_rates`, with a longer pause each time                 |
 | A workflow that waits for a signal | `monthly_report`: "approval" comes about 40 s after it asks  |
 
-Everything is in memory: nothing is left behind, and runs are forgotten an hour after they ended.
+Everything is in a SQLite file in a temporary directory. It is removed when you stop the demo, and
+runs are forgotten an hour after they ended.
 The three workers are in one process, so their host names and process numbers are made up.
 
 The same shop is a normal test, with shorter times and without `KEEP_ALIVE`. It checks the words

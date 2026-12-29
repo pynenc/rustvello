@@ -25,7 +25,6 @@ use std::time::{Duration, Instant};
 
 use rustvello::app::RustvelloApp;
 use rustvello::prelude::*;
-use rustvello_core::call::params_to_serialized_arguments;
 
 const DEADLINE: Duration = Duration::from_secs(150);
 const DELAY_MS: i64 = 2_000;
@@ -104,8 +103,7 @@ fn fail_once() -> RustvelloResult<()> {
     })
 }
 
-/// A second submission gets the run of the first one.
-#[rustvello::task(module = "lost_run", registration_concurrency = "task")]
+#[rustvello::task(module = "lost_run")]
 async fn once() -> RustvelloResult<()> {
     log("start");
     Ok(())
@@ -118,11 +116,7 @@ async fn after(before: serde_json::Value) -> RustvelloResult<()> {
     Ok(())
 }
 
-#[rustvello::task(
-    module = "lost_run",
-    registration_concurrency = "task",
-    rate_limit = "2/s"
-)]
+#[rustvello::task(module = "lost_run", rate_limit = "2/s")]
 async fn limited() -> RustvelloResult<()> {
     log("start");
     Ok(())
@@ -291,25 +285,8 @@ async fn submit(client: &RustvelloApp, role: &str) -> InvocationId {
         };
     }
     match role {
-        // With `registration_concurrency`: the run that is there, if there is one.
-        "submit" => client
-            .submit_with_cc(
-                Task::task_id(&OnceTask::new()),
-                params_to_serialized_arguments(&()).unwrap(),
-                None,
-            )
-            .await
-            .unwrap(),
-        "submit limited" => client
-            .submit_with_cc(
-                Task::task_id(&LimitedTask::new()),
-                params_to_serialized_arguments(&()).unwrap(),
-                None,
-            )
-            .await
-            .unwrap(),
-        "take" => id!(OnceTask::new(), ()),
-        "take limited" => id!(LimitedTask::new(), ()),
+        "submit" | "take" => id!(OnceTask::new(), ()),
+        "submit limited" | "take limited" => id!(LimitedTask::new(), ()),
         "then" => {
             let run = id!(OnceTask::new(), ());
             let step = client
@@ -326,6 +303,26 @@ async fn submit(client: &RustvelloApp, role: &str) -> InvocationId {
         "sleep" => id!(SleeperTask::new(), ()),
         "child" => id!(ParentTask::new(), ()),
         other => panic!("unknown role {other}"),
+    }
+}
+
+/// The run that a dead process submitted, or a new one when the process died before
+/// its run had a status.
+async fn submit_again(client: &RustvelloApp, role: &str) -> InvocationId {
+    let (once, limited) = (OnceTask::new(), LimitedTask::new());
+    let task_id = match role {
+        "submit" => Task::task_id(&once),
+        "submit limited" => Task::task_id(&limited),
+        other => panic!("{other} does not submit"),
+    };
+    let found = client
+        .orchestrator()
+        .get_existing_invocations(task_id, None, ALL_STATUSES)
+        .await
+        .unwrap();
+    match found.into_iter().next() {
+        Some(run) => run,
+        None => submit(client, role).await,
     }
 }
 
@@ -362,9 +359,7 @@ async fn kill_at(servers: &Servers, app_id: &str, dir: &Path, role: &str, failpo
     until(&what, dir, async || barrier.exists()).await;
     drop(victim);
     if role.starts_with("submit") {
-        // The caller tries again. It gets the run of the dead process, unless that
-        // died before the run had a status.
-        runs.push(submit(&client, role).await);
+        runs.push(submit_again(&client, role).await);
     }
 
     let _survivor = spawn("work", "none");

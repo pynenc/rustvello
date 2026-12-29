@@ -44,6 +44,11 @@ test-mixed-versions: ## Run a 0.15.0 worker (from PyPI) beside the installed ext
 	@echo "🚀 Testing Python: an older worker on the same queue"
 	@RUSTVELLO_TEST_MIXED_VERSIONS=1 uv run python -m pytest py-rustvello/tests/test_mixed_versions.py
 
+.PHONY: test-python-services
+test-python-services: ## Run Python tasks on MongoDB and RabbitMQ in Docker, against the installed extension
+	@echo "🚀 Testing Python: tasks on MongoDB and RabbitMQ"
+	@scripts/test_python_services.sh
+
 .PHONY: test-python-only
 test-python-only: ## Run Python tests in parallel against the already installed extension (CI, after make install)
 	@echo "🚀 Testing Python: Running pytest -n auto"

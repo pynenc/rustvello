@@ -52,24 +52,27 @@ The pynenc integration is additive — not required.
 
 ## Which backend should I use?
 
-| Scenario                               | Recommended backend            |
-| -------------------------------------- | ------------------------------ |
-| Unit testing / development             | `mem` (default) — zero setup   |
-| Single-host, data must survive restart | `sqlite`                       |
-| Multi-host / distributed               | `redis` or `postgres`          |
-| Multi-host, document-oriented data     | `mongodb`                      |
-| Multi-host, document-oriented (legacy) | `mongodb3` (MongoDB driver v2) |
-| High-throughput message queue          | `rabbitmq`                     |
+| Scenario                               | Rust feature        | Python `backend=`       |
+| -------------------------------------- | ------------------- | ----------------------- |
+| Unit testing / development             | `mem` (default)     | `"memory"` (default)    |
+| Single-host, data must survive restart | `sqlite`            | `"sqlite"`              |
+| Multi-host / distributed               | `postgres`, `redis` | `"postgres"`, `"redis"` |
+| You already run MongoDB, 4.4 or newer  | `mongodb`           | `"mongo"`               |
+| You already run MongoDB, from 3.6      | `mongodb3`          | `"mongo3"`              |
 
-Start with `mem` during development. When you need persistence, add `sqlite` with
-one feature flag and an env var — no code changes. Scale to `redis` or `mongodb`
-for multi-host deployments.
+RabbitMQ is only a queue: it works beside MongoDB or memory, not with the other databases
+(Rust feature `rabbitmq`, Python `broker="rabbitmq"`). Choose it when you already run it, not for
+speed: in our [benchmarks](benchmarks.md) RabbitMQ with MongoDB is slower than PostgreSQL. The
+[guarantee matrix](guarantees.md) says what each backend promises.
+
+Start with memory during development. When you need persistence, use SQLite; for several hosts
+use PostgreSQL, MongoDB or Redis. The tasks do not change, only the app's configuration.
 
 :::{note}
-The `mongodb` backend is for MongoDB 4.4 and newer. On a replica set it uses transactions
-(one node is enough); on a standalone server it cannot, and promises less. See
+No replica set is needed. `mongodb` (`"mongo"`) uses transactions on one (a single node is
+enough); on a standalone server it cannot, and some guarantees are best effort. See
 [Replica set or standalone server](storage-and-permissions.md#replica-set-or-standalone-server).
-The `mongodb3` backend is for older servers, from 3.6, and never uses transactions.
+`mongodb3` (`"mongo3"`) never uses transactions.
 :::
 
 ---

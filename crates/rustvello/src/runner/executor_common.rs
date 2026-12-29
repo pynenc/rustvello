@@ -260,7 +260,7 @@ async fn execute_invocation_scoped(
     // that used up no retry.
     let num_retries = deps.lifecycle.retries_made(invocation_id).await?;
 
-    let identity = deps
+    let begun = deps
         .lifecycle
         .begin_execution(
             invocation_id,
@@ -268,7 +268,28 @@ async fn execute_invocation_scoped(
             num_retries,
             &inv_dto.trace_context,
         )
-        .await?;
+        .await;
+    let identity = match begun {
+        Ok(identity) => identity,
+        Err(error) => {
+            // Cancelled or taken over before the body started: do not start it.
+            if let Some(reason) =
+                discarded_outcome(deps, invocation_id, worker_runner_id, Err(error)).await?
+            {
+                finish_discarded(
+                    deps,
+                    invocation_id,
+                    worker_runner_id,
+                    &inv_dto.task_id,
+                    None,
+                    Duration::ZERO,
+                    reason,
+                )
+                .await;
+            }
+            return Ok(());
+        }
+    };
     let inv_ctx = InvocationContext {
         steps: Default::default(),
         invocation_id: invocation_id.clone(),
@@ -553,6 +574,29 @@ async fn execute_invocation_scoped(
                 let next_attempt = telemetry_context.attempt.checked_add(1).ok_or_else(|| {
                     RustvelloError::state_backend("execution attempt counter exhausted")
                 })?;
+                if planned.carry.is_some() {
+                    // The body may have run long after another worker got the run,
+                    // whose carry must stay.
+                    let owned = deps
+                        .lifecycle
+                        .require_running(invocation_id, worker_runner_id, InvocationStatus::Retry)
+                        .await;
+                    if let Some(reason) =
+                        discarded_outcome(deps, invocation_id, worker_runner_id, owned).await?
+                    {
+                        finish_discarded(
+                            deps,
+                            invocation_id,
+                            worker_runner_id,
+                            &inv_dto.task_id,
+                            None,
+                            exec_duration,
+                            reason,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
                 deps.lifecycle
                     .release_nontransactional_concurrency_slot(invocation_id)
                     .await?;

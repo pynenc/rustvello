@@ -128,7 +128,7 @@ async fn app(dir: &Path, role: &str) -> RustvelloApp {
         )
         .broker(Arc::new(broker))
         .heartbeat_interval(1)
-        .runner_dead_after_seconds(1)
+        .runner_dead_after_seconds(2)
         .recovery_check_interval(1)
         .max_pending_seconds(1)
         .auto_final_invocation_purge_hours(if cleanup { 24.0 } else { 0.0 })

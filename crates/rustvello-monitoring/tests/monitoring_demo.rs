@@ -4,9 +4,12 @@
 //! - As a test: one wave of work with short times, then the pages are read.
 //! - For a person: `make monitor-demo` keeps it open and sends work again and again.
 //!
-//! Everything is in the memory of this process, so nothing is left behind. A worker
-//! dies when its task is dropped: its bodies and its heartbeats stop at once and
-//! nothing is written, as when a process is killed.
+//! Everything is in a SQLite file in a temporary directory, which is removed at the
+//! end, also after Ctrl-C (only a killed process leaves it). In memory, a run that a
+//! worker took from the queue and had not started yet would be lost with that worker.
+//!
+//! A worker dies when its task is dropped: its bodies and its heartbeats stop at once
+//! and nothing is written, as when a process is killed.
 
 #[allow(dead_code)]
 mod common;
@@ -15,18 +18,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use common::{
-    mem_payloads, should_keep_alive, start_test_server, start_test_server_on, TestAppSetup,
-    TestServer,
+    should_keep_alive, start_test_server, start_test_server_on, TestAppSetup, TestServer,
 };
 use regex::Regex;
 use rustvello::prelude::*;
+use rustvello::sqlite::db::{Database, SqliteOptions, SqliteSynchronous};
+use rustvello::sqlite::prelude::*;
 use rustvello_core::context::RUNNER_CTX;
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_core::suspension::{get_waiting, WaitKind};
-use rustvello_mem::broker::MemBroker;
-use rustvello_mem::orchestrator::MemOrchestrator;
-use rustvello_mem::state_backend::MemStateBackend;
-use rustvello_mem::trigger::MemTriggerStore;
+use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -233,6 +234,8 @@ struct Shop {
     state: Arc<dyn StateBackend>,
     payloads: Arc<PayloadManager>,
     triggers: Arc<dyn TriggerStore>,
+    /// Has the database.
+    files: TempDir,
 }
 
 impl Shop {
@@ -249,13 +252,31 @@ impl Shop {
         config.atomic_service_interval_minutes = 1.0;
         config.atomic_service_spread_margin_minutes = 0.1;
         config.atomic_service_check_interval_minutes = 0.1;
+        let files = TempDir::new().unwrap();
+        // Fast: a power cut may take the last runs of this shop.
+        let options = SqliteOptions {
+            synchronous: SqliteSynchronous::Normal,
+            ..SqliteOptions::default()
+        };
+        let path = files.path().join("demo.db");
+        let db = Arc::new(Database::open_with_options(path, APP, options).unwrap());
+        // A run that a worker took and did not start is free again when that worker
+        // counts as dead, not after a minute.
+        let lease = Duration::from_secs(config.runner_dead_after_seconds);
+        let broker = SqliteBroker::new(Arc::clone(&db))
+            .with_reservation_lease(lease)
+            .unwrap();
         let shop = Self {
             config,
-            broker: Arc::new(MemBroker::new()),
-            orchestrator: Arc::new(MemOrchestrator::new()),
-            state: Arc::new(MemStateBackend::new()),
-            payloads: mem_payloads(),
-            triggers: Arc::new(MemTriggerStore::new()),
+            broker: Arc::new(broker),
+            orchestrator: Arc::new(SqliteOrchestrator::new(Arc::clone(&db))),
+            state: Arc::new(SqliteStateBackend::new(Arc::clone(&db))),
+            payloads: Arc::new(PayloadManager::new(
+                Arc::new(SqlitePayloadStore::new(Arc::clone(&db))),
+                PayloadConfig::default(),
+            )),
+            triggers: Arc::new(SqliteTriggerStore::new(db)),
+            files,
         };
         FASTER
             .set(if demo { 1 } else { 10 })
@@ -555,7 +576,9 @@ async fn send_step(shop: &Shop, step: u64) -> Option<InvocationId> {
 
 /// The demo: work at every step, a worker that dies now and then and comes back as
 /// a new process, and an approval some time after a report asks for it.
-async fn keep_shop_open(shop: &Shop, workers: &mut Vec<Worker>) {
+async fn keep_shop_open(shop: &Shop, url: &str) {
+    let mut workers = shop.start_workers().await;
+    print_tour(url);
     let mut reports: Vec<(InvocationId, Option<u64>)> = Vec::new();
     let mut next_death = FIRST_DEATH;
     let mut missing: Option<(&'static str, &'static [&'static str], u64)> = None;
@@ -592,7 +615,7 @@ async fn keep_shop_open(shop: &Shop, workers: &mut Vec<Worker>) {
                 missing = None;
             }
             None if step >= next_death => {
-                if let Some((index, _)) = shop.find_running(workers, "export_orders").await {
+                if let Some((index, _)) = shop.find_running(&workers, "export_orders").await {
                     let dead = workers.remove(index);
                     missing = Some((dead.host, dead.queues, step));
                     next_death = step + STEPS_BETWEEN_DEATHS;
@@ -614,30 +637,34 @@ async fn shop_with_live_work() {
     let demo = should_keep_alive(false);
     let shop = Shop::open(demo).await;
     if demo {
-        RUNNER_CTX.scope(caller(), show(&shop)).await;
+        RUNNER_CTX.scope(caller(), show(shop)).await;
     } else {
         RUNNER_CTX.scope(caller(), check(&shop)).await;
     }
 }
 
-async fn show(shop: &Shop) {
+async fn show(shop: Shop) {
     let server = start_test_server_on(shop.setup(), false, demo_listener().await).await;
-    let mut workers = shop.start_workers().await;
-    let url = &server.url;
+    tokio::select! {
+        () = stop_signal() => {}
+        () = keep_shop_open(&shop, &server.url) => {}
+    }
+    // A browser may keep a connection open.
+    let _ = tokio::time::timeout(Duration::from_secs(3), server.shutdown()).await;
+    let path = shop.files.path().display().to_string();
+    match shop.files.close() {
+        Ok(()) => eprintln!("\nStopped. Nothing is left behind."),
+        Err(error) => eprintln!("\nStopped. Remove {path} yourself: {error}"),
+    }
+}
+
+fn print_tour(url: &str) {
     eprintln!("\nThe monitor of a shop that works now: {url}   (stop it with Ctrl-C)");
     eprintln!("  1. {url}/  what is wrong, what waits and why; a worker dies after 15 s");
     eprintln!("  2. {url}/invocations  runs, failed first; click one to open it at the right");
     eprintln!("  3. {url}/invocations/timeline  unfold Waiting; web-1 or web-2 dies, others go on");
     eprintln!("  4. {url}/tasks  import_row and fetch_rates fail, resize_image waits a lot");
     eprintln!("  5. {url}/rate-limits  customer 42 has a line, customer 7 a short one\n");
-    tokio::select! {
-        () = stop_signal() => {}
-        () = keep_shop_open(shop, &mut workers) => {}
-    }
-    drop(workers);
-    // A browser may keep a connection open.
-    let _ = tokio::time::timeout(Duration::from_secs(3), server.shutdown()).await;
-    eprintln!("\nStopped. Nothing is left behind.");
 }
 
 async fn demo_listener() -> TcpListener {
@@ -672,6 +699,11 @@ async fn stop_signal() {
 
 async fn check(shop: &Shop) {
     let server = start_test_server(shop.setup()).await;
+    // A worker took this run from the queue and died before it started it.
+    let taken = send(PriceOrderTask::new(), PriceOrderParams { order: 1 }).await;
+    let entry = shop.broker.retrieve_invocation(None).await.unwrap();
+    assert_eq!(entry.as_ref(), Some(&taken));
+
     let mut workers = shop.start_workers().await;
     let mut report = None;
     for step in 0..STEPS_PER_ROUND {
@@ -693,6 +725,10 @@ async fn check(shop: &Shop) {
     until("another worker finished its run", async || {
         shop.was_recovered(&recovered).await
             && client().get_status(&recovered).await.unwrap() == InvocationStatus::Success
+    })
+    .await;
+    until("the run that a dead worker had taken ended", async || {
+        client().get_status(&taken).await.unwrap() == InvocationStatus::Success
     })
     .await;
     until("a row without a price failed", async || {

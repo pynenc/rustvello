@@ -514,7 +514,6 @@ class RustTaskRunnerBuilder:
         key_arguments: list[str] = ...,
         max_retries: int = 0,
         retry_for_errors: list[str] = ...,
-        registration_concurrency: str = "Unlimited",
         cache_results: bool = False,
         disable_cache_args: list[str] = ...,
         on_diff_non_key_args_raise: bool = False,

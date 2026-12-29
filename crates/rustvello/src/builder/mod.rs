@@ -538,9 +538,6 @@ pub(super) fn parse_task_config_override(
             o.running_concurrency = Some(Some(n));
         }
     }
-    if let Some(toml::Value::String(v)) = table.get("registration_concurrency") {
-        o.registration_concurrency = crate::task_config::parse_concurrency_control_type(v);
-    }
     if let Some(toml::Value::Boolean(v)) = table.get("cache_results") {
         o.cache_results = Some(*v);
     }
@@ -833,6 +830,31 @@ heartbeat_interval_seconds = 11
             .await
             .unwrap();
         assert_eq!(app.config.runner_dead_after_seconds, 120);
+    }
+
+    #[tokio::test]
+    async fn builder_refuses_a_dead_time_shorter_than_two_heartbeats() {
+        // The interval is the default, 30 seconds.
+        let refused = Rustvello::builder()
+            .runner_dead_after_seconds(4)
+            .build()
+            .await;
+        let Err(error) = refused else {
+            panic!("a dead time of 4 seconds must be refused");
+        };
+        let error = error.to_string();
+        assert!(error.contains("runner_dead_after_seconds is 4"), "{error}");
+        assert!(
+            error.contains("heartbeat_interval_seconds is 30"),
+            "{error}"
+        );
+
+        Rustvello::builder()
+            .heartbeat_interval(2)
+            .runner_dead_after_seconds(4)
+            .build()
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

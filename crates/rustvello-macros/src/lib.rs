@@ -87,7 +87,6 @@ use syn::{
 /// | `max_retries`   | `u32`      | Maximum retry attempts (default: 0)             |
 /// | `module`        | `&str`     | Override module in TaskId                        |
 /// | `concurrency`   | `&str`     | Concurrency control: "unlimited"|"task"|"argument"|"none" |
-/// | `registration_concurrency` | `&str` | Registration-time concurrency control    |
 /// | `key_arguments` | `[&str]`   | Parameter names used as concurrency keys        |
 /// | `cache_results` | `bool`     | Cache results for identical arguments            |
 /// | `disable_cache_args` | `[&str]` | Arg names to exclude from cache key          |
@@ -146,7 +145,6 @@ struct TaskAttrs {
     max_retries: Option<u32>,
     module: Option<String>,
     concurrency: Option<String>,
-    registration_concurrency: Option<String>,
     key_arguments: Option<Vec<String>>,
     cache_results: Option<bool>,
     disable_cache_args: Option<Vec<String>>,
@@ -187,7 +185,6 @@ impl Parse for TaskAttrs {
         let mut max_retries = None;
         let mut module = None;
         let mut concurrency = None;
-        let mut registration_concurrency = None;
         let mut key_arguments = None;
         let mut cache_results = None;
         let mut disable_cache_args = None;
@@ -234,12 +231,6 @@ impl Parse for TaskAttrs {
                     let lit: LitStr = input.parse()?;
                     validate_concurrency_str(&lit)?;
                     concurrency = Some(lit.value());
-                }
-                "registration_concurrency" => {
-                    check_dup!(registration_concurrency);
-                    let lit: LitStr = input.parse()?;
-                    validate_concurrency_str(&lit)?;
-                    registration_concurrency = Some(lit.value());
                 }
                 "key_arguments" => {
                     check_dup!(key_arguments);
@@ -414,7 +405,6 @@ impl Parse for TaskAttrs {
                         "max_retries",
                         "module",
                         "concurrency",
-                        "registration_concurrency",
                         "key_arguments",
                         "cache_results",
                         "disable_cache_args",
@@ -474,7 +464,6 @@ impl Parse for TaskAttrs {
             max_retries,
             module,
             concurrency,
-            registration_concurrency,
             key_arguments,
             cache_results,
             disable_cache_args,
@@ -974,13 +963,6 @@ fn build_config(
         let variant = concurrency_variant(cc);
         setters.push(quote! {
             config.concurrency_control = #proto_path::status::ConcurrencyControlType::#variant;
-        });
-    }
-
-    if let Some(ref rc) = attrs.registration_concurrency {
-        let variant = concurrency_variant(rc);
-        setters.push(quote! {
-            config.registration_concurrency = #proto_path::status::ConcurrencyControlType::#variant;
         });
     }
 

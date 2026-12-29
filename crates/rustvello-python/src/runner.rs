@@ -346,7 +346,6 @@ impl PyTaskRunnerBuilder {
         key_arguments = vec![],
         max_retries = 0,
         retry_for_errors = vec![],
-        registration_concurrency = "Unlimited",
         cache_results = false,
         disable_cache_args = vec![],
         on_diff_non_key_args_raise = false,
@@ -379,7 +378,6 @@ impl PyTaskRunnerBuilder {
         key_arguments: Vec<String>,
         max_retries: u32,
         retry_for_errors: Vec<String>,
-        registration_concurrency: &str,
         cache_results: bool,
         disable_cache_args: Vec<String>,
         on_diff_non_key_args_raise: bool,
@@ -428,7 +426,6 @@ impl PyTaskRunnerBuilder {
         config.key_arguments = key_arguments;
         config.max_retries = max_retries;
         config.retry_for_errors = retry_for_errors;
-        config.registration_concurrency = parse_cc_type(registration_concurrency)?;
         config.cache_results = cache_results;
         config.disable_cache_args = disable_cache_args;
         config.on_diff_non_key_args_raise = on_diff_non_key_args_raise;

@@ -279,6 +279,21 @@ class TestTriggerBuilder:
         assert rust_reverse._module == "rust_side"
         assert rust_reverse._name == "rust_reverse"
 
+    def test_foreign_task_goes_to_its_queue(self) -> None:
+        app = App(app_id="foreign_queue")
+
+        @app.foreign_task(TaskLanguage.Rust, module="rust_side", queue="packing")
+        def pack(order: str) -> str: ...
+
+        pack("a")
+        assert app.queue_depth("packing") == 1
+        assert app.queue_depth("default") == 0
+
+    @pytest.mark.parametrize("option", ["max_retries", "cache_results"])
+    def test_foreign_task_refuses_what_the_other_side_decides(self, sync_app: App, option: str) -> None:
+        with pytest.raises(TypeError, match=option):
+            sync_app.foreign_task(TaskLanguage.Rust, module="rust_side", **{option: 1})
+
     def test_register_without_type_raises(self, sync_app: App) -> None:
         @sync_app.task
         def noop() -> str:

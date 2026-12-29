@@ -18,7 +18,6 @@ pub struct TaskConfigOverride {
     pub max_retries: Option<u32>,
     pub concurrency_control: Option<ConcurrencyControlType>,
     pub running_concurrency: Option<Option<u32>>,
-    pub registration_concurrency: Option<ConcurrencyControlType>,
     pub cache_results: Option<bool>,
     pub key_arguments: Option<Vec<String>>,
     pub retry_for_errors: Option<Vec<String>>,
@@ -101,9 +100,6 @@ impl TaskConfigOverride {
         }
         if let Some(v) = self.running_concurrency {
             config.running_concurrency = v;
-        }
-        if let Some(v) = self.registration_concurrency {
-            config.registration_concurrency = v;
         }
         if let Some(v) = self.cache_results {
             config.cache_results = v;

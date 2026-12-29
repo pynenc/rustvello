@@ -27,7 +27,7 @@ async fn app(db: &Path, attempts: Option<PathBuf>) -> RustvelloApp {
         .app_id("carrykill")
         .sqlite(db.to_str().unwrap(), "carrykill")
         .heartbeat_interval(1)
-        .runner_dead_after_seconds(1)
+        .runner_dead_after_seconds(2)
         .recovery_check_interval(1)
         .build()
         .await

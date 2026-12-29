@@ -688,13 +688,17 @@ class TaskHandle:
         if (mock := self._app._mocks.get(self._key)) is not None:
             return mock.run(serialized, invocation_id)
         if self._app._dev_mode_force_sync:
+            from rustvello.steps import _inline_body
+
+            inline_id = InvocationId()  # synthetic — not stored in the broker
             deserialized = {key: json.loads(value) for key, value in serialized.items()}
-            result = _call_task_function(self._func, deserialized)
+            with _inline_body(str(inline_id), self.is_workflow_task):
+                result = _call_task_function(self._func, deserialized)
             raw = json.dumps(result)
             value = json.loads(raw)
             return Invocation(
                 self._app,
-                InvocationId(),  # synthetic — not stored in the broker
+                inline_id,
                 finished=FinishedRun(f"{self._module}.{self._name}", result=value),
             )
         traceparent, tracestate = _current_trace_carrier()
@@ -1181,19 +1185,16 @@ class App:
         *,
         module: str | None = None,
         name: str | None = None,
-        max_retries: int = 0,
-        cache_results: bool = False,
         queue: str = "default",
         priority: float = 0.0,
     ) -> Any:
-        """Declare a typed task implemented by another language runtime."""
+        """Declare a typed task implemented by another language runtime.
+
+        ``queue`` and ``priority`` say where the submitted task goes. Everything else,
+        such as retries and timeouts, belongs to the function with the code: set it there.
+        """
         language = TaskLanguage(language)
-        config = TaskConfig(
-            max_retries=max_retries,
-            cache_results=cache_results,
-            queue=queue,
-            priority=priority,
-        )
+        config = TaskConfig(queue=queue, priority=priority)
 
         def decorator(fn: Callable[..., Any]) -> ForeignTaskHandle:
             foreign_module = module or fn.__module__
@@ -1371,7 +1372,6 @@ class App:
                 running_concurrency=extra.get("running_concurrency"),
                 max_retries=extra.get("max_retries", 0),
                 retry_for_errors=extra.get("retry_for_errors", []),
-                registration_concurrency="unlimited",
                 cache_results=extra.get("cache_results", False),
                 disable_cache_args=[],
                 on_diff_non_key_args_raise=False,

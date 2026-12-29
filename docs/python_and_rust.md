@@ -110,7 +110,7 @@ The module is the name that the Python worker imports: `tasks` for
 
 | Setting                                    | Set it on                                                                                                         |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| Retries, delays, timeouts                  | the function with the code. `max_retries` in `foreign_task(...)` does not change how often it is retried          |
+| Retries, delays, timeouts                  | the function with the code. `foreign_task(...)` does not take them                                                |
 | Queue and priority                         | the declaration on the side that submits. The workers with the code must serve that queue                         |
 | Heartbeat, recovery and other app settings | both workers. Both read the same [`RUSTVELLO__...` variables](configuration/index.md); in Rust call `.from_env()` |
 

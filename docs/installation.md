@@ -6,11 +6,12 @@ Rustvello is available as a Rust crate, a Python package (`pip install rustvello
 
 ## Rust Crate
 
-It needs Rust 1.99 or later. Add the main library crate to your `Cargo.toml`:
+It needs Rust 1.99 or newer; with an older version, `cargo add` picks an old release of
+Rustvello. Add the main library crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustvello = "0.20"
+rustvello = "0.21"
 ```
 
 Or via Cargo:
@@ -40,13 +41,13 @@ Examples:
 
 ```toml
 # SQLite for single-host persistence
-rustvello = { version = "0.20", features = ["sqlite"] }
+rustvello = { version = "0.21", features = ["sqlite"] }
 
 # Redis for distributed production
-rustvello = { version = "0.20", features = ["redis"] }
+rustvello = { version = "0.21", features = ["redis"] }
 
 # Everything
-rustvello = { version = "0.20", features = ["full"] }
+rustvello = { version = "0.21", features = ["full"] }
 ```
 
 ---
@@ -87,8 +88,8 @@ Pynenc does **not** depend on rustvello automatically. The base install is pure 
 pip install pynenc
 ```
 
-Add rustvello to get the Rust-powered backends (mem, sqlite, redis, postgres, mongodb,
-mongodb3, rabbitmq — all in one wheel):
+Add rustvello to get the Rust-powered backends (mem, sqlite, redis, postgres, mongo,
+mongo3, rabbitmq — all in one wheel):
 
 ```bash
 pip install pynenc pynenc-rustvello
@@ -136,7 +137,7 @@ pip install rustvello
 
 If pre-built wheels are unavailable for your platform (a release may come without
 the one for Intel Macs), `pip install rustvello` compiles it, which needs
-[Rust](https://rustup.rs). From a checkout:
+[Rust](https://rustup.rs) 1.99 or newer. From a checkout:
 
 ```bash
 # Install maturin
@@ -154,7 +155,7 @@ maturin develop --release
 The `rustvello` CLI is installed separately:
 
 ```bash
-cargo install rustvello-cli
+cargo install rustvello-cli   # needs Rust 1.99 or newer
 ```
 
 This places the `rustvello` binary on your `PATH`. See {doc}`cli/index` for usage.

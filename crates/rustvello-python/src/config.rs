@@ -462,6 +462,9 @@ impl PyAppConfig {
                 .map(|(task_id, priority)| BrokerPriorityRule { task_id, priority })
                 .collect();
         }
+        inner
+            .check_heartbeat()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         Ok(Self { inner })
     }
 
@@ -489,6 +492,9 @@ impl PyAppConfig {
         if let Some(app_id) = app_id {
             inner.app_id = app_id.to_owned();
         }
+        inner
+            .check_heartbeat()
+            .map_err(|error| configuration(error.to_string()))?;
         Ok(Self { inner })
     }
 
