@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that the Cargo snippets in the documentation name the current version.
+"""Check that install lines in the documentation name the current version.
 
 ``rustvello = "0.16"`` in a page installs 0.16, not the release the page
 describes, and nothing else notices when a release forgets it. Runs as a
@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SNIPPET = re.compile(
     r'^(rustvello[\w-]*)\s*=\s*(?:\{\s*version\s*=\s*)?"=?(\d+\.\d+)[^"]*"'
 )
+# The two lines of the skill page: its metadata and its pip requirement.
+SKILL_LINE = re.compile(r'(rustvello-version: "|rustvello>=)(\d+\.\d+)')
 WORKSPACE = re.compile(
     r'\[workspace\.package\][^\[]*?^version\s*=\s*"(\d+\.\d+)', re.DOTALL | re.MULTILINE
 )
@@ -31,6 +33,9 @@ def old_versions(text: str, current: str) -> list[tuple[int, str, str]]:
         match = SNIPPET.match(line.strip())
         if match and match[2] != current:
             found.append((number, match[1], match[2]))
+        skill = SKILL_LINE.search(line)
+        if skill and skill[2] != current:
+            found.append((number, skill[1].rstrip(': ">='), skill[2]))
     return found
 
 

@@ -688,13 +688,17 @@ class TaskHandle:
         if (mock := self._app._mocks.get(self._key)) is not None:
             return mock.run(serialized, invocation_id)
         if self._app._dev_mode_force_sync:
+            from rustvello.steps import _inline_body
+
+            inline_id = InvocationId()  # synthetic — not stored in the broker
             deserialized = {key: json.loads(value) for key, value in serialized.items()}
-            result = _call_task_function(self._func, deserialized)
+            with _inline_body(str(inline_id), self.is_workflow_task):
+                result = _call_task_function(self._func, deserialized)
             raw = json.dumps(result)
             value = json.loads(raw)
             return Invocation(
                 self._app,
-                InvocationId(),  # synthetic — not stored in the broker
+                inline_id,
                 finished=FinishedRun(f"{self._module}.{self._name}", result=value),
             )
         traceparent, tracestate = _current_trace_carrier()
@@ -921,7 +925,6 @@ class App:
         func: Callable[..., Any] | None = None,
         *,
         max_retries: int = 0,
-        cache_results: bool = False,
         running_concurrency: int | None = None,
         concurrency: str = "unlimited",
         key_arguments: list[str] | None = None,
@@ -955,7 +958,7 @@ class App:
             @app.task
             async def fetch(url: str) -> str: ...  # awaited on the worker's event loop
 
-            @app.task(max_retries=3, cache_results=True)
+            @app.task(max_retries=3)
             def resilient(x: int) -> int: ...
 
             @app.task(concurrency="keys", key_arguments=["user_id"])
@@ -966,7 +969,6 @@ class App:
 
         Args:
             max_retries: How many times to retry on failure (default 0).
-            cache_results: Cache results so identical calls re-use the stored result.
             running_concurrency: Maximum simultaneous executions (``None`` = unlimited).
             concurrency: Concurrency control mode — ``"unlimited"``, ``"task"``,
                 ``"arguments"``, or ``"keys"``.
@@ -1034,7 +1036,6 @@ class App:
             raise ValueError(f"on_concurrency_limit must be 'skip' or 'wait', not {on_concurrency_limit!r}")
         extra_config = {
             "max_retries": max_retries,
-            "cache_results": cache_results,
             "running_concurrency": running_concurrency,
             "concurrency": concurrency,
             "key_arguments": key_arguments or [],
@@ -1069,7 +1070,6 @@ class App:
 
             task_config = TaskConfig(
                 max_retries=max_retries,
-                cache_results=cache_results,
                 running_concurrency=running_concurrency,
                 is_workflow_task=_is_workflow_task,
                 queue=queue,
@@ -1116,7 +1116,6 @@ class App:
         func: Callable[..., Any] | None = None,
         *,
         max_retries: int = 0,
-        cache_results: bool = False,
         running_concurrency: int | None = None,
         concurrency: str = "unlimited",
         key_arguments: list[str] | None = None,
@@ -1149,7 +1148,6 @@ class App:
         return self.task(
             func,
             max_retries=max_retries,
-            cache_results=cache_results,
             running_concurrency=running_concurrency,
             concurrency=concurrency,
             key_arguments=key_arguments,
@@ -1181,19 +1179,16 @@ class App:
         *,
         module: str | None = None,
         name: str | None = None,
-        max_retries: int = 0,
-        cache_results: bool = False,
         queue: str = "default",
         priority: float = 0.0,
     ) -> Any:
-        """Declare a typed task implemented by another language runtime."""
+        """Declare a typed task implemented by another language runtime.
+
+        ``queue`` and ``priority`` say where the submitted task goes. Everything else,
+        such as retries and timeouts, belongs to the function with the code: set it there.
+        """
         language = TaskLanguage(language)
-        config = TaskConfig(
-            max_retries=max_retries,
-            cache_results=cache_results,
-            queue=queue,
-            priority=priority,
-        )
+        config = TaskConfig(queue=queue, priority=priority)
 
         def decorator(fn: Callable[..., Any]) -> ForeignTaskHandle:
             foreign_module = module or fn.__module__
@@ -1371,10 +1366,6 @@ class App:
                 running_concurrency=extra.get("running_concurrency"),
                 max_retries=extra.get("max_retries", 0),
                 retry_for_errors=extra.get("retry_for_errors", []),
-                registration_concurrency="unlimited",
-                cache_results=extra.get("cache_results", False),
-                disable_cache_args=[],
-                on_diff_non_key_args_raise=False,
                 parallel_batch_size=extra.get("parallel_batch_size", 100),
                 is_workflow_task=extra.get("is_workflow_task", False),
                 queue=extra.get("queue", "default"),

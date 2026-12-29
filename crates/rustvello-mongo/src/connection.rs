@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -559,21 +560,30 @@ fn partial_indexes() -> Vec<(&'static str, Document, Document)> {
     ]
 }
 
-async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+/// [`indexes`] and [`partial_indexes`] by collection: what one command creates.
+fn index_models() -> BTreeMap<&'static str, Vec<IndexModel>> {
+    let mut models: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (collection, keys) in indexes() {
-        let models = keys
+        let new = keys
             .into_iter()
             .map(|keys| IndexModel::builder().keys(keys).build());
-        db.collection::<Document>(collection)
-            .create_indexes(models)
-            .await?;
+        models.entry(collection).or_default().extend(new);
     }
     for (collection, keys, filter) in partial_indexes() {
         let options = IndexOptions::builder()
             .partial_filter_expression(filter)
             .build();
+        let model = IndexModel::builder().keys(keys).options(options).build();
+        models.entry(collection).or_default().push(model);
+    }
+    models
+}
+
+/// One command per collection: on a slow disk each command can take a second.
+async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+    for (collection, models) in index_models() {
         db.collection::<Document>(collection)
-            .create_index(IndexModel::builder().keys(keys).options(options).build())
+            .create_indexes(models)
             .await?;
     }
     Ok(())
@@ -714,11 +724,23 @@ mod tests {
 
     #[test]
     fn every_indexed_collection_is_created_first() {
-        let partial = partial_indexes().into_iter().map(|(name, _, _)| name);
-        let all = indexes().into_iter().map(|(name, _)| name).chain(partial);
-        for collection in all {
+        for collection in index_models().into_keys() {
             assert!(COLLECTIONS.contains(&collection), "{collection} is missing");
         }
+    }
+
+    /// The partial ones too, so that each collection needs one command.
+    #[test]
+    fn all_indexes_of_a_collection_are_created_together() {
+        let models = index_models();
+        for (collection, keys, _) in partial_indexes() {
+            let together = &models[collection];
+            assert!(together.len() > 1, "{collection}");
+            assert!(together.iter().any(|model| model.keys == keys));
+        }
+        let listed: usize = indexes().iter().map(|(_, keys)| keys.len()).sum();
+        let created: usize = models.values().map(Vec::len).sum();
+        assert_eq!(created, listed + partial_indexes().len());
     }
 
     #[test]

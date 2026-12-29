@@ -12,7 +12,6 @@ cargo install rustvello-cli
 
 | Command                               | Description                                                      |
 | ------------------------------------- | ---------------------------------------------------------------- |
-| `rustvello run`                       | Start a task runner that processes queued invocations            |
 | `rustvello status <id>`               | Show the status of an invocation                                 |
 | `rustvello investigate <id>`          | Print provenance, history, and runner context for one invocation |
 | `rustvello signal <id> <name> [json]` | Send a signal to a workflow                                      |
@@ -22,23 +21,19 @@ cargo install rustvello-cli
 
 ## Common Options
 
-Most data commands accept `--db-path <path>` to use a SQLite database. Without
-it, an in-memory SQLite database is used.
+`--db-path <path>` names the SQLite database and `--app-id <id>` the application.
 
-The runner discovers tasks registered in the binary through Rust `inventory`.
-It does not scan files for Python application objects.
+There is no command that starts a worker: a worker needs your tasks compiled in, so it
+starts from your own program (`app.into_runner().run()`).
 
 ## Examples
 
 ```bash
-# Start a runner
-rustvello run --app-id my_app --db-path tasks.db
-
 # List all pending invocations
-rustvello list --status PENDING --db-path tasks.db
+rustvello list --status PENDING --app-id my_app --db-path tasks.db
 
 # Check status of a specific invocation
-rustvello status 550e8400-e29b-41d4-a716-446655440000 --db-path tasks.db
+rustvello status 550e8400-e29b-41d4-a716-446655440000 --app-id my_app --db-path tasks.db
 
 # Investigate where an invocation was registered and executed
 rustvello investigate 550e8400-e29b-41d4-a716-446655440000 \
@@ -52,7 +47,7 @@ rustvello signal 550e8400-e29b-41d4-a716-446655440000 approval '{"by": "ana"}' \
   --db-path tasks.db
 
 # Purge all data (with confirmation skip)
-rustvello purge --db-path tasks.db --yes
+rustvello purge --app-id my_app --db-path tasks.db --yes
 
 # Show version and system info
 rustvello info

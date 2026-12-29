@@ -120,32 +120,6 @@ impl RustvelloApp {
             .await
     }
 
-    /// Submit a task with registration concurrency control.
-    ///
-    /// Checks for existing non-terminal invocations matching the given CC
-    /// key arguments before creating a new one. If a matching invocation
-    /// already exists, returns its ID (dedup). Otherwise, delegates to
-    /// `submit()` to create and route a new invocation.
-    ///
-    /// `key_args` controls the CC scope:
-    /// - `Some(args)`: arg-level CC — dedup by the CC key hash of these args
-    /// - `None`: task-level CC — dedup across all invocations for this task
-    ///
-    /// Mirrors pynenc's `BaseOrchestrator.route_call()` registration CC logic.
-    pub async fn submit_with_cc(
-        &self,
-        task_id: &TaskId,
-        args: SerializedArguments,
-        _key_args: Option<&SerializedArguments>,
-    ) -> RustvelloResult<InvocationId> {
-        if self.config.dev_mode_force_sync {
-            return self.run_inline(InvocationId::new(), task_id, args).await;
-        }
-        self.orchestrator
-            .submit_with_registration_control(&self.config, &self.task_catalog, task_id, args)
-            .await
-    }
-
     /// Execute a task synchronously (dev mode).
     ///
     /// Bypasses the broker/runner — executes immediately in the current thread.

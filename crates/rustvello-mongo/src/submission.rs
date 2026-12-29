@@ -2,7 +2,7 @@
 //!
 //! What runs share is written before the transaction, because a transaction may
 //! only write documents of its own runs: the arguments, the runner, and the entries
-//! for `registration_concurrency`. If the transaction then fails, they are left
+//! of `route_call` with `index_cc`. If the transaction then fails, they are left
 //! over: other runs use the same ones, or a later cleanup removes them.
 //!
 //! A run with a rate limit is counted in its line before the transaction, saved as

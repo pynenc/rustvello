@@ -2072,6 +2072,101 @@ async fn rejected_completion_after_a_reroute_releases_the_slot() {
     );
 }
 
+/// A body that ends with `Retry` long after its run was taken over must not
+/// replace the carry of the worker that has the run now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_retry_does_not_replace_the_carry() {
+    use rustvello_core::error::Retry;
+    use rustvello_proto::payload::Payload;
+
+    let broker: Arc<dyn Broker> = Arc::new(rustvello_mem::broker::MemBroker::new());
+    let orchestrator: Arc<dyn InvocationControlBackend> =
+        Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new());
+    let state_backend: Arc<dyn StateBackend> =
+        Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
+    let task_id = TaskId::new("test", "pages");
+    let mut config = TaskConfig::default();
+    config.max_retries = 3;
+    // The body ends when the test says so.
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let finished = Mutex::new(finished);
+    let mut registry = TaskRegistry::new();
+    registry
+        .register(TaskDefinition::new(
+            task_id.clone(),
+            config,
+            Arc::new(move |_args: String| {
+                let _ = finished
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20));
+                Err(Retry::new().carry(serde_json::json!("late")).into())
+            }),
+        ))
+        .unwrap();
+    let runner = Arc::new(PersistentTokioRunner::new(
+        "test-app".to_string(),
+        AppConfig::default(),
+        Arc::clone(&broker),
+        Arc::clone(&orchestrator),
+        Arc::clone(&state_backend),
+        Arc::new(registry),
+        None,
+    ));
+    let id = submit_invocation(
+        &*orchestrator,
+        &*state_backend,
+        &*broker,
+        &task_id,
+        SerializedArguments::new(),
+    )
+    .await;
+    let attempt = {
+        let runner = Arc::clone(&runner);
+        tokio::spawn(async move { runner.run_one().await })
+    };
+    // The attempt has begun once its identity is stored, so it is in the body or
+    // about to enter it.
+    let mut begun = false;
+    for _ in 0..1_000 {
+        begun = rustvello_core::execution::get_execution_identity(&*state_backend, &id)
+            .await
+            .unwrap()
+            .is_some();
+        if begun {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(begun, "the attempt never began");
+
+    let other = RunnerId::from_string("other-worker");
+    for status in [
+        InvocationStatus::RunningRecovery,
+        InvocationStatus::Rerouted,
+        InvocationStatus::Pending,
+        InvocationStatus::Running,
+    ] {
+        orchestrator
+            .set_invocation_status(&id, status, Some(&other))
+            .await
+            .unwrap();
+    }
+    let current = Payload::inline("\"current\"");
+    state_backend
+        .set_retry_carry(&id, Some(&current))
+        .await
+        .unwrap();
+    finish.send(()).unwrap();
+
+    let outcome = attempt.await.unwrap();
+    assert!(outcome.is_ok(), "the late attempt is dropped: {outcome:?}");
+    assert_eq!(
+        state_backend.get_retry_carry(&id).await.unwrap(),
+        Some(current)
+    );
+}
+
 /// A runner with one queued child that always fails and is retried after a
 /// minute, and a parent that can wait for it.
 async fn runner_with_failing_child() -> (

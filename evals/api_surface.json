@@ -209,7 +209,6 @@
     "App.task": [
       "_is_workflow_task",
       "blocking",
-      "cache_results",
       "concurrency",
       "func",
       "key_arguments",
@@ -234,7 +233,6 @@
       "timeout_grace"
     ],
     "App.workflow": [
-      "cache_results",
       "concurrency",
       "func",
       "key_arguments",

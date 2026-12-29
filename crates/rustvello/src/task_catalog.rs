@@ -259,13 +259,8 @@ impl TaskCatalog {
                 .then_some(config.concurrency_control),
             running_concurrency: (config.running_concurrency != base.running_concurrency)
                 .then_some(config.running_concurrency),
-            registration_concurrency: None,
-            cache_results: (config.cache_results != base.cache_results)
-                .then_some(config.cache_results),
             key_arguments: None,
             retry_for_errors: None,
-            disable_cache_args: None,
-            on_diff_non_key_args_raise: None,
             parallel_batch_size: None,
             is_workflow_task: (config.is_workflow_task != base.is_workflow_task)
                 .then_some(config.is_workflow_task),

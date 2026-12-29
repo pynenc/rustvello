@@ -2,6 +2,53 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
+## 0.21.0 - 2026-12-29
+
+Settings that did nothing are gone, and wrong ones are refused at the start.
+No stored data has to be migrated.
+
+### Removed
+
+- **`registration_concurrency` and `submit_with_cc`** (Rust). They looked for a waiting run and then
+  submitted, in two steps on every backend, so two callers at the same moment could both submit. Use
+  an idempotency key: it allows one run per key on every backend.
+- **`max_retries` and `cache_results` of `foreign_task`** (Python). They had no effect. Set them on the
+  function that has the code.
+- **`cache_results`, `disable_cache_args` and `on_diff_non_key_args_raise`** (Python and Rust). Nothing
+  read them: results were never cached. For one run per key, use an idempotency key.
+- **`rustvello run`** (command line). A worker needs your tasks compiled in, which this program cannot
+  have, so it failed every run that it took. Start the worker from your own program.
+
+### Changed
+
+- **The command line program is called `rustvello`**, as the docs say. It was built as `rustvello-cli`.
+- **Every command of it that reads a database needs `--db-path`.** Without it, they looked at an empty
+  database in memory.
+- **SQLite refuses the path `:memory:`.** It created a real file with that name. Use the memory backend.
+- **`runner_dead_after_seconds` must be at least two heartbeats.** With less, living workers counted
+  as dead and their runs started a second time. The error names both settings.
+- **`App(backend="rabbitmq")`** (Python) now says to use `broker="rabbitmq"`, and with which backends.
+- **Workflows with `workflow_root()` run in synchronous dev mode** (Python). Sleeps end at once, and
+  `wait_signal` is a clear error.
+
+### Fixed
+
+- A worker that lost its run no longer starts it, and no longer replaces the retry data of the new
+  worker. A very short gap between check and write remains.
+- `rustvello list` and `rustvello purge` take `--app-id`. They reached only the app `rustvello`.
+- Two workers that take back the same run at the same moment no longer log an error.
+- The first connection to MongoDB creates all indexes of a collection with one command, which is
+  faster on slow disks.
+
+### Tests and docs
+
+- Python tasks now run in the checks on MongoDB, alone and with RabbitMQ (`make test-python-services`).
+- `make monitor-demo` keeps its data in a temporary SQLite file, so no run is lost when its worker dies.
+- The docs no longer show `RUSTVELLO__DB_PATH`, `RUSTVELLO__REDIS_URL` and two builder methods for Rust,
+  which never existed.
+- The FAQ no longer recommends RabbitMQ for speed, which was never measured, and names the Python
+  backends correctly.
+
 ## 0.20.0 - 2026-12-28
 
 A new monitor: it says what is wrong, what waits and why, on pages that show much more at once.

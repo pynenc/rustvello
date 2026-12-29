@@ -31,7 +31,7 @@ regex = "1.13.1"
 url = "2"
 
 [dev-dependencies]
-rustvello = { workspace = true, features = ["mem", "rayon"] }
+rustvello = { workspace = true, features = ["mem", "rayon", "sqlite"] }
 rustvello-core = { workspace = true }
 rustvello-mem = { workspace = true }
 rustvello-proto = { workspace = true }

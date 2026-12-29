@@ -27,10 +27,13 @@ use rustvello_mem::state_backend::MemStateBackend;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::{AppConfig, OnConcurrencyLimit, PayloadConfig, TaskConfig};
 use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId, TaskLanguage};
-use rustvello_proto::invocation::{ExecutionAttemptIdentity, InvocationDTO, TraceContextCarrier};
+use rustvello_proto::invocation::{
+    ExecutionAttemptIdentity, InvocationDTO, InvocationHistory, TraceContextCarrier,
+};
 use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinState, JoinStep};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
 
+use super::maintenance::RecoveryOutcome;
 use super::{Candidate, Orchestrator};
 use crate::task_catalog::TaskCatalog;
 
@@ -74,6 +77,8 @@ struct TestControl {
     mem: MemOrchestrator,
     publication: Option<Arc<dyn RuntimePublication>>,
     lost_places: Mutex<Vec<(InvocationId, TaskId)>>,
+    /// Ends the next recovery just before the one that is watched does.
+    rival: Mutex<Option<RunnerId>>,
 }
 
 forward!(OrchestratorStatus for TestControl {
@@ -83,13 +88,29 @@ forward!(OrchestratorStatus for TestControl {
     get_invocation_retries(id: [&InvocationId]) -> [u32];
     remove_invocation(id: [&InvocationId]) -> [()];
     get_invocation_status(id: [&InvocationId]) -> [InvocationStatusRecord];
-    set_invocation_status(id: [&InvocationId], status: [InvocationStatus], runner: [Option<&RunnerId>]) -> [InvocationStatusRecord];
     purge() -> [()];
     schedule_auto_purge(id: [&InvocationId]) -> [()];
     due_for_purge(older_than: [DateTime<Utc>], limit: [usize]) -> [Vec<InvocationId>];
 } {
     fn runtime_publication(&self) -> Option<Arc<dyn RuntimePublication>> {
         self.publication.clone()
+    }
+
+    async fn set_invocation_status(
+        &self,
+        id: &InvocationId,
+        status: InvocationStatus,
+        runner: Option<&RunnerId>,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        if matches!(status, InvocationStatus::Rerouted | InvocationStatus::Failed) {
+            let rival = self.rival.lock().unwrap().take();
+            if let Some(rival) = rival {
+                self.mem
+                    .set_invocation_status(id, status, Some(&rival))
+                    .await?;
+            }
+        }
+        self.mem.set_invocation_status(id, status, runner).await
     }
 });
 
@@ -549,6 +570,88 @@ async fn recovery_forgets_what_the_dead_attempt_waited_for() {
     assert_eq!(recovered, 1);
     assert_eq!(f.status(&parent).await, InvocationStatus::Rerouted);
     assert!(f.control.get_waiters(&child).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_run_taken_back_twice_at_the_same_moment_is_no_error() {
+    // Three recoveries is the default limit, so the second run fails.
+    for (recoveries, end) in [
+        (0, InvocationStatus::Rerouted),
+        (3, InvocationStatus::Failed),
+    ] {
+        let control = Arc::new(TestControl::default());
+        let f = fixture(
+            Arc::clone(&control) as Arc<dyn InvocationControlBackend>,
+            Arc::new(MemBroker::new()),
+        );
+        let id = f.submit(&plain()).await;
+        f.set_status(&id, &[InvocationStatus::Pending, InvocationStatus::Running])
+            .await;
+        let recovery = InvocationStatus::RunningRecovery;
+        for _ in 0..recoveries {
+            let record = InvocationStatusRecord::new(recovery, None);
+            f.state
+                .add_history(&InvocationHistory::new(id.clone(), record, None))
+                .await
+                .unwrap();
+        }
+        *control.rival.lock().unwrap() = Some(RunnerId::new());
+
+        let outcome = f
+            .orchestrator
+            .recover_one(&f.config, &f.catalog, &f.runner, &id, recovery)
+            .await
+            .unwrap();
+        assert_eq!(outcome, RecoveryOutcome::Skipped);
+        assert_eq!(f.status(&id).await, end);
+        assert!(
+            control.rival.lock().unwrap().is_none(),
+            "the rival came first"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_worker_that_lost_its_run_begins_no_attempt() {
+    let [f, _] = both_brokers();
+    let trace = TraceContextCarrier::default();
+    let id = f.submit(&plain()).await;
+    f.set_status(&id, &[InvocationStatus::Pending, InvocationStatus::Running])
+        .await;
+    let first = f
+        .orchestrator
+        .begin_execution(&id, &f.runner, 0, &trace)
+        .await
+        .unwrap();
+    assert_eq!(first.attempt, 0);
+
+    let new = RunnerId::new();
+    for status in [
+        InvocationStatus::RunningRecovery,
+        InvocationStatus::Rerouted,
+        InvocationStatus::Pending,
+        InvocationStatus::Running,
+    ] {
+        f.control
+            .set_invocation_status(&id, status, Some(&new))
+            .await
+            .unwrap();
+    }
+    let late = f
+        .orchestrator
+        .begin_execution(&id, &f.runner, 0, &trace)
+        .await;
+    assert!(
+        matches!(late, Err(RustvelloError::OwnershipViolation { .. })),
+        "{late:?}"
+    );
+    // The late worker did not use up a number.
+    let second = f
+        .orchestrator
+        .begin_execution(&id, &new, 0, &trace)
+        .await
+        .unwrap();
+    assert_eq!(second.attempt, 1);
 }
 
 /// Says only whether it can do without its own queue.

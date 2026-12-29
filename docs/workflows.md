@@ -305,9 +305,9 @@ submitted from the workflow body join its workflow, and
 `get_current_workflow_info()` returns the workflow ID, workflow type and parent
 ID of the running invocation.
 
-Workflows need a runner (`app.run()` or `python -m rustvello.worker`). With
-`dev_mode_force_sync=True` the body runs inline without an invocation context,
-so `workflow_root()` raises `RustvelloError` ("workflow context is unavailable").
+Workflows need a runner (`app.run()` or `python -m rustvello.worker`). For tests,
+`dev_mode_force_sync=True` runs the body once, inside the call: steps run and are
+not saved, a sleep ends at once, and `wait_signal` raises `RustvelloError`.
 
 Workflows work the same in threads (`--workers N`) and in worker processes
 (`--processes N`), with two things to know about processes:

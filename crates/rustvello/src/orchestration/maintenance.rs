@@ -50,6 +50,24 @@ pub(crate) enum RecoveryOutcome {
     Skipped,
 }
 
+/// What a refused status write means here: another worker took the run back at the
+/// same moment, or a user cancelled it. Nothing is left to do. Any other error stays
+/// one.
+fn already_moved_on(
+    invocation_id: &InvocationId,
+    error: RustvelloError,
+) -> RustvelloResult<RecoveryOutcome> {
+    match error {
+        RustvelloError::InvalidStatusTransition { .. }
+        | RustvelloError::OwnershipViolation { .. }
+        | RustvelloError::StatusRaceCondition { .. } => {
+            tracing::debug!(%invocation_id, %error, "recovery: the run already moved on");
+            Ok(RecoveryOutcome::Skipped)
+        }
+        error => Err(error),
+    }
+}
+
 impl Orchestrator {
     /// Recover stale pending/running invocations and republish them once.
     ///
@@ -306,10 +324,13 @@ impl Orchestrator {
                     route,
                 }
             };
-            let recovered = publication
+            let recovered = match publication
                 .change(invocation_id, runner_id, change, false)
-                .await?
-                .is_some();
+                .await
+            {
+                Ok(record) => record.is_some(),
+                Err(error) => return already_moved_on(invocation_id, error),
+            };
             if recovered {
                 let arguments = self.get_invocation_arguments(invocation_id).await;
                 let statuses: &[InvocationStatus] = if resuming {
@@ -354,8 +375,12 @@ impl Orchestrator {
                 Duration::ZERO,
             )
             .await?;
-        self.set_invocation_status(invocation_id, InvocationStatus::Rerouted, runner_id)
-            .await?;
+        if let Err(error) = self
+            .set_invocation_status(invocation_id, InvocationStatus::Rerouted, runner_id)
+            .await
+        {
+            return already_moved_on(invocation_id, error);
+        }
         self.queue_noted(&intent, Duration::ZERO).await?;
         Ok(RecoveryOutcome::Rerouted)
     }
@@ -404,8 +429,12 @@ impl Orchestrator {
             .state_backend
             .store_error(invocation_id, &error)
             .await?;
-        self.set_invocation_status(invocation_id, InvocationStatus::Failed, runner_id)
-            .await?;
+        if let Err(error) = self
+            .set_invocation_status(invocation_id, InvocationStatus::Failed, runner_id)
+            .await
+        {
+            return already_moved_on(invocation_id, error);
+        }
         // The failed run held a concurrency place: hand it to a parked run.
         if let Err(error) = self.wake_after_release(invocation_id).await {
             tracing::warn!(%invocation_id, "waking parked runs failed (the sweep retries): {error}");

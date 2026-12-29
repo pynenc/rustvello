@@ -111,13 +111,12 @@ pub struct PyTaskConfig {
 #[pymethods]
 impl PyTaskConfig {
     #[new]
-    #[pyo3(signature = (max_retries=0, concurrency_control="unlimited", running_concurrency=None, cache_results=false, queue="default", priority=0.0, is_workflow_task=false, retry_for_errors=vec![], max_recoveries=None))]
+    #[pyo3(signature = (max_retries=0, concurrency_control="unlimited", running_concurrency=None, queue="default", priority=0.0, is_workflow_task=false, retry_for_errors=vec![], max_recoveries=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         max_retries: u32,
         concurrency_control: &str,
         running_concurrency: Option<u32>,
-        cache_results: bool,
         queue: &str,
         priority: f64,
         is_workflow_task: bool,
@@ -142,7 +141,6 @@ impl PyTaskConfig {
         inner.max_retries = max_retries;
         inner.concurrency_control = cc;
         inner.running_concurrency = running_concurrency;
-        inner.cache_results = cache_results;
         inner.queue = queue.to_owned();
         inner.priority = priority;
         inner.is_workflow_task = is_workflow_task;
@@ -167,11 +165,6 @@ impl PyTaskConfig {
     #[getter]
     fn max_recoveries(&self) -> Option<u32> {
         self.inner.max_recoveries
-    }
-
-    #[getter]
-    fn cache_results(&self) -> bool {
-        self.inner.cache_results
     }
 
     #[getter]
@@ -324,9 +317,8 @@ impl PyTaskConfig {
 
     fn __repr__(&self) -> String {
         format!(
-            "TaskConfig(max_retries={}, cache_results={}, queue='{}', priority={}, is_workflow_task={})",
+            "TaskConfig(max_retries={}, queue='{}', priority={}, is_workflow_task={})",
             self.inner.max_retries,
-            self.inner.cache_results,
             self.inner.queue,
             self.inner.priority,
             self.inner.is_workflow_task,
@@ -462,6 +454,9 @@ impl PyAppConfig {
                 .map(|(task_id, priority)| BrokerPriorityRule { task_id, priority })
                 .collect();
         }
+        inner
+            .check_heartbeat()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         Ok(Self { inner })
     }
 
@@ -489,6 +484,9 @@ impl PyAppConfig {
         if let Some(app_id) = app_id {
             inner.app_id = app_id.to_owned();
         }
+        inner
+            .check_heartbeat()
+            .map_err(|error| configuration(error.to_string()))?;
         Ok(Self { inner })
     }
 
@@ -699,20 +697,9 @@ mod tests {
     #[test]
     fn task_config_defaults() {
         Python::attach(|_py| {
-            let cfg = PyTaskConfig::new(
-                0,
-                "unlimited",
-                None,
-                false,
-                "default",
-                0.0,
-                false,
-                vec![],
-                None,
-            )
-            .unwrap();
+            let cfg = PyTaskConfig::new(0, "unlimited", None, "default", 0.0, false, vec![], None)
+                .unwrap();
             assert_eq!(cfg.max_retries(), 0);
-            assert!(!cfg.cache_results());
             assert_eq!(cfg.running_concurrency(), None);
             assert!(!cfg.is_workflow_task());
         });
@@ -725,7 +712,6 @@ mod tests {
                 3,
                 "task",
                 Some(5),
-                true,
                 "critical",
                 12.5,
                 true,
@@ -734,7 +720,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(cfg.max_retries(), 3);
-            assert!(cfg.cache_results());
             assert_eq!(cfg.running_concurrency(), Some(5));
             assert_eq!(cfg.queue(), "critical");
             assert_eq!(cfg.priority(), 12.5);
@@ -747,8 +732,7 @@ mod tests {
         Python::attach(|_py| {
             for cc in &["unlimited", "task", "argument", "none"] {
                 assert!(
-                    PyTaskConfig::new(0, cc, None, false, "default", 0.0, false, vec![], None)
-                        .is_ok()
+                    PyTaskConfig::new(0, cc, None, "default", 0.0, false, vec![], None).is_ok()
                 );
             }
         });
@@ -757,17 +741,7 @@ mod tests {
     #[test]
     fn task_config_invalid_concurrency_type() {
         Python::attach(|_py| {
-            let result = PyTaskConfig::new(
-                0,
-                "invalid",
-                None,
-                false,
-                "default",
-                0.0,
-                false,
-                vec![],
-                None,
-            );
+            let result = PyTaskConfig::new(0, "invalid", None, "default", 0.0, false, vec![], None);
             assert!(result.is_err());
         });
     }
@@ -775,21 +749,10 @@ mod tests {
     #[test]
     fn task_config_repr() {
         Python::attach(|_py| {
-            let cfg = PyTaskConfig::new(
-                2,
-                "unlimited",
-                None,
-                true,
-                "default",
-                0.0,
-                true,
-                vec![],
-                None,
-            )
-            .unwrap();
+            let cfg = PyTaskConfig::new(2, "unlimited", None, "default", 0.0, true, vec![], None)
+                .unwrap();
             let repr = cfg.__repr__();
             assert!(repr.contains("max_retries=2"));
-            assert!(repr.contains("cache_results=true"));
             assert!(repr.contains("is_workflow_task=true"));
         });
     }

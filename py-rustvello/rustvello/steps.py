@@ -6,10 +6,12 @@ import contextvars
 import dataclasses
 import inspect
 import json
+import random
+import uuid
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from rustvello.app import ForeignTaskHandle, Invocation, TaskHandle, _current_trace_carrier
 from rustvello.rustvello import RustvelloError, WorkflowStepRun, WorkflowStepSlot, WorkflowSuspended
@@ -45,12 +47,95 @@ def current_step() -> CurrentStep:
     return step
 
 
+class _InlineStep:
+    """A step, sleep or signal of :class:`_InlineRoot`: its place and its run in one."""
+
+    saved = None
+
+    def __init__(self, root: _InlineRoot, name: str, arguments: str | None, position: int) -> None:
+        self.name = name
+        self.key = f"{root.workflow_id}:step:{position}"
+        self._root = root
+        self._place = (name, arguments)
+        self._position = position
+
+    def abandon(self) -> None:
+        self._root.failed[self._place] = self._position
+
+
+class _InlineRoot:
+    """The native root's part in synchronous dev mode, where the body runs once, in the caller.
+
+    No attempt follows, so nothing is saved, and a sleep is over at once: a test must
+    not wait for days.
+    """
+
+    def __init__(self, workflow_id: str) -> None:
+        self.workflow_id = workflow_id
+        self.failed: dict[tuple[str, str | None], int] = {}
+        """Places of failed steps: the same step called again gets the same key, as with a worker."""
+        self._last = 0
+
+    def random(self) -> float:
+        return random.random()
+
+    def utc_now(self) -> str:
+        return datetime.now(UTC).isoformat()
+
+    def uuid(self) -> str:
+        return str(uuid.uuid4())
+
+    def step_slot(self, name: str, arguments: str | None = None) -> _InlineStep:
+        position = self.failed.pop((name, arguments), None)
+        if position is None:
+            self._last += 1
+            position = self._last
+        return _InlineStep(self, name, arguments, position)
+
+    def begin_step(self, step: _InlineStep) -> _InlineStep:
+        return step
+
+    def save_step(self, step: _InlineStep, result: str) -> None:
+        """Nothing runs this step again."""
+
+    def wait_slot(self, name: str) -> _InlineStep:
+        return self.step_slot(name)
+
+    def begin_sleep(self, step: _InlineStep, until: int) -> bool:
+        return True
+
+    def begin_signal(self, step: _InlineStep, timeout: float | None) -> tuple[bool, str | None]:
+        raise RustvelloError(
+            f"wait_signal({step.name!r}) needs a worker: in synchronous dev mode (dev_mode_force_sync) the "
+            "workflow runs inside the call, so nobody can send it a signal. Replace the workflow with "
+            "app.mock(), or test with a worker"
+        )
+
+
+_INLINE_ROOT: contextvars.ContextVar[_InlineRoot | None] = contextvars.ContextVar("rustvello_inline_root", default=None)
+
+
+@contextmanager
+def _inline_body(invocation_id: str, is_workflow: bool) -> Iterator[None]:
+    """Around a task body in synchronous dev mode: it sees its own workflow root and step, not its caller's."""
+    root = _INLINE_ROOT.set(_InlineRoot(invocation_id) if is_workflow else None)
+    step = _CURRENT_STEP.set(None)
+    try:
+        yield
+    finally:
+        _CURRENT_STEP.reset(step)
+        _INLINE_ROOT.reset(root)
+
+
 def workflow_root() -> WorkflowRoot:
     """The root handle of the running workflow.
 
-    Raises ``RustvelloError`` outside the invocation that defines the workflow.
+    Raises ``RustvelloError`` outside the invocation that defines the workflow. In
+    synchronous dev mode the workflow runs once and nothing is saved: a sleep ends at
+    once, and ``wait_signal`` raises ``RustvelloError``.
     """
-    return WorkflowRoot(_native_root())
+    inline = _INLINE_ROOT.get()
+    return WorkflowRoot(_native_root() if inline is None else cast(_NativeRoot, inline))
 
 
 class WorkflowRoot:
@@ -130,6 +215,8 @@ class WorkflowRoot:
         if not isinstance(task, (TaskHandle, ForeignTaskHandle)):
             raise TypeError(f"step {name!r}: submit_step needs a task; use step() for a plain function")
         self._require_outside_step()
+        if _INLINE_ROOT.get() is not None:
+            return task(*args, **kwargs)
         bound = inspect.signature(task._func).bind(*args, **kwargs)
         bound.apply_defaults()
         serialized = {k: json.dumps(v) for k, v in bound.arguments.items()}

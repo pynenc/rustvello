@@ -148,7 +148,6 @@ class TaskConfig:
         max_retries: int = 0,
         concurrency_control: str = "unlimited",
         running_concurrency: int | None = None,
-        cache_results: bool = False,
         queue: str = "default",
         priority: float = 0.0,
         is_workflow_task: bool = False,
@@ -161,8 +160,6 @@ class TaskConfig:
     def max_recoveries(self) -> int | None: ...
     @property
     def retry_for_errors(self) -> list[str]: ...
-    @property
-    def cache_results(self) -> bool: ...
     @property
     def running_concurrency(self) -> int | None: ...
     @property
@@ -514,10 +511,6 @@ class RustTaskRunnerBuilder:
         key_arguments: list[str] = ...,
         max_retries: int = 0,
         retry_for_errors: list[str] = ...,
-        registration_concurrency: str = "Unlimited",
-        cache_results: bool = False,
-        disable_cache_args: list[str] = ...,
-        on_diff_non_key_args_raise: bool = False,
         parallel_batch_size: int = 100,
         is_workflow_task: bool = False,
         queue: str = "default",

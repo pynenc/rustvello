@@ -265,17 +265,8 @@ pub struct TaskConfig {
     pub concurrency_control: ConcurrencyControlType,
     /// Maximum number of concurrent invocations (when using Task concurrency)
     pub running_concurrency: Option<u32>,
-    /// Concurrency control strategy applied at registration time
-    pub registration_concurrency: ConcurrencyControlType,
-    /// Whether to cache results for identical arguments
-    pub cache_results: bool,
     /// Parameter names used as concurrency keys (when using Task concurrency)
     pub key_arguments: Vec<String>,
-    /// Argument names to exclude from cache key computation
-    pub disable_cache_args: Vec<String>,
-    /// Raise an error when a call with matching key args but different
-    /// non-key args is registered (prevents silent overwrites)
-    pub on_diff_non_key_args_raise: bool,
     /// Batch size for `parallelize()` — how many calls to submit at once
     pub parallel_batch_size: usize,
     /// Whether this task explicitly defines a workflow or sub-workflow root.
@@ -412,11 +403,7 @@ impl Default for TaskConfig {
             retry_for_errors: Vec::new(),
             concurrency_control: ConcurrencyControlType::Unlimited,
             running_concurrency: None,
-            registration_concurrency: ConcurrencyControlType::Unlimited,
-            cache_results: false,
             key_arguments: Vec::new(),
-            disable_cache_args: Vec::new(),
-            on_diff_non_key_args_raise: false,
             parallel_batch_size: 100,
             is_workflow_task: false,
             blocking: false,
@@ -465,7 +452,8 @@ pub struct AppConfig {
     /// Heartbeat interval for runners (seconds)
     #[config(default = 30u64)]
     pub heartbeat_interval_seconds: u64,
-    /// Runners without a heartbeat for this long are considered dead (seconds)
+    /// Runners without a heartbeat for this long are considered dead (seconds).
+    /// At least twice `heartbeat_interval_seconds`; see [`Self::check_heartbeat`].
     #[config(default = 300u64)]
     pub runner_dead_after_seconds: u64,
     /// How often to scan for stale invocations (seconds)
@@ -595,6 +583,31 @@ impl AppConfig {
             ..Default::default()
         }
     }
+
+    /// Refuse a `runner_dead_after_seconds` that living workers cannot keep.
+    ///
+    /// A worker sleeps for the interval and then writes its heartbeat, so two
+    /// heartbeats are always a little more than one interval apart. With less than
+    /// two intervals, one slow write makes a living worker count as dead, and its
+    /// runs start a second time elsewhere.
+    pub fn check_heartbeat(&self) -> Result<(), ConfigParseError> {
+        let dead_after = self.runner_dead_after_seconds;
+        // Runners never send heartbeats faster than once a second.
+        let interval = self.heartbeat_interval_seconds.max(1);
+        let least = interval.saturating_mul(2);
+        if dead_after >= least {
+            return Ok(());
+        }
+        let or_faster = match dead_after / 2 {
+            0 => String::new(),
+            most => format!(", or heartbeat_interval_seconds to at most {most}"),
+        };
+        Err(ConfigParseError(format!(
+            "runner_dead_after_seconds is {dead_after} and heartbeat_interval_seconds is \
+             {interval}: living workers would count as dead between two heartbeats. Set \
+             runner_dead_after_seconds to at least {least} (two heartbeats){or_faster}"
+        )))
+    }
 }
 
 /// Configuration of the payload layer: where values go and how big they
@@ -689,11 +702,6 @@ mod tests {
         assert_eq!(tc.max_retries, 0);
         assert_eq!(tc.concurrency_control, ConcurrencyControlType::Unlimited);
         assert!(tc.running_concurrency.is_none());
-        assert_eq!(
-            tc.registration_concurrency,
-            ConcurrencyControlType::Unlimited
-        );
-        assert!(!tc.cache_results);
         assert!(tc.key_arguments.is_empty());
         assert!(!tc.is_workflow_task);
         assert_eq!(tc.on_concurrency_limit, OnConcurrencyLimit::Skip);
@@ -706,6 +714,34 @@ mod tests {
         assert!(!ac.dev_mode_force_sync);
         assert_eq!(ac.max_pending_seconds, 300);
         assert_eq!(ac.heartbeat_interval_seconds, 30);
+    }
+
+    #[test]
+    fn a_worker_may_miss_one_heartbeat() {
+        let check = |heartbeat, dead_after| {
+            let config = AppConfig {
+                heartbeat_interval_seconds: heartbeat,
+                runner_dead_after_seconds: dead_after,
+                ..AppConfig::default()
+            };
+            config.check_heartbeat().map_err(|error| error.to_string())
+        };
+        assert!(AppConfig::default().check_heartbeat().is_ok());
+        assert!(check(30, 60).is_ok());
+        assert!(check(1, 2).is_ok());
+
+        let error = check(30, 4).unwrap_err();
+        for part in [
+            "runner_dead_after_seconds is 4",
+            "heartbeat_interval_seconds is 30",
+            "at least 60",
+            "at most 2",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        assert!(check(30, 59).is_err());
+        assert!(!check(1, 1).unwrap_err().contains("at most"));
+        assert!(check(u64::MAX, 300).is_err());
     }
 
     #[test]
@@ -724,11 +760,7 @@ mod tests {
             retry_for_errors: vec!["TimeoutError".to_string()],
             concurrency_control: ConcurrencyControlType::Task,
             running_concurrency: Some(5),
-            registration_concurrency: ConcurrencyControlType::Argument,
-            cache_results: true,
             key_arguments: vec!["order_id".to_string()],
-            disable_cache_args: vec!["timestamp".to_string()],
-            on_diff_non_key_args_raise: true,
             parallel_batch_size: 50,
             is_workflow_task: true,
             blocking: false,
@@ -752,11 +784,6 @@ mod tests {
         assert_eq!(back.max_retries, 3);
         assert_eq!(back.concurrency_control, ConcurrencyControlType::Task);
         assert_eq!(back.running_concurrency, Some(5));
-        assert_eq!(
-            back.registration_concurrency,
-            ConcurrencyControlType::Argument
-        );
-        assert!(back.cache_results);
         assert_eq!(back.key_arguments, vec!["order_id"]);
         assert!(back.is_workflow_task);
         assert_eq!(back.on_concurrency_limit, OnConcurrencyLimit::Wait);

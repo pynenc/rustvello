@@ -158,6 +158,10 @@ jobs:
         if: ${{ matrix.python-version == '3.12' }}
         run: make test-mixed-versions
 
+      - name: Tasks on MongoDB and RabbitMQ (Python 3.12 only)
+        if: ${{ matrix.python-version == '3.12' }}
+        run: make test-python-services
+
       - name: Upload coverage reports to Codecov (Python 3.12 only)
         uses: codecov/codecov-action@v7
         if: ${{ matrix.python-version == '3.12' }}

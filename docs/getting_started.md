@@ -129,7 +129,7 @@ shows a producer and a worker in one runnable program.
 
 ## Step 4 — Run a Worker
 
-For persistent execution, start a `TaskRunner`. This is what the CLI's `run` command does:
+For persistent execution, start a `TaskRunner` in a program that contains your tasks:
 
 ```rust
 use rustvello::prelude::*;
@@ -148,37 +148,39 @@ async fn main() -> RustvelloResult<()> {
 }
 ```
 
-Or use the CLI directly (no code needed):
-
-```bash
-rustvello run --app-id my-app --db-path ./tasks.db
-```
-
 ---
 
 ## Step 5 — Add a Persistent Backend
 
-Switch from in-memory to SQLite by enabling the feature flag and using the builder:
+The programs above keep everything in memory, so only one process can use it. With a
+backend, producers and workers share the work. For SQLite, turn on the feature and name
+the file in the builder of every program:
 
 ```toml
 # Cargo.toml
-rustvello = { version = "0.20", features = ["sqlite"] }
+rustvello = { version = "0.21", features = ["sqlite"] }
 ```
 
-```bash
-# No code changes — configure via env var
-RUSTVELLO__DB_PATH=./my_app.db rustvello run --app-id my-app
+```rust
+let app = Rustvello::builder()
+    .app_id("my-app")
+    .sqlite("./tasks.db", "my-app")
+    .auto_discover_tasks()
+    .build().await?;
 ```
 
-For Redis in production:
+For several machines, use a server such as Redis, PostgreSQL or MongoDB:
 
 ```toml
-rustvello = { version = "0.20", features = ["redis"] }
+rustvello = { version = "0.21", features = ["redis"] }
 ```
 
-```bash
-RUSTVELLO__REDIS_URL=redis://localhost:6379 rustvello run --app-id my-app
+```rust
+    .redis("redis://localhost:6379", "my-app")
 ```
+
+`cargo install rustvello-cli` adds a command line tool that shows what a SQLite database
+holds: see {doc}`cli/index`.
 
 ---
 
@@ -194,7 +196,7 @@ from rustvello import App
 app = App(backend="sqlite", db_path="./tasks.db")
 
 
-@app.task(max_retries=2, cache_results=True)
+@app.task(max_retries=2)
 def add(x: int, y: int) -> int:
     return x + y
 

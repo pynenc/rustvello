@@ -405,7 +405,7 @@ lists the routes:
 
 ```toml
 [dependencies]
-rustvello-monitoring = "0.20"
+rustvello-monitoring = "0.21"
 ```
 
 The monitoring crate does **not** require `rustvello`'s feature flags — it depends
@@ -421,9 +421,9 @@ runner lifecycle. Python applications can pass `otlp_endpoint` and
 
 ```toml
 [dependencies]
-rustvello = "0.20"
-rustvello-otel = "0.20"
-rustvello-monitoring = "0.20"
+rustvello = "0.21"
+rustvello-otel = "0.21"
+rustvello-monitoring = "0.21"
 ```
 
 The exporter maps retries as sibling execution spans under the persisted W3C parent,
@@ -496,10 +496,10 @@ configuration, and integration with ELK/Datadog/Loki — see {doc}`logging`.
 
 ### Quick Setup
 
-For the Rust CLI:
+For a Rust worker:
 
 ```bash
-RUST_LOG=info rustvello run --app-id my-app
+RUST_LOG=info cargo run --bin worker
 ```
 
 For Python/pynenc:

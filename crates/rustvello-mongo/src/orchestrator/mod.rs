@@ -30,7 +30,7 @@ fn status_names(statuses: &[InvocationStatus]) -> Vec<String> {
 pub(crate) const STATUS_COL: &str = "orch_status";
 const WAITERS_COL: &str = "orch_waiters";
 /// Runs by argument pair, one document per pair: written at submission for
-/// `registration_concurrency`, and the places taken by workers before 0.17.
+/// `route_call` with `index_cc`, and the places taken by workers before 0.17.
 const CC_COL: &str = "orch_concurrency";
 /// Places under a concurrency limit, one document per task.
 pub(crate) const ADMISSION_COL: &str = "orch_admission";

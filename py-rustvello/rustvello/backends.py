@@ -47,6 +47,11 @@ def create_backends(
     Raises:
         ValueError: If *backend* or *broker* is not a recognised name.
     """
+    if backend in _BROKER_NAMES:
+        raise ValueError(
+            f"{backend!r} is only a queue, not a backend. Use it as the broker of a MongoDB or memory backend: "
+            f'App(backend="mongo", broker="{backend}"); "mongo3" and "memory" work too'
+        )
     if backend not in _BACKEND_NAMES:
         raise ValueError(f"Unknown backend {backend!r}. Choose from: {', '.join(sorted(_BACKEND_NAMES))}")
     if broker is not None and broker not in _BROKER_NAMES:

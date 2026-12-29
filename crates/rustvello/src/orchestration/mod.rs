@@ -125,6 +125,8 @@ impl Orchestrator {
                 .begin_execution(id, runner, retries, incoming)
                 .await
         } else {
+            self.require_running(id, runner, InvocationStatus::Running)
+                .await?;
             rustvello_core::execution::begin_execution(
                 self.backends.state_backend.as_ref(),
                 id,
@@ -133,6 +135,35 @@ impl Orchestrator {
             )
             .await
         }
+    }
+
+    /// Fail unless `runner` still runs the invocation; `next` is what it wants to do.
+    ///
+    /// For writes that have no owner check of their own. Check and write are two
+    /// steps, so a worker that stalls exactly between them is still too late.
+    pub(crate) async fn require_running(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        next: InvocationStatus,
+    ) -> RustvelloResult<()> {
+        let control = &self.backends.invocation_control;
+        let record = control.get_invocation_status(id).await?;
+        if record.status == InvocationStatus::Running && record.runner_id.as_ref() == Some(runner) {
+            return Ok(());
+        }
+        Err(rustvello_core::error::RustvelloError::OwnershipViolation {
+            invocation_id: id.clone(),
+            from_status: record.status,
+            to_status: next,
+            current_owner: record
+                .runner_id
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            attempted_owner: runner.to_string(),
+            reason: "the attempt requires current Running ownership".into(),
+        })
     }
 
     /// The publication to write through. `None`: write one thing after another,

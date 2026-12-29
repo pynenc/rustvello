@@ -18,12 +18,8 @@ pub struct TaskConfigOverride {
     pub max_retries: Option<u32>,
     pub concurrency_control: Option<ConcurrencyControlType>,
     pub running_concurrency: Option<Option<u32>>,
-    pub registration_concurrency: Option<ConcurrencyControlType>,
-    pub cache_results: Option<bool>,
     pub key_arguments: Option<Vec<String>>,
     pub retry_for_errors: Option<Vec<String>>,
-    pub disable_cache_args: Option<Vec<String>>,
-    pub on_diff_non_key_args_raise: Option<bool>,
     pub parallel_batch_size: Option<usize>,
     pub is_workflow_task: Option<bool>,
     pub blocking: Option<bool>,
@@ -102,23 +98,11 @@ impl TaskConfigOverride {
         if let Some(v) = self.running_concurrency {
             config.running_concurrency = v;
         }
-        if let Some(v) = self.registration_concurrency {
-            config.registration_concurrency = v;
-        }
-        if let Some(v) = self.cache_results {
-            config.cache_results = v;
-        }
         if let Some(ref v) = self.key_arguments {
             config.key_arguments = v.clone();
         }
         if let Some(ref v) = self.retry_for_errors {
             config.retry_for_errors = v.clone();
-        }
-        if let Some(ref v) = self.disable_cache_args {
-            config.disable_cache_args = v.clone();
-        }
-        if let Some(v) = self.on_diff_non_key_args_raise {
-            config.on_diff_non_key_args_raise = v;
         }
         if let Some(v) = self.parallel_batch_size {
             config.parallel_batch_size = v;
@@ -236,11 +220,6 @@ pub(crate) fn apply_task_env_overrides(prefix: &str, config: &mut TaskConfig) {
     }
     if let Some(val) = env(prefix, "RUNNING_CONCURRENCY") {
         config.running_concurrency = val.parse::<u32>().ok();
-    }
-    if let Some(val) = env(prefix, "CACHE_RESULTS") {
-        if let Ok(b) = val.parse::<bool>() {
-            config.cache_results = b;
-        }
     }
     if let Some(val) = env(prefix, "IS_WORKFLOW_TASK") {
         if let Ok(b) = val.parse::<bool>() {

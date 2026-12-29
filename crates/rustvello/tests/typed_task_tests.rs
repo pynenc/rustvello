@@ -412,9 +412,7 @@ async fn full_typed_lifecycle_greet() {
 
 #[rustvello::task(
     concurrency = "task",
-    registration_concurrency = "argument",
     key_arguments = ["order_id"],
-    cache_results = true,
     on_concurrency_limit = "wait",
     max_retries = 5,
 )]
@@ -433,12 +431,7 @@ fn macro_all_config_attributes() {
     let config = Task::config(&task);
     assert_eq!(config.max_retries, 5);
     assert_eq!(config.concurrency_control, ConcurrencyControlType::Task);
-    assert_eq!(
-        config.registration_concurrency,
-        ConcurrencyControlType::Argument
-    );
     assert_eq!(config.key_arguments, vec!["order_id"]);
-    assert!(config.cache_results);
     assert!(!config.is_workflow_task);
     assert_eq!(
         config.on_concurrency_limit,
@@ -453,7 +446,6 @@ fn macro_concurrency_none() {
     assert_eq!(config.concurrency_control, ConcurrencyControlType::None);
     // Other fields should be defaults
     assert_eq!(config.max_retries, 0);
-    assert!(!config.cache_results);
     assert!(config.key_arguments.is_empty());
     assert!(!config.is_workflow_task);
     assert_eq!(
@@ -510,54 +502,24 @@ fn macro_fully_configured_run() {
     assert_eq!(result, "ORD-1:payload");
 }
 
-#[rustvello::task(concurrency = "task", registration_concurrency = "unlimited")]
-fn registration_unlimited(value: i32) -> i32 {
+#[rustvello::task(concurrency = "task")]
+fn one_at_a_time(value: i32) -> i32 {
     value
 }
 
-#[rustvello::task(concurrency = "task", registration_concurrency = "argument")]
-fn registration_by_argument(value: i32) -> i32 {
-    value
-}
-
+/// A concurrency limit is about running: every submission is a run of its own.
 #[tokio::test]
-async fn registration_and_running_concurrency_are_independent() {
-    let mut app = RustvelloApp::new(AppConfig::new("independent-cc"));
-    let unlimited = RegistrationUnlimitedTask::new();
-    let by_argument = RegistrationByArgumentTask::new();
-    let unlimited_id = Task::task_id(&unlimited).clone();
-    let by_argument_id = Task::task_id(&by_argument).clone();
-    app.register(unlimited).unwrap();
-    app.register(by_argument).unwrap();
-
+async fn a_concurrency_limit_does_not_merge_submissions() {
+    let mut app = RustvelloApp::new(AppConfig::new("limit-submissions"));
+    let task = OneAtATimeTask::new();
+    let task_id = Task::task_id(&task).clone();
+    app.register(task).unwrap();
     let mut args = SerializedArguments::new();
     args.insert("value", "1");
 
-    let first = app
-        .submit_with_cc(&unlimited_id, args.clone(), Some(&args))
-        .await
-        .unwrap();
-    let second = app
-        .submit_with_cc(&unlimited_id, args.clone(), Some(&args))
-        .await
-        .unwrap();
-    assert_ne!(
-        first, second,
-        "running mode must not enable registration dedup"
-    );
-
-    let first = app
-        .submit_with_cc(&by_argument_id, args.clone(), Some(&args))
-        .await
-        .unwrap();
-    let second = app
-        .submit_with_cc(&by_argument_id, args.clone(), Some(&args))
-        .await
-        .unwrap();
-    assert_eq!(
-        first, second,
-        "registration mode must deduplicate matching calls"
-    );
+    let first = app.submit(&task_id, args.clone()).await.unwrap();
+    let second = app.submit(&task_id, args).await.unwrap();
+    assert_ne!(first, second);
 }
 
 // ---------------------------------------------------------------------------
@@ -880,7 +842,6 @@ fn resolve_task_config_per_task_overrides_defaults() {
         "my_func".to_string(),
         TaskConfigOverride {
             max_retries: Some(5),
-            cache_results: Some(true),
             ..Default::default()
         },
     );
@@ -898,7 +859,6 @@ fn resolve_task_config_per_task_overrides_defaults() {
     // The per-task override (5) should take precedence over the global default (10)
     let resolved = app.resolve_task_config(&TaskId::new("mod", "my_func"), &base);
     assert_eq!(resolved.max_retries, 5);
-    assert!(resolved.cache_results);
 }
 
 #[test]

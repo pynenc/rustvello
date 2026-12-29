@@ -700,9 +700,9 @@ pub trait OrchestratorQuery: OrchestratorStatus {
     /// Find existing invocations for a task, filtered by concurrency-control
     /// key arguments and statuses.
     ///
-    /// Used by `route_call()` / `submit_with_cc()` to implement registration
-    /// concurrency control — deduplicating invocations with the same key args
-    /// that are still in a non-terminal status.
+    /// Used by `route_call()` to reuse a run that is still in the queue. The
+    /// search and the new submission are two operations on every backend, so two
+    /// callers at the same moment can both submit.
     ///
     /// Mirrors pynenc's `BaseOrchestrator.get_existing_invocations`.
     ///

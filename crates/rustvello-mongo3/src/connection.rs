@@ -1,9 +1,16 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mongodb::{Client, Database};
+use mongodb::bson::{doc, Document};
+use mongodb::options::IndexOptions;
+use mongodb::{Client, Database, IndexModel};
 use tokio::sync::OnceCell;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+
+use crate::join::JOIN_COL;
+use crate::orchestrator::{rate, INTENTS_COL, PLACES_COL};
+use crate::payload_store::{CHUNKS_COL, HOLDERS_COL, PAYLOADS_COL};
 
 /// Shared MongoDB connection pool.
 ///
@@ -113,362 +120,110 @@ impl MongoPool {
     }
 }
 
-/// Create indexes that are important for query performance.
-async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> {
-    use mongodb::IndexModel;
-
-    // Claims sort by priority, then arrival, within one queue. `not_before`
-    // comes last so the scan skips delayed entries on the index keys alone,
-    // without fetching their documents.
-    let broker_col = db.collection::<mongodb::bson::Document>("broker_queue");
-    broker_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! {
-                    "queue_name": 1,
-                    "priority": -1,
-                    "_id": 1,
-                    "not_before": 1,
-                })
-                .build(),
-            None,
-        )
-        .await?;
-    broker_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! {
-                    "queue_name": 1,
-                    "task_id": 1,
-                    "priority": -1,
-                    "_id": 1,
-                    "not_before": 1,
-                })
-                .build(),
-            None,
-        )
-        .await?;
-
-    // Removes the entries of one invocation (`forget_invocation`).
-    broker_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "invocation_id": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    let status_col = db.collection::<mongodb::bson::Document>("orch_status");
-    status_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "task_id": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-    status_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "call_id": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-    status_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "status_name": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    let cond_col = db.collection::<mongodb::bson::Document>("trg_conditions");
-    cond_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "condition_type": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-    cond_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "event_code": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-    cond_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "task_ids": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    let trigger_col = db.collection::<mongodb::bson::Document>("trg_definitions");
-    trigger_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "task_id": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-    trigger_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "condition_ids": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    let event_record_col = db.collection::<mongodb::bson::Document>("trg_event_records");
-    event_record_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "event_code": 1, "timestamp": -1 })
-                .build(),
-            None,
-        )
-        .await?;
-    event_record_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "emitted_by_invocation_id": 1, "timestamp": -1 })
-                .build(),
-            None,
-        )
-        .await?;
-    let trigger_run_record_col =
-        db.collection::<mongodb::bson::Document>("trg_trigger_run_records");
-    trigger_run_record_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "claimed_at": -1 })
-                .build(),
-            None,
-        )
-        .await?;
-    trigger_run_record_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "triggered_invocation_id": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    // Conditions still to use, and old used ones; notes of reports by age
-    for (collection, keys) in [
+/// The keys of every index, by collection, and which documents it has (`None`: all).
+/// A collection may be listed more than once.
+fn indexes() -> Vec<(&'static str, Document, Option<Document>)> {
+    let all = [
+        // Claims sort by priority, then arrival, within one queue. `not_before`
+        // comes last so the scan skips delayed entries on the index keys alone,
+        // without fetching their documents.
         (
-            "trg_valid_conditions",
-            mongodb::bson::doc! { "consumed_at": 1 },
+            "broker_queue",
+            doc! { "queue_name": 1, "priority": -1, "_id": 1, "not_before": 1 },
         ),
         (
-            "trg_report_notes",
-            mongodb::bson::doc! { "noted_at": 1, "_id": 1 },
+            "broker_queue",
+            doc! { "queue_name": 1, "task_id": 1, "priority": -1, "_id": 1, "not_before": 1 },
         ),
-    ] {
-        db.collection::<mongodb::bson::Document>(collection)
-            .create_index(IndexModel::builder().keys(keys).build(), None)
-            .await?;
+        // Removes the entries of one invocation (`forget_invocation`).
+        ("broker_queue", doc! { "invocation_id": 1 }),
+        ("orch_status", doc! { "task_id": 1 }),
+        ("orch_status", doc! { "call_id": 1 }),
+        ("orch_status", doc! { "status_name": 1 }),
+        // What a run waits for, and the runs somebody waits for.
+        ("orch_waiters", doc! { "waiters": 1 }),
+        ("orch_atomic_service_timeline", doc! { "start": -1 }),
+        ("orch_auto_purge", doc! { "scheduled_at": 1 }),
+        // Notes of runs about to be queued, in the order of their pages; places by age.
+        (INTENTS_COL, doc! { "noted_at": 1, "_id": 1 }),
+        (PLACES_COL, doc! { "at": 1 }),
+        ("trg_conditions", doc! { "condition_type": 1 }),
+        ("trg_conditions", doc! { "event_code": 1 }),
+        ("trg_conditions", doc! { "task_ids": 1 }),
+        ("trg_definitions", doc! { "task_id": 1 }),
+        ("trg_definitions", doc! { "condition_ids": 1 }),
+        (
+            "trg_event_records",
+            doc! { "event_code": 1, "timestamp": -1 },
+        ),
+        (
+            "trg_event_records",
+            doc! { "emitted_by_invocation_id": 1, "timestamp": -1 },
+        ),
+        ("trg_trigger_run_records", doc! { "claimed_at": -1 }),
+        (
+            "trg_trigger_run_records",
+            doc! { "triggered_invocation_id": 1 },
+        ),
+        // Conditions still to use, and old used ones; notes of reports by age.
+        ("trg_valid_conditions", doc! { "consumed_at": 1 }),
+        ("trg_report_notes", doc! { "noted_at": 1, "_id": 1 }),
+        // History by runner, by time range and by invocation.
+        ("state_history", doc! { "runner_id": 1 }),
+        ("state_history", doc! { "timestamp": 1 }),
+        ("state_history", doc! { "invocation_id": 1 }),
+        ("state_runner_contexts", doc! { "parent_runner_id": 1 }),
+        // Retention purge looks up the users of a call and the records owned by an
+        // invocation; the longer keys give the pages a stable order without a scan.
+        ("state_invocations", doc! { "call_id": 1 }),
+        ("state_invocations", doc! { "workflow_id": 1, "_id": 1 }),
+        ("state_workflow_data", doc! { "workflow_id": 1 }),
+        ("state_workflow_sub_invocations", doc! { "workflow_id": 1 }),
+        (
+            "state_workflow_sub_invocations",
+            doc! { "sub_invocation_id": 1 },
+        ),
+        (
+            "state_workflow_runs",
+            doc! { "workflow_type": 1, "_id": -1 },
+        ),
+        ("state_workflow_runs", doc! { "workflow_type": 1 }),
+        // Payloads: last use for the sweep; chunks in order, and by age for orphan
+        // cleanup; holders by holder (release) and by payload (sweep).
+        (PAYLOADS_COL, doc! { "used_at": 1 }),
+        (CHUNKS_COL, doc! { "d": 1, "n": 1 }),
+        (CHUNKS_COL, doc! { "at": 1 }),
+        (HOLDERS_COL, doc! { "h": 1 }),
+        (HOLDERS_COL, doc! { "d": 1 }),
+        (JOIN_COL, doc! { "members": 1 }),
+        (JOIN_COL, doc! { "state": 1, "created_at": 1 }),
+    ];
+    all.into_iter()
+        .map(|(collection, keys)| (collection, keys, None))
+        .chain(rate::indexes())
+        .collect()
+}
+
+/// [`indexes`] by collection: what one command creates.
+fn index_models() -> BTreeMap<&'static str, Vec<IndexModel>> {
+    let mut models: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (collection, keys, filter) in indexes() {
+        let options = filter.map(|filter| {
+            IndexOptions::builder()
+                .partial_filter_expression(filter)
+                .build()
+        });
+        let model = IndexModel::builder().keys(keys).options(options).build();
+        models.entry(collection).or_default().push(model);
     }
+    models
+}
 
-    // What a run waits for, and the runs somebody waits for
-    db.collection::<mongodb::bson::Document>("orch_waiters")
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "waiters": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    // State backend: history indexes for runner and time-range queries
-    let history_col = db.collection::<mongodb::bson::Document>("state_history");
-    history_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "runner_id": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-    history_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "timestamp": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-    history_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "invocation_id": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    // State backend: runner contexts index for parent lookups
-    let runner_col = db.collection::<mongodb::bson::Document>("state_runner_contexts");
-    runner_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "parent_runner_id": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    // Retention purge lookups: call users and records owned by an invocation.
-    for (collection, field) in [
-        ("state_invocations", "call_id"),
-        ("state_workflow_data", "workflow_id"),
-        ("state_workflow_sub_invocations", "workflow_id"),
-        ("state_workflow_sub_invocations", "sub_invocation_id"),
-    ] {
-        db.collection::<mongodb::bson::Document>(collection)
-            .create_index(
-                IndexModel::builder()
-                    .keys(mongodb::bson::doc! { field: 1 })
-                    .build(),
-                None,
-            )
-            .await?;
-    }
-
-    // Payload store: last-used time for the sweep; chunks by payload in
-    // order, and by age for orphan cleanup; holders by holder (release) and
-    // by payload (sweep).
-    for (collection, keys) in [
-        (
-            crate::payload_store::PAYLOADS_COL,
-            mongodb::bson::doc! { "used_at": 1 },
-        ),
-        (
-            crate::payload_store::CHUNKS_COL,
-            mongodb::bson::doc! { "d": 1, "n": 1 },
-        ),
-        (
-            crate::payload_store::CHUNKS_COL,
-            mongodb::bson::doc! { "at": 1 },
-        ),
-        (
-            crate::payload_store::HOLDERS_COL,
-            mongodb::bson::doc! { "h": 1 },
-        ),
-        (
-            crate::payload_store::HOLDERS_COL,
-            mongodb::bson::doc! { "d": 1 },
-        ),
-    ] {
-        db.collection::<mongodb::bson::Document>(collection)
-            .create_index(IndexModel::builder().keys(keys).build(), None)
-            .await?;
-    }
-
-    // Cover membership filtering and stable page order without a collection scan.
-    db.collection::<mongodb::bson::Document>("state_invocations")
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "workflow_id": 1, "_id": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-    db.collection::<mongodb::bson::Document>("state_workflow_runs")
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "workflow_type": 1, "_id": -1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    // State backend: workflow runs index
-    let wf_runs_col = db.collection::<mongodb::bson::Document>("state_workflow_runs");
-    wf_runs_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "workflow_type": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    let atomic_timeline_col =
-        db.collection::<mongodb::bson::Document>("orch_atomic_service_timeline");
-    atomic_timeline_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "start": -1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    let auto_purge_col = db.collection::<mongodb::bson::Document>("orch_auto_purge");
-    auto_purge_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "scheduled_at": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    // Notes of runs about to be queued, in the order of their pages; places by age.
-    for (collection, keys) in [
-        (
-            crate::orchestrator::INTENTS_COL,
-            mongodb::bson::doc! { "noted_at": 1, "_id": 1 },
-        ),
-        (
-            crate::orchestrator::PLACES_COL,
-            mongodb::bson::doc! { "at": 1 },
-        ),
-    ] {
-        db.collection::<mongodb::bson::Document>(collection)
-            .create_index(IndexModel::builder().keys(keys).build(), None)
-            .await?;
-    }
-
-    let join_col = db.collection::<mongodb::bson::Document>(crate::join::JOIN_COL);
-    join_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "members": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-    join_col
-        .create_index(
-            IndexModel::builder()
-                .keys(mongodb::bson::doc! { "state": 1, "created_at": 1 })
-                .build(),
-            None,
-        )
-        .await?;
-
-    for (collection, keys, filter) in crate::orchestrator::rate::indexes() {
-        let options = mongodb::options::IndexOptions::builder()
-            .partial_filter_expression(filter)
-            .build();
-        db.collection::<mongodb::bson::Document>(collection)
-            .create_index(
-                IndexModel::builder().keys(keys).options(options).build(),
-                None,
-            )
+/// One command per collection: on a slow disk each command can take a second.
+async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+    for (collection, models) in index_models() {
+        db.collection::<Document>(collection)
+            .create_indexes(models, None)
             .await?;
     }
     Ok(())
@@ -513,6 +268,12 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    use mongodb::event::command::{CommandEventHandler, CommandStartedEvent};
+    use mongodb::options::ClientOptions;
+
     use super::*;
 
     #[test]
@@ -532,5 +293,41 @@ mod tests {
             "expected Infrastructure, got {:?}",
             mapped
         );
+    }
+
+    /// Counts the `createIndexes` commands that a client sends.
+    #[derive(Default)]
+    struct IndexCommands(AtomicUsize);
+
+    impl CommandEventHandler for IndexCommands {
+        fn handle_command_started_event(&self, event: CommandStartedEvent) {
+            if event.command_name == "createIndexes" {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn one_command_creates_all_indexes_of_a_collection() {
+        let (_server, pool) = testing::pool().await;
+        let sent = Arc::new(IndexCommands::default());
+        let mut options = ClientOptions::parse(&pool.uri).await.unwrap();
+        options.command_event_handler = Some(Arc::clone(&sent) as Arc<dyn CommandEventHandler>);
+        let db = Client::with_options(options).unwrap().database("counted");
+
+        ensure_indexes(&db).await.unwrap();
+        let models = index_models();
+        assert!(models["broker_queue"].len() > 1);
+        assert_eq!(sent.0.load(Ordering::Relaxed), models.len());
+        for (collection, expected) in &models {
+            let found = db
+                .collection::<Document>(collection)
+                .list_index_names()
+                .await
+                .unwrap();
+            // And the one of `_id`.
+            assert_eq!(found.len(), expected.len() + 1, "{collection}: {found:?}");
+        }
     }
 }

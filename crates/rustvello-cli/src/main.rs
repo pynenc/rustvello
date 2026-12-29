@@ -4,7 +4,6 @@ use std::sync::Arc;
 use rustvello::builder::Rustvello;
 use rustvello::logging::{init_logging, LogConfig};
 use rustvello::prelude::*;
-use rustvello_core::runner::Runner;
 use rustvello_core::state_backend::{StateBackendCore, StateBackendRunner};
 use rustvello_core::suspension::{get_waiting, SignalOutcome, WaitKind, Waiting};
 use uuid::Uuid;
@@ -22,29 +21,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start a task runner that processes queued invocations
-    Run {
-        /// Application ID
-        #[arg(short, long, default_value = "rustvello")]
-        app_id: String,
-
-        /// SQLite database path (uses in-memory if not specified)
-        #[arg(short, long)]
-        db_path: Option<String>,
-
-        /// TOML configuration file
-        #[arg(short, long)]
-        config: Option<String>,
-
-        /// Use in-memory backends (for development)
-        #[arg(long)]
-        memory: bool,
-
-        /// Idle sleep time in milliseconds
-        #[arg(long, default_value = "100")]
-        idle_sleep_ms: u64,
-    },
-
     /// Show the status of an invocation
     Status {
         /// Invocation ID to check
@@ -56,7 +32,7 @@ enum Commands {
 
         /// SQLite database path
         #[arg(short, long)]
-        db_path: Option<String>,
+        db_path: String,
     },
 
     /// Cancel an invocation that has not finished (queued, retrying or running)
@@ -112,9 +88,13 @@ enum Commands {
         #[arg(short, long)]
         task: Option<String>,
 
+        /// Application ID used to namespace the backend data
+        #[arg(short, long, default_value = "rustvello")]
+        app_id: String,
+
         /// SQLite database path
         #[arg(short, long)]
-        db_path: Option<String>,
+        db_path: String,
     },
 
     /// Investigate an invocation and print provenance, history, and runner context
@@ -128,18 +108,22 @@ enum Commands {
 
         /// SQLite database path
         #[arg(short, long)]
-        db_path: Option<String>,
+        db_path: String,
 
         /// Output format
         #[arg(long, default_value = "json")]
         format: InvestigationFormat,
     },
 
-    /// Purge all data (broker queue, invocations, results)
+    /// Purge all data of one application (broker queue, invocations, results)
     Purge {
+        /// Application ID used to namespace the backend data
+        #[arg(short, long, default_value = "rustvello")]
+        app_id: String,
+
         /// SQLite database path
         #[arg(short, long)]
-        db_path: Option<String>,
+        db_path: String,
 
         /// Skip confirmation prompt
         #[arg(short = 'y', long)]
@@ -179,19 +163,10 @@ type SqliteBackends = (
 );
 
 fn make_sqlite_backends(
-    db_path: &Option<String>,
-) -> Result<SqliteBackends, Box<dyn std::error::Error>> {
-    make_sqlite_backends_for(db_path, "rustvello")
-}
-
-fn make_sqlite_backends_for(
-    db_path: &Option<String>,
+    db_path: &str,
     app_id: &str,
 ) -> Result<SqliteBackends, Box<dyn std::error::Error>> {
-    let db = Arc::new(match db_path {
-        Some(path) => rustvello_sqlite::db::Database::open(path, app_id)?,
-        None => rustvello_sqlite::db::Database::in_memory()?,
-    });
+    let db = Arc::new(rustvello_sqlite::db::Database::open(db_path, app_id)?);
     Ok((
         Arc::new(rustvello_sqlite::broker::SqliteBroker::new(Arc::clone(&db))),
         Arc::new(rustvello_sqlite::orchestrator::SqliteOrchestrator::new(
@@ -234,10 +209,10 @@ fn describe_waiting(waiting: &Waiting) -> String {
 async fn print_investigation(
     invocation_id: &str,
     app_id: &str,
-    db_path: &Option<String>,
+    db_path: &str,
     format: InvestigationFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_, orchestrator, state_backend, _) = make_sqlite_backends_for(db_path, app_id)?;
+    let (_, orchestrator, state_backend, _) = make_sqlite_backends(db_path, app_id)?;
     let inv_id = InvocationId::try_from_string(invocation_id.to_owned())?;
     let invocation = state_backend.get_invocation(&inv_id).await?;
     let history = state_backend.get_history(&inv_id).await.unwrap_or_default();
@@ -408,61 +383,13 @@ async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Run {
-            app_id,
-            db_path,
-            config,
-            memory,
-            idle_sleep_ms,
-        } => {
-            println!("Starting Rustvello runner (app_id: {})", app_id);
-
-            let mut builder = Rustvello::builder()
-                .from_env()
-                .app_id(&app_id)
-                .auto_discover_tasks();
-
-            if let Some(ref config_path) = config {
-                builder = builder.from_file(config_path).unwrap_or_else(|e| {
-                    eprintln!("Failed to load config file: {}", e);
-                    std::process::exit(1);
-                });
-            }
-
-            if memory {
-                builder = builder.memory();
-            } else if let Some(ref path) = db_path {
-                builder = builder.sqlite(path, "rustvello");
-            } else {
-                // Default: in-memory SQLite
-                builder = builder.sqlite(":memory:", "rustvello");
-            }
-
-            let app = builder.build().await.unwrap_or_else(|e| {
-                eprintln!("Failed to build application: {}", e);
-                std::process::exit(1);
-            });
-
-            let runner = app.into_runner().with_idle_sleep(idle_sleep_ms);
-
-            println!(
-                "Runner {} started, waiting for tasks...",
-                runner.runner_id()
-            );
-
-            if let Err(e) = runner.run().await {
-                eprintln!("Runner error: {}", e);
-                std::process::exit(1);
-            }
-        }
-
         Commands::Status {
             invocation_id,
             app_id,
             db_path,
         } => {
             let (_, orchestrator, state_backend, payloads) =
-                make_sqlite_backends_for(&db_path, &app_id).unwrap_or_else(|e| {
+                make_sqlite_backends(&db_path, &app_id).unwrap_or_else(|e| {
                     eprintln!("Failed to open database: {}", e);
                     std::process::exit(1);
                 });
@@ -518,12 +445,14 @@ async fn main() {
         Commands::List {
             status,
             task,
+            app_id,
             db_path,
         } => {
-            let (_, orchestrator, _, _) = make_sqlite_backends(&db_path).unwrap_or_else(|e| {
-                eprintln!("Failed to open database: {}", e);
-                std::process::exit(1);
-            });
+            let (_, orchestrator, _, _) =
+                make_sqlite_backends(&db_path, &app_id).unwrap_or_else(|e| {
+                    eprintln!("Failed to open database: {}", e);
+                    std::process::exit(1);
+                });
 
             let task_id = task.map(|t| {
                 t.parse::<TaskId>().unwrap_or_else(|e| {
@@ -665,14 +594,18 @@ async fn main() {
             }
         }
 
-        Commands::Purge { db_path, yes } => {
+        Commands::Purge {
+            app_id,
+            db_path,
+            yes,
+        } => {
             if !yes {
-                println!("This will delete ALL data. Use --yes to confirm.");
+                println!("This will delete ALL data of app {app_id}. Use --yes to confirm.");
                 std::process::exit(0);
             }
 
-            let (broker, orchestrator, state_backend, payloads) = make_sqlite_backends(&db_path)
-                .unwrap_or_else(|e| {
+            let (broker, orchestrator, state_backend, payloads) =
+                make_sqlite_backends(&db_path, &app_id).unwrap_or_else(|e| {
                     eprintln!("Failed to open database: {}", e);
                     std::process::exit(1);
                 });

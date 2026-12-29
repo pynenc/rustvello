@@ -85,7 +85,7 @@ rustvello                     Application layer — RustvelloApp, RustvelloBuild
     │
     ├── rustvello-python      PyO3 #[pyclass] wrappers (Rust → Python bridge)
     │
-    └── rustvello-cli         CLI binary (rustvello run / status / list / purge / info / config)
+    └── rustvello-cli         CLI binary (rustvello status / list / purge / info / config)
 
 py-rustvello/ (Python wheel — cdylib built with maturin)
     └── rustvello Python package — exposes PyO3-wrapped Rust backends
@@ -231,11 +231,11 @@ Mermaid source: [`_static/invocation-status-fsm.mmd`](_static/invocation-status-
 
 ### Configuration
 
-| Struct          | Key Fields                                                                                                                                                                          |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AppConfig`     | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds`                                |
-| `TaskConfig`    | `max_retries`, `concurrency_control`, `running_concurrency`, `registration_concurrency`, `key_arguments`, `cache_results`, `is_workflow_task`, `on_concurrency_limit`, `rate_limit` |
-| `PayloadConfig` | `inline_threshold`, `max_payload_size`, `cache_bytes`, `compression_level`, `sweep_grace_secs` (see {doc}`payloads`)                                                                |
+| Struct          | Key Fields                                                                                                                                           |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AppConfig`     | `app_id`, `dev_mode_force_sync`, `max_pending_seconds`, `heartbeat_interval_seconds`, `runner_dead_after_seconds`, `recovery_check_interval_seconds` |
+| `TaskConfig`    | `max_retries`, `concurrency_control`, `running_concurrency`, `key_arguments`, `is_workflow_task`, `on_concurrency_limit`, `rate_limit`               |
+| `PayloadConfig` | `inline_threshold`, `max_payload_size`, `cache_bytes`, `compression_level`, `sweep_grace_secs` (see {doc}`payloads`)                                 |
 
 ---
 
@@ -443,20 +443,18 @@ fn process(data: String) -> String {
 
 Supported attributes:
 
-| Attribute                  | Type     | Description                                                          |
-| -------------------------- | -------- | -------------------------------------------------------------------- |
-| `max_retries`              | `u32`    | Retry attempts on failure                                            |
-| `module`                   | `&str`   | Override the module component of `TaskId`                            |
-| `concurrency`              | `&str`   | `"unlimited"` \| `"task"` \| `"argument"` \| `"none"`                |
-| `registration_concurrency` | `&str`   | Registration-time dedup mode                                         |
-| `key_arguments`            | `[&str]` | Argument names used as concurrency key                               |
-| `cache_results`            | `bool`   | Cache results for identical args                                     |
-| `is_workflow_task`         | `bool`   | Workflow marker set by the workflow macro or adapters                |
-| `blocking`                 | `bool`   | Move potentially blocking synchronous work off Tokio runtime threads |
-| `on_concurrency_limit`     | `&str`   | `"skip"` (default) or `"wait"`; see {doc}`configuration/index`       |
-| `rate_limit`               | `&str`   | Most starts per period, for example `"10/m"`; see {doc}`rate-limits` |
-| `rate_limit_by`            | `&str`   | `"task"` (default) or `"keys"`                                       |
-| `rate_limit_burst`         | `u32`    | Starts allowed at once after a quiet time                            |
+| Attribute              | Type     | Description                                                          |
+| ---------------------- | -------- | -------------------------------------------------------------------- |
+| `max_retries`          | `u32`    | Retry attempts on failure                                            |
+| `module`               | `&str`   | Override the module component of `TaskId`                            |
+| `concurrency`          | `&str`   | `"unlimited"` \| `"task"` \| `"argument"` \| `"none"`                |
+| `key_arguments`        | `[&str]` | Argument names used as concurrency key                               |
+| `is_workflow_task`     | `bool`   | Workflow marker set by the workflow macro or adapters                |
+| `blocking`             | `bool`   | Move potentially blocking synchronous work off Tokio runtime threads |
+| `on_concurrency_limit` | `&str`   | `"skip"` (default) or `"wait"`; see {doc}`configuration/index`       |
+| `rate_limit`           | `&str`   | Most starts per period, for example `"10/m"`; see {doc}`rate-limits` |
+| `rate_limit_by`        | `&str`   | `"task"` (default) or `"keys"`                                       |
+| `rate_limit_burst`     | `u32`    | Starts allowed at once after a quiet time                            |
 
 ### Runner Control Plane and Executors
 

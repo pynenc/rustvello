@@ -9,7 +9,7 @@ exits with "refused the runner context write".
 
 Every process checks its backends at start-up:
 
-- A runner (`App.run`, `python -m rustvello.worker`, `rustvello run`) writes
+- A runner (`App.run`, `python -m rustvello.worker`, `into_runner()` in Rust) writes
   its runner context, reads it back, writes a heartbeat, reads the active
   runners and reads the queue depths. The first refused action stops the
   process with a non-zero exit code and a message that names the backend,

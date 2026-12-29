@@ -25,7 +25,7 @@ pub enum RouteCallResult {
     /// An existing REGISTERED invocation was reused (same call_id).
     Reused(InvocationId),
     /// An existing REGISTERED invocation was found with a different call_id.
-    /// The caller decides: reuse or raise `on_diff_non_key_args_raise`.
+    /// The caller decides: reuse it or raise an error.
     ReusedDifferentCall {
         invocation_id: InvocationId,
         existing_call_id: CallId,

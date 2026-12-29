@@ -80,7 +80,9 @@ A call to a mocked task gives a normal run that has ended, so these work as with
 - It works inside the test process. A worker in another process runs the real task.
 - Retries, time limits, rate limits and concurrency limits belong to the worker. To test them, use
   the in-memory or SQLite backend with a real worker.
-- In Python, a workflow that uses `workflow_root()` needs a worker too. Code that calls the workflow
+- In Python, a workflow runs once and nothing is saved: a sleep ends at once, and `wait_signal` is an
+  error, because nobody can send the signal while the workflow runs inside the call.
+- In Rust, a workflow that uses `WorkflowRoot::current()` needs a worker. Code that calls the workflow
   can mock it.
 - In Python, a real task that raises in synchronous dev mode raises at the call, with its own error.
   A mocked one fails like in a worker: `result()` raises `RuntimeError`.

@@ -264,7 +264,7 @@ def dying_worker_module(tmp_path, monkeypatch: pytest.MonkeyPatch) -> str:
             config = AppConfig(
                 app_id="dying_worker",
                 heartbeat_interval_seconds=1,
-                runner_dead_after_seconds=1,
+                runner_dead_after_seconds=2,
                 recovery_check_interval_seconds=1,
             )
             app = App(app_id="dying_worker", backend="sqlite",

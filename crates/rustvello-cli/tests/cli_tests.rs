@@ -1,13 +1,13 @@
 //! CLI integration tests.
 //!
-//! These invoke the `rustvello-cli` binary via `assert_cmd` and check
+//! These invoke the `rustvello` binary via `assert_cmd` and check
 //! stdout / exit-code without needing any database.
 
 use assert_cmd::Command;
 use predicates::prelude::*;
 
 fn cli() -> Command {
-    Command::cargo_bin("rustvello-cli").expect("binary should exist")
+    Command::cargo_bin("rustvello").expect("binary should exist")
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn cli_version_flag() {
 #[test]
 fn cli_purge_requires_yes() {
     cli()
-        .arg("purge")
+        .args(["purge", "--db-path", "unused.db"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Use --yes to confirm"));
@@ -70,20 +70,28 @@ fn cli_purge_requires_yes() {
 
 #[test]
 fn cli_status_invalid_uuid() {
-    cli()
-        .args(["status", "not-a-uuid"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("Invalid invocation ID"));
+    let dir = tempfile::tempdir().unwrap();
+    on_app(
+        "status",
+        "not-a-uuid",
+        dir.path().join("cli.db").to_str().unwrap(),
+    )
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("Invalid invocation ID"));
 }
 
 #[test]
 fn cli_investigate_invalid_uuid() {
-    cli()
-        .args(["investigate", "not-a-uuid"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("invalid UUID for InvocationId"));
+    let dir = tempfile::tempdir().unwrap();
+    on_app(
+        "investigate",
+        "not-a-uuid",
+        dir.path().join("cli.db").to_str().unwrap(),
+    )
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("invalid UUID for InvocationId"));
 }
 
 #[test]
@@ -224,6 +232,36 @@ fn on_app(command: &str, invocation_id: &str, db_path: &str) -> Command {
         db_path,
     ]);
     cli
+}
+
+/// `list` and `purge` opened the file of the app `rustvello`, whatever the app was.
+#[test]
+fn cli_lists_and_purges_the_app_that_it_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db_path, id) = workflow_database(&dir);
+    let app = ["--app-id", "cli", "--db-path", &db_path];
+    let list = || {
+        let mut cli = cli();
+        cli.args(["list", "--status", "REGISTERED"]).args(app);
+        cli
+    };
+
+    list()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&id));
+    cli().args(["purge", "--yes"]).args(app).assert().success();
+    list()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&id).not());
+}
+
+/// A worker needs the tasks compiled in, which this program cannot have: it
+/// failed every run that it took.
+#[test]
+fn cli_has_no_worker() {
+    cli().arg("run").assert().failure();
 }
 
 #[test]
