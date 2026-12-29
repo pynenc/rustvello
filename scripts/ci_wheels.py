@@ -2,7 +2,7 @@
 
 A release and a manual run build every wheel, so every published version has all
 of them. Any other push to main and a pull request leave macOS out: those machines
-are scarce, and Main CI already builds the extension and runs the tests there. On a
+are scarce, and Mac tests already build the extension and run the tests there. On a
 pull request the label ``all-wheels`` brings them back; when the labels cannot be
 read, all are built.
 

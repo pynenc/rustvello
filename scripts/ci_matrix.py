@@ -1,4 +1,4 @@
-"""Choose the systems and Python versions of a Main CI run.
+"""Choose the Python versions that Main CI (Linux) and Mac tests run.
 
 Linux tests every Python version. macOS runners are scarce, so they test the oldest
 and newest, and none for a pull request that changes only text.
@@ -13,7 +13,6 @@ from pathlib import Path
 
 from python_compatibility import supported_versions
 
-LINUX, MACOS = "ubuntu-24.04", "macos-latest"
 LISTED_FILES_LIMIT = 3000
 """GitHub lists no more files of a pull request than this."""
 
@@ -26,19 +25,14 @@ def is_text_only(changed: list[str]) -> bool:
 
 
 def outputs(versions: list[str], *, changed: list[str]) -> dict[str, str]:
-    """Return ``systems`` (Rust tests) and ``matrix`` (Python tests) as JSON.
+    """Return the Python versions for ``linux`` and ``macos`` as JSON lists.
 
     ``changed`` is the files of a pull request; empty on main, or when unknown.
     """
     macos = list(dict.fromkeys([versions[0], versions[-1]]))
     if is_text_only(changed):
         macos = []
-    cells = [{"os": LINUX, "python-version": version} for version in versions]
-    cells += [{"os": MACOS, "python-version": version} for version in macos]
-    return {
-        "systems": json.dumps([LINUX, MACOS] if macos else [LINUX]),
-        "matrix": json.dumps({"include": cells}),
-    }
+    return {"linux": json.dumps(versions), "macos": json.dumps(macos)}
 
 
 def main() -> None:

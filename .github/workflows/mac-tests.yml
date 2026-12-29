@@ -1,0 +1,123 @@
+# The tests of Main CI on macOS. Nothing waits for them: those machines are scarce,
+# and a job can queue for an hour. Merge or release when Main CI is green; stop when
+# a job here failed, not when it is still queued. After a merge they run on main too.
+# restart-mac-jobs.yml restarts the jobs that got no machine.
+name: Mac tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# A superseded run would hold a machine for 30 minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The oldest and newest Python, none on a pull request that changes only text
+  # (scripts/ci_matrix.py). If the changed files cannot be read, the tests run.
+  versions:
+    name: Choose the Python versions
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.versions.outputs.macos }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Choose the Python versions
+        id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: |
+          changed="$RUNNER_TEMP/changed.txt"
+          if [ -n "$PULL_REQUEST" ]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)' > "$changed.part" \
+              && mv "$changed.part" "$changed" || echo "::warning::could not list the changed files"
+          fi
+          python scripts/ci_matrix.py --changed "$changed" >> "$GITHUB_OUTPUT"
+
+  rust-tests:
+    name: Rust tests (macos-latest)
+    runs-on: macos-latest
+    needs: versions
+    if: needs.versions.outputs.macos != '[]'
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      # The rustvello-python crate's own tests link libpython.
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Only main writes the caches, see main.yml.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run the Rust workspace tests
+        run: make test-rust
+
+  python-tests:
+    name: Python tests (macos-latest, Python ${{ matrix.python-version }})
+    runs-on: macos-latest
+    needs: versions
+    if: needs.versions.outputs.macos != '[]'
+    strategy:
+      matrix:
+        python-version: ${{ fromJSON(needs.versions.outputs.macos) }}
+      fail-fast: false
+    env:
+      # The same two settings as in main.yml, for the same reasons.
+      UV_PYTHON: ${{ matrix.python-version }}
+      UV_NO_SYNC: "1"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: python-extension
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install dependencies and build the extension
+        run: make install
+
+      - name: Check that the tests run on the Python version of this job
+        run: uv run --no-sync python -c 'import os, sys; v = sys.version.split()[0]; print(v); assert v.startswith(os.environ["UV_PYTHON"] + ".")'
+
+      - name: Run the Python tests
+        run: make test-python-only

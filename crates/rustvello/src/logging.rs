@@ -674,6 +674,9 @@ mod tests {
 
     /// Runs `log` inside the spans the runners use, with the log level `filter`.
     fn logged_in_runner_spans(filter: &str, log: impl FnOnce()) -> String {
+        // `tracing` remembers who listens to a span. With one logger alive it asks only
+        // the thread that comes first, and a test beside this one has no logger.
+        let _second_logger = tracing::Dispatch::new(tracing_subscriber::registry());
         let buf = BufWriter(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt::fmt()
             .with_writer(buf.clone())
@@ -686,6 +689,11 @@ mod tests {
             })
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
+
+        // The worst order, every time: a thread without a logger comes first.
+        std::thread::spawn(|| drop(invocation_span(&InvocationId::from("other"))))
+            .join()
+            .unwrap();
 
         let runner = runner_span(
             &RunnerId::from("aaaa1111-2222-3333-4444-555566667777"),
