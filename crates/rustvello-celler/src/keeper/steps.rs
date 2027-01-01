@@ -3,8 +3,6 @@
 
 use std::time::Duration;
 
-use rustix::time::{clock_gettime, ClockId};
-
 use super::flow::Flow;
 
 /// A shorter one is not worth a word, µs.
@@ -27,15 +25,22 @@ pub(crate) const SWEEP: &str = "unnamed files";
 
 /// What this thread has computed until now. A step that took much longer waited: for the
 /// processor, for memory, for a disk.
-fn at_work() -> Duration {
-    let time = clock_gettime(ClockId::ThreadCPUTime);
-    Duration::try_from(time).unwrap_or_default()
+#[cfg(unix)]
+fn at_work() -> Option<Duration> {
+    use rustix::time::{clock_gettime, ClockId};
+    Duration::try_from(clock_gettime(ClockId::ThreadCPUTime)).ok()
+}
+
+/// Not known on other systems: the log leaves it out.
+#[cfg(not(unix))]
+fn at_work() -> Option<Duration> {
+    None
 }
 
 pub(crate) struct Steps {
     what: &'static str,
     since: u64,
-    worked: Duration,
+    worked: Option<Duration>,
     read_at: u64,
     /// The last one that the log told of: when, and how long.
     told: Option<(u64, u64)>,
@@ -46,7 +51,7 @@ impl Steps {
         Self {
             what: RESTS,
             since: 0,
-            worked: Duration::ZERO,
+            worked: None,
             read_at: 0,
             told: None,
         }
@@ -73,11 +78,12 @@ impl Steps {
             return;
         }
         self.told = Some((now, took));
-        let worked = at_work().saturating_sub(self.worked).as_millis() as u64;
+        let worked = at_work().zip(self.worked);
+        let worked = worked.map(|(now, then)| now.saturating_sub(then).as_millis() as u64);
         tracing::warn!(
             step = self.what,
             ms = took / 1_000,
-            worked_ms = worked.min(took / 1_000),
+            worked_ms = worked.map(|worked| worked.min(took / 1_000)),
             "a long step: nobody got an answer meanwhile"
         );
     }

@@ -83,21 +83,6 @@ jobs:
     if: contains(fromJSON(inputs.jobs), 'postgres')
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    services:
-      # an isolated server: the network gates and process kills need their own
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: rustvello_gate
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     steps:
       - uses: actions/checkout@v7
       - name: Set up the Rust of rust-toolchain.toml
@@ -107,11 +92,9 @@ jobs:
           shared-key: server-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # compliance, network gates, publication, trigger, delayed-retry and
-      # rate-limit process kills
+      # rate-limit process kills. It starts its own server: a service container takes
+      # 100 connections, and the workers of these tests can need more
       - name: make test-fault-postgres
-        env:
-          # here and not for the job: it would be part of the cache's name
-          RUSTVELLO_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=rustvello_gate
         run: make test-fault-postgres
 
   mongodb-suites:

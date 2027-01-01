@@ -24,6 +24,9 @@ of its own, so they run in parallel.
 | `RUSTVELLO_REDIS_URI`              | Redis 5 for the suites, Redis 7.4 for the process kills |
 | `RUSTVELLO_RABBITMQ_URI`           | RabbitMQ 3.8 for the suite, 3.13 for the process kills  |
 
+A PostgreSQL server of your own needs `max_connections=500`: the process kills run many
+workers at once.
+
 The suites of Redis and RabbitMQ run on the oldest version that Rustvello supports.
 
 ## One Test
