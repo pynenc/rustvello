@@ -794,6 +794,30 @@ fn a_writer_that_never_begins_to_serve_is_replaced_although_it_goes_on_asking() 
 }
 
 #[test]
+fn a_writer_that_was_silent_and_comes_back_is_answered() {
+    // Its disk may have lost the last frames: then the silence of a copy that has them
+    // would be their end, because the writer takes a silent place off the list.
+    let first = frame(1, End::default(), 1);
+    let mut started_again = {
+        let settings = settings(2, PlaceKind::Keeper);
+        Bench::new(settings, facts(1, 1), Some(&first))
+    };
+    started_again.does(Input::Tick);
+    started_again.does(Input::ClockOff(true));
+    started_again.read(1, record(1, 1, &[1, 2]));
+    let (mut saw_it_begin, _) = copy();
+    saw_it_begin.does(Input::ClockOff(true));
+    let ask = |epoch| Message::Ask { epoch, at: 1 };
+    saw_it_begin.from(1, ask(2));
+
+    for (bench, epoch) in [(&mut started_again, 2), (&mut saw_it_begin, 3)] {
+        bench.wait_with_referee(bench.node.settings.start_ms + 100);
+        let out = bench.from(1, ask(epoch));
+        assert!(confirms(&out), "no answer in epoch {epoch}: {out:?}");
+    }
+}
+
+#[test]
 fn a_new_writer_leaves_the_role_to_a_place_whose_log_goes_on_longer() {
     let first = frame(1, End::default(), 1);
     let second = frame(1, first.end(), 2);

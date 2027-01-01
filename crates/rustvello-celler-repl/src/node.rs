@@ -1475,6 +1475,12 @@ impl Node {
 
     /// Note a newer epoch on the disk, before anything is answered to it.
     fn see_epoch(&mut self, epoch: u64) {
+        if self.now >= self.heard_at + self.settings.limit_ms {
+            // The last writer was silent, so this keeper had its turn. Did it not use
+            // it, the next writer starts anew, also when it is the same one: this
+            // keeper must not be silent to it, for it may have frames that it lacks.
+            self.unserved = None;
+        }
         self.facts.epoch = epoch;
         self.note_facts();
         self.writer = None;
