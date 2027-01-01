@@ -366,8 +366,8 @@ is not over: it runs, waits in a queue or for its retry, or was submitted with a
 The trigger run is recorded as skipped (`skipped_reason`).
 
 Every run of the task counts. For a task with a concurrency limit by arguments, only
-the runs with the same arguments count; with a limit above one, as many as the limit
-allows may be open.
+the runs with the same arguments count; with a limit by key arguments also the running
+ones with the same key. With a limit above one, as many as the limit allows may be open.
 
 ```python
 app.trigger(nightly_report).on_cron("0 3 * * *", skip_if_running=True).register()

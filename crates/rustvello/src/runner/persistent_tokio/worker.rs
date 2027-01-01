@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use super::PersistentTokioRunner;
-use crate::orchestration::{atomic_service_round, Service};
+use crate::orchestration::{atomic_service_round, Look, Service};
 use crate::runner::control_plane::RegisteredWorker;
 use crate::runner::lending::{max_lent_slots, Lender};
 use crate::runner::lookout::Turn;
@@ -205,12 +205,12 @@ impl PersistentTokioRunner {
         tracing::debug!("Worker {} ({}) started", worker_idx, worker_ctx.runner_id);
         self.store_context(&worker_ctx).await;
         while !self.is_shutdown() {
-            let claimed = control_plane
-                .unless_stopped(control_plane.claim_next())
+            let look = control_plane
+                .unless_stopped(control_plane.look_for_run())
                 .await;
             let has_waited = turn.take().is_some();
-            let left_a_run = match claimed.transpose().map(Option::flatten) {
-                Ok(None) => {
+            let left_a_run = match look.unwrap_or(Ok(Look::Nothing)) {
+                Ok(Look::Nothing) => {
                     failures = 0;
                     turn = self.wait_idle(cancel).await;
                     if turn.is_none() {
@@ -218,7 +218,12 @@ impl PersistentTokioRunner {
                     }
                     continue;
                 }
-                Ok(Some(candidate)) => {
+                Ok(Look::OnlyRefused) => {
+                    // There can be thousands of them: the others help.
+                    self.lookout.found();
+                    continue;
+                }
+                Ok(Look::Run(candidate)) => {
                     if has_waited {
                         self.lookout.found();
                     }

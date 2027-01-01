@@ -139,6 +139,9 @@ workers first. See [Storage and permissions](storage-and-permissions.md).
 - **`skip_if_running` skips.** For a task without a concurrency limit the trigger never saw that
   the last run was still going, so it started the next one every time. A run that still waits in
   its queue counts now too: with all workers busy, each firing added one more.
+- **Runs at their limit no longer slow the work behind them.** A worker that met eight of them in a
+  row took its idle pause before the next eight. With thousands at the head of a queue, work that
+  could start had to wait for many seconds.
 - **An event names all its runs.** When one event started several tasks together, its page could
   miss some of them.
 - **Waiting work no longer holds up other work.** 1,000 trigger runs of a task that no worker had

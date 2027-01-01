@@ -16,7 +16,7 @@ use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::InvocationDTO;
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 use rustvello_test_suite::whole::WholeControl;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
@@ -68,16 +68,17 @@ async fn stop(runner: &PersistentTokioRunner, run: JoinHandle<RustvelloResult<()
 }
 
 async fn submit(stores: &Stores) -> InvocationId {
-    let call = CallDTO::new(work(), SerializedArguments::new());
+    submit_to(stores, &work()).await
+}
+
+async fn submit_to(stores: &Stores, task: &TaskId) -> InvocationId {
+    let call = CallDTO::new(task.clone(), SerializedArguments::new());
     let id = stores.control.mem.register_invocation(&call).await.unwrap();
-    let run = InvocationDTO::new(id.clone(), work(), call.call_id.clone());
+    let run = InvocationDTO::new(id.clone(), task.clone(), call.call_id.clone());
     let state = &stores.state.mem;
     state.upsert_invocation(&run, &call).await.unwrap();
     let broker = &stores.broker.mem;
-    broker
-        .route_invocation_for_task(&id, &work())
-        .await
-        .unwrap();
+    broker.route_invocation_for_task(&id, task).await.unwrap();
     id
 }
 
@@ -130,6 +131,7 @@ async fn an_idle_worker_rests_long_and_is_woken_by_work() {
 /// It takes a minute and says when it begins.
 struct Long {
     id: TaskId,
+    config: TaskConfig,
     begins: tokio::sync::mpsc::UnboundedSender<Instant>,
 }
 
@@ -142,8 +144,7 @@ impl Task for Long {
     }
 
     fn config(&self) -> &TaskConfig {
-        static CONFIG: std::sync::LazyLock<TaskConfig> = std::sync::LazyLock::new(Default::default);
-        &CONFIG
+        &self.config
     }
 
     fn run(&self, _: Self::Params) -> RustvelloResult<()> {
@@ -172,9 +173,12 @@ async fn one_slot_looks_for_all_that_are_idle() {
     stores.broker.is_mute.store(true, Ordering::SeqCst);
     let (begins, mut began) = tokio::sync::mpsc::unbounded_channel();
     let mut registry = TaskRegistry::new();
-    registry
-        .register_typed(Long { id: work(), begins })
-        .unwrap();
+    let long = Long {
+        id: work(),
+        config: TaskConfig::default(),
+        begins,
+    };
+    registry.register_typed(long).unwrap();
     let runner = runner_with(&stores, registry, SLOTS).with_idle_sleep(50);
     let run = start(&runner);
     sleep(Duration::from_secs(1)).await;
@@ -200,6 +204,42 @@ async fn one_slot_looks_for_all_that_are_idle() {
     sleep(MINUTE / 2).await;
     assert_eq!(stores.calls.take().get("next_delivery"), None);
     sleep(MINUTE).await;
+    stop(&runner, run).await;
+}
+
+/// Fails if the slots rest while there are only runs at the head of the queue whose limit is
+/// reached: a run behind them would wait for a rest per few of them.
+#[tokio::test(start_paused = true)]
+async fn a_run_behind_many_that_must_wait_begins_at_once() {
+    let stores = stores(false);
+    stores.broker.is_mute.store(true, Ordering::SeqCst);
+    let (begins, mut began) = tokio::sync::mpsc::unbounded_channel();
+    let limited = TaskId::new("tests", "limited");
+    let mut one_at_a_time = TaskConfig::default();
+    one_at_a_time.concurrency_control = ConcurrencyControlType::Task;
+    one_at_a_time.running_concurrency = Some(1);
+    let mut registry = TaskRegistry::new();
+    for (id, config) in [
+        (limited.clone(), one_at_a_time),
+        (work(), TaskConfig::default()),
+    ] {
+        let begins = begins.clone();
+        registry
+            .register_typed(Long { id, config, begins })
+            .unwrap();
+    }
+    let runner = runner_with(&stores, registry, 4).with_idle_sleep(50);
+    let run = start(&runner);
+    submit_to(&stores, &limited).await;
+    began.recv().await.unwrap();
+
+    for _ in 0..1_000 {
+        submit_to(&stores, &limited).await;
+    }
+    submit(&stores).await;
+    let submitted = Instant::now();
+    let after = began.recv().await.unwrap() - submitted;
+    assert!(after <= Duration::from_millis(60), "{after:?}");
     stop(&runner, run).await;
 }
 

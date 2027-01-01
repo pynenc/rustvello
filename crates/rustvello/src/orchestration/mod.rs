@@ -38,7 +38,7 @@ mod turns;
 pub(crate) mod workflow_events;
 
 pub use control::CancelOutcome;
-pub(crate) use dispatch::{queue_names_for_retrieval, served_queues, Candidate};
+pub(crate) use dispatch::{queue_names_for_retrieval, served_queues, Candidate, Look};
 pub use joins::{EARLIER_RUN_FAILED, JOIN_ERROR_KEY};
 pub(crate) use retention::PurgePass;
 pub use routing::RouteCallResult;

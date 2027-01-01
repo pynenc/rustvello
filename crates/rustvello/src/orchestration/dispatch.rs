@@ -41,7 +41,8 @@ const MAX_WAITED: usize = WAITED_FIRST * WAITED_GROWTH * WAITED_GROWTH;
 const MAX_WAITED_BY_ID: usize = WAITED_FIRST * WAITED_GROWTH;
 /// How long this process does not repeat a costly look that found nothing.
 const WAITED_LOOK_PAUSE: Duration = Duration::from_secs(1);
-const MAX_CC_RETRIES: usize = 8;
+/// Refused runs after which a look ends, so that other idle slots can help.
+const MAX_REFUSED: usize = 8;
 static NEXT_QUEUE_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 /// An invocation admitted for a worker, which still has to take it.
@@ -61,6 +62,16 @@ pub(crate) struct Candidate {
     pub place: Option<Box<HeldPlace>>,
     /// The rate limit of its task, which decides when the worker takes it.
     pub rate: Option<Box<RateRequest>>,
+}
+
+/// What one look for work brought.
+pub(crate) enum Look {
+    Run(Candidate),
+    /// The queues have nothing that this worker may take.
+    Nothing,
+    /// Only runs whose limit is reached. They have left their queue, and behind them there
+    /// may be others that can start: look again at once.
+    OnlyRefused,
 }
 
 /// A concurrency place, with what is needed to ask for it again.
@@ -104,35 +115,53 @@ impl WaitedLook {
 }
 
 impl Orchestrator {
-    /// Claim an invocation eligible for this runner's immutable language: one
-    /// that somebody waits for, else the next of the queues.
-    ///
-    /// The broker lookup, concurrency admission, rejection, and rerouting are
-    /// one orchestration use case. The returned invocation is admitted but is
-    /// not owned until the worker performs its atomic Pending transition.
+    /// [`Self::look_for_run`] past all runs whose limit is reached. It ends, because each of
+    /// them leaves its queue.
     pub(crate) async fn claim_next(
         &self,
         config: &AppConfig,
         task_catalog: &TaskCatalog,
         runner_language: TaskLanguage,
     ) -> RustvelloResult<Option<Candidate>> {
+        loop {
+            let look = self.look_for_run(config, task_catalog, runner_language);
+            match look.await? {
+                Look::Run(candidate) => return Ok(Some(candidate)),
+                Look::Nothing => return Ok(None),
+                Look::OnlyRefused => {}
+            }
+        }
+    }
+
+    /// Claim an invocation eligible for this runner's immutable language: one
+    /// that somebody waits for, else the next of the queues.
+    ///
+    /// The broker lookup, concurrency admission, rejection, and rerouting are
+    /// one orchestration use case. The returned invocation is admitted but is
+    /// not owned until the worker performs its atomic Pending transition.
+    pub(crate) async fn look_for_run(
+        &self,
+        config: &AppConfig,
+        task_catalog: &TaskCatalog,
+        runner_language: TaskLanguage,
+    ) -> RustvelloResult<Look> {
         if !self.backends.broker.picks_next() {
             let waited = self
                 .claim_waited_by_any(config, task_catalog, runner_language)
                 .await?;
-            if waited.is_some() {
-                return Ok(waited);
+            if let Some(candidate) = waited {
+                return Ok(Look::Run(candidate));
             }
         }
-        for _ in 0..MAX_CC_RETRIES {
+        for _ in 0..MAX_REFUSED {
             let Some(delivery) = self.next_delivery(config, runner_language).await? else {
-                return Ok(None);
+                return Ok(Look::Nothing);
             };
             if let Some(candidate) = self.admit_delivery(config, task_catalog, delivery).await? {
-                return Ok(Some(candidate));
+                return Ok(Look::Run(candidate));
             }
         }
-        Ok(None)
+        Ok(Look::OnlyRefused)
     }
 
     /// The next entry of the queues: in one call if the broker picks it, else one
@@ -248,7 +277,7 @@ impl Orchestrator {
                 }
                 continue;
             }
-            for _ in 0..MAX_CC_RETRIES {
+            for _ in 0..MAX_REFUSED {
                 let Some(delivery) = self
                     .backends
                     .broker

@@ -23,7 +23,7 @@ use super::executor::AbortOnDrop;
 use super::failure_log::FailureLog;
 use super::stopping::Stopping;
 use super::timers::shift;
-use crate::orchestration::{served_queues, Candidate, Orchestrator, PurgePass};
+use crate::orchestration::{served_queues, Candidate, Look, Orchestrator, PurgePass};
 use crate::task_catalog::TaskCatalog;
 
 /// How long a worker rests whose store wakes it when there is work.
@@ -223,6 +223,10 @@ impl RunnerControlPlane {
 
     pub(crate) async fn claim_next(&self) -> RustvelloResult<Option<Candidate>> {
         super::dispatcher::claim_next(self).await
+    }
+
+    pub(crate) async fn look_for_run(&self) -> RustvelloResult<Look> {
+        super::dispatcher::look_for_run(self).await
     }
 
     /// Rest after a look that found nothing: until the store tells of work, or for
