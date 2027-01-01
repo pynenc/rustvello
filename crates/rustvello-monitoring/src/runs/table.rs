@@ -148,6 +148,21 @@ impl Tab {
         }
     }
 
+    /// The stored statuses of its runs. A recovered run can have any.
+    pub fn statuses(self) -> Option<&'static [InvocationStatus]> {
+        use InvocationStatus as S;
+        Some(match self {
+            Self::All => ALL_STATUSES,
+            Self::Recovered => return None,
+            Self::Failed => &[S::Failed, S::Killed],
+            Self::Waiting => WAITING_STATUSES,
+            Self::Running => RUNNING_STATUSES,
+            Self::Done => &[S::Success],
+            Self::Cancelled => &[S::Cancelled],
+            Self::Refused => &[S::ConcurrencyControlledFinal],
+        })
+    }
+
     /// Whether the page shows it without any run in it.
     pub fn always(self) -> bool {
         !matches!(self, Self::Cancelled | Self::Refused)
@@ -174,6 +189,8 @@ pub struct RunFilter {
     pub workflow_type: Option<String>,
     /// The whole id or a part of it.
     pub workflow_id: Option<String>,
+    /// The run that submitted it.
+    pub parent: Option<String>,
     pub call_id: Option<String>,
     /// Workers or slots; empty means all.
     pub runner_ids: Vec<String>,
@@ -205,7 +222,9 @@ impl RunFilter {
                 run.history.last().is_some_and(is)
             }
         };
+        let parent = run.identity.parent.as_deref().unwrap_or_default();
         same(&self.task_id, run.task_id())
+            && same(&self.parent, parent)
             && same(&self.call_id, &run.identity.call_id)
             && in_type
             && in_workflow
@@ -652,10 +671,25 @@ fn wait_words(
         (WaitReason::NextAttempt, Some(HistoryNote::NextAttempt { at, error })) => {
             let at = at.map_or_else(String::new, |at| format!(" at {}", clock(at)));
             let error = error.map_or_else(String::new, |error| format!(", after {error}"));
-            format!("attempt {}{at}{error}", run.attempts + 1)
+            format!("{}{at}{error}", next_attempt(run))
         }
         _ => reason_words(reason),
     }
+}
+
+/// `attempt 3`, or `the next attempt` when some of them were not read.
+pub(super) fn next_attempt(run: &Run) -> String {
+    if run.gap.is_some() {
+        "the next attempt".to_owned()
+    } else {
+        format!("attempt {}", run.attempts + 1)
+    }
+}
+
+/// How often it was tried: `4`, or `4+` when some states were not read.
+pub fn tries(run: &Run) -> String {
+    let more = if run.gap.is_some() { "+" } else { "" };
+    format!("{}{more}", run.attempts)
 }
 
 fn queue_words(reason: &WaitReason, window: &RunWindow) -> String {
@@ -704,6 +738,9 @@ pub fn state_reason(run: &Run, index: usize, facts: &Facts<'_>) -> String {
 
 fn retries_used(run: &Run, index: usize, facts: &Facts<'_>) -> Option<String> {
     use InvocationStatus as S;
+    if why::is_after_gap(run, index) {
+        return None;
+    }
     let entry = run.history.get(index)?;
     let before = run.history.get(index.checked_sub(1)?)?;
     let most = facts.config?.max_retries as usize;
@@ -783,7 +820,7 @@ impl RunRow {
             submitted_full: words::clock_ms(run.submitted, now),
             bars: bars(&run.segments, window.range.start, window.range.end),
             ran: or_nothing(words::duration(run.ran())),
-            tries: or_nothing(run.attempts.to_string()),
+            tries: or_nothing(tries(run)),
             worker_full: match (slot, &worker) {
                 (Some(slot), Some(name)) => format!("{name}, slot {slot}"),
                 _ => String::new(),
@@ -1011,6 +1048,7 @@ pub(super) mod tests {
                 rate_wait: None,
                 last_seen: &HashMap::new(),
                 dead_after: 16,
+                gap: None,
             },
         );
         let identity = RunIdentity {
@@ -1019,7 +1057,14 @@ pub(super) mod tests {
             parent: None,
             workflow: Some(("flow-1".to_owned(), "python::shop.report".to_owned())),
         };
-        finish_run(id.to_owned(), Arc::new(identity), history, segments, None)
+        finish_run(
+            id.to_owned(),
+            Arc::new(identity),
+            history,
+            None,
+            segments,
+            None,
+        )
     }
 
     /// A window of 60 s with one worker, process 3826.

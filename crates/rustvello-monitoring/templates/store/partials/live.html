@@ -1,0 +1,106 @@
+{# What changes while the page is open. Needs `picture`, `range`, `live` and `event`. #}
+{% if let Some(now) = picture.now %}
+<section class="cd sv-now" aria-label="What answers stand on">
+  <p class="sv-say"><span class="pill sv-pill {{ now.risk_class() }}"><i class="sv-risk {{ now.risk_class() }}"></i>{{ now.risk_words() }}</span>{% if !live %} <span class="q">At the end of this time:</span>{% endif %} <span>{{ now.sentence }}</span></p>
+  {% if !now.says.is_empty() %}{% let says = now.says %}{% include "store/partials/says.html" %}{% endif %}
+  {% let facts = now.facts %}{% include "runners/partials/facts.html" %}
+</section>
+{% endif %}
+
+{% if picture.lanes.is_empty() %}
+<p class="note">The diary has nothing about {% if live %}the {% endif %}{{ range.label() }}.</p>
+{% else %}
+<div class="sv-legend" aria-label="What the shapes mean">
+  <span><i class="sv-band r-writer f-disk"></i>writes</span>
+  <span><i class="sv-band r-copy f-disk"></i>copy</span>
+  <span><i class="sv-band r-standby f-nothing"></i>not ready</span>
+  <span><i class="sv-band r-away f-nothing"></i>nobody hears it</span>
+  <span><i class="sv-band r-writer f-memory"></i>answers on memory</span>
+  <span><i class="sv-band r-writer f-catching"></i>disk catches up</span>
+  <span class="sv-steps" title="Longest flush to the disk: under 1 ms, 5 ms, 25 ms, 100 ms, 1 s, and longer"><b><i class="fl1"></i><i class="fl2"></i><i class="fl3"></i><i class="fl4"></i><i class="fl5"></i><i class="fl6"></i></b>flush, 1 ms to 1 s</span>
+</div>
+
+<div class="tl-box"><div class="tl-in">
+<div class="cd tl" id="store-picture">
+  <div class="grid" aria-hidden="true">{% for tick in picture.ticks %}<i style="left:{{ tick.left }}%"></i>{% endfor %}</div>
+  <div class="sv-shades" aria-hidden="true">{% for shade in picture.shades %}{% if shade.class != "slowed" %}<i class="{{ shade.class }}" style="{{ shade.style() }}"></i>{% endif %}{% endfor %}</div>
+  <div class="ln axis">
+    <div class="l"><span class="q">Time, UTC</span><span class="q now">{% if live %}now{% else %}at end{% endif %}</span></div>
+    <div class="p">{% for tick in picture.ticks %}<span class="ax {{ tick.class }}" style="left:{{ tick.left }}%">{{ tick.label }}</span>{% endfor %}</div>
+  </div>
+  <div class="ln sv-events">
+    <div class="l"><b>Events</b>{% if picture.signs.is_empty() %}<span class="q">none</span>{% endif %}</div>
+    <div class="p">{% let signs = picture.signs %}{% include "store/partials/signs.html" %}</div>
+  </div>
+
+  <div class="sv-lanes">
+    {% for lane in picture.lanes %}
+    <div class="ln sv-lane" data-keeper="{{ lane.name }}" data-lane="{{ loop.index0 }}">
+      <div class="l" title="{{ lane.name }}, on {{ lane.host }}">
+        <span class="sv-l1"><a class="name" href="?{{ range.query() }}&amp;keeper={{ lane.name|urlencode_strict }}">{{ lane.short }}</a><b class="sv-role now" data-role>{{ lane.role }}</b></span>
+        <span class="sv-l2 q"><span class="w" data-footing>{{ lane.footing }}</span><span class="n now" data-flush title="Flush to its disk">{{ lane.flush }}</span></span>
+      </div>
+      <div class="p">
+        {% let bands = lane.bands %}{% include "store/partials/bands.html" %}
+        {% for cell in lane.heat %}<i class="sv-heat fl{{ cell.level }}" style="{{ cell.style() }}" title="{{ cell.title }}"></i>{% endfor %}
+        {% if let Some(peak) = lane.peak %}<span class="sv-peak{% if peak.turn %} turn{% endif %}" style="{{ peak.style() }}">{{ peak.text }}</span>{% endif %}
+        {% if let Some(area) = lane.refuge %}<svg class="sv-area refuge" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="{{ area.title }}"><path d="{{ area.path }}"/></svg><span class="sv-peak low{% if area.peak.turn %} turn{% endif %}" style="{{ area.peak.style() }}">{{ area.peak.text }}</span>{% endif %}
+      </div>
+    </div>
+    {% endfor %}
+    <div class="sv-moves">
+      <svg viewBox="0 0 100 {{ picture.height }}" preserveAspectRatio="none" aria-hidden="true">{% for step in picture.moves %}<path d="{{ step.path() }}"/>{% endfor %}</svg>
+      {% for step in picture.moves %}<i class="{% if step.goes_down() %}down{% else %}up{% endif %}" style="left:{{ step.to_left }}%;top:{{ step.to_top }}px" title="{{ step.title }}"></i>{% endfor %}
+    </div>
+  </div>
+
+  <div class="ln sv-calls">
+    <div class="l" title="Calls of workers and clients to the store, all keepers together"><b>Calls</b><span class="q">per second</span><span class="q n now" data-calls></span></div>
+    <div class="p">
+      {% for shade in picture.shades %}{% if shade.class == "slowed" %}<i class="sv-slowed" style="{{ shade.style() }}" title="{{ shade.title }}">submits slowed</i>{% endif %}{% endfor %}
+      {% if let Some(area) = picture.calls %}<svg class="sv-area" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="{{ area.title }}"><path d="{{ area.path }}"/></svg><span class="sv-peak{% if area.peak.turn %} turn{% endif %}" style="{{ area.peak.style() }}">{{ area.peak.text }}</span>{% endif %}
+    </div>
+  </div>
+  <div class="ln sv-care">
+    <div class="l" title="The atomic service looks at the store in each of its turns, and helps when it has to"><b>Care</b><a class="q w" href="/atomic-service">{{ picture.turns_words() }}</a></div>
+    <div class="p">
+      {% for turn in picture.turns %}<i class="sv-turn" style="{{ turn.style() }}" title="{{ turn.title }}"></i>{% endfor %}
+      {% let signs = picture.care %}{% include "store/partials/signs.html" %}
+    </div>
+  </div>
+</div>
+</div></div>
+<p class="sv-moment" id="store-moment"><b class="n" data-at>Point at the picture</b><span data-words>to read a moment. Click to keep it.</span><a href="/invocations/timeline" hidden>Runs at this moment</a></p>
+<script type="application/json" id="store-data">{{ picture.json()|safe }}</script>
+
+<section class="cd sv-list" aria-label="Events">
+  <h2>Events <span class="q">newest first, times in UTC</span>{% if picture.cut || picture.older > 0 %}<span class="q">{% if picture.older > 0 %}{{ picture.older }} older ones are not shown{% else %}older ones are not shown{% endif %}: zoom in to see them</span>{% endif %}</h2>
+  {% if picture.lines.is_empty() %}
+  <p class="empty">Nothing happened to the store in this time.</p>
+  {% endif %}
+  {% for line in picture.lines %}
+  <details class="sv-line {{ line.risk_class }}" id="{{ line.key }}" name="store-event" data-left="{{ line.left }}" data-of="{{ line.keeper_name }}"{% if line.key.as_str() == event.as_str() %} open{% endif %}>
+    <summary title="{{ line.risk }}">
+      <span class="n q sv-t" title="{{ line.stamp }}">{{ line.clock }}</span>
+      <span class="ev ev-store {{ line.risk_class }}" aria-hidden="true">{{ line.sign }}</span>
+      <b class="sv-name">{{ line.name }}</b>
+      <span class="q sv-who" title="{{ line.keeper_name }}">{% if line.keeper.is_empty() %}store{% else %}{{ line.keeper }}{% endif %}</span>
+      <span class="sv-text" title="{{ line.text }}">{{ line.text }}</span>
+      <span class="q n sv-brief" title="{{ line.brief }}">{{ line.brief }}</span>
+    </summary>
+    <div class="sv-more">
+      <dl>
+        <div><dt>Risk</dt><dd>{{ line.risk }}</dd></div>
+        {% for (name, value) in line.facts %}<div><dt>{{ name }}</dt><dd class="n">{{ value }}</dd></div>{% endfor %}
+      </dl>
+      <div>
+        <p class="sv-whole">{{ line.text }}</p>
+        <p><b>What it means</b> {{ line.means }}</p>
+        <p><b>What you can do</b> {{ line.can_do }}</p>
+        <p><a class="act" href="{{ line.timeline_url }}">Runs at this moment</a></p>
+      </div>
+    </div>
+  </details>
+  {% endfor %}
+</section>
+{% endif %}

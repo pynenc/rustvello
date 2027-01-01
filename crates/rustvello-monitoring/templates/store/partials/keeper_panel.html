@@ -1,0 +1,59 @@
+{# One keeper in the panel, on the page of the store and on the timeline. Styles:
+   panel.css. Each page hides the button that leads to itself. #}
+<div class="rl-body" data-panel-kind="keeper" data-panel-id="{{ panel.name }}">
+<header class="rl-top">
+  <div class="rl-line">
+    <span class="rl-kind">Keeper</span>
+    <h2 class="rl-name" tabindex="-1" title="{{ panel.name }}">{{ panel.short }}</h2>
+    <span class="rl-id"><span class="m" title="{{ panel.name }}">{{ crate::runs::words::cut_middle(panel.name, 10) }}</span><button class="cp" type="button" data-copy="{{ panel.name }}" title="Copy the address" aria-label="Copy the address">⧉</button></span>
+    <span class="rl-tools" data-panel-tools></span>
+    <a class="bt rl-close" href="/store" data-close title="Close (Escape)" aria-label="Close">×</a>
+  </div>
+  <p class="rl-facts n">
+    <span>{{ panel.is }}</span>
+    <span>since {{ panel.since }} UTC</span>
+    <span>as of {{ panel.at }}</span>
+  </p>
+  <div class="rl-actions">
+    <a class="bt p sv-to-store" href="/store?{{ panel.range }}&amp;keeper={{ encoded }}" data-full>Open the store</a>
+    <a class="bt p sv-to-timeline" href="/invocations/timeline?{{ panel.range }}&amp;keeper={{ encoded }}" data-full>Runs in this time</a>
+  </div>
+</header>
+<div class="rl-parts two">
+  <div class="rl-left">
+    {% if !panel.says.is_empty() %}
+    <section class="rl-sec">
+      <h3>What it says</h3>
+      {% let says = panel.says %}{% include "store/partials/says.html" %}
+    </section>
+    {% endif %}
+    <section class="rl-sec">
+      <h3>What it holds</h3>
+      <dl class="rl-values">
+        {% for (name, value) in panel.now %}<div><dt>{{ name }}</dt><dd class="n">{{ value }}</dd></div>{% endfor %}
+      </dl>
+    </section>
+    <section class="rl-sec">
+      <h3>Where it runs</h3>
+      <dl class="rl-values">
+        {% for (name, value) in panel.place %}<div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>{% endfor %}
+        <div><dt>Workers there</dt><dd>{% if mates.is_empty() %}none that answers{% else %}{% for (id, name) in mates %}<a href="/runners/{{ id }}">{{ name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}{% endif %}</dd></div>
+      </dl>
+    </section>
+  </div>
+  <div class="rl-right">
+    <section class="rl-sec">
+      <h3>What happened to it <span class="q n">{{ panel.events.len() }}</span></h3>
+      {% if panel.events.is_empty() %}
+      <p class="rl-none">Nothing in this time.</p>
+      {% else %}
+      <ul class="sv-past">
+        {% for line in panel.events %}
+        <li><span class="ev ev-store {{ line.risk_class }}" title="{{ line.risk }}">{{ line.sign }}</span><span class="q n" title="{{ line.stamp }}">{{ line.clock }}</span><span><a href="/store?{{ panel.range }}&amp;event={{ line.key }}#{{ line.key }}" data-event-key="{{ line.key }}">{{ line.name }}</a> {{ line.text }}</span></li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+  </div>
+</div>
+</div>

@@ -509,6 +509,15 @@
   width: 1px;
   background: rgb(29 27 32 / 0.06);
 }
+/* The time before the page is complete */
+.tl .grid .before {
+  left: 0;
+  background: repeating-linear-gradient(
+    135deg,
+    rgb(29 27 32 / 0.14) 0 1px,
+    transparent 1px 8px
+  );
+}
 
 /* Lines behind the bars, points on them (timeline.js). The points have a little more
    room at both ends of the track */

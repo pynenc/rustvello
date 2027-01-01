@@ -200,7 +200,7 @@
     if (event.target.matches("[data-workflow-page-size]")) {
       var url = new URL(global.location.href);
       url.searchParams.set("limit", event.target.value);
-      url.searchParams.set("page", "1");
+      url.searchParams.delete("after");
       url.searchParams.set(
         "histogram_workflow",
         page.querySelector("#workflow-selection-input").value,
@@ -313,6 +313,21 @@
     document.dispatchEvent(new Event("rustvello:layout"));
   });
 
+  // A browser shows one app at a time: when one tab goes to another app, the others
+  // follow.
+  var APP_KEY = "rustvello-app";
+  document.addEventListener("DOMContentLoaded", function () {
+    try {
+      global.localStorage.setItem(APP_KEY, document.body.dataset.app);
+    } catch (_) {
+      // Without storage a tab follows with its next refresh.
+    }
+  });
+  global.addEventListener("storage", function (event) {
+    if (event.key === APP_KEY && event.newValue !== document.body.dataset.app)
+      global.location.reload();
+  });
+
   // <div id="…" data-refresh="5"> is read again from the same address every N
   // seconds while the page is in sight and no menu is open.
   function refresh(part) {
@@ -331,8 +346,17 @@
           await response.text(),
           "text/html",
         );
+        // Never a part of one app, with its buttons, in the page of another one.
+        if (html.body.dataset.app !== document.body.dataset.app) {
+          global.location.reload();
+          return;
+        }
         var next = html.getElementById(part.id);
         if (next) current.replaceWith(next);
+        // The menu shows the risk of the store as it is now.
+        var store = document.querySelector("[data-menu-store]");
+        var newer = html.querySelector("[data-menu-store]");
+        if (store && newer) store.replaceWith(newer);
         document.body.classList.remove("stale");
         keepRange();
         document.dispatchEvent(new Event("rustvello:refreshed"));

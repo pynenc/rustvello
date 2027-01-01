@@ -617,7 +617,7 @@ fn service_marks(window: &RunWindow, mut rounds: Vec<&AtomicServiceExecution>) -
         .collect()
 }
 
-fn ticks(range: &TimeRange) -> Vec<Tick> {
+pub(crate) fn ticks(range: &TimeRange) -> Vec<Tick> {
     let span = range.end - range.start;
     let mut at: Vec<(DateTime<Utc>, String)> = words::ticks(range.start, range.end, 8)
         .into_iter()

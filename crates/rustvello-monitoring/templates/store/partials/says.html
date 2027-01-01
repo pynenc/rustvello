@@ -1,0 +1,7 @@
+{# What status pages say beside `OK`, one line each. Needs `says`: a list of
+   `store_view::Said`. #}
+<ul class="sv-says" aria-label="What the keepers say">
+  {% for line in says %}
+  <li><i class="sv-risk {{ line.risk_class }}" role="img" aria-label="{{ line.risk }}" title="{{ line.risk }}"></i><b>{{ line.keeper }}</b><span>{{ line.text }}{% if !line.what_to_do.is_empty() %} <span class="q">{{ line.what_to_do }}</span>{% endif %}</span></li>
+  {% endfor %}
+</ul>

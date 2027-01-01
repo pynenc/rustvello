@@ -26,6 +26,7 @@ use rustvello_mem::trigger::MemTriggerStore;
 use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 use rustvello_proto::status::InvocationStatus;
+use rustvello_test_suite::whole::WholeControl;
 
 const KEEP_ALIVE: bool = false;
 const APP_ID: &str = "monitoring-cross-language-load";
@@ -143,8 +144,6 @@ fn build_load_setup() -> (TestAppSetup, Vec<Arc<dyn Runner>>) {
     app_config.heartbeat_interval_seconds = 1;
     app_config.recovery_check_interval_seconds = 1;
     app_config.atomic_service_check_interval_minutes = 0.001;
-    app_config.atomic_service_interval_minutes = 0.16;
-    app_config.atomic_service_spread_margin_minutes = 0.002;
 
     let rust_seed = rust_id("seed_workflow");
     let rust_cpu = rust_id("cpu_step");

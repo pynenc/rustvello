@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Json, Redirect, Response};
+use axum::response::{IntoResponse, Json, Response};
 use axum::Router;
 use include_dir::{include_dir, Dir};
 use std::path::PathBuf;
@@ -17,6 +17,7 @@ use crate::routes;
 use crate::state::AppState;
 use crate::util::csrf;
 use crate::util::view_helpers::AppResult;
+use crate::visitor;
 
 /// The dashboard's CSS, JavaScript and logo, compiled into the binary so the
 /// wheel and the CLI serve them without a source checkout.
@@ -30,7 +31,10 @@ pub const STATIC_DIR_ENV: &str = "RUSTVELLO_MONITORING_STATIC_DIR";
 pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
         .route("/health", axum::routing::get(health_check))
-        .route("/switch-app/{app_id}", axum::routing::get(switch_app));
+        .route(
+            "/switch-app/{app_id}",
+            axum::routing::get(visitor::switch_app),
+        );
     let router = match static_dir_override() {
         Some(dir) => router.nest_service("/static", ServeDir::new(&dir)),
         None => router.route("/static/{*path}", axum::routing::get(embedded_static)),
@@ -38,12 +42,15 @@ pub fn build_router(state: AppState) -> Router {
 
     router
         .merge(routes::router())
-        .layer(DefaultBodyLimit::max(1_048_576))
         .layer(middleware::from_fn_with_state(
-            state.clone(),
-            reject_writes_when_read_only,
+            routes::store::Menu::new(state.clone()),
+            routes::store::with_menu,
         ))
+        .layer(DefaultBodyLimit::max(1_048_576))
+        .layer(middleware::from_fn_with_state(state.clone(), guard_writes))
+        .layer(middleware::from_fn(visitor::with_app))
         .layer(middleware::from_fn(csrf::validate_origin))
+        .layer(middleware::map_response(forbid_frames))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
@@ -100,29 +107,48 @@ async fn embedded_static(Path(path): Path<String>) -> Response {
     }
 }
 
-/// In read-only mode every request that could change data is refused.
-async fn reject_writes_when_read_only(
+/// A page of another site must not show the monitor in a frame: a visitor could press a
+/// button without seeing it.
+async fn forbid_frames(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    let deny = HeaderValue::from_static("DENY");
+    headers.insert(header::X_FRAME_OPTIONS, deny);
+    let nobody = HeaderValue::from_static("frame-ancestors 'none'");
+    headers.insert(header::CONTENT_SECURITY_POLICY, nobody);
+    response
+}
+
+/// In read-only mode every request that could change data is refused, and always one that
+/// is not for the app that its visitor sees. The pages forget what they knew after it.
+async fn guard_writes(
     State(state): State<AppState>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
     // Reading a pasted log changes nothing. It is a POST because a log is long.
-    let only_reads = request.uri().path() == "/log-explorer/analyze";
-    if state.read_only()
-        && !only_reads
-        && !matches!(
+    let only_reads = request.uri().path() == "/log-explorer/analyze"
+        || matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
-        )
-    {
+        );
+    if only_reads {
+        return next.run(request).await;
+    }
+    if state.read_only() {
         return (
             StatusCode::FORBIDDEN,
             [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))],
-            "monitor is read-only: purge, rerun and cancel are disabled",
+            "monitor is read-only: it does not purge, sweep or run anything again",
         )
             .into_response();
     }
-    next.run(request).await
+    if let Err(refusal) = visitor::check_named_app(&state, request.uri()) {
+        return refusal;
+    }
+    let response = next.run(request).await;
+    // The next look at a page must show what the button did.
+    state.run_cache().clear();
+    response
 }
 
 /// `/health`: 200 with the per-component report when every backend answers,
@@ -138,16 +164,6 @@ async fn health_check(State(state): State<AppState>) -> AppResult<impl IntoRespo
         StatusCode::SERVICE_UNAVAILABLE
     };
     Ok((status, Json(report)))
-}
-
-async fn switch_app(
-    State(state): State<AppState>,
-    Path(app_id): Path<String>,
-) -> AppResult<impl IntoResponse> {
-    match state.switch_app(&app_id) {
-        Ok(()) => Ok(Redirect::to("/").into_response()),
-        Err(e) => Ok((StatusCode::NOT_FOUND, e.to_string()).into_response()),
-    }
 }
 
 #[cfg(test)]

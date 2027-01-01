@@ -27,6 +27,7 @@ use rustvello::sqlite::prelude::*;
 use rustvello_core::context::RUNNER_CTX;
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_core::suspension::{get_waiting, WaitKind};
+use rustvello_test_suite::whole::{WholeControl, WholeState};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -249,8 +250,6 @@ impl Shop {
         config.max_pending_seconds = 10;
         // The demo may run for hours, so it forgets what finished an hour ago.
         config.auto_final_invocation_purge_hours = 1.0;
-        config.atomic_service_interval_minutes = 1.0;
-        config.atomic_service_spread_margin_minutes = 0.1;
         config.atomic_service_check_interval_minutes = 0.1;
         let files = TempDir::new().unwrap();
         // Fast: a power cut may take the last runs of this shop.

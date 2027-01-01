@@ -3,23 +3,32 @@
 //! The small table of runs that this page shows is also the one of the event and the
 //! trigger run pages, see [`run_lines`].
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::Router;
 use chrono::{DateTime, Utc};
+use rustvello_core::error::RustvelloResult;
+use rustvello_core::page::{Count, PageSize, RunCursor, RunFilter, COUNT_MOST, MAX_BATCH_IDS};
 use rustvello_proto::identifiers::{CallId, InvocationId};
+use rustvello_proto::invocation::InvocationDTO;
+use rustvello_proto::status::InvocationStatus;
 
 use crate::navigation::{MonitoringDestination, MonitoringLink, MonitoringScope};
-use crate::query::{PageRequest, TotalCount};
+use crate::query::CursorRequest;
+use crate::routes::run_list::unreadable;
 use crate::runs::overview::{self, Arguments};
-use crate::runs::{self, words, Run, RunWindow};
+use crate::runs::{self, table, words, Run, RunWindow};
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
-use crate::view::PaginationView;
+use crate::view::{at_least, count_words, PaginationView};
 use crate::AppInstance;
 
 const NOTHING: &str = "–";
+/// Pages of stored runs, 1,000 each, that are searched for a part of the id of a call.
+const PAGES_SEARCHED: usize = 5;
 
 // ---------------------------------------------------------------------------
 // A small table of runs: `components/run_lines.html`
@@ -55,7 +64,7 @@ impl RunLine {
             submitted: words::clock(run.submitted, Utc::now()),
             submitted_full: full_time(run.submitted),
             took: words::duration(lasted(run, window)),
-            tries: run.attempts.to_string(),
+            tries: table::tries(run),
             root: run
                 .identity
                 .workflow
@@ -66,17 +75,12 @@ impl RunLine {
     }
 
     /// A run without a stored history: only its status, if even that is stored.
-    async fn without_history(app: &AppInstance, id: &InvocationId) -> Self {
-        let status = app
-            .orchestrator
-            .get_invocation_status(id)
-            .await
-            .ok()
-            .map(|record| record.status);
-        let stored = app.state_backend.get_invocation(id).await.ok();
-        let task_id = stored
-            .as_ref()
-            .map_or_else(String::new, |run| run.task_id.to_string());
+    fn without_history(
+        id: &InvocationId,
+        status: Option<InvocationStatus>,
+        stored: Option<&InvocationDTO>,
+    ) -> Self {
+        let task_id = stored.map_or_else(String::new, |run| run.task_id.to_string());
         Self {
             id: id.to_string(),
             short: words::id(id.as_str()),
@@ -88,13 +92,11 @@ impl RunLine {
             task_id,
             state: status.map_or("Not stored", words::status),
             class: status.map_or("s-off", words::status_class),
-            submitted: stored.as_ref().map_or_else(
+            submitted: stored.map_or_else(
                 || NOTHING.to_owned(),
                 |run| words::clock(run.created_at, Utc::now()),
             ),
-            submitted_full: stored
-                .as_ref()
-                .map_or_else(String::new, |run| full_time(run.created_at)),
+            submitted_full: stored.map_or_else(String::new, |run| full_time(run.created_at)),
             took: NOTHING.to_owned(),
             tries: NOTHING.to_owned(),
             root: false,
@@ -113,17 +115,54 @@ pub(crate) async fn run_lines(
         return Vec::new();
     }
     let window = load_window(state, app, ids.clone()).await;
-    let mut lines = Vec::with_capacity(ids.len());
-    for id in ids {
-        let found = window
-            .as_ref()
-            .and_then(|window| Some(RunLine::of(window.run(id.as_str())?, window)));
-        lines.push(match found {
-            Some(line) => line,
-            None => RunLine::without_history(app, &id).await,
-        });
+    let line_of = |id: &InvocationId| {
+        let window = window.as_ref()?;
+        Some(RunLine::of(window.run(id.as_str())?, window))
+    };
+    let lines: Vec<Option<RunLine>> = ids.iter().map(line_of).collect();
+    let missing: Vec<InvocationId> = ids
+        .iter()
+        .zip(&lines)
+        .filter(|(_, line)| line.is_none())
+        .map(|(id, _)| id.clone())
+        .collect();
+    let (statuses, stored) = read_missing(app, &missing).await;
+    ids.iter()
+        .zip(lines)
+        .map(|(id, line)| {
+            line.unwrap_or_else(|| {
+                RunLine::without_history(id, statuses.get(id).copied(), stored.get(id))
+            })
+        })
+        .collect()
+}
+
+/// The statuses and the records of runs without a history, as far as they are stored.
+async fn read_missing(
+    app: &AppInstance,
+    ids: &[InvocationId],
+) -> (
+    HashMap<InvocationId, InvocationStatus>,
+    HashMap<InvocationId, InvocationDTO>,
+) {
+    let mut statuses = HashMap::new();
+    let mut stored = HashMap::new();
+    for ids in ids.chunks(MAX_BATCH_IDS) {
+        let read = tokio::try_join!(
+            app.orchestrator.get_invocation_statuses(ids),
+            app.state_backend.get_invocations(ids),
+        );
+        match read {
+            Ok((found, runs)) => {
+                statuses.extend(found);
+                stored.extend(runs.into_iter().map(|run| (run.invocation_id.clone(), run)));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the runs of a page that have no history");
+            }
+        }
     }
-    lines
+    (statuses, stored)
 }
 
 /// The whole lives of these runs; `None` when nothing is stored about them.
@@ -173,7 +212,8 @@ fn timeline_of(id: &str) -> String {
 #[derive(serde::Deserialize, Default)]
 pub struct CallQuery {
     pub call_id_key: Option<String>,
-    pub page: Option<usize>,
+    /// The place in the runs of the call after which the page begins.
+    pub after: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -189,12 +229,9 @@ struct CallDetailTemplate {
     task_id: String,
     arguments: Option<Arguments>,
     lines: Vec<RunLine>,
-    run_count: usize,
     fact: String,
     timeline_url: String,
     pagination: PaginationView,
-    pagination_path: &'static str,
-    pagination_query: String,
 }
 
 pub fn router() -> Router<AppState> {
@@ -207,8 +244,8 @@ async fn detail_by_query(
     State(state): State<AppState>,
     Query(query): Query<CallQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let call_id_key = query.call_id_key.unwrap_or_default();
-    render_call_detail(state, &call_id_key, query.page, query.limit).await
+    let call_id_key = query.call_id_key.clone().unwrap_or_default();
+    render_call_detail(state, call_id_key, query).await
 }
 
 async fn detail_by_path(
@@ -216,50 +253,81 @@ async fn detail_by_path(
     Path(call_id_key): Path<String>,
     Query(query): Query<CallQuery>,
 ) -> AppResult<impl IntoResponse> {
-    render_call_detail(state, &call_id_key, query.page, query.limit).await
+    render_call_detail(state, call_id_key, query).await
 }
 
-/// The call with this id, or the first one with `key` in its id, and its runs.
-async fn find_call(app: &AppInstance, key: &str) -> Option<(CallId, Vec<InvocationId>)> {
-    const MAX_SCAN: usize = 5000;
+/// A call and one page of its runs, the last submitted first.
+struct CallRuns {
+    call_id: CallId,
+    count: Count,
+    ids: Vec<InvocationId>,
+    next: Option<RunCursor>,
+}
+
+/// The call with this id, or the last used one with `key` in its id.
+async fn find_call(
+    app: &AppInstance,
+    key: &str,
+    request: &CursorRequest<RunCursor>,
+) -> RustvelloResult<Option<CallRuns>> {
     if key.is_empty() {
-        return None;
+        return Ok(None);
     }
-    // Fast path: an exact id is looked up directly.
     if let Ok(call_id) = key.parse::<CallId>() {
-        if let Ok(ids) = app.orchestrator.get_invocations_by_call(&call_id).await {
-            if !ids.is_empty() {
-                return Some((call_id, ids));
-            }
+        let found = read_call(app, call_id, request).await?;
+        // A count that stopped has not looked at all runs.
+        if found.count != Count::Exact(0) {
+            return Ok(Some(found));
         }
     }
-    // Slow path: a part of an id.
-    let mut scanned = 0usize;
-    for task_id in &app.task_ids {
-        let ids = app
+    match call_with(app, key).await? {
+        Some(call_id) => read_call(app, call_id, request).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn read_call(
+    app: &AppInstance,
+    call_id: CallId,
+    request: &CursorRequest<RunCursor>,
+) -> RustvelloResult<CallRuns> {
+    let filter = RunFilter::of_call(call_id.clone());
+    let (page, count) = tokio::try_join!(
+        app.orchestrator
+            .list_runs(&filter, request.after.as_ref(), request.size),
+        app.orchestrator.count_runs(&filter, COUNT_MOST),
+    )?;
+    Ok(CallRuns {
+        call_id,
+        count: at_least(count, page.items.len()),
+        ids: page
+            .items
+            .into_iter()
+            .map(|run| run.invocation_id)
+            .collect(),
+        next: page.next,
+    })
+}
+
+/// The call of the last submitted run with `key` in the id of its call.
+async fn call_with(app: &AppInstance, key: &str) -> RustvelloResult<Option<CallId>> {
+    let all = RunFilter::default();
+    let mut after = None;
+    for _ in 0..PAGES_SEARCHED {
+        let page = app
             .orchestrator
-            .get_invocations_by_task(task_id)
-            .await
-            .unwrap_or_default();
-        for id in &ids {
-            scanned += 1;
-            if scanned > MAX_SCAN {
-                return None;
-            }
-            let Ok(run) = app.state_backend.get_invocation(id).await else {
-                continue;
-            };
-            if run.call_id.to_string().contains(key) {
-                let ids = app
-                    .orchestrator
-                    .get_invocations_by_call(&run.call_id)
-                    .await
-                    .unwrap_or_default();
-                return Some((run.call_id, ids));
-            }
+            .list_runs(&all, after.as_ref(), PageSize::MAX)
+            .await?;
+        let mut calls = page.items.into_iter().map(|run| run.call_id);
+        if let Some(found) = calls.find(|call| call.to_string().contains(key)) {
+            return Ok(Some(found));
+        }
+        after = page.next;
+        if after.is_none() {
+            break;
         }
     }
-    None
+    Ok(None)
 }
 
 async fn read_arguments(app: &AppInstance, call_id: &CallId) -> Option<Arguments> {
@@ -273,41 +341,48 @@ async fn read_arguments(app: &AppInstance, call_id: &CallId) -> Option<Arguments
 
 async fn render_call_detail(
     state: AppState,
-    call_id_key: &str,
-    page: Option<usize>,
-    limit: Option<usize>,
+    call_id_key: String,
+    query: CallQuery,
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
-    let page_request = PageRequest::new(page, limit);
+    let request = CursorRequest::<RunCursor>::read(query.after.as_deref(), query.limit)?;
 
-    let found = find_call(&app, call_id_key).await;
-    let (call_id, task_id, arguments, ids) = match found {
-        Some((call_id, ids)) => {
-            let arguments = read_arguments(&app, &call_id).await;
-            let task_id = call_id.task_id.to_string();
-            (call_id.to_string(), task_id, arguments, ids)
-        }
-        None => (call_id_key.to_owned(), String::new(), None, Vec::new()),
+    let found = find_call(&app, &call_id_key, &request)
+        .await
+        .map_err(|error| unreadable(&error))?;
+    let (call_id, task_id, arguments, count, ids, next) = match found {
+        Some(found) => (
+            found.call_id.to_string(),
+            found.call_id.task_id.to_string(),
+            read_arguments(&app, &found.call_id).await,
+            found.count,
+            found.ids,
+            found.next,
+        ),
+        None => (
+            call_id_key,
+            String::new(),
+            None,
+            Count::Exact(0),
+            Vec::new(),
+            None,
+        ),
     };
 
-    let run_count = ids.len();
-    let page_ids = ids
-        .into_iter()
-        .skip(page_request.offset())
-        .take(page_request.limit)
-        .collect::<Vec<_>>();
     let scope = MonitoringScope {
         task_id: (!task_id.is_empty()).then(|| task_id.clone()),
-        invocation_ids: page_ids.iter().map(ToString::to_string).collect(),
+        invocation_ids: ids.iter().map(ToString::to_string).collect(),
         ..MonitoringScope::default()
     };
     let timeline_url = MonitoringLink::new(MonitoringDestination::Timeline)
         .with_scope(scope)
         .href();
-    let lines = run_lines(&state, &app, page_ids).await;
-    let mut pagination_query = url::form_urlencoded::Serializer::new(String::new());
-    pagination_query.append_pair("call_id_key", &call_id);
-    pagination_query.append_pair("limit", &page_request.limit.to_string());
+    let lines = run_lines(&state, &app, ids).await;
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("call_id_key", &call_id)
+        .append_pair("limit", &request.size.get().to_string())
+        .finish();
+    let address = format!("/calls?{query}");
     Ok(HtmlTemplate(CallDetailTemplate {
         app_id: app.app_id.clone(),
         app_ids: state.app_ids().unwrap_or_default(),
@@ -317,19 +392,17 @@ async fn render_call_detail(
         task_id,
         arguments,
         lines,
-        run_count,
         fact: format!(
-            "{} with the same arguments",
-            words::count(run_count, "run", "runs")
+            "{} {} with the same arguments",
+            count_words(count),
+            if count == Count::Exact(1) {
+                "run"
+            } else {
+                "runs"
+            }
         ),
         timeline_url,
-        pagination: PaginationView::new(
-            page_request,
-            TotalCount::Exact(run_count),
-            page_request.offset() + page_request.limit < run_count,
-        ),
-        pagination_path: "/calls",
-        pagination_query: pagination_query.finish(),
+        pagination: PaginationView::new(&address, &request, next.as_ref()).with_total(count),
     }))
 }
 

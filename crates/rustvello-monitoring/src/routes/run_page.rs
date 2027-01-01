@@ -12,9 +12,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
-use futures_util::{stream, StreamExt};
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_core::history_note::HistoryNote;
+use rustvello_core::page::{Count, Page, PageSize, RunCursor, RunsOf, COUNT_MOST};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_core::suspension::Waiting;
 use rustvello_proto::call::CallDTO;
@@ -28,7 +28,7 @@ use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 use crate::navigation::{MonitoringDestination, MonitoringLink, MonitoringScope, TimeWindow};
 use crate::routes::calls::full_time;
 use crate::routes::invocations::{
-    load_steps_around, load_waits_for, NextStep, StepsAround, WaitsFor,
+    load_steps_around, load_waits_for, route_of, NextStep, StepsAround, WaitsFor,
 };
 use crate::routes::payloads::PayloadView;
 use crate::routes::rate_limits::{limit_in_words, load_run_rate_wait, RunRateWait};
@@ -41,17 +41,14 @@ use crate::runs::{
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
 use crate::util::waiting::{count_retries, load_waiting, waiting_text};
+use crate::util::workers::{load_contexts, runner_of};
+use crate::view::count_words;
 use crate::AppInstance;
 
-/// A longer history shows its first and its last states.
-const FIRST_STATES: usize = 20;
-const LAST_STATES: usize = 180;
 /// Parent, siblings and children on the page, this run included.
 const MAX_FAMILY: usize = 50;
 /// Runs named in "waits for".
 const MAX_WAITED: usize = 10;
-/// Reads at the same time.
-const PARALLEL: usize = 32;
 /// Characters of a value in a line; the rest unfolds.
 const VALUE_CHARS: usize = 160;
 /// Characters of the arguments beside the name of a relative.
@@ -91,6 +88,7 @@ struct RunView {
     stored: String,
     fact: String,
     timeline_url: String,
+    /// Another place in the queue would start it.
     can_rerun: bool,
     /// It goes on, so the page reads it again.
     is_open: bool,
@@ -135,15 +133,17 @@ struct Bar {
 }
 
 struct StateRow {
-    /// States left out before this one.
-    gap: usize,
-    number: usize,
+    /// States were left out before this one.
+    gap: bool,
+    /// Empty after a gap: nobody counted what is in it.
+    number: String,
     word: &'static str,
     class: &'static str,
     stored: String,
     time: String,
     /// The whole date and time.
     time_full: String,
+    /// Empty when the next state is not on the page.
     stayed: String,
     /// Percent of the longest stay; the last state of a run that ended has none.
     bar: Option<String>,
@@ -185,14 +185,14 @@ struct Steps {
     before: Vec<RunLink>,
     more_before: usize,
     next: Vec<RunLink>,
-    more_next: usize,
+    more_next: bool,
 }
 
 struct Family {
     fact: String,
     rows: Vec<FamilyRow>,
     /// Text and address of the runs that are not shown.
-    rest: Option<(String, String)>,
+    rest: Vec<(String, String)>,
 }
 
 struct FamilyRow {
@@ -348,14 +348,13 @@ async fn read(
     };
     let identity = run
         .map(|run| Arc::clone(&run.identity))
-        .or_else(|| stored.map(|stored| Arc::new(identity_of(stored))));
+        .or_else(|| stored.map(|stored| Arc::new(RunIdentity::of(&stored))));
     let history = run.map(|run| run.history.as_slice()).unwrap_or_default();
     let call_id = identity
         .as_ref()
         .and_then(|identity| identity.call_id.parse::<CallId>().ok());
-    let runner_ids: HashSet<String> = shown_states(history.len())
-        .filter_map(|index| runner_of(&history[index]))
-        .collect();
+    let gap = run.and_then(|run| run.gap);
+    let runner_ids: HashSet<String> = history.iter().filter_map(runner_of).collect();
     let parent = identity
         .as_ref()
         .and_then(|identity| identity.parent.clone());
@@ -365,7 +364,7 @@ async fn read(
         load_waiting(app, &id, status),
         load_waits_for(app, &id, status),
         load_run_rate_wait(app, &id, status),
-        count_retries(app, &id, history),
+        count_retries(app, &id, history, gap),
         store.get_result(&id),
         store.get_error(&id),
         store.get_retry_carry(&id),
@@ -399,20 +398,6 @@ async fn read(
     }))
 }
 
-fn identity_of(stored: InvocationDTO) -> RunIdentity {
-    RunIdentity {
-        task_id: stored.task_id.to_string(),
-        call_id: stored.call_id.to_string(),
-        parent: stored.parent_invocation_id.map(|id| id.to_string()),
-        workflow: stored.workflow.map(|workflow| {
-            (
-                workflow.workflow_id.to_string(),
-                workflow.workflow_type.to_string(),
-            )
-        }),
-    }
-}
-
 /// A part that cannot be read is named on the page, the rest is still shown.
 fn or_problem<T: Default>(problems: &mut Vec<String>, what: &str, read: RustvelloResult<T>) -> T {
     match read {
@@ -433,42 +418,16 @@ async fn load_call(app: &AppInstance, id: Option<&CallId>) -> RustvelloResult<Op
     }
 }
 
-/// The worker that wrote an entry.
-fn runner_of(entry: &InvocationHistory) -> Option<String> {
-    entry
-        .runner_id
-        .as_ref()
-        .or(entry.status_record.runner_id.as_ref())
-        .map(ToString::to_string)
-}
-
-async fn load_contexts(
-    app: &AppInstance,
-    ids: HashSet<String>,
-) -> HashMap<String, StoredRunnerContext> {
-    let store = &app.state_backend;
-    let mut read = stream::iter(ids.into_iter().map(|id| async move {
-        let context = store.get_runner_context(&id).await.ok().flatten();
-        (id, context)
-    }))
-    .buffer_unordered(PARALLEL);
-    let mut contexts = HashMap::new();
-    while let Some((id, context)) = read.next().await {
-        if let Some(context) = context {
-            contexts.insert(id, context);
-        }
-    }
-    contexts
-}
-
 /// The parent, the runs it started, and the runs this one started.
 #[derive(Default)]
 struct Relatives {
     parent: Option<String>,
     /// Shown runs that this one started.
     children: HashSet<String>,
-    /// All of them, this run included.
-    total: usize,
+    /// All runs that this one started, and all that its parent started. `None` when all
+    /// of them are on the page.
+    all_children: Option<Count>,
+    all_siblings: Option<Count>,
     window: Option<RunWindow>,
     /// Arguments in a few words, by run.
     arguments: HashMap<String, String>,
@@ -482,55 +441,109 @@ async fn load_relatives(
 ) -> RustvelloResult<Relatives> {
     let store = &app.state_backend;
     let parent_id = parent.as_deref().map(InvocationId::from_string);
+    let room = MAX_FAMILY - 2;
+    let of_this = RunsOf::Parent(id.clone());
     let (siblings, children) = tokio::join!(
         async {
             match &parent_id {
-                Some(parent) => store.get_child_invocations(parent).await,
-                None => Ok(Vec::new()),
+                Some(parent) => load_siblings(app, id, parent, room).await,
+                None => Ok((Vec::new(), None)),
             }
         },
-        store.get_child_invocations(id),
+        store.list_related(&of_this, None, PageSize::new(room)),
     );
-    let (siblings, children) = (siblings?, children?);
-    if parent_id.is_none() && children.is_empty() {
-        return Ok(Relatives {
-            total: 1,
-            ..Relatives::default()
-        });
+    let ((siblings, all_siblings), children) = (siblings?, children?);
+    if parent_id.is_none() && children.items.is_empty() {
+        return Ok(Relatives::default());
     }
-    let total = usize::from(parent_id.is_some()) + siblings.len().max(1) + children.len();
-    let (mut ids, children) = nearest(id, siblings, children, MAX_FAMILY - 2);
+    let all_children = if children.next.is_some() {
+        Some(store.count_related(&of_this, COUNT_MOST).await?)
+    } else {
+        None
+    };
+    let children = ids_of(children);
+    let (sibling_count, child_count) = (siblings.len(), children.len());
+    let (mut ids, children) = nearest(id, siblings, children, room);
+    // Those that were read and found no room are missing on the page too.
+    let all_siblings = all_siblings
+        .or_else(|| (ids.len() < sibling_count).then_some(Count::Exact(sibling_count as u64)));
+    let all_children = all_children
+        .or_else(|| (children.len() < child_count).then_some(Count::Exact(child_count as u64)));
     if !ids.contains(id) {
         ids.push(id.clone());
     }
     ids.extend(children.iter().cloned());
     ids.extend(parent_id);
     let window = runs::load_ids(state, app, ids, None).await?;
-
-    let calls: Vec<(String, CallId)> = window
-        .iter()
-        .flat_map(|window| &window.runs)
-        .filter_map(|run| Some((run.id.clone(), run.identity.call_id.parse().ok()?)))
-        .collect();
-    let mut read = stream::iter(calls.into_iter().map(|(run, call)| async move {
-        let call = store.get_call(&call).await.ok();
-        (run, call)
-    }))
-    .buffer_unordered(PARALLEL);
-    let mut arguments = HashMap::new();
-    while let Some((run, call)) = read.next().await {
-        if let Some(call) = call {
-            arguments.insert(run, arguments_in_words(&call));
-        }
-    }
-    drop(read);
+    let arguments = load_arguments(app, window.as_ref()).await;
     Ok(Relatives {
         parent,
         children: children.iter().map(ToString::to_string).collect(),
-        total,
+        all_children,
+        all_siblings,
         window,
         arguments,
     })
+}
+
+/// The runs that `parent` started: the last ones, or `id` and those before it when it is
+/// not among them. With their number when there are more.
+async fn load_siblings(
+    app: &AppInstance,
+    id: &InvocationId,
+    parent: &InvocationId,
+    room: usize,
+) -> RustvelloResult<(Vec<InvocationId>, Option<Count>)> {
+    let store = &app.state_backend;
+    let of_parent = RunsOf::Parent(parent.clone());
+    let size = PageSize::new(room);
+    let last = store.list_related(&of_parent, None, size).await?;
+    if last.next.is_none() {
+        return Ok((ids_of(last), None));
+    }
+    let all = store.count_related(&of_parent, COUNT_MOST).await?;
+    let last = ids_of(last);
+    if last.contains(id) {
+        return Ok((last, Some(all)));
+    }
+    let this = store.get_invocation(id).await?;
+    let place = RunCursor::new(this.created_at, this.invocation_id);
+    let before = store.list_related(&of_parent, Some(&place), size).await?;
+    let mut ids = vec![id.clone()];
+    ids.extend(ids_of(before));
+    Ok((ids, Some(all)))
+}
+
+fn ids_of(page: Page<InvocationDTO, RunCursor>) -> Vec<InvocationId> {
+    let runs = page.items.into_iter();
+    runs.map(|run| run.invocation_id).collect()
+}
+
+/// The arguments of each run in `window`, by run. The page is shown without those that
+/// cannot be read.
+async fn load_arguments(app: &AppInstance, window: Option<&RunWindow>) -> HashMap<String, String> {
+    let runs = window.map(|window| window.runs.as_slice());
+    let runs = runs.unwrap_or_default();
+    // Runs with the same arguments share a call.
+    let ids: HashSet<&str> = runs
+        .iter()
+        .map(|run| run.identity.call_id.as_str())
+        .collect();
+    let ids: Vec<CallId> = ids.into_iter().filter_map(|id| id.parse().ok()).collect();
+    let calls = match app.state_backend.get_calls(&ids).await {
+        Ok(calls) => calls,
+        Err(error) => {
+            tracing::warn!(%error, "run page: cannot read the arguments of the relatives");
+            return HashMap::new();
+        }
+    };
+    let calls: HashMap<String, String> = calls
+        .iter()
+        .map(|call| (call.call_id.to_string(), arguments_in_words(call)))
+        .collect();
+    runs.iter()
+        .filter_map(|run| Some((run.id.clone(), calls.get(&run.identity.call_id)?.clone())))
+        .collect()
 }
 
 /// At most `room` of both lists: the siblings beside `id`, and the first children.
@@ -572,16 +585,6 @@ fn cut(text: &str, chars: usize) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
     }
-}
-
-/// Indexes of the states on the page.
-fn shown_states(count: usize) -> impl Iterator<Item = usize> {
-    let left_out = left_out_states(count);
-    (0..count).filter(move |index| *index < FIRST_STATES || *index >= FIRST_STATES + left_out)
-}
-
-fn left_out_states(count: usize) -> usize {
-    count.saturating_sub(FIRST_STATES + LAST_STATES)
 }
 
 // ---------------------------------------------------------------------------
@@ -627,13 +630,16 @@ impl Found {
             stored: format!("{:?}", self.status),
             fact: self.fact(),
             timeline_url: self.timeline_url(time),
-            can_rerun: !read_only && self.identity.is_some(),
+            can_rerun: !read_only
+                && self.identity.is_some()
+                && self.status.is_available_for_run()
+                && route_of(app, &task_id).is_some(),
             is_open: !self.status.is_terminal(),
             problems,
             life: self.life(),
             history_fact: self.history_fact(),
             rows: self.rows(app, config, origin),
-            family: self.family(origin, time),
+            family: self.family(origin),
             waits: self.waits(),
             waited,
             waited_more,
@@ -668,10 +674,12 @@ impl Found {
                 "it starts when the runs before it have ended".to_owned()
             };
         };
+        // What was left out of a long history is not counted.
+        let at_least = if run.gap.is_some() { "at least " } else { "" };
         let ran = match run.attempts {
             0 => "never ran".to_owned(),
             attempts => format!(
-                "ran {} in {}",
+                "ran {at_least}{} in {at_least}{}",
                 words::duration(run.ran()),
                 words::count(attempts, "attempt", "attempts")
             ),
@@ -688,7 +696,8 @@ impl Found {
                 waiting: self.waiting.as_ref(),
                 is_now: true,
             };
-            format!("{}, ", now.of(segment, run.attempts))
+            let attempt = run.gap.is_none().then_some(run.attempts);
+            format!("{}, ", now.of(segment, attempt))
         });
         format!("{now}submitted {} ago", words::duration(age))
     }
@@ -708,9 +717,8 @@ impl Found {
         let name = |slot: &str| window.slot_name(slot);
         let mut labels = Vec::new();
         let last = run.segments.len().saturating_sub(1);
-        let mut attempt = 0;
-        for (index, segment) in run.segments.iter().enumerate() {
-            attempt += usize::from(begins_attempt(&run.segments, index));
+        let attempts = attempt_numbers(run);
+        for (index, (segment, attempt)) in run.segments.iter().zip(attempts).enumerate() {
             let Some((left, width)) = segment.place(start, end) else {
                 continue;
             };
@@ -752,9 +760,15 @@ impl Found {
             (Some(first), Some(last)) => words::seconds_between(time_of(first), time_of(last)),
             _ => 0.0,
         };
+        let states = match run.gap {
+            Some(gap) => format!(
+                "the first {gap} and the last {} states",
+                run.history.len() - gap
+            ),
+            None => words::count(run.history.len(), "state", "states"),
+        };
         format!(
-            "{} in {}{retries}, {}, UTC",
-            words::count(run.history.len(), "state", "states"),
+            "{states} in {}{retries}, {}, UTC",
             words::duration(lasted),
             run.submitted.format("%-d %b %Y")
         )
@@ -807,38 +821,42 @@ impl Found {
             result_size: self.result.as_ref().map(Payload::size),
             error_type: self.error.as_ref().map(|error| error.error_type.as_str()),
         };
+        // How long it was in a state; `None` before a gap, where the next one is unknown.
         let stay = |index: usize| {
+            if run.gap == Some(index + 1) {
+                return None;
+            }
             let end = run.history.get(index + 1).map_or(window.as_of(), time_of);
-            words::seconds_between(time_of(&run.history[index]), end)
+            Some(words::seconds_between(time_of(&run.history[index]), end))
         };
-        let shown: Vec<usize> = shown_states(run.history.len()).collect();
-        let longest = shown.iter().map(|index| stay(*index)).fold(0.0, f64::max);
-        let left_out = left_out_states(run.history.len());
-        shown
-            .into_iter()
+        let count = run.history.len();
+        let longest = (0..count).filter_map(stay).fold(0.0, f64::max);
+        (0..count)
             .map(|index| {
                 let entry = &run.history[index];
                 let status = entry.status_record.status;
-                let is_last = index + 1 == run.history.len();
-                let seconds = stay(index);
-                let (stayed, bar) = if is_last && run.state.is_final() {
-                    ("end".to_owned(), None)
-                } else {
-                    let share = if longest > 0.0 {
-                        seconds / longest * 100.0
-                    } else {
-                        0.0
-                    };
-                    (words::duration(seconds), Some(percent(share)))
+                let is_last = index + 1 == count;
+                let (stayed, bar) = match stay(index) {
+                    _ if is_last && run.state.is_final() => ("end".to_owned(), None),
+                    Some(seconds) => {
+                        let share = if longest > 0.0 {
+                            seconds / longest * 100.0
+                        } else {
+                            0.0
+                        };
+                        (words::duration(seconds), Some(percent(share)))
+                    }
+                    None => (String::new(), None),
                 };
+                let is_after_gap = run.gap == Some(index);
                 let why = state_reason(run, index, &facts);
                 StateRow {
-                    gap: if index == FIRST_STATES + left_out {
-                        left_out
+                    gap: is_after_gap,
+                    number: if run.gap.is_some_and(|gap| index >= gap) {
+                        String::new()
                     } else {
-                        0
+                        (index + 1).to_string()
                     },
-                    number: index + 1,
                     word: self.word_of(run, index),
                     class: words::status_class(status),
                     stored: format!("{status:?}"),
@@ -848,6 +866,7 @@ impl Found {
                     bar,
                     begins: status == InvocationStatus::Running
                         && index > 0
+                        && !is_after_gap
                         && why::attempt(run, index) > why::attempt(run, index - 1),
                     worker: runner_of(entry).map(|id| self.worker_cell(id)),
                     why_title: entry.message.clone().unwrap_or_else(|| why.clone()),
@@ -925,7 +944,7 @@ impl Found {
         Some(run_link(parent, task, String::new()))
     }
 
-    fn family(&self, origin: Origin, time: Option<TimeWindow>) -> Family {
+    fn family(&self, origin: Origin) -> Family {
         let window = self.relatives.window.as_ref();
         let Some(window) = window.filter(|window| !window.runs.is_empty()) else {
             let fact = match origin {
@@ -936,7 +955,7 @@ impl Found {
             return Family {
                 fact: fact.to_owned(),
                 rows: Vec::new(),
-                rest: None,
+                rest: Vec::new(),
             };
         };
         let end_of = |run: &Run| run.ended().unwrap_or_else(|| window.as_of());
@@ -987,27 +1006,41 @@ impl Found {
         let of_workflow = workflow.map_or_else(String::new, |(_, task)| {
             format!("workflow {}, ", words::task(task))
         });
-        let shown = rows.len();
-        let count = if shown < self.relatives.total {
-            format!("{shown} of {} runs", self.relatives.total)
+        let shown = words::count(rows.len(), "run", "runs");
+        let is_child = |row: &&FamilyRow| self.relatives.children.contains(&row.link.id);
+        let children = rows.iter().filter(is_child).count();
+        // The parent stands first.
+        let siblings = rows.len() - children - depth;
+        let rest = [
+            (
+                self.relatives.all_children,
+                children,
+                Some(self.id.as_str()),
+            ),
+            (
+                self.relatives.all_siblings,
+                siblings,
+                self.relatives.parent.as_deref(),
+            ),
+        ];
+        let rest: Vec<(String, String)> = rest
+            .into_iter()
+            .filter_map(|(all, shown, parent)| {
+                let (all, parent) = (count_words(all?), parent?);
+                let whose = if parent == self.id.as_str() {
+                    "this run"
+                } else {
+                    "its parent"
+                };
+                let text = format!("{shown} of the {all} runs that {whose} started. See all");
+                Some((text, runs_of(parent)))
+            })
+            .collect();
+        let count = if rest.is_empty() {
+            shown
         } else {
-            words::count(shown, "run", "runs")
+            format!("the nearest {shown}")
         };
-        let rest = (shown < self.relatives.total).then(|| {
-            let url = workflow.map_or_else(
-                || "#family-tree".to_owned(),
-                |(id, task)| {
-                    let mut scope =
-                        MonitoringScope::default().with_workflow(task.clone(), id.clone());
-                    scope.time = time;
-                    MonitoringLink::new(MonitoringDestination::InvocationList)
-                        .with_scope(scope)
-                        .href()
-                },
-            );
-            let more = self.relatives.total - shown;
-            (format!("{more} more, not shown here"), url)
-        });
         Family {
             fact: format!(
                 "{of_workflow}{count}, bars share one axis: {} to {}",
@@ -1094,9 +1127,13 @@ impl Found {
         let failed = self.run().and_then(|run| {
             let last = run.history.last()?;
             (last.status_record.status == InvocationStatus::Failed).then(|| {
+                let attempt = if run.gap.is_some() {
+                    "the last attempt".to_owned()
+                } else {
+                    format!("attempt {}", run.attempts)
+                };
                 format!(
-                    "from attempt {}, at {}",
-                    run.attempts,
+                    "from {attempt}, at {}",
                     words::clock_ms(time_of(last), run.submitted)
                 )
             })
@@ -1172,6 +1209,14 @@ fn next_link(step: &NextStep) -> RunLink {
     )
 }
 
+/// The list of the runs that `parent` started.
+fn runs_of(parent: &str) -> String {
+    let query: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("parent", parent)
+        .finish();
+    format!("/invocations?{query}")
+}
+
 /// For a wait that is only known from the history.
 fn waiting_line(run: &Run, reason: &WaitReason) -> WaitLine {
     let since = words::clock(run.since, run.submitted);
@@ -1210,8 +1255,8 @@ struct Words<'a> {
 }
 
 impl Words<'_> {
-    /// `attempt` is the number of the last attempt that began.
-    fn of(&self, segment: &Segment, attempt: usize) -> String {
+    /// `attempt` is the number of the last attempt that began, when it is known.
+    fn of(&self, segment: &Segment, attempt: Option<usize>) -> String {
         let seconds = segment.seconds();
         let lasted = if self.is_now {
             format!("{} so far", words::duration(seconds))
@@ -1225,7 +1270,13 @@ impl Words<'_> {
         match &segment.activity {
             Activity::Waits(reason) => self.of_wait(reason, seconds, &lasted),
             Activity::Taken => format!("taken by {slot}, {lasted}"),
-            Activity::Runs(_) => format!("attempt {attempt} on {slot}, {lasted}"),
+            Activity::Runs(_) => {
+                let attempt = attempt.map_or_else(
+                    || "an attempt".to_owned(),
+                    |attempt| format!("attempt {attempt}"),
+                );
+                format!("{attempt} on {slot}, {lasted}")
+            }
             Activity::Silent if self.is_now => format!("no sign of life from {slot}, {lasted}"),
             Activity::Silent => format!("worker died, noticed after {lasted}"),
         }
@@ -1255,6 +1306,20 @@ impl Words<'_> {
     }
 }
 
+/// The number of the last attempt that began, for each segment. `None` after a gap in the
+/// history: nobody counted the attempts in it.
+fn attempt_numbers(run: &Run) -> Vec<Option<usize>> {
+    let gap = run.gap.and_then(|gap| run.history.get(gap)).map(time_of);
+    let mut attempt = 0;
+    (0..run.segments.len())
+        .map(|index| {
+            attempt += usize::from(begins_attempt(&run.segments, index));
+            let is_counted = gap.is_none_or(|gap| run.segments[index].start < gap);
+            is_counted.then_some(attempt)
+        })
+        .collect()
+}
+
 /// The life of `run` on an axis from `start` to `end`. Pieces that cannot be told
 /// apart become one; a failed attempt stays visible in it.
 fn bars(
@@ -1267,9 +1332,8 @@ fn bars(
     let last = run.segments.len().saturating_sub(1);
     let mut bars: Vec<Bar> = Vec::new();
     let mut drawn_from = f64::NEG_INFINITY;
-    let mut attempt = 0;
-    for (index, segment) in run.segments.iter().enumerate() {
-        attempt += usize::from(begins_attempt(&run.segments, index));
+    let attempts = attempt_numbers(run);
+    for (index, (segment, attempt)) in run.segments.iter().zip(attempts).enumerate() {
         let Some((left, width)) = segment.place(start, end) else {
             continue;
         };
@@ -1435,16 +1499,6 @@ mod tests {
         names
             .map(|name| InvocationId::from_string(name.to_string()))
             .collect()
-    }
-
-    #[test]
-    fn a_long_history_shows_its_first_and_its_last_states() {
-        assert_eq!(shown_states(200).count(), 200);
-        assert_eq!(left_out_states(200), 0);
-        let shown: Vec<usize> = shown_states(1_000).collect();
-        assert_eq!(shown.len(), 200);
-        assert_eq!((shown[19], shown[20], shown[199]), (19, 820, 999));
-        assert_eq!(left_out_states(1_000), 800);
     }
 
     #[test]

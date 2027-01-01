@@ -1,33 +1,18 @@
 #![allow(clippy::clone_on_ref_ptr)]
-//! Integration tests for the monitoring dashboard.
+//! Every page of the dashboard, asked from a real server on a free port with in-memory
+//! backends behind it.
 //!
-//! These tests start a **real** Axum HTTP server on a free port, seed
-//! in-memory backends with test data, run a `TaskRunner` to process
-//! invocations, and then make HTTP requests to verify every dashboard
-//! page renders correctly.
-//!
-//! # Browser debugging
-//!
-//! Set `KEEP_ALIVE` to `true` below, or set `KEEP_ALIVE=1` /
-//! `RUSTVELLO_MONITOR_KEEP_ALIVE=1`, to keep the server running after
-//! the selected test completes. Open the printed URL in your browser,
-//! then press Ctrl-C when done.
+//! To look at the pages of a test in a browser:
 //!
 //! ```bash
 //! KEEP_ALIVE=1 cargo test -p rustvello-monitoring \
-//!     --test monitoring_dashboard test_hierarchical_timeline -- --nocapture
+//!     --test pages test_hierarchical_timeline -- --nocapture
 //! ```
 
-mod common;
-
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use common::{
-    create_hierarchical_test_app, create_test_app, register_hierarchical_tasks,
-    seed_grandparents_only, seed_hierarchical_invocations, seed_invocations, should_keep_alive,
-    start_test_server, start_test_server_with, TestServer,
-};
-use rustvello::prelude::{ForeignTaskProxy, RayonRunner};
+use rustvello::prelude::{ForeignTaskProxy, RayonRunner, RustvelloApp};
 use rustvello_core::context::{InvocationContext, RunnerContext, INVOCATION_CTX, RUNNER_CTX};
 use rustvello_core::runner::Runner;
 use rustvello_core::state_backend::{StateBackend, StoredRunnerContext};
@@ -35,15 +20,22 @@ use rustvello_core::trigger::TriggerStore;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
 use rustvello_proto::invocation::InvocationHistory;
-use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
+use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord, ALL_STATUSES};
 use rustvello_proto::trigger::{
     ConditionId, EventRecord, TriggerDefinitionId, TriggerLogic, TriggerRunId,
     TriggerRunParticipant, TriggerRunRecord,
 };
+use rustvello_test_suite::whole::{WholeControl, WholeState};
+use tokio::task::JoinHandle;
 
-/// Set to `true` to keep the monitoring server alive for browser debugging.
-/// The env vars `KEEP_ALIVE=1` and `RUSTVELLO_MONITOR_KEEP_ALIVE=1` also work.
-const KEEP_ALIVE: bool = false;
+use crate::common::{
+    create_hierarchical_test_app, create_test_app, next_page, register_hierarchical_tasks,
+    seed_grandparents_only, seed_hierarchical_invocations, seed_invocations, start_test_server,
+    start_test_server_with, TestAppSetup, TestServer,
+};
+
+/// For what has to happen: long, because a busy machine is slow.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 async fn record_runner_status(
     state_backend: &Arc<dyn StateBackend>,
@@ -71,6 +63,12 @@ async fn record_runner_status(
 
     // Keep status timestamps strictly ordered for timeline and duration assertions.
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+}
+
+/// The first page of the history of a run, as JSON.
+async fn history_of(server: &TestServer, run: &str) -> Vec<serde_json::Value> {
+    let page = server.json(&format!("/invocations/{run}/history")).await;
+    page["history"].as_array().expect("a list").clone()
 }
 
 #[tokio::test]
@@ -330,83 +328,6 @@ async fn test_event_timeline_link_fits_generated_invocation_history() {
     server.shutdown().await;
 }
 
-// unused for now but kept as a pattern for future richer tests
-#[allow(dead_code)]
-/// Start the monitoring server with seeded + processed data.
-/// The runner and the monitoring server share the same in-memory backends.
-async fn setup_with_runner() -> (TestServer, reqwest::Client) {
-    let setup = create_test_app("test-monitoring-full");
-
-    // Seed 5 invocations
-    seed_invocations(&setup.app, 5)
-        .await
-        .expect("seeding should succeed");
-
-    // Clone backend arcs *before* into_runner() consumes the app
-    let broker = setup.broker.clone();
-    let orchestrator = setup.orchestrator.clone();
-    let state_backend = setup.state_backend.clone();
-    let trigger_store = setup.trigger_store.clone();
-    let payloads = setup.payloads.clone();
-    let config = setup.config.clone();
-    let task_ids = setup.task_ids.clone();
-
-    // Spawn a runner in the background that shares the same backends
-    let runner = setup.app.into_runner().with_idle_sleep(50);
-    let runner_handle = tokio::spawn(async move {
-        let _ = runner.run().await;
-    });
-
-    // Wait for the runner to process the seeded invocations
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    runner_handle.abort();
-
-    // Now start the monitoring server using the *same* backend arcs
-    let monitor_setup = common::TestAppSetup {
-        app: rustvello::prelude::RustvelloApp::with_backends(
-            config.clone(),
-            broker.clone(),
-            orchestrator.clone(),
-            state_backend.clone(),
-            payloads.clone(),
-        ),
-        config,
-        broker,
-        orchestrator,
-        state_backend,
-        trigger_store,
-        payloads,
-        task_ids,
-    };
-    // Re-register the task so the monitoring server knows about it
-    // (the task_ids vec is already populated from the original setup)
-    let server = start_test_server(monitor_setup).await;
-    let client = server.client();
-    (server, client)
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_health_check() {
-    let setup = create_test_app("test-health");
-    let server = start_test_server(setup).await;
-    let client = server.client();
-
-    let resp = client
-        .get(format!("{}/health", server.url))
-        .send()
-        .await
-        .expect("health request");
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.expect("json body");
-    assert_eq!(body["status"], "ok");
-
-    handle_keep_alive(server).await;
-}
-
 #[tokio::test]
 async fn test_dashboard_home() {
     let setup = create_test_app("test-dashboard");
@@ -440,7 +361,7 @@ async fn test_dashboard_home() {
     assert!(body.contains("3 runs are stored from other times."));
     assert!(!body.contains("data-refresh="));
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -459,7 +380,7 @@ async fn test_dashboard_home_of_an_app_without_a_run() {
     assert!(body.contains("No worker was seen in the last 15 min"));
     assert!(!body.contains("Nothing wrong"));
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -486,7 +407,7 @@ async fn test_settings_page() {
     }
     assert!(!body.contains("Read-only monitor"));
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -514,7 +435,7 @@ async fn test_broker_page() {
     let body = resp.text().await.expect("queue body");
     assert!(body.contains("no run waits"), "should show pending count");
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -547,11 +468,11 @@ async fn test_orchestrator_page() {
         "should count the workers"
     );
     assert!(
-        body.contains("Recovers runs of dead workers"),
+        body.contains("Looks for lost runs every"),
         "should show the settings of the recovery"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -577,7 +498,7 @@ async fn test_state_backend_page() {
     );
     assert!(body.contains("Danger zone"), "should offer the purge");
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -613,7 +534,7 @@ async fn test_payloads_page() {
         .expect("missing payload request");
     assert_eq!(resp.status(), 404);
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 /// A large argument and result show as a reference on the detail page and
@@ -692,7 +613,17 @@ async fn test_stored_payloads_show_as_references() {
         .is_some_and(|v| v.starts_with("text/plain")));
     assert_eq!(full.text().await.expect("payload body"), big);
 
-    handle_keep_alive(server).await;
+    let download = client
+        .get(format!("{}/payloads/{digest}?whole=true", server.url))
+        .send()
+        .await
+        .expect("download request");
+    assert_eq!(download.status(), 200);
+    let name = &download.headers()["content-disposition"];
+    assert!(name.to_str().unwrap().starts_with("attachment"));
+    assert_eq!(download.text().await.expect("all of it"), big);
+
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -717,7 +648,7 @@ async fn test_tasks_list() {
         "a list without runs says where it looked and offers longer ranges"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -761,7 +692,7 @@ async fn test_tasks_detail() {
         "task timeline actions should preserve the task scope"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -785,7 +716,7 @@ async fn test_invocations_list() {
         "runs that wait for the same reason are one line"
     );
 
-    let body = get_page(&server, "/invocations?order=new").await;
+    let body = server.page("/invocations?order=new").await;
     for id in &inv_ids {
         assert!(
             body.contains(&format!("href=\"/invocations/{id}\"")),
@@ -793,18 +724,7 @@ async fn test_invocations_list() {
         );
     }
 
-    handle_keep_alive(server).await;
-}
-
-async fn get_page(server: &TestServer, path: &str) -> String {
-    let response = server
-        .client()
-        .get(format!("{}{path}", server.url))
-        .send()
-        .await
-        .expect("page request");
-    assert_eq!(response.status(), 200, "{path}");
-    response.text().await.expect("page body")
+    server.finish().await;
 }
 
 /// The open run is in the address, and the script gets the same column alone.
@@ -817,12 +737,16 @@ async fn test_invocations_list_opens_a_run_beside_the_list() {
     let server = start_test_server(setup).await;
     let (first, second) = (&inv_ids[0], &inv_ids[1]);
 
-    let page = get_page(&server, &format!("/invocations?order=new&open={first}")).await;
+    let page = server
+        .page(&format!("/invocations?order=new&open={first}"))
+        .await;
     assert!(page.contains("Status history") && page.contains("Open full page"));
     assert!(page.contains(&format!("data-open=\"{first}\" class=\"sel\"")));
     assert!(page.contains(&format!("data-open=\"{second}\">")));
 
-    let column = get_page(&server, &format!("/invocations/{first}/panel?order=new")).await;
+    let column = server
+        .page(&format!("/invocations/{first}/panel?order=new"))
+        .await;
     assert!(column.contains("Status history") && !column.contains("<html"));
     assert!(
         column.contains("href=\"/invocations?order=new\" data-close"),
@@ -839,7 +763,7 @@ async fn test_invocations_list_opens_a_run_beside_the_list() {
     let missing = missing.text().await.expect("panel body");
     assert!(missing.contains("There is no run with this id."));
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 /// An old link with a status name selects the tab of that status.
@@ -851,11 +775,11 @@ async fn test_invocations_list_old_status_link_selects_its_tab() {
         .expect("seed invocations");
     let server = start_test_server(setup).await;
 
-    let page = get_page(&server, "/invocations?status=Failed").await;
+    let page = server.page("/invocations?status=Failed").await;
     assert!(page.contains("1 run in the last 15 min, none of them failed."));
     assert!(page.contains("href=\"/invocations?state=failed\" class=\"on\""));
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -949,7 +873,7 @@ async fn test_invocations_list_timeline_link_preserves_visible_scope() {
         .expect("selected invocation");
     assert!(row_timeline.contains(&format!("data-invocation-id=\"{selected_id}\"")));
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -980,7 +904,7 @@ async fn test_invocations_detail() {
         "the options are known"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 /// A monitor that changes nothing has no button that would.
@@ -999,7 +923,7 @@ async fn test_run_page_read_only_cannot_run_again() {
         .await
         .expect("run page body");
     assert!(page.contains(&inv_ids[0]) && !page.contains("/rerun"));
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -1019,7 +943,8 @@ async fn test_invocations_history_json() {
         .expect("history request");
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.expect("json");
-    let entries = body.as_array().expect("history should be an array");
+    let entries = body["history"].as_array().expect("a list of entries");
+    assert!(body["next"].is_null(), "one page has all: {body}");
     assert!(
         !entries.is_empty(),
         "history should have at least one entry after seeding"
@@ -1041,7 +966,7 @@ async fn test_invocations_history_json() {
         "first history entry should be Registered"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -1077,7 +1002,7 @@ async fn test_invocations_api_json() {
         "API should include updated_at timestamp"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -1138,7 +1063,7 @@ async fn test_invocations_timeline() {
         "an empty page says where it looked and offers more"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 /// Render both directions of a cross-language call:
@@ -1346,28 +1271,8 @@ async fn test_timeline_renders_complete_invocation_history() {
     );
 
     let client = server.client();
-    let python_history: Vec<serde_json::Value> = client
-        .get(format!(
-            "{}/invocations/{python_invocation_id}/history",
-            server.url
-        ))
-        .send()
-        .await
-        .expect("Python history request")
-        .json()
-        .await
-        .expect("Python history JSON");
-    let rust_history: Vec<serde_json::Value> = client
-        .get(format!(
-            "{}/invocations/{rust_invocation_id}/history",
-            server.url
-        ))
-        .send()
-        .await
-        .expect("Rust history request")
-        .json()
-        .await
-        .expect("Rust history JSON");
+    let python_history = history_of(&server, python_invocation_id.as_str()).await;
+    let rust_history = history_of(&server, rust_invocation_id.as_str()).await;
 
     let assert_owner = |history: &[serde_json::Value],
                         status: &str,
@@ -1539,7 +1444,7 @@ async fn test_timeline_renders_complete_invocation_history() {
         "historical pending/running status should match both completed invocations"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -1574,7 +1479,7 @@ async fn test_timeline_invocation_scope_filter() {
         "the scope is a word that can be taken away"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -1698,12 +1603,10 @@ async fn test_timeline_workflow_type_filter() {
         workflow_page.matches("table-primary").count() >= 2,
         "multiple workflow rows should remain selected at once"
     );
-    assert!(
-        workflow_page.contains("data-selection-url=")
-            && workflow_page.contains(&grandparent_ids[0].to_string())
-            && workflow_page.contains(&grandparent_ids[1].to_string()),
-        "selected workflow rows should expose immediate row-click selection URLs"
-    );
+    for run in &grandparent_ids[..2] {
+        let compared = format!("data-workflow-remove=\"{run}\"");
+        assert!(workflow_page.contains(&compared), "{run} has a chart");
+    }
 
     let workflow_run_redirect = client
         .get(format!(
@@ -1720,7 +1623,7 @@ async fn test_timeline_workflow_type_filter() {
         .expect("workflow run redirected body");
     assert!(
         workflow_run_redirect.contains(&grandparent_ids[1].to_string()),
-        "workflow run links should land on the page where that run is visible and selected"
+        "workflow run links should land on the page of its workflow, compared there"
     );
 
     let invocations_page = client
@@ -1743,7 +1646,7 @@ async fn test_timeline_workflow_type_filter() {
         "timeline shortcuts from a filtered invocation list should preserve workflow filters"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -1772,30 +1675,20 @@ async fn test_runners_page() {
         "should show the settings with readable units"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
 async fn test_workflows_list() {
-    let setup = create_test_app("test-workflows");
-    let server = start_test_server(setup).await;
-    let client = server.client();
+    let server = start_test_server(create_test_app("test-workflows")).await;
 
-    let resp = client
-        .get(format!("{}/workflows", server.url))
-        .send()
-        .await
-        .expect("workflows request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-    assert!(body.contains("Workflows"), "should have Workflows heading");
-    // With no data seeded, should show the empty state
-    assert!(
-        body.contains("No workflows found") || body.contains("Workflow"),
-        "should show workflow content or empty state"
-    );
+    let body = server.page("/workflows").await;
+    assert!(body.contains("<h1>Workflows</h1>"));
+    assert!(body.contains("none has run yet"), "the head says it");
+    assert!(body.contains("No workflows found."), "and the table");
+    assert!(!body.contains("aria-label=\"Workflow runs\""), "no runs");
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 /// KEEP_ALIVE=1 keeps a deterministic, multi-page comparison fixture running.
@@ -1816,6 +1709,8 @@ async fn test_workflow_comparison_pages() {
     setup.task_ids.push(aggregate);
     let task = TaskId::new("test", "process_order");
     let base = chrono::Utc::now() - chrono::Duration::hours(2);
+    // A run that belongs to the first one and is of another task.
+    let mut of_another_task = String::new();
     for run in 0..32 {
         let root = InvocationId::from_string(format!("00000000-0000-4000-8000-{run:012}"));
         let workflow = WorkflowIdentity::root(root.clone(), task.clone());
@@ -1835,6 +1730,9 @@ async fn test_workflow_comparison_pages() {
             } else {
                 TaskId::new("test", "aggregate")
             };
+            if (run, member) == (0, 1) {
+                of_another_task = id.to_string();
+            }
             let call = CallDTO::new(member_task.clone(), SerializedArguments::new());
             setup
                 .orchestrator
@@ -1903,17 +1801,22 @@ async fn test_workflow_comparison_pages() {
         "root duration must follow status history, not DTO updated_at"
     );
     assert!(!empty.contains("class=\"workflow-comparison-run\""));
+
+    // What is compared, and the statuses that count, go along to the next page. No
+    // status at all is a choice too.
     let selected = "00000000-0000-4000-8000-000000000031,00000000-0000-4000-8000-000000000000";
-    let body = client
-        .get(format!(
-            "{path}?histogram_workflow={selected}&page=2&limit=10"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let first = "/workflows/rust::test.process_order";
+    for status in ["running", ""] {
+        let address =
+            format!("{first}?histogram_workflow={selected}&histogram_status={status}&limit=10");
+        let next = next_page(&server.page(&address).await).expect("a second page");
+        let status = format!("&histogram_status={status}&");
+        assert!(next.contains(&status), "{next} has no {status}");
+    }
+    let address = format!("{first}?histogram_workflow={selected}&limit=10");
+    let next = next_page(&server.page(&address).await).expect("a second page");
+    let body = server.page(&next).await;
+    assert!(body.contains("data-workflow-id=\"00000000-0000-4000-8000-000000000021\""));
     assert_eq!(
         body.matches("data-workflow-id=").count(),
         10,
@@ -1921,49 +1824,29 @@ async fn test_workflow_comparison_pages() {
     );
     assert_eq!(body.matches("class=\"workflow-comparison-run\"").count(), 2);
     assert!(body.contains("histogram-worker-line"));
+
+    let other = format!("{first}?histogram_workflow={of_another_task}");
+    let body = server.page(&other).await;
+    assert!(
+        !body.contains("class=\"workflow-comparison-run\""),
+        "a run of another task is no run of this workflow"
+    );
     let deep = client
         .get(format!("{path}/00000000-0000-4000-8000-000000000000"))
         .send()
         .await
         .unwrap();
-    assert!(deep.url().query().unwrap().contains("page=2"));
-    let members = client
-        .get(format!(
-            "{}/invocations?workflow_id=00000000-0000-4000-8000-000000000000&limit=5&page=2",
-            server.url
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(members.status(), 200);
+    assert_eq!(deep.status(), 200);
+    let deep = deep.text().await.unwrap();
+    assert_eq!(
+        deep.matches("class=\"workflow-comparison-run\"").count(),
+        1,
+        "the oldest run is not on the first page, and is compared"
+    );
+    let members = "/invocations?workflow_id=00000000-0000-4000-8000-000000000000&limit=5";
+    server.page(members).await;
     println!("Workflow comparison: {path}");
-    handle_keep_alive(server).await;
-}
-
-#[tokio::test]
-async fn test_log_explorer() {
-    let setup = create_test_app("test-log-explorer");
-    let server = start_test_server(setup).await;
-    let client = server.client();
-
-    let resp = client
-        .get(format!("{}/log-explorer", server.url))
-        .send()
-        .await
-        .expect("log-explorer request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-    assert!(body.contains("<h1>Logs</h1>"), "should have the heading");
-    assert!(
-        body.contains("<textarea"),
-        "should have textarea for log input"
-    );
-    assert!(
-        body.contains("Analyse"),
-        "should have Analyse submit button"
-    );
-
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -1982,7 +1865,7 @@ async fn test_switch_app_unknown_returns_404() {
         .expect("switch-app request");
     assert_eq!(resp.status(), 404);
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -2028,51 +1911,9 @@ async fn test_static_css_served() {
         "logo should be served as a PNG asset"
     );
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
-#[tokio::test]
-async fn test_monitoring_capabilities_api() {
-    let setup = create_test_app("test-monitoring-capabilities");
-    let server = start_test_server(setup).await;
-    let client = server.client();
-
-    let response = client
-        .get(format!("{}/api/capabilities", server.url))
-        .send()
-        .await
-        .expect("capabilities request");
-    assert_eq!(response.status(), 200);
-    let body: serde_json::Value = response.json().await.expect("capabilities JSON");
-    assert_eq!(body["schema_version"], 1);
-    assert_eq!(body["pagination"]["default_page_size"], 50);
-    assert!(body["timeline"]["filters"]
-        .as_array()
-        .is_some_and(|filters| filters.iter().any(|filter| filter == "runner_ids")));
-    assert!(body["investigation"]["waiting"].is_string());
-    let guarantees = &body["guarantees"];
-    assert_eq!(guarantees["schema_version"], 1);
-    let matrix = guarantees["matrix"].as_array().expect("guarantee matrix");
-    for backend in [
-        "sqlite",
-        "postgres",
-        "redis",
-        "mongodb",
-        "mongodb-standalone",
-        "memory",
-    ] {
-        let row = matrix
-            .iter()
-            .find(|row| row["backend"] == backend)
-            .unwrap_or_else(|| panic!("{backend} row"));
-        assert!(row["trigger_atomicity"]["level"].is_string());
-    }
-    assert!(guarantees["active"]["profile"].is_string());
-
-    handle_keep_alive(server).await;
-}
-
-/// If `KEEP_ALIVE` is enabled, block until Ctrl-C; otherwise shut down.
 #[tokio::test]
 async fn test_health_reports_every_component() {
     let setup = create_test_app("test-health");
@@ -2102,6 +1943,7 @@ async fn test_health_reports_every_component() {
         "In-Memory"
     );
     assert_eq!(body["runners"]["active"], 0);
+    assert!(body["queues"].is_null(), "a probe waits for no count");
     assert_eq!(body["retention"]["purge_hours"], 168.0);
     assert_eq!(body["retention"]["purge"], "after 168 h");
     let problems = body["problems"].as_array().expect("problems");
@@ -2119,7 +1961,7 @@ async fn test_health_reports_every_component() {
         .expect("api health request");
     assert_eq!(resp.status(), 200);
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -2139,6 +1981,29 @@ async fn test_json_api_routes() {
     assert_eq!(caps["schema_version"], 1);
     assert_eq!(caps["read_only"], false);
     assert_eq!(caps["json"]["runners"], "/api/runners");
+    assert_eq!(caps["pagination"]["default_page_size"], 50);
+    assert!(caps["timeline"]["filters"]
+        .as_array()
+        .is_some_and(|filters| filters.iter().any(|filter| filter == "runner_ids")));
+    assert!(caps["investigation"]["waiting"].is_string());
+    let guarantees = &caps["guarantees"];
+    assert_eq!(guarantees["schema_version"], 1);
+    let matrix = guarantees["matrix"].as_array().expect("guarantee matrix");
+    for backend in [
+        "sqlite",
+        "postgres",
+        "redis",
+        "mongodb",
+        "mongodb-standalone",
+        "memory",
+    ] {
+        let row = matrix
+            .iter()
+            .find(|row| row["backend"] == backend)
+            .unwrap_or_else(|| panic!("{backend} row"));
+        assert!(row["trigger_atomicity"]["level"].is_string());
+    }
+    assert!(guarantees["active"]["profile"].is_string());
 
     let runners: serde_json::Value = client
         .get(format!("{}/api/runners", server.url))
@@ -2195,7 +2060,73 @@ async fn test_json_api_routes() {
         .expect("bad status");
     assert_eq!(resp.status(), 400);
 
-    handle_keep_alive(server).await;
+    let named = caps["json"]["invocation_statuses"].as_array();
+    let named = named.expect("the names of the statuses");
+    assert_eq!(named.len(), ALL_STATUSES.len());
+    for status in named {
+        let status = status.as_str().expect("a name");
+        server
+            .json(&format!("/api/invocations?status={status}"))
+            .await;
+    }
+
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_metrics_route_counts_what_a_worker_could_take_now() {
+    let setup = create_test_app("test-metrics");
+    seed_invocations(&setup.app, 3).await.expect("three runs");
+    let an_hour = std::time::Duration::from_secs(3_600);
+    setup
+        .broker
+        .route_invocation_after(&InvocationId::new(), None, "default", 0.0, an_hour)
+        .await
+        .expect("a run that waits for its next attempt");
+    let broker = setup.broker.clone();
+    let server = start_test_server(setup).await;
+    let client = server.client();
+
+    let resp = client
+        .get(format!("{}/metrics", server.url))
+        .send()
+        .await
+        .expect("metrics");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let text = resp.text().await.expect("body");
+    for line in [
+        "# TYPE rustvello_queue_waiting gauge",
+        "rustvello_up{app_id=\"test-metrics\"} 1",
+        "rustvello_queue_waiting{app_id=\"test-metrics\",queue=\"default\"} 3",
+        "rustvello_runs_running{app_id=\"test-metrics\"} 0",
+        "rustvello_active_runners{app_id=\"test-metrics\"} 0",
+        "rustvello_triggers_due{app_id=\"test-metrics\"} 0",
+    ] {
+        assert!(text.lines().any(|found| found == line), "{line}\n{text}");
+    }
+
+    // Many readers cost the store no more than one: a young answer is given again.
+    broker
+        .route_invocation_with_options(&InvocationId::new(), None, "default", 0.0)
+        .await
+        .expect("a fourth run");
+    assert_eq!(server.page("/metrics").await, text);
+
+    let caps: serde_json::Value = client
+        .get(format!("{}/api/capabilities", server.url))
+        .send()
+        .await
+        .expect("capabilities")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(caps["metrics"]["path"], "/metrics");
+
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -2236,761 +2167,218 @@ async fn test_read_only_monitor_refuses_writes_and_hides_purge() {
         .expect("json");
     assert_eq!(caps["read_only"], true);
 
-    handle_keep_alive(server).await;
+    server.finish().await;
 }
 
-async fn handle_keep_alive(server: TestServer) {
-    if should_keep_alive(KEEP_ALIVE) {
-        server.keep_alive_until_ctrlc().await;
-    } else {
-        server.shutdown().await;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Complex test: seeded data + runner processing → rich dashboard content
-// ---------------------------------------------------------------------------
-
-/// End-to-end test: seed invocations, run the runner to process them, then
-/// verify the timeline, invocation list, detail pages and JSON APIs all
-/// reflect the processed data.
-///
-/// This mirrors the intent of pynmon's
-/// `test_invocations_timeline_multi_runner.py`: exercising the full pipeline
-/// from submission through execution to monitoring.
-#[tokio::test]
-async fn test_processed_invocations_full_pipeline() {
-    let (server, client) = setup_with_runner().await;
-
-    // 1. Timeline should render the runs on their worker
-    let resp = client
-        .get(format!("{}/invocations/timeline", server.url))
-        .send()
-        .await
-        .expect("timeline request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-    assert!(
-        body.contains("5 runs in the last 15 min") && body.contains("class=\"bar b-done"),
-        "timeline should show the finished runs"
-    );
-
-    // 2. Invocation list should show invocations
-    let resp = client
-        .get(format!("{}/invocations", server.url))
-        .send()
-        .await
-        .expect("invocations list");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-    assert!(
-        body.contains("process_order"),
-        "invocation list should show the task"
-    );
-
-    // 3. API JSON for one of the invocations
-    //    We need to find an invocation ID from the list page.
-    //    Get invocations from the orchestrator through the API:
-    //    Since all invocations were for "rust::test.process_order",
-    //    we can look for invocation IDs in the HTML.
-    let resp = client
-        .get(format!("{}/invocations?limit=1", server.url))
-        .send()
-        .await
-        .expect("invocations request");
-    let body = resp.text().await.expect("body");
-    // Extract an invocation ID from the page (look for a UUID pattern in invocation links)
-    let re = regex::Regex::new(r"/invocations/([0-9a-f-]{36})").unwrap();
-    if let Some(cap) = re.captures(&body) {
-        let inv_id = &cap[1];
-
-        // 3a. Detail page
-        let resp = client
-            .get(format!("{}/invocations/{inv_id}", server.url))
-            .send()
-            .await
-            .expect("detail");
-        assert_eq!(resp.status(), 200);
-        let detail = resp.text().await.expect("body");
-        assert!(
-            detail.contains(inv_id),
-            "detail should show the invocation ID"
+/// Two runners on tokio and one on rayon, all on the backends of `setup`. They work
+/// when this returns, so none of them finds the runs already done.
+async fn start_three_runners(setup: &TestAppSetup) -> Vec<JoinHandle<()>> {
+    let app = || {
+        let mut app = RustvelloApp::with_backends(
+            setup.config.clone(),
+            setup.broker.clone(),
+            setup.orchestrator.clone(),
+            setup.state_backend.clone(),
+            setup.payloads.clone(),
         );
-
-        // 3b. History JSON should have entries (since runner processed them)
-        let resp = client
-            .get(format!("{}/invocations/{inv_id}/history", server.url))
-            .send()
-            .await
-            .expect("history");
-        let history: serde_json::Value = resp.json().await.expect("json");
-        let entries = history.as_array().expect("history is an array");
-        assert!(
-            entries.len() >= 2,
-            "processed invocation should have at least 2 history entries (Registered→Running or Registered→Success), got {}",
-            entries.len()
+        register_hierarchical_tasks(
+            &mut app,
+            &setup.orchestrator,
+            &setup.state_backend,
+            &setup.broker,
         );
-
-        // 3c. API JSON should show the invocation metadata
-        let resp = client
-            .get(format!("{}/invocations/{inv_id}/api", server.url))
-            .send()
-            .await
-            .expect("api");
-        let api: serde_json::Value = resp.json().await.expect("json");
-        assert_eq!(api["invocation_id"], inv_id);
-        assert!(
-            api["task_id"].as_str().unwrap().contains("process_order"),
-            "API should show task_id"
-        );
-    }
-
-    handle_keep_alive(server).await;
-}
-
-// ---------------------------------------------------------------------------
-// Complex hierarchical test — grandparent → parent → child with 2 runners
-// ---------------------------------------------------------------------------
-
-/// Setup with hierarchical tasks and multiple concurrent runners.
-///
-/// Creates grandparent → parent → child invocations, runs 4 runner instances
-/// concurrently (sharing the same in-memory backends), then starts the
-/// monitoring server.
-///
-/// Runner configuration:
-/// - 2 × PersistentTokioRunner with 10 workers each
-/// - 1 × additional PersistentTokioRunner with lower worker count
-/// - 1 × RayonRunner
-///
-/// Hierarchy (matching pynmon's test_invocations_timeline_multi_runner.py):
-/// - familyA(2) + familyB(3) + familyC(4) + familyD(1) + familyE(2)
-/// - Total: 5 grandparents + 12 parents + 34 children = 51 invocations
-async fn setup_hierarchical_with_runners() -> (TestServer, reqwest::Client) {
-    // Init tracing BEFORE runners start so their logs are visible
-    common::init_tracing();
-
-    let mut setup = create_hierarchical_test_app("test-hierarchical");
-
-    let broker = setup.broker.clone();
-    let orchestrator = setup.orchestrator.clone();
-    let state_backend = setup.state_backend.clone();
-    let trigger_store = setup.trigger_store.clone();
-    let payloads = setup.payloads.clone();
-    // Use short intervals so atomic service fires during the 3-second test run
-    setup.config.heartbeat_interval_seconds = 1;
-    setup.config.atomic_service_check_interval_minutes = 0.01; // ~600ms
-    setup.config.atomic_service_interval_minutes = 0.02; // ~1.2s
-    setup.config.atomic_service_spread_margin_minutes = 0.005; // ~300ms
-    setup.app.config = setup.config.clone();
-    let config = setup.config.clone();
-    let task_ids = setup.task_ids.clone();
-
-    // Seed only grandparents — parent/child tasks are created by the
-    // running grandparent/parent task bodies inside the runner workers.
-    let _gp_ids = seed_grandparents_only(&setup.app)
-        .await
-        .expect("seeding grandparents should succeed");
-
-    // --- Helper: build a fresh app with the same backends and smart tasks ---
-    let make_app =
-        |b: std::sync::Arc<dyn rustvello_core::broker::Broker>,
-         o: std::sync::Arc<dyn rustvello_core::orchestrator::InvocationControlBackend>,
-         s: std::sync::Arc<dyn rustvello_core::state_backend::StateBackend>,
-         c: std::sync::Arc<rustvello_core::payload::PayloadManager>,
-         cfg: rustvello_proto::config::AppConfig| {
-            let mut app = rustvello::prelude::RustvelloApp::with_backends(
-                cfg,
-                b.clone(),
-                o.clone(),
-                s.clone(),
-                c,
-            );
-            register_hierarchical_tasks(&mut app, &o, &s, &b);
-            app
-        };
-
-    // Runner 1: PersistentTokioRunner with 10 workers
-    let runner1 = setup
-        .app
-        .into_runner()
-        .with_num_workers(10)
-        .with_idle_sleep(20);
-    let handle1 = tokio::spawn(async move {
-        let _ = runner1.run().await;
-    });
-
-    // Runner 2: PersistentTokioRunner with 10 workers (shared backends)
-    let app2 = make_app(
-        broker.clone(),
-        orchestrator.clone(),
-        state_backend.clone(),
-        payloads.clone(),
-        config.clone(),
-    );
-    let runner2 = app2.into_runner().with_num_workers(10).with_idle_sleep(20);
-    let handle2 = tokio::spawn(async move {
-        let _ = runner2.run().await;
-    });
-
-    // Runner 3: PersistentTokioRunner with lower concurrency (shared backends)
-    let app3 = make_app(
-        broker.clone(),
-        orchestrator.clone(),
-        state_backend.clone(),
-        payloads.clone(),
-        config.clone(),
-    );
-    let runner3 = app3.into_runner().with_num_workers(4).with_idle_sleep(20);
-    let handle3 = tokio::spawn(async move {
-        let _ = runner3.run().await;
-    });
-
-    // Runner 4: RayonRunner (shared backends)
-    let mut app4 = make_app(
-        broker.clone(),
-        orchestrator.clone(),
-        state_backend.clone(),
-        payloads.clone(),
-        config.clone(),
-    );
-    let task_reg4 = std::sync::Arc::new(std::mem::take(app4.task_registry_mut()));
-    drop(app4);
-    let runner4 = RayonRunner::new(
-        config.app_id.clone(),
-        config.clone(),
-        broker.clone(),
-        orchestrator.clone(),
-        state_backend.clone(),
-        task_reg4,
-    )
-    .expect("test: failed to build RayonRunner")
-    .with_num_threads(4)
-    .expect("test: failed to set num_threads");
-    let handle4 = tokio::spawn(async move {
-        let _ = runner4.run().await;
-    });
-
-    // Wait for all runners to process all 51 invocations
-    // (cascading: grandparent → parent → child, each level must execute before next is created)
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    handle1.abort();
-    handle2.abort();
-    handle3.abort();
-    handle4.abort();
-
-    // Start monitoring server on the same backends
-    let monitor_app = rustvello::prelude::RustvelloApp::with_backends(
-        config.clone(),
-        broker.clone(),
-        orchestrator.clone(),
-        state_backend.clone(),
-        payloads.clone(),
-    );
-    let monitor_setup = common::TestAppSetup {
-        app: monitor_app,
-        config: config.clone(),
-        broker,
-        orchestrator,
-        state_backend,
-        trigger_store,
-        payloads,
-        task_ids,
+        app
     };
-    let server = start_test_server(monitor_setup).await;
-    let client = server.client();
-    (server, client)
+    let mut runners = Vec::new();
+    for _ in 0..2 {
+        let runner = app().into_runner().with_num_workers(2).with_idle_sleep(20);
+        runners.push(tokio::spawn(async move {
+            let _ = runner.run().await;
+        }));
+    }
+    let tasks = std::mem::take(app().task_registry_mut());
+    let runner = RayonRunner::new(
+        setup.config.app_id.clone(),
+        setup.config.clone(),
+        setup.broker.clone(),
+        setup.orchestrator.clone(),
+        setup.state_backend.clone(),
+        Arc::new(tasks),
+    )
+    .expect("a rayon runner")
+    .with_num_threads(2)
+    .expect("its threads");
+    runners.push(tokio::spawn(async move {
+        let _ = runner.run().await;
+    }));
+
+    let began = Instant::now();
+    loop {
+        let active = setup.orchestrator.get_active_runners(60, Some(true)).await;
+        let active = active.expect("active runners").len();
+        if active == runners.len() {
+            return runners;
+        }
+        assert!(began.elapsed() < PATIENCE, "only {active} runners started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
-/// Hierarchical end-to-end test: grandparent → parent → child tasks,
-/// processed by 2 concurrent runners, then verified via the monitoring dashboard.
+/// Wait until `count` runs have succeeded, in the orchestrator and in their histories.
+/// Returns all runs.
+async fn wait_for_runs(setup: &TestAppSetup, count: usize) -> Vec<InvocationId> {
+    let began = Instant::now();
+    loop {
+        let mut runs = Vec::new();
+        let mut ended = 0;
+        for task in &setup.task_ids {
+            let of_task = setup.orchestrator.get_invocations_by_task(task).await;
+            for run in of_task.expect("the runs of a task") {
+                let now = setup.orchestrator.get_invocation_status(&run).await;
+                let now = now.expect("status").status;
+                let history = setup.state_backend.get_history(&run).await;
+                let history = history.expect("history");
+                let last = history.last().map(|entry| entry.status_record.status);
+                let success = InvocationStatus::Success;
+                ended += usize::from(now == success && last == Some(success));
+                runs.push(run);
+            }
+        }
+        if ended == count {
+            assert_eq!(runs.len(), count, "no other run");
+            return runs;
+        }
+        assert!(began.elapsed() < PATIENCE, "{ended} of {count} succeeded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Families of grandparent, parent and child tasks, run by three runners at the same
+/// time, and what the pages and the APIs say about them.
 ///
-/// This mirrors pynmon's `test_invocations_timeline_multi_runner.py`:
-/// exercises the full pipeline from hierarchical submission through
-/// concurrent execution to monitoring visualization.
+/// Only the grandparents are submitted here. Each task submits the runs under it while
+/// it runs, so those are registered by a worker. The families are 2, 3, 4, 1 and 2 wide:
+/// 5 grandparents, 12 parents and 34 children.
 ///
-/// Run with keep-alive enabled to explore the dashboard in a browser:
+/// To explore the dashboard in a browser:
 /// ```bash
 /// KEEP_ALIVE=1 cargo test -p rustvello-monitoring \
-///     --test monitoring_dashboard test_hierarchical_timeline -- --nocapture
+///     --test pages test_hierarchical_timeline -- --nocapture
 /// ```
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_hierarchical_timeline() {
-    let (server, client) = setup_hierarchical_with_runners().await;
-
-    // 1. Timeline should show the runs of multiple runners
-    let resp = client
-        .get(format!("{}/invocations/timeline", server.url))
-        .send()
-        .await
-        .expect("timeline request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-    assert!(
-        body.contains("51 runs in the last 15 min"),
-        "timeline should count every run of the hierarchy"
-    );
-    assert!(
-        body.matches("data-worker-id=").count() >= 2 && body.contains("class=\"bar b-done"),
-        "timeline should render finished runs on more than one worker, not only registration"
-    );
-
-    // 2. Invocation list should show all three task types
-    let resp = client
-        .get(format!("{}/invocations?limit=50", server.url))
-        .send()
-        .await
-        .expect("invocations list");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-    assert!(
-        body.contains("grandparent_task"),
-        "should show grandparent_task"
-    );
-    assert!(body.contains("parent_task"), "should show parent_task");
-    assert!(body.contains("child_task"), "should show child_task");
-
-    // 3. Invocation list filter by task_id should work
-    let resp = client
-        .get(format!(
-            "{}/invocations?task_id=rust::test.child_task",
-            server.url
-        ))
-        .send()
-        .await
-        .expect("filtered list");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-    assert!(
-        body.contains("child_task"),
-        "filtered list should show child_task"
-    );
-
-    // 4. Pick a grandparent invocation ID and check detail + family tree
-    let re = regex::Regex::new(r"/invocations/([0-9a-f-]{36})").unwrap();
-    let resp = client
-        .get(format!(
-            "{}/invocations?task_id=rust::test.grandparent_task",
-            server.url
-        ))
-        .send()
-        .await
-        .expect("grandparent list");
-    let body = resp.text().await.expect("body");
-
-    if let Some(cap) = re.captures(&body) {
-        let gp_id = &cap[1];
-
-        // 4a. Detail page should show parent invocation info
-        let resp = client
-            .get(format!("{}/invocations/{gp_id}", server.url))
-            .send()
-            .await
-            .expect("detail");
-        assert_eq!(resp.status(), 200);
-        let detail = resp.text().await.expect("body");
-        assert!(
-            detail.contains(gp_id),
-            "detail should show grandparent invocation ID"
-        );
-        assert!(
-            detail.contains("grandparent_task"),
-            "detail should show task name"
-        );
-        assert!(
-            detail.contains("this run is its root"),
-            "workflow-defining invocation should be identified"
-        );
-
-        // 4b. History should have entries (Registered + Running + Success)
-        let resp = client
-            .get(format!("{}/invocations/{gp_id}/history", server.url))
-            .send()
-            .await
-            .expect("history");
-        let history: serde_json::Value = resp.json().await.expect("json");
-        let entries = history.as_array().expect("history is array");
-        assert!(
-            entries.len() >= 2,
-            "grandparent should have at least 2 history entries, got {}",
-            entries.len()
-        );
-        // First entry should be Registered (from submit)
-        assert_eq!(
-            entries[0]["status"].as_str().unwrap(),
-            "Registered",
-            "first history entry should be Registered"
-        );
-        // History entries should have runner_id for Running/Success
-        let has_runner = entries.iter().any(|e| e["runner_id"].as_str().is_some());
-        assert!(
-            has_runner,
-            "at least one history entry should have runner_id"
-        );
-
-        // 4c. API JSON should show workflow info
-        let resp = client
-            .get(format!("{}/invocations/{gp_id}/api", server.url))
-            .send()
-            .await
-            .expect("api");
-        let api: serde_json::Value = resp.json().await.expect("json");
-        assert_eq!(api["is_workflow_defining"], true);
-        assert_eq!(api["invocation_id"], gp_id);
-
-        // 4d. Investigation API joins provenance, history, and navigation.
-        let resp = client
-            .get(format!("{}/invocations/{gp_id}/investigation", server.url))
-            .send()
-            .await
-            .expect("investigation api");
-        assert_eq!(resp.status(), 200);
-        let investigation: serde_json::Value = resp.json().await.expect("investigation JSON");
-        assert_eq!(investigation["invocation"]["id"], gp_id);
-        assert_eq!(investigation["invocation"]["status"], api["status"]);
-        assert!(
-            investigation["error"].is_null(),
-            "a successful invocation has no error"
-        );
-        assert!(
-            investigation["retry_carry"].is_null(),
-            "no Retry handed a carry"
-        );
-        assert!(investigation["history"].is_array());
-        assert!(investigation["integrity"]["has_registered_event"]
-            .as_bool()
-            .unwrap());
-        assert!(investigation["links"]["timeline"]
-            .as_str()
-            .is_some_and(|link| link.contains("/invocations/timeline")));
-
-        // 4e. Family tree should show children
-        let resp = client
-            .get(format!("{}/invocations/{gp_id}/family-tree", server.url))
-            .send()
-            .await
-            .expect("family tree");
-        assert_eq!(resp.status(), 200);
-        let tree = resp.text().await.expect("body");
-        // The family tree should contain links to child invocations
-        assert!(
-            tree.contains("parent_task") || tree.contains("child"),
-            "family tree should show child invocations"
-        );
+    crate::common::init_tracing();
+    let setup = create_hierarchical_test_app("test-hierarchical");
+    let runners = start_three_runners(&setup).await;
+    let grandparents = seed_grandparents_only(&setup.app).await.expect("seed");
+    let runs = wait_for_runs(&setup, 51).await;
+    for runner in runners {
+        runner.abort();
     }
-
-    // 5. Check a child invocation has parent_invocation_id set
-    let resp = client
-        .get(format!(
-            "{}/invocations?task_id=rust::test.child_task&limit=1",
-            server.url
-        ))
-        .send()
-        .await
-        .expect("child list");
-    let body = resp.text().await.expect("body");
-    if let Some(cap) = re.captures(&body) {
-        let child_id = &cap[1];
-        let resp = client
-            .get(format!("{}/invocations/{child_id}/api", server.url))
-            .send()
-            .await
-            .expect("child api");
-        let api: serde_json::Value = resp.json().await.expect("json");
-        assert!(
-            api["parent_invocation_id"].as_str().is_some(),
-            "child invocation should have parent_invocation_id"
-        );
-        assert!(
-            api["workflow"]["depth"].as_u64().unwrap() >= 1,
-            "child should have depth >= 1"
-        );
-    }
-
-    // 6. Runners page should show both runners
-    let resp = client
-        .get(format!("{}/runners", server.url))
-        .send()
-        .await
-        .expect("runners request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("runners body");
-    assert!(
-        body.contains("Slots, and what they do"),
-        "the page of the workers should have its table"
-    );
-
-    // 7. EVERY history entry must have runner_id — no exceptions.
-    // Registered entries get the submitter's runner context (ExternalRunner for
-    // top-level submit, worker context for runner-triggered children).
-    // Running/Success/etc. get the executing worker's context.
-    let resp = client
-        .get(format!(
-            "{}/invocations?task_id=rust::test.grandparent_task&limit=1",
-            server.url
-        ))
-        .send()
-        .await
-        .expect("gp list for runner check");
-    let body = resp.text().await.expect("body");
-    let re2 = regex::Regex::new(r"/invocations/([0-9a-f-]{36})").unwrap();
-    if let Some(cap) = re2.captures(&body) {
-        let gp_id = &cap[1];
-        let resp = client
-            .get(format!("{}/invocations/{gp_id}/history", server.url))
-            .send()
-            .await
-            .expect("history for runner check");
-        let history: Vec<serde_json::Value> = resp.json().await.expect("json");
-        for entry in &history {
-            assert!(
-                entry["runner_id"].as_str().is_some(),
-                "EVERY history entry must have runner_id, got {:?}",
-                entry
-            );
-        }
-    }
-
-    handle_keep_alive(server).await;
-}
-
-// ---------------------------------------------------------------------------
-// NO STATUS WITHOUT RUNNER CONTEXT — checks every single history entry
-// ---------------------------------------------------------------------------
-
-/// Regression test: every single history entry for every invocation must have
-/// `runner_id` set. This is an absolute requirement — there is no valid
-/// scenario where a status transition happens without runner context.
-///
-/// - Registered entries get the submitter's context (ExternalRunner for
-///   top-level submit, worker context for runner-triggered children).
-/// - Pending/Running/Success/Failed/Retry get the worker's context.
-///
-/// Only grandparents are seeded externally. Parent/child tasks are created
-/// dynamically by the running task bodies inside runner workers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_every_history_entry_has_runner_context() {
-    common::init_tracing();
-
-    let setup = create_hierarchical_test_app("test-ctx-check");
-
-    let broker = setup.broker.clone();
-    let orchestrator = setup.orchestrator.clone();
     let state_backend = setup.state_backend.clone();
-    let payloads = setup.payloads.clone();
+    let children_of = async |run: &InvocationId| {
+        let children = state_backend.get_child_invocations(run).await;
+        children.expect("children")
+    };
+    let grandparent = &grandparents[0];
+    let parents = children_of(grandparent).await;
+    assert_eq!(parents.len(), 2, "the first family is two wide");
+    let children = children_of(&parents[0]).await;
+    assert_eq!(children.len(), 2);
+    let server = start_test_server(setup).await;
 
-    // Seed only grandparents — children are created by running task bodies
-    let gp_ids = seed_grandparents_only(&setup.app)
-        .await
-        .expect("seeding grandparents should succeed");
-
-    // --- Check Registered entries BEFORE runners start ---
-    // Only grandparent IDs exist at this point.
-    for inv_id in &gp_ids {
-        let history = state_backend
-            .get_history(inv_id)
-            .await
-            .expect("get_history should not fail");
-        assert!(
-            !history.is_empty(),
-            "grandparent invocation {inv_id} should have a Registered entry"
-        );
-        for h in &history {
-            let rid = h.runner_id.as_ref().or(h.status_record.runner_id.as_ref());
-            assert!(
-                rid.is_some(),
-                "BEFORE runners: grandparent {inv_id} status {:?} has no runner_id",
-                h.status_record.status,
-            );
-        }
-    }
-
-    // --- Now start runners and process the invocations ---
-    let config = setup.config.clone();
-
-    // Helper to build a fresh app with same backends and smart task closures
-    let make_app =
-        |b: std::sync::Arc<dyn rustvello_core::broker::Broker>,
-         o: std::sync::Arc<dyn rustvello_core::orchestrator::InvocationControlBackend>,
-         s: std::sync::Arc<dyn rustvello_core::state_backend::StateBackend>,
-         c: std::sync::Arc<rustvello_core::payload::PayloadManager>,
-         cfg: rustvello_proto::config::AppConfig| {
-            let mut app = rustvello::prelude::RustvelloApp::with_backends(
-                cfg,
-                b.clone(),
-                o.clone(),
-                s.clone(),
-                c,
-            );
-            register_hierarchical_tasks(&mut app, &o, &s, &b);
-            app
-        };
-
-    let runner1 = setup
-        .app
-        .into_runner()
-        .with_num_workers(10)
-        .with_idle_sleep(20);
-    let handle1 = tokio::spawn(async move {
-        let _ = runner1.run().await;
-    });
-
-    let app2 = make_app(
-        broker.clone(),
-        orchestrator.clone(),
-        state_backend.clone(),
-        payloads.clone(),
-        config.clone(),
-    );
-    let runner2 = app2.into_runner().with_num_workers(10).with_idle_sleep(20);
-    let handle2 = tokio::spawn(async move {
-        let _ = runner2.run().await;
-    });
-
-    // Give runners enough time to process cascading hierarchy
-    // (grandparent → parent → child, each level must execute before next is created)
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    handle1.abort();
-    handle2.abort();
-
-    // --- Discover ALL invocation IDs from the orchestrator ---
-    let gp_tid = rustvello_proto::identifiers::TaskId::new("test", "grandparent_task");
-    let p_tid = rustvello_proto::identifiers::TaskId::new("test", "parent_task");
-    let c_tid = rustvello_proto::identifiers::TaskId::new("test", "child_task");
-
-    let gp_inv_ids = orchestrator.get_invocations_by_task(&gp_tid).await.unwrap();
-    let p_inv_ids = orchestrator.get_invocations_by_task(&p_tid).await.unwrap();
-    let c_inv_ids = orchestrator.get_invocations_by_task(&c_tid).await.unwrap();
-
-    let total_invocations = gp_inv_ids.len() + p_inv_ids.len() + c_inv_ids.len();
+    // 1. The timeline has all runs, on the workers that ran them.
+    let timeline = server.page("/invocations/timeline").await;
+    assert!(timeline.contains("51 runs in the last 15 min"));
+    assert!(timeline.contains("class=\"bar b-done"), "finished runs");
+    let groups = timeline.matches("data-worker-id=").count();
+    assert!(groups >= 2, "more than one worker process, not {groups}");
+    // The language comes from the stored context of a worker, so every group has one.
     assert_eq!(
-        gp_inv_ids.len(),
-        5,
-        "Should have 5 grandparent invocations, got {}",
-        gp_inv_ids.len()
-    );
-    assert_eq!(
-        p_inv_ids.len(),
-        12,
-        "Should have 12 parent invocations (2+3+4+1+2), got {}",
-        p_inv_ids.len()
-    );
-    assert_eq!(
-        c_inv_ids.len(),
-        34,
-        "Should have 34 child invocations (4+9+16+1+4), got {}",
-        c_inv_ids.len()
-    );
-
-    // --- Check EVERY history entry for EVERY invocation AFTER runners ---
-    let all_ids: Vec<_> = gp_inv_ids
-        .iter()
-        .chain(p_inv_ids.iter())
-        .chain(c_inv_ids.iter())
-        .collect();
-
-    let mut total_entries = 0;
-    let mut entries_with_runner = 0;
-    let mut entries_missing_runner = Vec::new();
-
-    for inv_id in &all_ids {
-        let history = state_backend
-            .get_history(inv_id)
-            .await
-            .expect("get_history should not fail");
-        for h in &history {
-            total_entries += 1;
-            let rid = h.runner_id.as_ref().or(h.status_record.runner_id.as_ref());
-            if rid.is_some() {
-                entries_with_runner += 1;
-            } else {
-                entries_missing_runner.push(format!(
-                    "inv={inv_id} status={:?} runner_id={:?} sr.runner_id={:?}",
-                    h.status_record.status, h.runner_id, h.status_record.runner_id,
-                ));
-            }
-        }
-    }
-
-    assert!(
-        entries_missing_runner.is_empty(),
-        "AFTER runners: {}/{} history entries are missing runner_id!\n\
-         Entries without runner context:\n{}",
-        entries_missing_runner.len(),
-        total_entries,
-        entries_missing_runner.join("\n"),
-    );
-
-    assert!(
-        total_entries > total_invocations,
-        "Should have more than {total_invocations} history entries \
-         (at least Registered for each), got {total_entries}"
-    );
-
-    eprintln!(
-        "✅ All {total_entries} history entries across {total_invocations} invocations have runner_id \
-         ({entries_with_runner} with context)"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// The timeline must never show "Unknown" workers
-// ---------------------------------------------------------------------------
-
-/// Verifies that all runner_ids seen in invocation histories have stored
-/// RunnerContext entries, and that the timeline contains no "Unknown".
-///
-/// This is a regression test: every supported runner must store per-worker
-/// contexts, or the timeline knows neither the process nor the language.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_no_unknown_workers_in_timeline() {
-    let (server, client) = setup_hierarchical_with_runners().await;
-
-    // 1. The timeline must not contain "Unknown"
-    let resp = client
-        .get(format!("{}/invocations/timeline", server.url))
-        .send()
-        .await
-        .expect("timeline request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-    assert!(
-        !body.contains("Unknown"),
-        "timeline must not contain 'Unknown' worker labels.\n\
-         This means a runner_id in history has no stored RunnerContext.\n\
-         Page: {}",
-        body.chars().take(2000).collect::<String>()
-    );
-    assert!(
-        !body.contains("unassigned"),
-        "timeline must not contain 'unassigned' runs.\n\
-         This means a history entry has runner_id=None (missing context).\n\
-         Page: {}",
-        body.chars().take(2000).collect::<String>()
-    );
-
-    // 2. The language comes from the stored context, so every group has one
-    let groups = body.matches("data-worker-id=").count();
-    assert!(
-        groups > 0,
-        "timeline should have a group per worker process"
-    );
-    assert_eq!(
-        body.matches("<div class=\"l\" title=\"rust, ").count(),
+        timeline.matches("<div class=\"l\" title=\"rust, ").count(),
         groups,
-        "every worker process should have a stored context"
+        "every worker process has a stored context"
     );
+    assert!(!timeline.contains("Unknown"), "a worker without a context");
+    assert!(!timeline.contains("unassigned"), "a run without a worker");
 
-    handle_keep_alive(server).await;
+    // 2. The list has them all, and only those of a task when it is asked for one.
+    let list = server.page("/invocations?order=new&limit=100").await;
+    for run in &runs {
+        assert!(list.contains(&format!("data-open=\"{run}\"")), "{run}");
+    }
+    let list = "/invocations?task_id=rust::test.child_task&order=new&limit=100";
+    let list = server.page(list).await;
+    assert_eq!(list.matches("data-open=\"").count(), 34);
+    assert!(list.contains(&format!("data-open=\"{}\"", children[0])));
+
+    // 3. The page of a grandparent, and its family.
+    let detail = server.page(&format!("/invocations/{grandparent}")).await;
+    assert!(detail.contains(grandparent.as_str()));
+    assert!(detail.contains("grandparent_task"));
+    assert!(detail.contains("this run is its root"));
+    let tree = format!("/invocations/{grandparent}/family-tree");
+    let tree = server.page(&tree).await;
+    for run in parents.iter().chain(&children) {
+        assert!(tree.contains(&format!("data-inv-id=\"{run}\"")), "{run}");
+    }
+
+    // 4. Every entry of every history names its runner, whose context is stored, and
+    // the status of a run is the last one of its history.
+    for run in &runs {
+        let history = history_of(&server, run.as_str()).await;
+        assert_eq!(history[0]["status"], "Registered");
+        for entry in &history {
+            assert!(entry["runner_id"].is_string(), "{run}: {entry}");
+            assert!(entry["runner_info"].is_object(), "{run}: {entry}");
+        }
+        let api = server.json(&format!("/invocations/{run}/api")).await;
+        assert_eq!(api["invocation_id"], run.as_str());
+        assert_eq!(api["status"], history[history.len() - 1]["status"]);
+    }
+
+    // 5. The API knows the place of a run in its workflow.
+    let api = server
+        .json(&format!("/invocations/{grandparent}/api"))
+        .await;
+    assert_eq!(api["is_workflow_defining"], true);
+    let above = [
+        (&parents[0], grandparent, 1),
+        (&children[0], &parents[0], 2),
+    ];
+    for (run, parent, depth) in above {
+        let api = server.json(&format!("/invocations/{run}/api")).await;
+        assert_eq!(api["parent_invocation_id"], parent.as_str());
+        assert_eq!(api["workflow"]["depth"], depth);
+        assert_eq!(api["workflow"]["workflow_id"], grandparent.as_str());
+    }
+
+    // 6. The investigation joins provenance, history and navigation.
+    let investigation = format!("/invocations/{grandparent}/investigation");
+    let investigation = server.json(&investigation).await;
+    assert_eq!(investigation["invocation"]["id"], grandparent.as_str());
+    assert_eq!(investigation["invocation"]["status"], "Success");
+    assert!(investigation["error"].is_null(), "a success has no error");
+    assert!(
+        investigation["retry_carry"].is_null(),
+        "no Retry handed a carry"
+    );
+    assert!(investigation["history"].is_array());
+    assert_eq!(investigation["integrity"]["has_registered_event"], true);
+    assert!(investigation["links"]["timeline"]
+        .as_str()
+        .is_some_and(|link| link.contains("/invocations/timeline")));
+
+    // 7. The page of the workers has its table.
+    let workers = server.page("/runners").await;
+    assert!(workers.contains("Slots, and what they do"));
+
+    server.finish().await;
 }
-
-// ---------------------------------------------------------------------------
-// Runner detail page tests
-// ---------------------------------------------------------------------------
 
 /// Helper: create a test app, manually register runner contexts + heartbeats,
 /// then start the monitoring server. Returns parent and worker runner IDs.
-async fn setup_with_runner_contexts() -> (TestServer, reqwest::Client, String, String) {
+async fn setup_with_runner_contexts() -> (TestServer, String, String) {
     let setup = create_test_app("test-runner-detail");
 
     let orchestrator = setup.orchestrator.clone();
@@ -3047,437 +2435,47 @@ async fn setup_with_runner_contexts() -> (TestServer, reqwest::Client, String, S
         .expect("worker heartbeat");
 
     let server = start_test_server(setup).await;
-    let client = server.client();
-    (server, client, parent_id, worker_id)
+    (server, parent_id, worker_id)
 }
 
-/// Runner detail page renders with context info, heartbeat, and atomic service sections.
+/// A runner and its worker: the page of each, and the way from the list to it.
 #[tokio::test]
 async fn test_runner_detail_page() {
-    let (server, client, parent_id, _worker_id) = setup_with_runner_contexts().await;
+    let (server, parent_id, worker_id) = setup_with_runner_contexts().await;
 
-    let resp = client
-        .get(format!("{}/runners/{parent_id}", server.url))
-        .send()
-        .await
-        .expect("runner detail request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-
-    // Should show runner context sections
-    assert!(
-        body.contains("Worker id") && body.contains("Process, thread"),
-        "detail should show the facts"
-    );
-    assert!(
-        body.contains("Language") && body.contains("rust"),
-        "detail should show runner language"
-    );
-    assert!(
-        body.contains("class=\"lang rust\""),
-        "runner detail should use the Rust language badge"
-    );
-    assert!(
-        body.contains("Last sign of life") && body.contains("Answers"),
-        "detail should say whether it answers"
-    );
-    assert!(
-        body.contains("Its turns at the atomic service"),
-        "detail should show its rounds of the atomic service"
-    );
-    assert!(
-        body.contains("PersistentTokioRunner"),
-        "detail should show runner class"
-    );
-    assert!(body.contains(&parent_id), "detail should show runner ID");
-    assert!(body.contains("test-host"), "detail should show hostname");
-
-    handle_keep_alive(server).await;
-}
-
-/// Runner detail page shows parent context when runner has a parent.
-#[tokio::test]
-async fn test_runner_detail_with_parent() {
-    let (server, client, parent_id, worker_id) = setup_with_runner_contexts().await;
-
-    // The worker has the parent, so request the worker detail
-    let resp = client
-        .get(format!("{}/runners/{worker_id}", server.url))
-        .send()
-        .await
-        .expect("worker detail request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-
-    assert!(
-        body.contains("Its worker") && body.contains("Slot of test-host"),
-        "the page of a slot should name its worker"
-    );
-    assert!(
-        body.contains("PersistentTokioRunner"),
-        "should show parent runner class"
-    );
-    assert!(
-        body.contains(&parent_id),
-        "should show parent runner ID as link"
-    );
-
-    handle_keep_alive(server).await;
-}
-
-/// Runner detail page shows workers (child runners) when they exist.
-#[tokio::test]
-async fn test_runner_detail_with_workers() {
-    let (server, client, parent_id, worker_id) = setup_with_runner_contexts().await;
-
-    // The parent should show the worker in its "Workers" section
-    let resp = client
-        .get(format!("{}/runners/{parent_id}", server.url))
-        .send()
-        .await
-        .expect("parent detail request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-
-    assert!(
-        body.contains("1 of 1 answer"),
-        "parent detail should show its slots"
-    );
-    assert!(
-        body.contains(&worker_id),
-        "parent detail should list worker runner ID"
-    );
-    assert!(
-        body.contains("PersistentTokioWorker"),
-        "parent detail should show worker class"
-    );
-
-    handle_keep_alive(server).await;
-}
-
-/// Runners table uses links to detail pages instead of inline toggles.
-#[tokio::test]
-async fn test_runners_table_uses_links() {
-    let (server, client, parent_id, _worker_id) = setup_with_runner_contexts().await;
-
-    let resp = client
-        .get(format!("{}/runners", server.url))
-        .send()
-        .await
-        .expect("runners overview");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-
-    // Should contain links to detail pages
-    let link_pattern = format!("/runners/{parent_id}");
-    assert!(
-        body.contains(&link_pattern),
-        "runners table should contain link to runner detail page"
-    );
-    // Should NOT contain inline toggle JavaScript
-    assert!(
-        !body.contains("toggleRunnerDetail"),
-        "runners table should not have inline toggle JS"
-    );
-
-    handle_keep_alive(server).await;
-}
-
-/// Invocation API returns correct status from history, not potentially stale
-/// orchestrator status.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_invocation_api_status_from_history() {
-    let (server, client) = setup_hierarchical_with_runners().await;
-
-    // Find a processed invocation
-    let resp = client
-        .get(format!(
-            "{}/invocations?task_id=rust::test.grandparent_task&limit=1",
-            server.url
-        ))
-        .send()
-        .await
-        .expect("invocation list");
-    let body = resp.text().await.expect("body");
-    let re = regex::Regex::new(r"/invocations/([0-9a-f-]{36})").unwrap();
-
-    if let Some(cap) = re.captures(&body) {
-        let inv_id = &cap[1];
-
-        // Get API JSON
-        let resp = client
-            .get(format!("{}/invocations/{inv_id}/api", server.url))
-            .send()
-            .await
-            .expect("api request");
-        let api: serde_json::Value = resp.json().await.expect("json");
-
-        // Get history
-        let resp = client
-            .get(format!("{}/invocations/{inv_id}/history", server.url))
-            .send()
-            .await
-            .expect("history request");
-        let history: Vec<serde_json::Value> = resp.json().await.expect("json");
-
-        // The API status should match the latest history entry
-        let latest_status = history
-            .last()
-            .and_then(|h| h["status"].as_str())
-            .expect("should have history entries");
-        assert_eq!(
-            api["status"].as_str().unwrap(),
-            latest_status,
-            "API status should match latest history status"
-        );
+    let body = server.page(&format!("/runners/{parent_id}")).await;
+    for (text, what) in [
+        ("Worker id", "its facts"),
+        ("Process, thread", "its facts"),
+        ("Language", "its language"),
+        ("class=\"lang rust\"", "the badge of the language"),
+        ("Last sign of life", "whether it answers"),
+        ("Answers", "whether it answers"),
+        ("Its turns at the atomic service", "its turns"),
+        ("PersistentTokioRunner", "its class"),
+        (parent_id.as_str(), "its id"),
+        ("test-host", "its host"),
+        // The worker in it.
+        ("1 of 1 answer", "its slots"),
+        (worker_id.as_str(), "the id of its slot"),
+        ("PersistentTokioWorker", "the class of its slot"),
+    ] {
+        assert!(body.contains(text), "{what}: no `{text}`");
     }
 
-    handle_keep_alive(server).await;
-}
-
-// ---------------------------------------------------------------------------
-// Atomic service recovery test
-// ---------------------------------------------------------------------------
-
-/// Test that the atomic service fires through the management loop and
-/// recovers stale pending invocations when configured with short intervals.
-///
-/// This exercises the full path: management_loop → should_run_atomic_service
-/// → recover_stale_invocations → reroute.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_atomic_service_recovery() {
-    use rustvello_proto::config::AppConfig;
-
-    common::init_tracing();
-
-    let mut config = AppConfig::new("test-atomic-recovery");
-    // Short intervals so atomic service fires quickly in tests
-    config.atomic_service_check_interval_minutes = 0.001; // ~60ms
-    config.atomic_service_interval_minutes = 0.01; // ~600ms
-    config.atomic_service_spread_margin_minutes = 0.001; // ~60ms
-    config.max_pending_seconds = 1; // 1 second before pending recovery
-    config.heartbeat_interval_seconds = 1;
-    config.runner_dead_after_seconds = 30;
-
-    let setup = common::create_test_app_with_config(config.clone());
-
-    let broker = setup.broker.clone();
-    let orchestrator = setup.orchestrator.clone();
-    let state_backend = setup.state_backend.clone();
-    let trigger_store = setup.trigger_store.clone();
-    let payloads = setup.payloads.clone();
-    let task_ids = setup.task_ids.clone();
-
-    // Seed invocations but do NOT process them → they stay Pending
-    let _inv_ids = common::seed_invocations(&setup.app, 3)
-        .await
-        .expect("seeding should succeed");
-
-    // Wait for invocations to become stale (> max_pending_seconds=1s)
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-
-    // Now start a runner that will perform atomic service (recovery)
-    let runner = setup.app.into_runner().with_idle_sleep(20);
-    let runner_handle = tokio::spawn(async move {
-        let _ = runner.run().await;
-    });
-
-    // Wait for workers to dequeue + atomic service recovery cycle
-    // Management loop has 1s sleep between iterations; workers process immediately
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    runner_handle.abort();
-
-    // Verify invocations were recovered: check history shows non-Pending statuses
-    let mut recovered_count = 0;
-    let task_id = rustvello_proto::identifiers::TaskId::new("test", "process_order");
-    let all_inv_ids = orchestrator
-        .get_invocations_by_task(&task_id)
-        .await
-        .unwrap_or_default();
-    for inv_id in &all_inv_ids {
-        let history = state_backend.get_history(inv_id).await.unwrap_or_default();
-        let has_recovery = history.iter().any(|h| {
-            matches!(
-                h.status_record.status,
-                rustvello_proto::status::InvocationStatus::PendingRecovery
-                    | rustvello_proto::status::InvocationStatus::Rerouted
-                    | rustvello_proto::status::InvocationStatus::Success
-            )
-        });
-        if has_recovery {
-            recovered_count += 1;
-        }
+    let body = server.page(&format!("/runners/{worker_id}")).await;
+    for (text, what) in [
+        ("Its worker", "the page of a slot names its worker"),
+        ("Slot of test-host", "the page of a slot names its host"),
+        ("PersistentTokioRunner", "the class of the runner above it"),
+        (parent_id.as_str(), "the id of the runner above it"),
+    ] {
+        assert!(body.contains(text), "{what}: no `{text}`");
     }
-    assert!(
-        recovered_count > 0,
-        "At least some invocations should have been recovered by the atomic service. \
-         This means the management loop → should_run_atomic_service → \
-         recover_stale_invocations pipeline is working."
-    );
 
-    // Start monitoring server to verify dashboard shows correct data
-    let monitor_app = rustvello::prelude::RustvelloApp::with_backends(
-        config.clone(),
-        broker.clone(),
-        orchestrator.clone(),
-        state_backend.clone(),
-        payloads.clone(),
-    );
-    let monitor_setup = common::TestAppSetup {
-        app: monitor_app,
-        config,
-        broker,
-        orchestrator,
-        state_backend,
-        trigger_store,
-        payloads,
-        task_ids,
-    };
-    let server = start_test_server(monitor_setup).await;
-    let client = server.client();
+    let body = server.page("/runners").await;
+    assert!(body.contains(&format!("/runners/{parent_id}")), "a link");
+    assert!(!body.contains("toggleRunnerDetail"), "no inline toggle");
 
-    // Verify dashboard shows recovered invocations
-    let resp = client
-        .get(format!("{}/invocations?limit=50", server.url))
-        .send()
-        .await
-        .expect("invocation list");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-    // The late worker took all three; none was lost, and none needs a look.
-    assert!(
-        body.contains("3 in this time range") && body.contains("Success: 3"),
-        "the list should show the three runs as ended well"
-    );
-
-    handle_keep_alive(server).await;
-}
-
-// ---------------------------------------------------------------------------
-// LOG EXPLORER: runner/worker links must resolve truncated IDs to full UUIDs
-// ---------------------------------------------------------------------------
-
-/// The log format truncates runner and worker IDs to 8 characters:
-///   `[PTR(a86ab1f8).W(d1241003)cc6c…:task.key]`
-///
-/// But the state backend stores runner contexts with full UUIDs.  When the
-/// log explorer parses these lines, the runner/worker links it generates must
-/// point to the **full** UUID, not the truncated 8-char fragment.
-///
-/// This test:
-///   1. Stores runner contexts with known full UUIDs.
-///   2. POSTs a log line containing those UUIDs' 8-char prefixes.
-///   3. Asserts the rendered HTML links to `/runners/<full-UUID>`, not
-///      `/runners/<8-char>`.
-#[tokio::test]
-async fn test_log_explorer_resolves_truncated_runner_ids() {
-    use rustvello_core::state_backend::StoredRunnerContext;
-
-    let setup = create_test_app("test-log-resolve");
-    let state_backend = setup.state_backend.clone();
-    let inv_ids = seed_invocations(&setup.app, 1)
-        .await
-        .expect("seed invocation");
-    let inv_id = &inv_ids[0];
-
-    // Full UUIDs for runner and worker
-    let runner_full_id = "a86ab1f8-1234-5678-9abc-def012345678";
-    let worker_full_id = "d1241003-aaaa-bbbb-cccc-ddddeeee0001";
-
-    // Store runner context with the full UUID
-    let runner_ctx = StoredRunnerContext {
-        runner_cls: "PersistentTokioRunner".to_string(),
-        runner_language: rustvello_proto::identifiers::TaskLanguage::Rust,
-        executor_kind: rustvello_proto::identifiers::ExecutorKind::Tokio,
-        runner_id: runner_full_id.to_string(),
-        pid: 12345,
-        hostname: "test-host".to_string(),
-        thread_id: 1,
-        started_at: chrono::Utc::now(),
-        parent_runner_id: None,
-        parent_runner_cls: None,
-    };
-    state_backend
-        .store_runner_context(&runner_ctx)
-        .await
-        .expect("store runner context");
-
-    // Store worker context as a child of the runner
-    let worker_ctx = StoredRunnerContext {
-        runner_cls: "Worker".to_string(),
-        runner_language: rustvello_proto::identifiers::TaskLanguage::Rust,
-        executor_kind: rustvello_proto::identifiers::ExecutorKind::Tokio,
-        runner_id: worker_full_id.to_string(),
-        pid: 12345,
-        hostname: "test-host".to_string(),
-        thread_id: 2,
-        started_at: chrono::Utc::now(),
-        parent_runner_id: Some(runner_full_id.to_string()),
-        parent_runner_cls: Some("PersistentTokioRunner".to_string()),
-    };
-    state_backend
-        .store_runner_context(&worker_ctx)
-        .await
-        .expect("store worker context");
-
-    let server = start_test_server(setup).await;
-    let client = server.client();
-
-    // Log line with truncated runner/worker IDs (first 8 chars of the UUIDs)
-    let log_line = format!(
-        "2026-03-27T10:23:45.123Z INFO  [R] test-log-resolve \
-        [PTR(a86ab1f8).W(d1241003){inv_id}:rust::test.process_order] \
-        rustvello::runner Invocation completed"
-    );
-
-    // POST to log explorer analyze endpoint
-    let resp = client
-        .post(format!("{}/log-explorer/analyze", server.url))
-        .form(&[("log_text", &log_line)])
-        .send()
-        .await
-        .expect("analyze request");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("body");
-
-    assert!(
-        body.contains("log-svg-timeline-link") && body.contains("<svg"),
-        "log explorer should render the invocation timeline for bracket-context logs"
-    );
-
-    // The runner link must point to the FULL UUID, not the truncated 8-char prefix
-    assert!(
-        body.contains(&format!("/runners/{runner_full_id}")),
-        "Runner link should use full UUID '{runner_full_id}', not truncated 'a86ab1f8'.\n\
-         Found runner links: {:?}",
-        regex::Regex::new(r#"/runners/[a-f0-9-]+"#)
-            .unwrap()
-            .find_iter(&body)
-            .map(|m| m.as_str())
-            .collect::<Vec<_>>()
-    );
-
-    // The worker link must also point to the FULL UUID
-    assert!(
-        body.contains(&format!("/runners/{worker_full_id}")),
-        "Worker link should use full UUID '{worker_full_id}', not truncated 'd1241003'.\n\
-         Found runner links: {:?}",
-        regex::Regex::new(r#"/runners/[a-f0-9-]+"#)
-            .unwrap()
-            .find_iter(&body)
-            .map(|m| m.as_str())
-            .collect::<Vec<_>>()
-    );
-
-    // The truncated IDs should NOT appear as href targets
-    assert!(
-        !body.contains(r#"/runners/a86ab1f8""#),
-        "Runner link must NOT use truncated ID 'a86ab1f8'"
-    );
-    assert!(
-        !body.contains(r#"/runners/d1241003""#),
-        "Worker link must NOT use truncated ID 'd1241003'"
-    );
-
-    handle_keep_alive(server).await;
+    server.finish().await;
 }

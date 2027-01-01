@@ -1,0 +1,2 @@
+{# What a keeper was, over the time. Needs `bands`: a list of `store_view::Band`. #}
+{% for band in bands %}<i class="sv-band {{ band.class }}" style="{{ band.style() }}" title="{{ band.title }}">{{ band.text }}</i>{% endfor %}

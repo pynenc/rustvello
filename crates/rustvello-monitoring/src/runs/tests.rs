@@ -34,6 +34,7 @@ fn life(history: &[InvocationHistory], now: i64) -> (Vec<(Activity, i64, i64)>, 
             rate_wait: None,
             last_seen: &last_seen,
             dead_after: 16,
+            gap: None,
         },
     );
     let state = state_of(history, &segments);

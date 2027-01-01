@@ -21,7 +21,7 @@
   <div class="cols">
     <div class="main">
       <section class="cd">
-        <h2>Runs that it started <span class="q n">{{ lines.len() }}</span></h2>
+        <h2>Runs that it started <span class="q n">{{ started_number }}</span></h2>
         {% if lines.is_empty() %}
         <p class="empty">None.{% if event.matched_condition_ids.is_empty() %} No trigger waits for this event with this payload.{% else if !trigger_runs.is_empty() %} See the trigger runs below.{% endif %}</p>
         {% else %}
@@ -53,6 +53,7 @@
           </table>
         </div>
         {% endif %}
+        {% include "components/pager.html" %}
       </section>
       <section class="cd">
         <h2>Payload</h2>

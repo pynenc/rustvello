@@ -118,33 +118,6 @@
 .dn .t td a.wf-count {
   margin-right: 16px;
 }
-.wf-runs {
-  min-width: 930px;
-}
-.wf-runs .c-id {
-  width: 120px;
-}
-.wf-runs .c-state {
-  width: 96px;
-}
-.wf-runs .c-name {
-  width: 134px;
-}
-.wf-runs .c-time {
-  width: 124px;
-}
-.wf-runs .c-took {
-  width: 84px;
-}
-.wf-runs .c-num {
-  width: 60px;
-}
-.wf-runs .c-why {
-  width: 160px;
-}
-.wf-runs .c-act {
-  width: 112px;
-}
 /* The life goes on after the end of the scale */
 .trk.wf-cut::after {
   content: "";
@@ -189,7 +162,7 @@
   overflow: auto;
 }
 .wf-pick {
-  min-width: 930px;
+  min-width: 1050px;
 }
 .wf-pick thead th {
   position: sticky;
@@ -213,21 +186,14 @@
 .wf-pick .c-took {
   width: 84px;
 }
-.wf-pick .c-bar {
-  width: 128px;
+.wf-pick .c-why {
+  width: 160px;
 }
 .wf-pick .c-num {
   width: 60px;
 }
 .wf-pick .c-act {
   width: 156px;
-}
-.wf-long i {
-  display: block;
-  height: 8px;
-  min-width: 2px;
-  border-radius: 1px;
-  background: var(--edge);
 }
 .wf-row {
   cursor: pointer;
@@ -245,9 +211,6 @@
 }
 .wf-row[aria-selected="true"] td:first-child {
   box-shadow: inset 3px 0 0 var(--sel);
-}
-.wf-row[aria-selected="true"] .wf-long i {
-  background: var(--sel);
 }
 .wf-tick {
   position: relative;
@@ -603,8 +566,8 @@
 /* A tablet: the bar and the sentence keep room, the names give some. The links at the
    end go, because a click on the line opens it */
 @media (min-width: 641px) and (max-width: 1100px) {
-  :is(.wf-runs, .evt-table) .c-act,
-  :is(.wf-runs, .evt-table) tr > :last-child {
+  .evt-table .c-act,
+  .evt-table tr > :last-child {
     display: none;
   }
   .wf-types .c-bar {
@@ -622,7 +585,7 @@
 }
 /* A phone scrolls the table, so the columns can be wide */
 @media (max-width: 640px) {
-  :is(.wf-types, .wf-runs, .wf-pick, .qu-table, .evt-table) {
+  :is(.wf-types, .wf-pick, .qu-table, .evt-table) {
     min-width: 1050px;
   }
 }

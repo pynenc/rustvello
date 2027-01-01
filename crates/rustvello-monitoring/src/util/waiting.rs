@@ -27,24 +27,32 @@ pub async fn load_waiting(
 /// How often the invocation was retried. A wait also has a `Retry` entry in the
 /// history but uses up no retry, so a workflow that waited is answered from the
 /// stored counter. Zero means that waits made every `Retry` entry.
+///
+/// `gap` says that states are missing in `history` ([`BothEnds::gap`]): then only the
+/// counter knows.
+///
+/// [`BothEnds::gap`]: crate::util::history::BothEnds::gap
 pub async fn count_retries(
     app: &AppInstance,
     invocation_id: &InvocationId,
     history: &[InvocationHistory],
+    gap: Option<usize>,
 ) -> usize {
     let entries = history
         .iter()
         .filter(|entry| entry.status_record.status == InvocationStatus::Retry)
         .count();
-    if entries == 0 {
-        return 0;
-    }
-    let waited = app
-        .state_backend
-        .get_workflow_data(invocation_id, WAITING_KEY)
-        .await;
-    if !matches!(waited, Ok(Some(_))) {
-        return entries;
+    if gap.is_none() {
+        if entries == 0 {
+            return 0;
+        }
+        let waited = app
+            .state_backend
+            .get_workflow_data(invocation_id, WAITING_KEY)
+            .await;
+        if !matches!(waited, Ok(Some(_))) {
+            return entries;
+        }
     }
     app.orchestrator
         .get_invocation_retries(invocation_id)

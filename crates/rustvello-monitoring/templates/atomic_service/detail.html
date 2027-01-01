@@ -20,8 +20,17 @@
     </dl>
   </section>
 
+  {% if !care.is_empty() %}
+  <section class="cd" aria-label="Care of the store">
+    <h2>Care of the store <span class="q">what this round did for it</span><span class="sp"></span><a href="/store">Store</a></h2>
+    <ul class="sv-cares">
+      {% for (what, why) in care %}<li><b aria-hidden="true">∗</b> <span>{{ what }}{% if !why.is_empty() %} <span class="q n">{{ why }}</span>{% endif %}</span></li>{% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
   <section class="cd" aria-label="Triggered runs">
-    <h2>Triggered runs{% if !trigger_runs.is_empty() %} <span class="q">{{ trigger_runs.len() }}</span>{% endif %}</h2>
+    <h2>Triggered runs{% if !trigger_runs.is_empty() %} <span class="q">{% if more_trigger_runs %}the newest {% endif %}{{ trigger_runs.len() }}</span>{% endif %}</h2>
     {% if !trigger_store_available %}
     <p class="empty">This app has no trigger store that the monitor can read, so the runs of this round are not known.</p>
     {% else if trigger_runs.is_empty() %}

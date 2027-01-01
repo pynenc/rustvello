@@ -1,49 +1,33 @@
 //! The list of runs, `/invocations`, and the column at its right with one run.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use chrono::{Duration, Utc};
-use futures_util::{stream, StreamExt};
+use chrono::Utc;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::state_backend::StoredRunnerContext;
-use rustvello_proto::config::ArgumentPrintMode;
-use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId};
-use rustvello_proto::invocation::InvocationHistory;
+use rustvello_core::page::{self, Count, PageSize, RunCursor, RunsOf, COUNT_MOST};
+use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
 use rustvello_proto::status::{InvocationStatus, ALL_STATUSES};
-use rustvello_proto::trigger::TriggerRunQuery;
 
-use crate::navigation::{MonitoringDestination, MonitoringLink, MonitoringScope, TimeWindow};
-use crate::routes::calls::{full_time, path_part};
-use crate::routes::invocations::{load_steps_around, StepsAround};
-use crate::routes::payloads::PayloadView;
-use crate::runs::overview::{self, Arguments};
+use crate::query::CursorRequest;
+use crate::routes::run_panel::{load_panel, PanelPlace};
+use crate::runs::overview::{count_of, Arguments};
 use crate::runs::table::{
-    self, Bar, Graph, GroupRow, LineKind, Order, PageOf, Remark, RunFilter, RunRow, Section, Tab,
+    self, Graph, GroupRow, LineKind, Order, PageOf, RunFilter, RunRow, Section, Tab,
 };
-use crate::runs::task_stats::{option_list, option_words};
-use crate::runs::why::{Facts, Origin};
-use crate::runs::words::{self, seconds_between};
-use crate::runs::{self, why, RangeParams, Run, RunState, RunWindow, TimeRange, PRESETS};
+use crate::runs::texts::read_texts;
+use crate::runs::{self, words, RangeParams, Run, RunWindow, TimeRange, PRESETS};
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, render_error, AppResult, HtmlTemplate};
+use crate::view::{at_least, count_words, stopped_early};
 use crate::AppInstance;
 
-/// Reads at the same time.
-const PARALLEL: usize = 32;
-/// Most runs of one workflow that are read when no time range is given.
-const MAX_WORKFLOW_RUNS: usize = 2_000;
-/// Entries of the history, brothers and children in the column of one run.
-const PANEL_HISTORY: usize = 40;
-const PANEL_FAMILY: usize = 12;
-/// Characters of one value in the column of one run. The run page has all of it.
-const PANEL_VALUE: usize = 2_000;
-/// The class of a program that submits runs and works on none.
-const EXTERNAL_RUNNER: &str = "ExternalRunner";
+/// Children of a run, or members of a workflow, read for one page.
+const RELATED_RUNS: usize = 200;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -67,7 +51,10 @@ struct RunListQuery {
     status_mode: Option<String>,
     task_id: Option<String>,
     workflow_type: Option<String>,
+    #[serde(alias = "workflow")]
     workflow_id: Option<String>,
+    /// Only the runs that this run submitted.
+    parent: Option<String>,
     call_id: Option<String>,
     runner_ids: Option<String>,
     /// Exactly these runs.
@@ -80,6 +67,9 @@ struct RunListQuery {
     open: Option<String>,
     page: Option<usize>,
     limit: Option<usize>,
+    /// The place in the list of all stored runs, or of the children or the workflow,
+    /// after which the page begins. Without it the list is that of the time range.
+    after: Option<String>,
 }
 
 /// An empty field of the form means nothing.
@@ -104,6 +94,7 @@ impl RunListQuery {
     /// the open run.
     fn pairs(&self) -> Vec<(&'static str, String)> {
         let limit = self.limit.map(|limit| limit.to_string());
+        let after = self.place().map(str::to_owned);
         [
             ("time_range", self.range.time_range.as_ref()),
             ("start_date", self.range.start_date.as_ref()),
@@ -114,12 +105,14 @@ impl RunListQuery {
             ("task_id", self.task_id.as_ref()),
             ("workflow_type", self.workflow_type.as_ref()),
             ("workflow_id", self.workflow_id.as_ref()),
+            ("parent", self.parent.as_ref()),
             ("call_id", self.call_id.as_ref()),
             ("runner_ids", self.runner_ids.as_ref()),
             ("inv_ids", self.inv_ids.as_ref()),
             ("order", self.order.as_ref()),
             ("group", self.group.as_ref()),
             ("limit", limit.as_ref()),
+            ("after", after.as_ref()),
         ]
         .into_iter()
         .filter_map(|(name, value)| Some((name, given(value)?.to_owned())))
@@ -147,8 +140,55 @@ impl RunListQuery {
         }
     }
 
+    /// This page of the list, without the column of a run.
+    fn list_url(&self) -> String {
+        let page = self.page.map(|page| page.to_string());
+        self.address(&[("page", page.as_deref())])
+    }
+
+    /// The page of the runs that were submitted before `place`. `None` when there is none,
+    /// or when they cannot be looked for.
+    async fn older_url(
+        &self,
+        app: &AppInstance,
+        loaded: &Loaded,
+        place: &RunCursor,
+    ) -> Option<String> {
+        if matches!(loaded.chosen, Chosen::Time) {
+            let (filter, is_all) = self.stored_filter();
+            if !is_all || !is_any_before(app, &filter, place).await {
+                return None;
+            }
+        }
+        let place = place.to_string();
+        Some(self.address(&[
+            ("time_range", None),
+            ("start_date", None),
+            ("end_date", None),
+            ("group", None),
+            ("after", Some(place.as_str())),
+        ]))
+    }
+
     fn has_range(&self) -> bool {
         given(self.range.time_range.as_ref()).is_some()
+    }
+
+    /// `after`, unless a time range or ids say which runs are meant.
+    fn place(&self) -> Option<&str> {
+        given(self.after.as_ref())
+            .filter(|_| !self.has_range() && given(self.inv_ids.as_ref()).is_none())
+    }
+
+    /// The run or the workflow whose runs are listed whenever they ran.
+    fn related_to(&self) -> Option<RunsOf> {
+        if self.has_range() {
+            return None;
+        }
+        let parent = given(self.parent.as_ref()).map(|id| RunsOf::Parent(InvocationId::from(id)));
+        parent.or_else(|| {
+            given(self.workflow_id.as_ref()).map(|id| RunsOf::Workflow(InvocationId::from(id)))
+        })
     }
 
     fn at_any_time(&self) -> bool {
@@ -187,6 +227,7 @@ impl RunListQuery {
             task_id: text(&self.task_id),
             workflow_type: text(&self.workflow_type),
             workflow_id: text(&self.workflow_id),
+            parent: text(&self.parent),
             call_id: text(&self.call_id),
             runner_ids: listed(self.runner_ids.as_ref()),
             statuses: if self.tab_of_status().is_some() {
@@ -196,6 +237,38 @@ impl RunListQuery {
             },
             at_any_time: self.at_any_time(),
         }
+    }
+
+    /// The filters and the tab as a store can look for them, and whether that is all of
+    /// them.
+    fn stored_filter(&self) -> (page::RunFilter, bool) {
+        let filter = self.filter();
+        let task = filter.task_id.as_deref().map(str::parse::<TaskId>);
+        let call = filter.call_id.as_deref().map(str::parse::<CallId>);
+        let of_tab = match self.tab() {
+            Tab::All => Some(&[] as &[InvocationStatus]),
+            tab => tab.statuses(),
+        };
+        let statuses = match (of_tab, &filter.statuses) {
+            (Some(of_tab), None) => Some(of_tab.to_vec()),
+            // An empty list means every status to a store.
+            (Some([]), Some(wanted)) => Some(wanted.clone()).filter(|wanted| !wanted.is_empty()),
+            _ => None,
+        };
+        let is_all = !matches!(task, Some(Err(_)))
+            && !matches!(call, Some(Err(_)))
+            && statuses.is_some()
+            && filter.workflow_type.is_none()
+            && filter.workflow_id.is_none()
+            && filter.parent.is_none()
+            && filter.runner_ids.is_empty()
+            && !filter.at_any_time;
+        let stored = page::RunFilter {
+            task: task.and_then(Result::ok),
+            call: call.and_then(Result::ok),
+            statuses: statuses.unwrap_or_default(),
+        };
+        (stored, is_all)
     }
 
     fn order(&self) -> Order {
@@ -264,6 +337,9 @@ impl RunListQuery {
         if let Some(id) = given(self.workflow_id.as_ref()) {
             push("Workflow", words::id(id), id.to_owned(), &["workflow_id"]);
         }
+        if let Some(id) = given(self.parent.as_ref()) {
+            push("Started by", words::id(id), id.to_owned(), &["parent"]);
+        }
         if let Some(id) = given(self.call_id.as_ref()) {
             push(
                 "Call",
@@ -308,7 +384,8 @@ struct TabView {
     word: &'static str,
     class: Option<&'static str>,
     recovered: bool,
-    count: usize,
+    /// Empty when nobody counted them.
+    count: String,
     url: String,
     on: bool,
 }
@@ -375,6 +452,10 @@ struct RunListTemplate {
     page_words: String,
     previous_url: Option<String>,
     next_url: Option<String>,
+    /// From a page of older runs back to the first one.
+    newest_url: Option<String>,
+    /// The runs that were submitted before those of this list.
+    older_url: Option<String>,
     timeline_url: String,
     /// Why there is no line.
     empty: String,
@@ -389,13 +470,31 @@ struct Loaded {
     range: TimeRange,
     chosen: Chosen,
     notes: Vec<String>,
+    /// Where the older runs begin that the page did not read.
+    older: Option<RunCursor>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// How the runs of the page were chosen.
 enum Chosen {
+    /// The time range.
     Time,
     Ids,
-    Workflow,
+    /// The children of a run, or a workflow, whenever they ran: in words, and how many
+    /// there are.
+    Related(&'static str, Count),
+    /// One page of all stored runs, whenever they ran.
+    Stored(StoredRuns),
+}
+
+/// What the store said about all runs with the filters of the page.
+struct StoredRuns {
+    all: Count,
+    /// The runs in each status, for the tabs. A store does not count those of one call.
+    by_status: Option<Vec<(InvocationStatus, Count)>>,
+    /// The store looked for all filters, so nothing is left to choose from its answer.
+    is_filtered: bool,
+    /// It stopped before the page was full.
+    stopped: bool,
 }
 
 /// Longer ranges than this one, for a page that found nothing.
@@ -447,13 +546,13 @@ pub(super) fn window_notes(window: &RunWindow) -> Vec<String> {
     let mut notes = Vec::new();
     if let Some(cut_at) = window.cut_at {
         notes.push(format!(
-            "Too much happened in this time range to count all of it: only what happened after {} UTC is counted.",
+            "Too much happened in this time range to show all of it. The page is complete from {} UTC; there is more before.",
             words::clock(cut_at, window.as_of())
         ));
     }
     if window.more_open > 0 {
         notes.push(format!(
-            "{} not shown: there are too many to read at once.",
+            "At least {} not shown: there are too many to read at once.",
             words::count(window.more_open, "more run is", "more runs are")
         ));
     }
@@ -464,6 +563,7 @@ async fn load(
     state: &AppState,
     app: &AppInstance,
     query: &RunListQuery,
+    request: &CursorRequest<RunCursor>,
 ) -> RustvelloResult<Loaded> {
     let asked = TimeRange::parse(&query.range, Utc::now());
     let ids: Vec<InvocationId> = listed(query.inv_ids.as_ref())
@@ -491,32 +591,146 @@ async fn load(
         }
         return Ok(loaded);
     }
-    if let (Some(workflow), false) = (given(query.workflow_id.as_ref()), query.has_range()) {
-        let id = InvocationId::from(workflow);
-        let (ids, all) = app
-            .state_backend
-            .get_workflow_invocations_page(&id, MAX_WORKFLOW_RUNS, 0)
-            .await?;
-        // Nothing found: perhaps a part of an id, which only a range can answer.
-        if !ids.is_empty() {
-            let left_out = all.saturating_sub(ids.len());
-            let window = runs::load_ids(state, app, ids, None).await?;
-            let mut loaded = chosen(window, &asked, false, Chosen::Workflow);
-            if left_out > 0 {
-                loaded.notes.push(format!(
-                    "This workflow has {all} runs and {left_out} of them are not shown. Choose a time range to see the others."
-                ));
-            }
-            return Ok(loaded);
+    if let Some(of) = query.related_to() {
+        let related = load_related(state, app, &of, request.after.as_ref(), &asked).await?;
+        // Nothing found: perhaps a part of the id of a workflow, which only a range can
+        // answer.
+        let is_part = matches!(of, RunsOf::Workflow(_)) && request.after.is_none();
+        if !is_part || !related.window.runs.is_empty() {
+            return Ok(related);
         }
+    } else if request.after.is_some() {
+        return load_stored(state, app, query, request, &asked).await;
     }
     let window = runs::load(state, app, &asked).await?;
     Ok(Loaded {
         notes: window_notes(&window),
         range: asked,
+        older: Some(RunCursor::new(
+            window.counted_from(),
+            InvocationId::from(""),
+        )),
         window,
         chosen: Chosen::Time,
     })
+}
+
+/// The last submitted children of a run or members of a workflow, or those before `after`.
+async fn load_related(
+    state: &AppState,
+    app: &AppInstance,
+    of: &RunsOf,
+    after: Option<&RunCursor>,
+    asked: &TimeRange,
+) -> RustvelloResult<Loaded> {
+    let store = &app.state_backend;
+    let (found, all) = tokio::try_join!(
+        store.list_related(of, after, PageSize::new(RELATED_RUNS)),
+        store.count_related(of, COUNT_MOST),
+    )?;
+    let ids: Vec<InvocationId> = found
+        .items
+        .into_iter()
+        .map(|run| run.invocation_id)
+        .collect();
+    let read = ids.len();
+    let window = runs::load_ids(state, app, ids, None).await?;
+    let what = match of {
+        RunsOf::Parent(_) => "started by one run",
+        RunsOf::Workflow(_) => "of one workflow",
+    };
+    let mut loaded = chosen(window, asked, false, Chosen::Related(what, all));
+    let there_are = format!("There are {} of these runs.", count_words(all));
+    if found.next.is_some() {
+        loaded.notes.push(format!(
+            "{there_are} This page has {read} of them; the link Older leads to those submitted before."
+        ));
+    } else if after.is_some() {
+        loaded.notes.push(format!(
+            "{there_are} This page has the {read} submitted first."
+        ));
+    }
+    loaded.older = found.next;
+    Ok(loaded)
+}
+
+/// One page of all stored runs with these filters, the last submitted first.
+async fn load_stored(
+    state: &AppState,
+    app: &AppInstance,
+    query: &RunListQuery,
+    request: &CursorRequest<RunCursor>,
+    asked: &TimeRange,
+) -> RustvelloResult<Loaded> {
+    let (filter, is_filtered) = query.stored_filter();
+    let store = &app.orchestrator;
+    let (found, (all, by_status)) = tokio::try_join!(
+        store.list_runs(&filter, request.after.as_ref(), request.size),
+        async {
+            if filter.call.is_some() {
+                let all = store.count_runs(&filter, COUNT_MOST).await?;
+                return Ok::<_, RustvelloError>((all, None));
+            }
+            let counts = store
+                .count_by_status(filter.task.as_ref(), COUNT_MOST)
+                .await?;
+            let wanted = if filter.statuses.is_empty() {
+                ALL_STATUSES
+            } else {
+                filter.statuses.as_slice()
+            };
+            Ok((count_of(&counts, wanted), Some(counts)))
+        },
+    )?;
+    let stopped = stopped_early(&found, request.size);
+    let ids: Vec<InvocationId> = found
+        .items
+        .into_iter()
+        .map(|run| run.invocation_id)
+        .collect();
+    let read = ids.len();
+    let window = runs::load_ids(state, app, ids, None).await?;
+    let stored = StoredRuns {
+        all: at_least(all, read),
+        by_status,
+        is_filtered,
+        stopped,
+    };
+    let mut loaded = chosen(window, asked, false, Chosen::Stored(stored));
+    let missing = read.saturating_sub(loaded.window.runs.len());
+    if missing > 0 {
+        loaded.notes.push(format!(
+            "{} of this page left no history, so the table does not show them.",
+            words::count(missing, "run", "runs")
+        ));
+    }
+    if stopped && read > 0 {
+        loaded.notes.push(
+            "The store looked through many runs that do not fit the filters, and stopped before this page was full. The link Older goes on."
+                .to_owned(),
+        );
+    }
+    if !is_filtered {
+        loaded.notes.push(
+            "Among all stored runs only a task, a call and a last status can be looked for. The other filters choose from the runs of this page."
+                .to_owned(),
+        );
+    }
+    loaded.older = found.next;
+    Ok(loaded)
+}
+
+/// Whether a stored run with these filters was submitted before `place`, as far as the
+/// store looked: when it stopped without one, the page of older runs goes on.
+async fn is_any_before(app: &AppInstance, filter: &page::RunFilter, place: &RunCursor) -> bool {
+    let one = PageSize::new(1);
+    match app.orchestrator.list_runs(filter, Some(place), one).await {
+        Ok(found) => !found.items.is_empty() || found.next.is_some(),
+        Err(error) => {
+            tracing::warn!(%error, "cannot look for older runs");
+            false
+        }
+    }
 }
 
 /// A window of chosen runs. Its own range counts as live while a run is open, but
@@ -539,6 +753,7 @@ fn chosen(window: Option<RunWindow>, asked: &TimeRange, in_range: bool, chosen: 
         notes: window_notes(&window),
         window,
         chosen,
+        older: None,
     }
 }
 
@@ -547,25 +762,42 @@ async fn list(
     Query(query): Query<RunListQuery>,
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
+    let request = CursorRequest::<RunCursor>::read(query.place(), Some(query.lines_per_page()))?;
     let open = given(query.open.as_ref()).map(str::to_owned);
-    let (loaded, panel) = tokio::join!(load(&state, &app, &query), async {
+    let (loaded, panel) = tokio::join!(load(&state, &app, &query, &request), async {
         match &open {
-            Some(id) => Some(load_panel(&state, &app, &query, id).await),
+            Some(id) => Some(load_panel(&state, &app, id, query.list_url()).await),
             None => None,
         }
     });
-    let loaded = loaded.map_err(|error| unreadable(&error))?;
+    let mut loaded = loaded.map_err(|error| unreadable(&error))?;
+    let older = loaded.older.take();
     let window = &loaded.window;
+    let stored = match &loaded.chosen {
+        Chosen::Stored(stored) => Some(stored),
+        _ => None,
+    };
 
     let filter = query.filter();
+    // What the store has chosen stays: a run may have changed its state since.
+    let is_chosen = stored.is_some_and(|stored| stored.is_filtered);
     let kept: Vec<&Run> = window
         .runs
         .iter()
-        .filter(|run| filter.keeps(run, window))
+        .filter(|run| is_chosen || filter.keeps(run, window))
         .collect();
     let tab = query.tab();
-    let in_tab: Vec<&Run> = kept.iter().copied().filter(|run| tab.has(run)).collect();
-    let all_lines = table::lines(&in_tab, query.order(), given(query.group.as_ref()));
+    let in_tab: Vec<&Run> = kept
+        .iter()
+        .copied()
+        .filter(|run| is_chosen || tab.has(run))
+        .collect();
+    let order = if stored.is_some() {
+        Order::Newest
+    } else {
+        query.order()
+    };
+    let all_lines = table::lines(&in_tab, order, given(query.group.as_ref()));
     let page = PageOf::new(
         all_lines.len(),
         query.page.unwrap_or(1),
@@ -573,14 +805,19 @@ async fn list(
     );
     let shown = &all_lines[page.start..page.end];
 
-    let wanted: Vec<Wanted> = shown
+    let on_lines: Vec<&Run> = shown
         .iter()
         .filter_map(|line| match &line.kind {
-            LineKind::Run(run) | LineKind::Member(run) => Some(Wanted::of(run)),
+            LineKind::Run(run) | LineKind::Member(run) => Some(*run),
             LineKind::Group(_) => None,
         })
         .collect();
-    let mut texts = read_texts(&app, wanted).await;
+    let older_url = match older {
+        Some(place) if page.page == page.pages => query.older_url(&app, &loaded, &place).await,
+        _ => None,
+    };
+    let mut texts = read_texts(&app, &on_lines).await;
+    let lines_of_runs = on_lines.len();
 
     // Opening a waiting line stays on its page.
     let this_page = (page.page > 1).then(|| page.page.to_string());
@@ -630,23 +867,42 @@ async fn list(
         let number = number.to_string();
         query.address(&[("page", Some(number.as_str()))])
     };
-    let order = query.order();
     let order_choice = |words: &str, value: Option<&str>, this: Order| Choice {
         words: words.to_owned(),
-        url: query.address(&[("order", value), ("group", None)]),
+        url: query.address(&[("order", value), ("group", None), ("after", None)]),
         on: order == this,
     };
     let orders = vec![
         order_choice("needs a look first", None, Order::LookFirst),
         order_choice("newest first", Some("new"), Order::Newest),
     ];
+    let mut larger = larger_ranges(&loaded.range, |value| {
+        query.address(&[
+            ("time_range", Some(value)),
+            ("start_date", None),
+            ("end_date", None),
+            ("after", None),
+        ])
+    });
+    larger.extend(older_url.iter().map(|url| Choice {
+        words: "older runs".to_owned(),
+        url: url.clone(),
+        on: false,
+    }));
+    let count_in = |tab: Tab| match stored {
+        Some(stored) => Some(count_of(stored.by_status.as_ref()?, tab.statuses()?)),
+        None => {
+            let count = kept.iter().filter(|run| tab.has(run)).count();
+            Some(Count::Exact(count as u64))
+        }
+    };
     Ok(HtmlTemplate(RunListTemplate {
         app_id: app.app_id.clone(),
         app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "invocations",
         live: window.range.is_live(),
         fact: fact(&loaded, kept.len(), narrowed),
-        tabs: tabs(&query, &kept, tab),
+        tabs: tabs(&query, tab, stored.is_some(), count_in),
         order_words: orders
             .iter()
             .find(|choice| choice.on)
@@ -657,18 +913,21 @@ async fn list(
         filters,
         graph: Graph::new(&kept, &window.range),
         lines,
-        page_words: page.text(),
+        page_words: match stored {
+            Some(stored) => format!(
+                "{} of {}",
+                words::count(lines_of_runs, "line", "lines"),
+                count_words(stored.all)
+            ),
+            None => page.text(),
+        },
+        newest_url: query.place().map(|_| query.address(&[("after", None)])),
+        older_url,
         previous_url: (page.page > 1).then(|| page_url(page.page - 1)),
         next_url: (page.page < page.pages).then(|| page_url(page.page + 1)),
         timeline_url: timeline_url(&query, &loaded, tab, shown),
         empty: empty_words(&loaded, kept.len(), tab, narrowed),
-        larger: larger_ranges(&loaded.range, |value| {
-            query.address(&[
-                ("time_range", Some(value)),
-                ("start_date", None),
-                ("end_date", None),
-            ])
-        }),
+        larger,
         panel,
         notes: loaded.notes,
         range: loaded.range,
@@ -678,9 +937,21 @@ async fn list(
 /// The short fact beside the title.
 fn fact(loaded: &Loaded, kept: usize, narrowed: bool) -> String {
     let all = loaded.window.runs.len();
-    match loaded.chosen {
+    match &loaded.chosen {
         Chosen::Ids => format!("{kept} chosen by id"),
-        Chosen::Workflow => format!("{kept} of one workflow, whenever they ran"),
+        Chosen::Related(what, count) if *count == Count::Exact(kept as u64) => {
+            format!("{kept} {what}, whenever they ran")
+        }
+        Chosen::Related(what, count) => {
+            format!(
+                "{kept} of {} {what}, whenever they ran",
+                count_words(*count)
+            )
+        }
+        Chosen::Stored(stored) if !stored.is_filtered => {
+            format!("{kept} of {all} on this page, whenever they ran")
+        }
+        Chosen::Stored(stored) => format!("{} stored, whenever they ran", count_words(stored.all)),
         Chosen::Time if narrowed => format!("{kept} of {all} in this time range"),
         Chosen::Time => format!("{all} in this time range"),
     }
@@ -690,26 +961,40 @@ fn empty_words(loaded: &Loaded, kept: usize, tab: Tab, narrowed: bool) -> String
     let time = range_words(&loaded.range);
     let word = tab.word().to_lowercase();
     if kept > 0 {
-        format!(
+        return format!(
             "{} {time}, none of them {word}.",
             words::count(kept, "run", "runs")
-        )
-    } else if loaded.chosen != Chosen::Time {
-        "None of the chosen runs is stored in this time.".to_owned()
-    } else if narrowed {
-        format!("No run with these filters {time}.")
-    } else {
-        format!("No run {time}.")
+        );
+    }
+    match &loaded.chosen {
+        Chosen::Ids => "None of the chosen runs is stored in this time.".to_owned(),
+        Chosen::Related(..) => "No such run is stored any more.".to_owned(),
+        Chosen::Stored(stored) if stored.stopped => {
+            "The store looked through many runs without one that fits the filters, and stopped."
+                .to_owned()
+        }
+        Chosen::Stored(_) if narrowed => "No older run with these filters is stored.".to_owned(),
+        Chosen::Stored(_) => "No older run is stored.".to_owned(),
+        Chosen::Time if narrowed => format!("No run with these filters {time}."),
+        Chosen::Time => format!("No run {time}."),
     }
 }
 
-fn tabs(query: &RunListQuery, kept: &[&Run], selected: Tab) -> Vec<TabView> {
+/// `count`: the runs of a tab, `None` when nobody counted them. `is_stored`: the page
+/// shows all stored runs, which nobody can search for recovered ones.
+fn tabs(
+    query: &RunListQuery,
+    selected: Tab,
+    is_stored: bool,
+    count: impl Fn(Tab) -> Option<Count>,
+) -> Vec<TabView> {
     let from_status = query.tab_of_status().is_some();
     Tab::EVERY
         .into_iter()
+        .filter(|tab| *tab == selected || !is_stored || *tab != Tab::Recovered)
         .filter_map(|tab| {
-            let count = kept.iter().filter(|run| tab.has(run)).count();
-            if count == 0 && !tab.always() && tab != selected {
+            let count = count(tab);
+            if count == Some(Count::Exact(0)) && !tab.always() && tab != selected {
                 return None;
             }
             let value = (tab != Tab::All).then(|| tab.value());
@@ -722,7 +1007,7 @@ fn tabs(query: &RunListQuery, kept: &[&Run], selected: Tab) -> Vec<TabView> {
                 word: tab.word(),
                 class: tab.class(),
                 recovered: tab == Tab::Recovered,
-                count,
+                count: count.map(count_words).unwrap_or_default(),
                 url: query.address(&changes),
                 on: tab == selected,
             })
@@ -737,8 +1022,10 @@ fn filter_form(query: &RunListQuery, app: &AppInstance, window: &RunWindow) -> F
         "end_date",
         "inv_ids",
         "runner_ids",
+        "parent",
         "call_id",
         "order",
+        "after",
     ];
     // What is selected now stays in the list, also when nothing has it any more.
     let tasks = |mut ids: BTreeSet<String>, selected: Option<&str>| -> Vec<Pick> {
@@ -827,8 +1114,9 @@ fn timeline_url(
             pairs.append_pair(name, value);
         }
     }
-    let by_id = loaded.chosen == Chosen::Ids
+    let by_id = matches!(loaded.chosen, Chosen::Ids | Chosen::Stored(_))
         || tab != Tab::All
+        || given(query.parent.as_ref()).is_some()
         || given(query.status.as_ref()).is_some()
         || given(query.call_id.as_ref()).is_some();
     if by_id {
@@ -855,237 +1143,8 @@ fn timeline_url(
 }
 
 // ---------------------------------------------------------------------------
-// Texts that the window does not have
-// ---------------------------------------------------------------------------
-
-/// A run whose arguments (and error) the page shows.
-struct Wanted {
-    id: String,
-    call_id: String,
-    failed: bool,
-}
-
-impl Wanted {
-    fn of(run: &Run) -> Self {
-        Self {
-            id: run.id.clone(),
-            call_id: run.identity.call_id.clone(),
-            failed: run.state == RunState::Failed,
-        }
-    }
-}
-
-#[derive(Default)]
-struct Texts {
-    arguments: Arguments,
-    error: Option<String>,
-}
-
-async fn read_texts(app: &AppInstance, wanted: Vec<Wanted>) -> HashMap<String, Texts> {
-    stream::iter(wanted.into_iter().map(|run| async move {
-        let (arguments, error) = tokio::join!(read_arguments(app, &run.call_id), async {
-            if run.failed {
-                read_error(app, &run.id).await
-            } else {
-                None
-            }
-        });
-        (run.id, Texts { arguments, error })
-    }))
-    .buffered(PARALLEL)
-    .collect()
-    .await
-}
-
-async fn read_arguments(app: &AppInstance, call_id: &str) -> Arguments {
-    let problem = |reason: String| Arguments {
-        short: "not readable".to_owned(),
-        full: format!("The arguments could not be read: {reason}"),
-        values: Vec::new(),
-    };
-    let id = match call_id.parse::<CallId>() {
-        Ok(id) => id,
-        Err(error) => return problem(error.to_string()),
-    };
-    match app.state_backend.get_call(&id).await {
-        Ok(call) => overview::arguments(
-            &call.serialized_arguments,
-            app.config.argument_print_mode,
-            app.config.truncate_arguments_length,
-        ),
-        Err(error) => problem(error.to_string()),
-    }
-}
-
-/// The stored error, or why it could not be read; `None` when there is none.
-async fn read_error(app: &AppInstance, id: &str) -> Option<String> {
-    match app.state_backend.get_error(&InvocationId::from(id)).await {
-        Ok(error) => error.map(|error| error.to_string()),
-        Err(error) => Some(format!("The error could not be read: {error}")),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // One run at the right
 // ---------------------------------------------------------------------------
-
-/// The column at the right: a run, or why there is none.
-struct PanelPlace {
-    id: String,
-    close_url: String,
-    run: Option<RunPanel>,
-    problem: String,
-}
-
-struct RunPanel {
-    id: String,
-    id_short: String,
-    task: String,
-    task_id: String,
-    state: &'static str,
-    class: &'static str,
-    remark: Remark,
-    took: String,
-    /// Empty when it did not wait, or did not run.
-    waited: String,
-    ran: String,
-    attempts: String,
-    worker: Option<WorkerName>,
-    bars: Vec<Bar>,
-    from: String,
-    to: String,
-    history: Vec<HistoryLine>,
-    states: String,
-    earlier: usize,
-    arguments: Vec<(String, PayloadView)>,
-    /// In place of the arguments: there are none, they are hidden or not readable.
-    arguments_note: String,
-    result: Option<PayloadView>,
-    result_note: String,
-    error: Option<String>,
-    origin: OriginView,
-    workflow: Option<WorkflowName>,
-    family: Vec<FamilyLine>,
-    more_family: usize,
-    options: Option<Vec<(&'static str, String)>>,
-    /// The options that are not the usual ones.
-    option_words: String,
-    timeline_url: String,
-}
-
-/// A worker process as the panel names it.
-#[derive(Clone)]
-struct WorkerName {
-    /// `web-1 · 3826`
-    name: String,
-    title: String,
-    /// The id of its page and of its lane in the timeline; a client has none.
-    id: Option<String>,
-}
-
-impl WorkerName {
-    fn of_slot(window: &RunWindow, slot: &str) -> Self {
-        match window.worker_of_slot(slot) {
-            Some(worker) => Self {
-                name: worker.name(),
-                title: format!("{}, worker {}, slot {slot}", worker.name(), worker.id),
-                id: Some(worker.id.clone()),
-            },
-            None => Self {
-                name: words::id(slot),
-                title: format!("{slot}: no record of this worker"),
-                id: Some(slot.to_owned()),
-            },
-        }
-    }
-
-    /// Who submitted a run, when it is no worker of the window.
-    fn of_caller(context: &StoredRunnerContext) -> Self {
-        let name = format!("{} · {}", context.hostname, context.pid);
-        let is_client = context.runner_cls == EXTERNAL_RUNNER;
-        let worker = context
-            .parent_runner_id
-            .as_ref()
-            .unwrap_or(&context.runner_id);
-        Self {
-            title: if is_client {
-                format!("{name}, a client: {}", context.runner_id)
-            } else {
-                format!("{name}, worker {worker}, slot {}", context.runner_id)
-            },
-            id: (!is_client).then(|| worker.clone()),
-            name,
-        }
-    }
-}
-
-struct WorkflowName {
-    id: String,
-    id_short: String,
-    task: String,
-    task_id: String,
-    /// This run is the first one of it.
-    is_root: bool,
-}
-
-/// What started the run. At most one of the four is given.
-#[derive(Default)]
-struct OriginView {
-    parent: Option<ParentView>,
-    /// Ids of the runs before a step, with their short form.
-    steps: Vec<(String, String)>,
-    more_steps: usize,
-    trigger: Option<TriggerView>,
-    client: Option<WorkerName>,
-}
-
-struct ParentView {
-    id: String,
-    id_short: String,
-    /// Its task, state and class, when it is still stored.
-    known: Option<(String, &'static str, &'static str)>,
-}
-
-struct TriggerView {
-    url: String,
-    id: String,
-    id_short: String,
-    /// Events and runs that met its conditions, with their short form.
-    events: Vec<(String, String)>,
-    runs: Vec<(String, String)>,
-}
-
-struct HistoryLine {
-    word: &'static str,
-    class: &'static str,
-    /// The stored name.
-    stored: String,
-    /// `08:26:28`, its milliseconds `.884`, and the whole time.
-    at: String,
-    ms: String,
-    at_full: String,
-    lasted: String,
-    /// Percent of the longest one.
-    width: String,
-    worker: Option<WorkerName>,
-    slot: String,
-    /// Why it got the state; empty when nothing is known.
-    reason: String,
-    /// The reason says nothing new: a narrow panel leaves it out.
-    plain: bool,
-}
-
-struct FamilyLine {
-    id: String,
-    /// 0 for the parent, 1 for its children, 2 for the children of this run.
-    depth: usize,
-    this: bool,
-    task: String,
-    arguments: Arguments,
-    state: &'static str,
-    class: &'static str,
-    took: String,
-}
 
 #[derive(Template)]
 #[template(path = "invocations/partials/run_panel.html")]
@@ -1100,480 +1159,13 @@ async fn panel(
     Query(query): Query<RunListQuery>,
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
-    let panel = load_panel(&state, &app, &query, &inv_id).await;
+    let panel = load_panel(&state, &app, &inv_id, query.list_url()).await;
     let status = if panel.run.is_some() {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
     };
     Ok((status, HtmlTemplate(PanelTemplate { panel })))
-}
-
-async fn load_panel(
-    state: &AppState,
-    app: &AppInstance,
-    query: &RunListQuery,
-    id: &str,
-) -> PanelPlace {
-    let (run, problem) = match runs::load_run(state, app, &InvocationId::from(id)).await {
-        Ok(Some(window)) => (read_panel(state, app, &window, id).await, String::new()),
-        Ok(None) => (None, String::new()),
-        Err(error) => (None, format!("The run could not be read: {error}")),
-    };
-    PanelPlace {
-        id: id.to_owned(),
-        close_url: query.address(&[("page", query.page.map(|page| page.to_string()).as_deref())]),
-        problem: if run.is_none() && problem.is_empty() {
-            "There is no run with this id.".to_owned()
-        } else {
-            problem
-        },
-        run,
-    }
-}
-
-/// How long a run took, or how long ago it was submitted.
-fn took(run: &Run, window: &RunWindow) -> String {
-    let end = run.ended().unwrap_or(window.as_of());
-    words::duration(seconds_between(run.submitted, end))
-}
-
-/// The slot that wrote an entry, or the client.
-fn slot_of(entry: &InvocationHistory) -> Option<&str> {
-    let slot = entry.status_record.runner_id.as_ref();
-    slot.or(entry.runner_id.as_ref()).map(RunnerId::as_str)
-}
-
-/// The client or the older worker that submitted a run, when the window has no
-/// worker for it.
-async fn read_caller(
-    app: &AppInstance,
-    window: &RunWindow,
-    run: &Run,
-) -> Option<StoredRunnerContext> {
-    let slot = run.history.first().and_then(slot_of)?;
-    if window.worker_of_slot(slot).is_some() {
-        return None;
-    }
-    app.state_backend
-        .get_runner_context(slot)
-        .await
-        .ok()
-        .flatten()
-}
-
-/// The trigger run that started a run, with what met its conditions.
-async fn read_trigger(app: &AppInstance, run: &Run) -> Option<TriggerView> {
-    let query = TriggerRunQuery {
-        triggered_invocation_id: Some(InvocationId::from(run.id.as_str())),
-        // It is claimed right before it submits the run.
-        start: Some(run.submitted - Duration::minutes(10)),
-        end: Some(run.submitted + Duration::minutes(1)),
-        limit: Some(1),
-        ..TriggerRunQuery::default()
-    };
-    let store = app.trigger_store.as_ref()?;
-    let found = store.get_trigger_runs(&query).await.unwrap_or_default();
-    let trigger = found.into_iter().next()?;
-    let id = trigger.trigger_run_id.to_string();
-    let named = |ids: BTreeSet<String>| -> Vec<(String, String)> {
-        ids.into_iter()
-            .take(PANEL_FAMILY)
-            .map(|id| {
-                let short = words::id(&id);
-                (id, short)
-            })
-            .collect()
-    };
-    let events = trigger.participants.iter();
-    let events = events.filter_map(|participant| participant.event_id.clone());
-    let runs = trigger.participants.iter();
-    let runs = runs.filter_map(|participant| participant.source_invocation_id.as_ref());
-    Some(TriggerView {
-        url: format!("/trigger-runs/{}", path_part(&id)),
-        id_short: words::id(&id),
-        events: named(events.collect()),
-        runs: named(runs.map(ToString::to_string).collect()),
-        id,
-    })
-}
-
-/// What started the run. The trigger runs are only read when nothing else is known:
-/// a store may have to look through all of them.
-async fn read_origin(
-    app: &AppInstance,
-    run: &Run,
-    steps: StepsAround,
-    family: &[FamilyLine],
-    caller: Option<&WorkerName>,
-) -> OriginView {
-    if !steps.before.is_empty() {
-        return OriginView {
-            more_steps: steps.more_before,
-            steps: steps
-                .before
-                .into_iter()
-                .map(|id| {
-                    let short = words::id(&id);
-                    (id, short)
-                })
-                .collect(),
-            ..OriginView::default()
-        };
-    }
-    if let Some(parent) = &run.identity.parent {
-        let stored = family.iter().find(|line| line.id == *parent);
-        return OriginView {
-            parent: Some(ParentView {
-                id: parent.clone(),
-                id_short: words::id(parent),
-                known: stored.map(|line| (line.task.clone(), line.state, line.class)),
-            }),
-            ..OriginView::default()
-        };
-    }
-    if let Some(client) = caller.filter(|caller| caller.id.is_none()) {
-        return OriginView {
-            client: Some(client.clone()),
-            ..OriginView::default()
-        };
-    }
-    OriginView {
-        trigger: read_trigger(app, run).await,
-        ..OriginView::default()
-    }
-}
-
-async fn read_panel(
-    state: &AppState,
-    app: &AppInstance,
-    window: &RunWindow,
-    id: &str,
-) -> Option<RunPanel> {
-    let run = window.run(id)?;
-    let typed = InvocationId::from(id);
-    let failed = run.state == RunState::Failed;
-    let ((arguments, arguments_note), result, error, (family, more_family), steps, caller) = tokio::join!(
-        read_values(app, &run.identity.call_id),
-        app.state_backend.get_result(&typed),
-        async {
-            if failed {
-                read_error(app, id).await
-            } else {
-                None
-            }
-        },
-        read_family(state, app, run),
-        load_steps_around(app, &typed),
-        read_caller(app, window, run),
-    );
-    let caller = caller.as_ref().map(WorkerName::of_caller);
-    let before = steps.before.len() + steps.more_before;
-    let origin = read_origin(app, run, steps, &family, caller.as_ref()).await;
-    let (result, result_note) = match result {
-        Ok(Some(payload)) => (Some(PayloadView::of(&payload, PANEL_VALUE)), String::new()),
-        Ok(None) if run.state == RunState::Done => (None, "No result is stored.".to_owned()),
-        Ok(None) => (None, String::new()),
-        Err(error) => (None, format!("The result could not be read: {error}")),
-    };
-    let options = app.task_config(run.task_id());
-    let remark = Remark::of(run, window, options, error.as_deref());
-    let took = took(run, window);
-    let end = window.as_of();
-    let timeline = TimeWindow::fit_default(run.submitted, end);
-    let app_recoveries = app.config.max_invocation_recoveries;
-    let process = |slot: &str| window.slot_name(slot);
-    let facts = Facts {
-        worker: &process,
-        dead_after: app.config.runner_dead_after_seconds as f64,
-        origin: if before > 0 {
-            Origin::Steps(before)
-        } else if origin.parent.is_some() {
-            Origin::Run
-        } else if origin.client.is_some() {
-            Origin::Outside
-        } else {
-            Origin::Unknown
-        },
-        waiting: None,
-        config: options,
-        max_recoveries: options.and_then(|options| {
-            options
-                .max_recoveries
-                .or_else(|| (app_recoveries > 0).then_some(app_recoveries))
-        }),
-        result_size: result.as_ref().map(|result| result.size),
-        error_type: error
-            .as_deref()
-            .and_then(|error| error.split_once(": "))
-            .map(|(kind, _)| kind),
-    };
-    let some_time = |seconds: f64| {
-        if seconds < 0.001 {
-            String::new()
-        } else {
-            words::duration(seconds)
-        }
-    };
-    Some(RunPanel {
-        id: run.id.clone(),
-        id_short: words::id(&run.id),
-        task: run.task().to_owned(),
-        task_id: run.task_id().to_owned(),
-        state: run.state.word(),
-        class: run.state.class(),
-        // The whole error stands below.
-        remark: if failed { Remark::default() } else { remark },
-        took: if run.state.is_final() {
-            format!("took {took}")
-        } else {
-            format!("submitted {took} ago")
-        },
-        waited: some_time(run.waited()),
-        ran: some_time(run.ran()),
-        attempts: attempts_in_words(run.attempts, run.recovered),
-        // Nobody has a run that waits.
-        worker: run
-            .last_slot()
-            .filter(|_| !matches!(run.state, RunState::Waiting(_)))
-            .map(|slot| WorkerName::of_slot(window, slot)),
-        bars: table::bars(&run.segments, run.submitted, end),
-        from: words::clock_ms(run.submitted, end),
-        to: words::clock_ms(end, end),
-        history: history_lines(run, window, &facts, caller.as_ref()),
-        states: words::count(run.history.len(), "state", "states"),
-        earlier: run.history.len().saturating_sub(PANEL_HISTORY),
-        arguments,
-        arguments_note,
-        result,
-        result_note,
-        error,
-        origin,
-        workflow: run
-            .identity
-            .workflow
-            .as_ref()
-            .map(|(workflow, task)| WorkflowName {
-                id: workflow.clone(),
-                id_short: words::id(workflow),
-                task: words::task(task).to_owned(),
-                task_id: task.clone(),
-                is_root: *workflow == run.id,
-            }),
-        family,
-        more_family,
-        options: options.map(|options| option_list(options, &app.config)),
-        option_words: options
-            .map(option_words)
-            .filter(|words| words != "–")
-            .unwrap_or_else(|| "the usual ones".to_owned()),
-        timeline_url: MonitoringLink::new(MonitoringDestination::Timeline)
-            .with_scope(
-                MonitoringScope::default()
-                    .with_invocation(id)
-                    .with_time(timeline),
-            )
-            .with_selected_invocation(id)
-            .href(),
-    })
-}
-
-/// `5 attempts, 1 after a dead worker`; empty for a run that never ran.
-fn attempts_in_words(attempts: usize, recovered: usize) -> String {
-    match (attempts, recovered) {
-        (0, _) => String::new(),
-        (_, 0) => words::count(attempts, "attempt", "attempts"),
-        _ => format!(
-            "{}, {recovered} after a dead worker",
-            words::count(attempts, "attempt", "attempts")
-        ),
-    }
-}
-
-fn history_lines(
-    run: &Run,
-    window: &RunWindow,
-    facts: &Facts<'_>,
-    caller: Option<&WorkerName>,
-) -> Vec<HistoryLine> {
-    let time_of = |entry: &InvocationHistory| entry.status_record.timestamp;
-    let now = window.as_of();
-    let lasted: Vec<f64> = run
-        .history
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let next = run.history.get(index + 1).map_or(now, time_of);
-            seconds_between(time_of(entry), next).max(0.0)
-        })
-        .collect();
-    let longest = lasted.iter().copied().fold(0.0, f64::max);
-    let last = run.history.len().saturating_sub(1);
-    run.history
-        .iter()
-        .enumerate()
-        .skip(run.history.len().saturating_sub(PANEL_HISTORY))
-        .map(|(index, entry)| {
-            let status = entry.status_record.status;
-            // A workflow that sleeps has the stored status of a failed attempt.
-            let word = if why::is_wait(run, index, None) {
-                "Waiting"
-            } else {
-                words::status(status)
-            };
-            let ended = index == last && run.state.is_final();
-            let slot = slot_of(entry);
-            let worker = slot.map(|slot| match caller {
-                Some(caller) if index == 0 => caller.clone(),
-                _ => WorkerName::of_slot(window, slot),
-            });
-            let mut reason = table::state_reason(run, index, facts);
-            if index == 0 && facts.origin == Origin::Run {
-                // Its name stands under "What started it".
-                reason = reason.replacen("started by", "started by another run", 1);
-            }
-            HistoryLine {
-                word,
-                class: words::status_class(status),
-                stored: format!("{status:?}"),
-                at: words::clock(time_of(entry), now),
-                ms: time_of(entry).format("%.3f").to_string(),
-                at_full: full_time(time_of(entry)),
-                lasted: if ended {
-                    "end".to_owned()
-                } else {
-                    words::duration(lasted[index])
-                },
-                width: table::percent(if ended || longest <= 0.0 {
-                    0.0
-                } else {
-                    lasted[index] / longest * 100.0
-                }),
-                worker,
-                slot: slot.unwrap_or_default().to_owned(),
-                plain: says_nothing_new(status, &reason),
-                reason,
-            }
-        })
-        .collect()
-}
-
-/// Whether the state, its time and the other parts of the panel already say it.
-fn says_nothing_new(status: InvocationStatus, reason: &str) -> bool {
-    match status {
-        InvocationStatus::Registered | InvocationStatus::Success => true,
-        InvocationStatus::Pending => !reason.starts_with("waited"),
-        InvocationStatus::Running => !reason.contains(", "),
-        _ => reason.is_empty(),
-    }
-}
-
-/// The arguments one by one, or a note in their place.
-async fn read_values(app: &AppInstance, call_id: &str) -> (Vec<(String, PayloadView)>, String) {
-    let problem = |reason: String| {
-        let note = format!("The arguments could not be read: {reason}");
-        (Vec::new(), note)
-    };
-    let id = match call_id.parse::<CallId>() {
-        Ok(id) => id,
-        Err(error) => return problem(error.to_string()),
-    };
-    let arguments = match app.state_backend.get_call(&id).await {
-        Ok(call) => call.serialized_arguments,
-        Err(error) => return problem(error.to_string()),
-    };
-    if arguments.0.is_empty() {
-        return (Vec::new(), "none".to_owned());
-    }
-    let mode = app.config.argument_print_mode;
-    match mode {
-        ArgumentPrintMode::Full | ArgumentPrintMode::Truncated => (
-            arguments
-                .0
-                .iter()
-                .map(|(name, value)| (name.clone(), PayloadView::of(value, PANEL_VALUE)))
-                .collect(),
-            String::new(),
-        ),
-        // The app hides the values.
-        _ => (Vec::new(), arguments.display(mode, 0)),
-    }
-}
-
-/// The parent, its children around this run, and the children of this run.
-async fn read_family(state: &AppState, app: &AppInstance, run: &Run) -> (Vec<FamilyLine>, usize) {
-    let children_of = |id: InvocationId| async move {
-        app.state_backend
-            .get_child_invocations(&id)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, invocation_id = %id, "cannot read the children of a run");
-                Vec::new()
-            })
-    };
-    let this = InvocationId::from(run.id.as_str());
-    let parent = run.identity.parent.as_deref().map(InvocationId::from);
-    let (children, brothers) = tokio::join!(children_of(this.clone()), async {
-        match parent.clone() {
-            Some(parent) => children_of(parent).await,
-            None => Vec::new(),
-        }
-    });
-    if parent.is_none() && children.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let all = children.len() + brothers.iter().filter(|id| **id != this).count();
-    let brothers: Vec<InvocationId> = brothers
-        .into_iter()
-        .filter(|id| *id != this)
-        .take(PANEL_FAMILY)
-        .collect();
-    let children: HashSet<String> = children
-        .iter()
-        .take(PANEL_FAMILY)
-        .map(ToString::to_string)
-        .collect();
-    let more = all - brothers.len() - children.len();
-
-    let mut ids = vec![this];
-    ids.extend(parent);
-    ids.extend(brothers);
-    ids.extend(children.iter().map(|id| InvocationId::from(id.as_str())));
-    let window = match runs::load_ids(state, app, ids, None).await {
-        Ok(Some(window)) => window,
-        Ok(None) => return (Vec::new(), all),
-        Err(error) => {
-            tracing::warn!(%error, "cannot read the family of a run");
-            return (Vec::new(), all);
-        }
-    };
-    let mut texts = read_texts(app, window.runs.iter().map(Wanted::of).collect()).await;
-    let mut line = |member: &Run, depth: usize| FamilyLine {
-        id: member.id.clone(),
-        depth,
-        this: member.id == run.id,
-        task: member.task().to_owned(),
-        arguments: texts.remove(&member.id).unwrap_or_default().arguments,
-        state: member.state.word(),
-        class: member.state.class(),
-        took: took(member, &window),
-    };
-    // The window has them in the order of their submission.
-    let mut lines = Vec::new();
-    let parent_id = run.identity.parent.as_deref();
-    for member in &window.runs {
-        if Some(member.id.as_str()) == parent_id {
-            lines.insert(0, line(member, 0));
-        } else if member.id == run.id {
-            lines.push(line(member, 1));
-            for child in window.runs.iter().filter(|run| children.contains(&run.id)) {
-                lines.push(line(child, 2));
-            }
-        } else if !children.contains(&member.id) {
-            lines.push(line(member, 1));
-        }
-    }
-    (lines, more)
 }
 
 #[cfg(test)]
@@ -1625,6 +1217,47 @@ mod tests {
         assert_eq!(super::RunListQuery::default().lines_per_page(), 100);
     }
 
+    /// What a store cannot look for must not be left out in silence.
+    #[test]
+    fn a_store_is_asked_for_the_filters_that_it_knows() {
+        use InvocationStatus as S;
+        let of = |text: &str| query(text).stored_filter();
+        let (filter, is_all) = of("task_id=python%3A%3Ashop.pay&state=failed");
+        assert_eq!(filter.task.unwrap().to_string(), "python::shop.pay");
+        assert_eq!(
+            (filter.statuses, is_all),
+            (vec![S::Failed, S::Killed], true)
+        );
+        assert_eq!(of("status=Pending").0.statuses, [S::Pending]);
+        assert_eq!(of(""), (page::RunFilter::default(), true));
+        for text in [
+            "workflow_id=flow",
+            "parent=run",
+            "runner_ids=worker",
+            "state=recovered",
+            "state=failed&status=Pending",
+            "status=Running&status_mode=history",
+            "status=Bogus",
+            "task_id=nonsense",
+        ] {
+            assert!(!of(text).1, "{text}");
+        }
+    }
+
+    /// A time range or ids say which runs are meant; a place in all runs would not fit.
+    #[test]
+    fn a_place_counts_only_in_all_stored_runs() {
+        assert_eq!(query("after=5_a&task_id=x").place(), Some("5_a"));
+        for text in ["after=5_a&time_range=1h", "after=5_a&inv_ids=b", "after="] {
+            assert_eq!(query(text).place(), None, "{text}");
+        }
+        let children = query("parent=run").related_to();
+        assert_eq!(children, Some(RunsOf::Parent(InvocationId::from("run"))));
+        let members = query("workflow=flow").related_to();
+        assert_eq!(members, Some(RunsOf::Workflow(InvocationId::from("flow"))));
+        assert_eq!(query("parent=run&time_range=1h").related_to(), None);
+    }
+
     #[test]
     fn ids_are_read_with_commas_and_spaces_each_once() {
         let text = "b, a\nb\tc".to_owned();
@@ -1632,49 +1265,22 @@ mod tests {
         assert!(listed(Some(&" ,\n".to_owned())).is_empty());
     }
 
+    /// A store looks through so many runs for one page, and not through all.
     #[test]
-    fn attempts_name_the_dead_worker_and_plain_reasons_are_known() {
-        assert_eq!(attempts_in_words(0, 1), "");
-        assert_eq!(attempts_in_words(1, 0), "1 attempt");
-        assert_eq!(attempts_in_words(5, 1), "5 attempts, 1 after a dead worker");
-
-        use InvocationStatus as S;
-        assert!(says_nothing_new(S::Pending, "left queue media after 3 ms"));
-        assert!(!says_nothing_new(
-            S::Pending,
-            "waited 2 min for its rate limit"
-        ));
-        assert!(says_nothing_new(S::Running, "attempt 1"));
-        assert!(!says_nothing_new(
-            S::Running,
-            "attempt 1, cut off: its worker died"
-        ));
-        assert!(!says_nothing_new(
-            S::Failed,
-            "attempt 2 of 2 failed, none left"
-        ));
-    }
-
-    #[test]
-    fn a_caller_is_a_client_or_the_worker_above_its_slot() {
-        let mut context: StoredRunnerContext = serde_json::from_value(serde_json::json!({
-            "runner_cls": EXTERNAL_RUNNER,
-            "runner_id": "slot-1",
-            "pid": 4711,
-            "hostname": "web-1",
-            "thread_id": 1,
-            "started_at": "2026-01-01T12:00:00Z",
-            "parent_runner_id": null,
-            "parent_runner_cls": null,
-        }))
-        .unwrap();
-        let client = WorkerName::of_caller(&context);
-        assert_eq!(client.name, "web-1 · 4711");
-        assert!(client.id.is_none());
-        context.runner_cls = "PythonWorker".to_owned();
-        context.parent_runner_id = Some("worker-1".to_owned());
-        let worker = WorkerName::of_caller(&context);
-        assert_eq!(worker.id.as_deref(), Some("worker-1"));
+    fn an_empty_page_says_when_the_store_has_not_seen_all() {
+        let asked = TimeRange::parse(&RangeParams::default(), Utc::now());
+        let words = |stopped: bool| {
+            let stored = StoredRuns {
+                all: Count::Exact(0),
+                by_status: None,
+                is_filtered: true,
+                stopped,
+            };
+            let loaded = chosen(None, &asked, false, Chosen::Stored(stored));
+            empty_words(&loaded, 0, Tab::All, true)
+        };
+        assert_eq!(words(false), "No older run with these filters is stored.");
+        assert!(words(true).ends_with("and stopped."), "{}", words(true));
     }
 
     #[test]

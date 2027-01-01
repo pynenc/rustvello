@@ -1,23 +1,30 @@
 //! The queues: how many runs wait in each, and those that wait for a rate limit.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use askama::Template;
 use axum::extract::State;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Redirect};
 use axum::Router;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use futures_util::future::join_all;
+use rustvello_core::page::Count;
 use rustvello_proto::config::QueueSelectionStrategy;
 
+use crate::health::within;
 use crate::routes::calls::full_time;
 use crate::routes::rate_limits::{load_waiting_tasks, WaitingTasks};
 use crate::runs::{self, words, RangeParams, Run, RunWindow, TimeRange, WaitReason, WorkerState};
 use crate::state::AppState;
-use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
+use crate::util::view_helpers::{get_active_app, not_done, AppResult, HtmlTemplate};
+use crate::view::count_words;
 use crate::AppInstance;
 
 /// Tasks named in the line of a queue; the others are only counted.
 const SHOWN_TASKS: usize = 4;
+/// How long the page waits for a broker: many count the entries of a queue one by one.
+const COUNT_PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Template)]
 #[template(path = "broker/overview.html")]
@@ -38,7 +45,7 @@ struct OldestRun {
     task: String,
     task_id: String,
     since_full: String,
-    lasts: String,
+    since: DateTime<Utc>,
 }
 
 struct TaskLink {
@@ -48,14 +55,16 @@ struct TaskLink {
 
 struct QueueRow {
     name: String,
-    /// The count, or a dash when the broker did not answer.
+    /// The count, `500+` when it did not come to its end, or a dash when nothing is known.
     waiting: String,
     /// Of the fullest queue.
-    percent: usize,
+    percent: u64,
     consumed: bool,
     /// Runs wait in it and no worker takes them.
     stuck: bool,
     oldest: Option<OldestRun>,
+    /// How long the first in line waits; also when only the broker knows it.
+    lasts: Option<String>,
     tasks: Vec<TaskLink>,
     more_tasks: usize,
     all_tasks: String,
@@ -110,16 +119,13 @@ pub fn router() -> Router<AppState> {
 async fn overview(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let rate_waiting = load_waiting_tasks(&app).await;
-    let (fact, view) = tokio::join!(
-        count_all(&app),
-        read_queues(&state, &app, rate_waiting.as_ref())
-    );
+    let view = read_queues(&state, &app, rate_waiting.as_ref()).await;
     Ok(HtmlTemplate(BrokerOverviewTemplate {
         app_id: app.app_id.clone(),
         app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "broker",
         read_only: state.read_only(),
-        fact,
+        fact: format!("{} in the queues", view.head),
         view,
         rate_waiting,
     }))
@@ -128,7 +134,9 @@ async fn overview(State(state): State<AppState>) -> AppResult<impl IntoResponse>
 /// Only the counts, as a part of a page.
 async fn refresh(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
-    let (fact, rate_waiting) = tokio::join!(count_all(&app), load_waiting_tasks(&app));
+    let (counts, rate_waiting) = tokio::join!(count_queues(&app), load_waiting_tasks(&app));
+    let counts: Vec<Option<Count>> = counts.into_iter().map(Result::ok).collect();
+    let fact = format!("{} in the queues", wait_words(all_of(&counts)));
     Ok(HtmlTemplate(BrokerInfoPartial { fact, rate_waiting }))
 }
 
@@ -140,51 +148,52 @@ async fn queue_preview(State(state): State<AppState>) -> AppResult<impl IntoResp
     Ok(HtmlTemplate(QueueContentPartial { view, rate_waiting }))
 }
 
-fn wait_words(count: usize) -> String {
+/// `11 runs wait`; with a number that is not whole, `500+ runs wait`.
+fn wait_words(count: Option<Count>) -> String {
     match count {
-        0 => "no run waits".to_owned(),
-        1 => "1 run waits".to_owned(),
-        _ => format!("{count} runs wait"),
+        None => "an unknown number of runs waits".to_owned(),
+        Some(Count::Exact(0)) => "no run waits".to_owned(),
+        Some(Count::Exact(1)) => "1 run waits".to_owned(),
+        Some(count) => format!("{} runs wait", count_words(count)),
     }
 }
 
-async fn count_all(app: &AppInstance) -> String {
-    match app.broker.count_invocations(None).await {
-        Ok(count) => format!("{} in the queues", wait_words(count)),
-        Err(error) => {
-            tracing::warn!(%error, "cannot count the runs in the queues");
-            "the queues could not be read".to_owned()
-        }
+/// The runs in all queues. `None` when nobody knows of any, and not every queue was counted.
+fn all_of(counts: &[Option<Count>]) -> Option<Count> {
+    let known: u64 = counts.iter().flatten().map(|count| count.number()).sum();
+    let is_whole = counts
+        .iter()
+        .all(|count| matches!(count, Some(Count::Exact(_))));
+    match known {
+        _ if is_whole => Some(Count::Exact(known)),
+        0 => None,
+        _ => Some(Count::AtLeast(known)),
     }
 }
 
-/// Counts the runs in the configured queues. It takes none and changes no order.
+/// How many runs each of the configured queues has, or why that is not known. It takes none
+/// and changes no order.
+async fn count_queues(app: &AppInstance) -> Vec<Result<Count, String>> {
+    let counts = app.config.broker_queues.iter().map(|name| async move {
+        let names = std::slice::from_ref(name);
+        let count = app.broker.count_invocations_in_queues(names, None);
+        let count = within(COUNT_PATIENCE, count).await;
+        count.map(|count| Count::Exact(count as u64))
+    });
+    join_all(counts).await
+}
+
+/// The configured queues with what is known about them.
 async fn read_queues(
     state: &AppState,
     app: &AppInstance,
     rate_waiting: Option<&WaitingTasks>,
 ) -> QueuesView {
-    let mut counts: Vec<Option<usize>> = Vec::with_capacity(app.config.broker_queues.len());
-    let mut notes = Vec::new();
-    for name in &app.config.broker_queues {
-        let count = app
-            .broker
-            .count_invocations_in_queues(std::slice::from_ref(name), None)
-            .await;
-        counts.push(match count {
-            Ok(count) => Some(count),
-            Err(error) => {
-                notes.push(format!("The queue {name} could not be read: {error}"));
-                None
-            }
-        });
-    }
-    let fullest = counts.iter().flatten().copied().max().unwrap_or(0);
-    let total = counts.iter().flatten().sum::<usize>();
-
     // The same runs as on the overview: also the open ones that are older.
     let range = TimeRange::parse(&RangeParams::default(), Utc::now());
-    let window = match runs::load(state, app, &range).await {
+    let (counted, window) = tokio::join!(count_queues(app), runs::load(state, app, &range));
+    let mut notes = Vec::new();
+    let window = match window {
         Ok(window) => Some(window),
         Err(error) => {
             notes.push(format!(
@@ -193,7 +202,46 @@ async fn read_queues(
             None
         }
     };
-    let mut oldest = window.as_ref().map(oldest_by_queue).unwrap_or_default();
+    let waiting = window.as_ref().map(waiting_by_queue).unwrap_or_default();
+    let mut counts: Vec<Option<Count>> = Vec::with_capacity(counted.len());
+    for (name, count) in app.config.broker_queues.iter().zip(counted) {
+        counts.push(match count {
+            Ok(count) => Some(count),
+            // So many wait for sure: the page has read them.
+            Err(why) => {
+                notes.push(format!(
+                    "The runs in the queue {name} were not counted: {why}."
+                ));
+                let known = waiting.get(name.as_str()).map(|runs| runs.len() as u64);
+                known.map(Count::AtLeast)
+            }
+        });
+    }
+    let number = |count: Option<Count>| count.map_or(0, Count::number);
+    let fullest = counts.iter().copied().map(number).max().unwrap_or(0);
+
+    // With too many open runs the window has the newest ones: then only the broker knows.
+    let whole = window.as_ref().filter(|window| window.more_open == 0);
+    let mut oldest = whole.map(|_| oldest_by_queue(&waiting)).unwrap_or_default();
+    let mut ages: HashMap<String, String> = HashMap::new();
+    for (name, count) in app.config.broker_queues.iter().zip(&counts) {
+        if number(*count) == 0 {
+            continue;
+        }
+        let seconds = match (oldest.get(name), &whole) {
+            (Some(run), Some(window)) => words::seconds_between(run.since, window.as_of()),
+            (_, Some(_)) => continue,
+            (_, None) => match within(COUNT_PATIENCE, app.broker.oldest_waiting(name)).await {
+                Ok(Some(age)) if !age.is_zero() => age.as_secs_f64(),
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, queue = %name, "cannot read how long runs wait");
+                    break;
+                }
+            },
+        };
+        ages.insert(name.clone(), words::duration(seconds));
+    }
     let workers = window.as_ref().map(workers_that_answer);
 
     let taken = if app.config.runner_queues.is_empty() {
@@ -201,6 +249,7 @@ async fn read_queues(
     } else {
         &app.config.runner_queues
     };
+    let head = wait_words(all_of(&counts));
     let queues = app
         .config
         .broker_queues
@@ -208,15 +257,16 @@ async fn read_queues(
         .zip(counts)
         .map(|(name, count)| {
             let consumed = taken.contains(name);
-            let some_wait = count.is_some_and(|count| count > 0);
+            let some_wait = number(count) > 0;
             let (tasks, more_tasks, all_tasks) = tasks_of(app, name);
             QueueRow {
                 name: name.clone(),
-                waiting: count.map_or_else(|| "–".to_owned(), |count| count.to_string()),
-                percent: share(count.unwrap_or(0), fullest),
+                waiting: count.map_or_else(|| "–".to_owned(), count_words),
+                percent: share(number(count), fullest),
                 consumed,
                 stuck: some_wait && !consumed,
                 oldest: oldest.remove(name).filter(|_| some_wait),
+                lasts: ages.remove(name),
                 tasks,
                 more_tasks,
                 all_tasks,
@@ -226,7 +276,7 @@ async fn read_queues(
 
     QueuesView {
         queues,
-        head: wait_words(total),
+        head,
         no_worker: workers == Some(0),
         workers: workers.map(|count| match count {
             0 => "no worker answers".to_owned(),
@@ -247,28 +297,31 @@ async fn read_queues(
     }
 }
 
-/// The run that waits longest in each queue, by the name of the queue.
-fn oldest_by_queue(window: &RunWindow) -> HashMap<String, OldestRun> {
-    let mut oldest: HashMap<&str, &Run> = HashMap::new();
+/// The runs of the window that wait in a queue, by the name of the queue.
+fn waiting_by_queue(window: &RunWindow) -> HashMap<&str, Vec<&Run>> {
+    let mut waiting: HashMap<&str, Vec<&Run>> = HashMap::new();
     for (run, reason) in window.waiting() {
         if let WaitReason::Queue(queue) = reason {
-            let first = oldest.entry(queue.as_str()).or_insert(run);
-            if run.since < first.since {
-                *first = run;
-            }
+            waiting.entry(queue.as_str()).or_default().push(run);
         }
     }
-    oldest
-        .into_iter()
-        .map(|(queue, run)| {
+    waiting
+}
+
+/// The run that waits longest in each queue.
+fn oldest_by_queue(waiting: &HashMap<&str, Vec<&Run>>) -> HashMap<String, OldestRun> {
+    waiting
+        .iter()
+        .filter_map(|(queue, runs)| {
+            let run = runs.iter().min_by_key(|run| run.since)?;
             let row = OldestRun {
                 id: run.id.clone(),
                 task: run.task().to_owned(),
                 task_id: run.task_id().to_owned(),
                 since_full: full_time(run.since),
-                lasts: words::duration(words::seconds_between(run.since, window.as_of())),
+                since: run.since,
             };
-            (queue.to_owned(), row)
+            Some(((*queue).to_owned(), row))
         })
         .collect()
 }
@@ -317,14 +370,36 @@ fn rate_rows(waiting: &WaitingTasks) -> Vec<RateRow> {
         .collect()
 }
 
-fn share(part: usize, whole: usize) -> usize {
+fn share(part: u64, whole: u64) -> u64 {
     part.saturating_mul(100) / whole.max(1)
 }
 
-async fn purge(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+async fn purge(State(state): State<AppState>) -> AppResult<Redirect> {
     let app = get_active_app(&state)?;
-    if let Err(e) = app.broker.purge(None).await {
-        tracing::error!(error = %e, "broker purge failed");
+    let purged = app.broker.purge(None).await;
+    purged.map_err(|error| not_done("Not all queues were purged", &error))?;
+    Ok(Redirect::to("/broker"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queue_that_was_not_counted_leaves_the_sum_open() {
+        use Count::{AtLeast, Exact};
+        for (counts, words) in [
+            (vec![], "no run waits"),
+            (vec![Some(Exact(0)), Some(Exact(1))], "1 run waits"),
+            (vec![Some(Exact(1_000)), Some(Exact(1))], "1,001 runs wait"),
+            (vec![Some(Exact(2)), None], "2+ runs wait"),
+            (vec![Some(Exact(2)), Some(AtLeast(3))], "5+ runs wait"),
+            (
+                vec![Some(Exact(0)), None],
+                "an unknown number of runs waits",
+            ),
+        ] {
+            assert_eq!(wait_words(all_of(&counts)), words, "{counts:?}");
+        }
     }
-    Ok(axum::response::Redirect::to("/broker"))
 }

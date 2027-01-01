@@ -10,6 +10,7 @@
   </div>
 
   {% if let Some(words) = swept %}<p class="note" role="status">{{ words }}</p>{% endif %}
+  {% if uncounted %}<p class="note">The store did not count its payloads in time, so their number and size are missing here.</p>{% endif %}
 
   <div class="tiles sys-tiles">
     {% for tile in tiles %}
@@ -28,7 +29,7 @@
     <h2>Clean up <span class="q">the workers do it too, when they delete old runs</span></h2>
     <div class="sys-act">
       <p>Deletes the payloads that no run holds and that nobody used for {{ sweep_grace }}.</p>
-      <form method="post" action="/payloads/sweep"><button class="bt" type="submit">Sweep now</button></form>
+      <form method="post" action="/payloads/sweep?app={{ app_id|urlencode_strict }}"><button class="bt" type="submit">Sweep now</button></form>
     </div>
   </section>
 
@@ -36,7 +37,7 @@
     <summary>Danger zone <span class="q">delete every payload</span></summary>
     <div class="sys-act">
       <p>Permanently deletes every stored payload: large arguments, results, carries and workflow data. Runs that refer to them can no longer be read or run.</p>
-      <form method="post" action="/payloads/purge" onsubmit="return confirm('This will delete every stored payload. This operation cannot be undone! Continue?')">
+      <form method="post" action="/payloads/purge?app={{ app_id|urlencode_strict }}" onsubmit="return confirm('This will delete every stored payload. This operation cannot be undone! Continue?')">
         <button class="bt danger" type="submit">Purge payloads</button>
       </form>
     </div>

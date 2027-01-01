@@ -10,7 +10,9 @@
     <a class="bt" href="/payloads">Payloads</a>
   </div>
 
-  {% if counts.is_empty() %}
+  {% if uncounted %}
+  <p class="note">{{ backend_name }} did not count in time what it holds, so its numbers are missing here. The <a href="/orchestrator">orchestrator</a> has the number of runs by status.</p>
+  {% else if counts.is_empty() %}
   <p class="note">{{ backend_name }} does not count what it holds. The <a href="/orchestrator">orchestrator</a> has the number of runs by status.</p>
   {% else %}
   <div class="tiles sys-tiles sys-small">
@@ -35,7 +37,7 @@
     <summary>Danger zone <span class="q">delete everything this backend holds</span></summary>
     <div class="sys-act">
       <p>Permanently deletes all runs with their history and results, and the records of the workers.</p>
-      <form method="post" action="/state-backend/purge" onsubmit="return confirm('This will purge all state data in the backend. This operation cannot be undone! Continue?')">
+      <form method="post" action="/state-backend/purge?app={{ app_id|urlencode_strict }}" onsubmit="return confirm('This will purge all state data in the backend. This operation cannot be undone! Continue?')">
         <button class="bt danger" type="submit">Purge state backend</button>
       </form>
     </div>

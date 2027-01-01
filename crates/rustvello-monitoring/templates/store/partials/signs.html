@@ -1,0 +1,2 @@
+{# What happened, on one track. Needs `signs`: a list of `store_view::Sign`. #}
+{% for sign in signs %}<a class="ev ev-store {{ sign.class }}" href="#{{ sign.key }}" style="left:{{ sign.at }}%" title="{{ sign.title }}" data-at="{{ sign.at }}" data-long="{{ sign.long }}" data-short="{{ sign.short }}" data-keys="{{ sign.keys }}" draggable="false">{{ sign.short }}</a>{% endfor %}

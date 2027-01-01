@@ -12,10 +12,15 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# Compiles `make store-demo`: a Celler store whose disks make trouble on command.
+store-demo = ["rustvello/celler-trouble"]
+# Compiles `make monitoring-load`: a day of work on the dashboard, to look at.
+demo = []
+
 [dependencies]
 rustvello-core = { workspace = true }
 rustvello-proto = { workspace = true }
-async-trait = { workspace = true }
 axum = "0.8"
 askama = "0.16.1"
 tokio = { workspace = true }
@@ -25,23 +30,38 @@ mime_guess = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
+croner = { workspace = true }
 futures-util = { workspace = true }
 tracing = { workspace = true }
 regex = "1.13.1"
 url = "2"
 
 [dev-dependencies]
+async-trait = { workspace = true }
 rustvello = { workspace = true, features = ["mem", "rayon", "sqlite"] }
 rustvello-core = { workspace = true }
 rustvello-mem = { workspace = true }
 rustvello-proto = { workspace = true }
+rustvello-test-suite = { workspace = true }
 reqwest = { version = "0.13.5", features = ["json", "form"] }
 regex = "1.13.1"
 tokio = { workspace = true, features = ["test-util", "macros", "net", "signal"] }
+tower = { version = "0.5.3", features = ["util"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true }
 chrono = { workspace = true }
 tempfile = { workspace = true }
+
+# Programs for a person to look at. A plain `cargo test` does not build them.
+[[test]]
+name = "monitoring_load"
+path = "tests/monitoring_load.rs"
+required-features = ["demo"]
+
+[[test]]
+name = "store_trouble_demo"
+path = "tests/store_trouble_demo.rs"
+required-features = ["store-demo"]
 
 [lints]
 workspace = true

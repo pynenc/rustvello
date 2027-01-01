@@ -1,23 +1,34 @@
 //! Payload store views: where large arguments and results are kept.
 //!
-//! Lists and details show only a preview (size, digest); the full text of a
-//! stored value is loaded only by `GET /payloads/{digest}`.
+//! Lists and details show only a preview (size, digest); the text of a stored value is
+//! loaded only by `GET /payloads/{digest}`, and more than [`SHOWN`] of it only by
+//! `GET /payloads/{digest}?whole=true`.
+
+use std::convert::Infallible;
+use std::sync::Arc;
 
 use askama::Template;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::Router;
+use futures_util::{stream, Stream};
 use serde::Deserialize;
 
 use rustvello_proto::payload::{human_size, Payload};
 
 use crate::routes::runners::Setting;
-use crate::routes::state_backend::stat_words;
+use crate::routes::state_backend::{stat_words, stats_in_time};
 use crate::runs::overview::length;
 use crate::state::AppState;
 use crate::util::formatting::thousands;
-use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
+use crate::util::view_helpers::{get_active_app, not_done, AppResult, HtmlTemplate};
+
+/// Bytes of a value that a browser shows. A larger one is a download.
+const SHOWN: usize = 1 << 20;
+/// Bytes of a download that are copied at a time.
+const PART: usize = 64 << 10;
 
 /// A number of the store, with a line about it.
 struct Tile {
@@ -33,6 +44,8 @@ struct PayloadsOverviewTemplate {
     app_ids: Vec<String>,
     nav_path: &'static str,
     tiles: Vec<Tile>,
+    /// The store did not count what it holds in time.
+    uncounted: bool,
     facts: Vec<Setting>,
     inline_threshold: String,
     sweep_grace: String,
@@ -63,7 +76,9 @@ async fn overview(
     let config = payloads.config();
     let inline_threshold = human_size(config.inline_threshold as u64);
     let sweep_grace = length(config.sweep_grace_secs as f64);
-    let mut tiles = store_tiles(&payloads.usage_stats().await);
+    let stats = stats_in_time(payloads.usage_stats()).await;
+    let uncounted = stats.is_none();
+    let mut tiles = store_tiles(&stats.unwrap_or_default());
     tiles.push(Tile {
         label: "Kept here from".to_owned(),
         value: inline_threshold.clone(),
@@ -79,6 +94,7 @@ async fn overview(
         app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "payloads",
         tiles,
+        uncounted,
         facts: vec![
             ("Store", payloads.backend_name().to_owned(), "payload store"),
             (
@@ -149,32 +165,32 @@ fn store_tiles(stats: &[(&'static str, String)]) -> Vec<Tile> {
         .collect()
 }
 
-async fn purge(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+async fn purge(State(state): State<AppState>) -> AppResult<Redirect> {
     let app = get_active_app(&state)?;
-    if let Err(e) = app.payloads.purge().await {
-        tracing::error!(error = %e, "payload store purge failed");
-    }
-    Ok(axum::response::Redirect::to("/payloads"))
+    let purged = app.payloads.purge().await;
+    purged.map_err(|error| not_done("The payloads were not purged, or not all of them", &error))?;
+    Ok(Redirect::to("/payloads"))
 }
 
-async fn sweep(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+async fn sweep(State(state): State<AppState>) -> AppResult<Redirect> {
     let app = get_active_app(&state)?;
-    let swept = match app.payloads.sweep().await {
-        Ok(count) => count,
-        Err(e) => {
-            tracing::error!(error = %e, "payload store sweep failed");
-            0
-        }
-    };
-    Ok(axum::response::Redirect::to(&format!(
-        "/payloads?swept={swept}"
-    )))
+    let swept = app.payloads.sweep().await;
+    let swept = swept.map_err(|error| not_done("The sweep did not come to its end", &error))?;
+    Ok(Redirect::to(&format!("/payloads?swept={swept}")))
 }
 
-/// The full text of one stored value, as `text/plain`.
+#[derive(Debug, Deserialize)]
+struct ContentQuery {
+    #[serde(default)]
+    whole: bool,
+}
+
+/// The text of one stored value, as `text/plain`: the first [`SHOWN`] bytes, or all of
+/// it as a download.
 async fn content(
     State(state): State<AppState>,
     Path(digest): Path<String>,
+    Query(query): Query<ContentQuery>,
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let meta = match app.payloads.meta(&digest).await {
@@ -192,16 +208,61 @@ async fn content(
     // client stored under its own key (pynenc's client data) is read by key.
     let is_digest = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
     let text = if is_digest {
-        app.payloads.open(&Payload::Stored(meta)).await
+        app.payloads.open_shared(&Payload::Stored(meta)).await
     } else {
-        app.payloads.get_keyed(&digest).await
+        app.payloads.get_keyed(&digest).await.map(Arc::<str>::from)
     };
     match text {
+        Ok(text) if query.whole => Ok(download(text)),
         Ok(text) => {
-            Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
+            let link = format!("{}?whole=true", payload_link(&digest));
+            let shown = beginning(&text, SHOWN, &link);
+            Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], shown).into_response())
         }
         Err(e) => Ok((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
     }
+}
+
+/// `text`, or its first `most` bytes and a last line that says where all of it is.
+fn beginning(text: &str, most: usize, link: &str) -> String {
+    if text.len() <= most {
+        return text.to_owned();
+    }
+    let mut end = most;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n\n[Cut here: these are the first {} of {}. Download all of it from {link}]\n",
+        &text[..end],
+        human_size(end as u64),
+        human_size(text.len() as u64),
+    )
+}
+
+fn download(text: Arc<str>) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
+        (header::CONTENT_LENGTH, text.len().to_string()),
+        (
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"payload.txt\"".to_owned(),
+        ),
+    ];
+    (headers, Body::from_stream(parts(text))).into_response()
+}
+
+/// The bytes of `text`, some at a time: a second whole copy is never in memory.
+fn parts(text: Arc<str>) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    stream::unfold((text, 0_usize), |(text, from)| async move {
+        let rest = text
+            .as_bytes()
+            .get(from..)
+            .filter(|rest| !rest.is_empty())?;
+        let part = Bytes::copy_from_slice(&rest[..rest.len().min(PART)]);
+        let next = from + part.len();
+        Some((Ok(part), (text, next)))
+    })
 }
 
 /// How a payload appears in a page: inline text as is, a stored one as a
@@ -257,7 +318,27 @@ pub fn payload_json(payload: &Payload) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_large_value_is_cut_and_says_where_all_of_it_is() {
+        let text = "aé".repeat(PART);
+        assert_eq!(beginning("whole", 5, "/x"), "whole");
+        // The cut would be inside of a letter.
+        let cut = beginning(&text, 5, "/payloads/1?whole=true");
+        assert!(
+            cut.starts_with("aéa\n\n[Cut here: these are the first 4 B of "),
+            "{cut}"
+        );
+        assert!(cut.contains("from /payloads/1?whole=true]"));
+
+        let parts: Vec<_> = parts(Arc::from(text.as_str())).collect().await;
+        assert_eq!(parts.len(), 3);
+        let bytes: Vec<u8> = parts.into_iter().flat_map(Result::unwrap).collect();
+        assert_eq!(bytes, text.as_bytes());
+    }
 
     #[test]
     fn the_store_is_told_in_sizes_a_person_reads() {

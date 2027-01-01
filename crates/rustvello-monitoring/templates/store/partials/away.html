@@ -1,0 +1,12 @@
+{# While the diary does not come: what each keeper says when it is asked itself. Needs
+   `away`. #}
+<p class="note" role="status">The diary of the store could not be read: {{ away.why }}. This page asks again every 5 s.{% if !away.own.keepers.is_empty() %} Below is what each keeper says of itself now.{% endif %}</p>
+<section class="cd sv-now" aria-label="What the keepers say of themselves">
+  <p class="sv-say"><span class="pill sv-pill {{ away.own.risk_class }}"><i class="sv-risk {{ away.own.risk_class }}"></i>{{ away.own.risk }}</span> <span>{{ away.own.sentence }}</span></p>
+  {% for keeper in away.own.keepers %}
+  <div class="sv-own" data-keeper="{{ keeper.name }}">
+    <p><b title="{{ keeper.name }}">{{ keeper.short }}</b> <span class="q">{{ keeper.role }}</span>{% if keeper.says.is_empty() %} says that all is well{% endif %}</p>
+    {% if !keeper.says.is_empty() %}{% let says = keeper.says %}{% include "store/partials/says.html" %}{% endif %}
+  </div>
+  {% endfor %}
+</section>

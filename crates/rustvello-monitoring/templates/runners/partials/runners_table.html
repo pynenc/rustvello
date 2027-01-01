@@ -38,6 +38,7 @@
         <td></td>
       </tr>
       {% endfor %}
+      {% if worker.more_slots > 0 %}<tr class="wk-slot"{% if !worker.open %} hidden{% endif %}><td colspan="8" class="q">{{ worker.more_slots }} more slots are on <a href="/runners/{{ worker.id }}">the page of this worker</a>.</td><td class="c-kind"></td><td class="c-started"></td></tr>{% endif %}
     </tbody>
     {% endfor %}
   </table>

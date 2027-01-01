@@ -3,6 +3,7 @@
 use askama::Template;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
+use rustvello_core::error::RustvelloError;
 
 use super::escape::xml_escape;
 use crate::state::AppState;
@@ -41,6 +42,13 @@ pub fn render_error(status: StatusCode, message: &str) -> axum::response::Respon
         )),
     )
         .into_response()
+}
+
+/// The answer when a button did not do all of its work. The page that it leads to would
+/// look as if it had.
+pub fn not_done(what: &str, error: &RustvelloError) -> axum::response::Response {
+    tracing::error!(%error, "{what}");
+    render_error(StatusCode::SERVICE_UNAVAILABLE, &format!("{what}: {error}"))
 }
 
 /// Get the active app instance, returning an error response on failure.

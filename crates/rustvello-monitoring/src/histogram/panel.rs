@@ -823,7 +823,7 @@ pub(super) fn elapsed_marks(span: Duration) -> Vec<TimeMark> {
         .collect()
 }
 
-fn exact_statuses(selected: &BTreeSet<HistogramCategory>) -> String {
+pub(super) fn exact_statuses(selected: &BTreeSet<HistogramCategory>) -> String {
     let mut statuses = Vec::new();
     if selected.contains(&HistogramCategory::Registered) {
         statuses.extend(["Registered", "Rerouted", "ConcurrencyControlled"]);

@@ -11,6 +11,8 @@ use crate::runs::words;
 use crate::util::escape::xml_escape;
 use crate::util::formatting::truncate_chars;
 use crate::util::status_colors;
+use crate::view::count_words;
+use rustvello_core::page::Count;
 use rustvello_proto::status::InvocationStatus;
 
 const CARD_W: f64 = 236.0;
@@ -81,7 +83,7 @@ fn place_run<'a>(
     for child in &node.children {
         place_run(child, Some(index), depth + 1, row, placed);
     }
-    if node.hidden > 0 {
+    if node.hidden.number() > 0 {
         // Under the last child, or beside a run that shows no child.
         let beside = node.children.is_empty();
         placed[index].more_y = Some(if beside {
@@ -214,15 +216,19 @@ fn short_state(status: InvocationStatus) -> &'static str {
 
 /// The button that loads more children.
 fn more(out: &mut String, node: &FamilyTreeNode, x: f64, y: f64) {
-    let hidden = words::count(node.hidden, "run", "runs");
+    let count = count_words(node.hidden);
+    let runs = if node.hidden == Count::Exact(1) {
+        "run"
+    } else {
+        "runs"
+    };
     let _ = write!(
         out,
         "<g class=\"ft-load-more\" data-expand-id=\"{id}\" role=\"button\" tabindex=\"0\">\
-         <title>Show more of the {hidden} that this run started and that are not here</title>\
+         <title>Show more of the {count} {runs} that this run started and that are not here</title>\
          <rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{MORE_W}\" height=\"{MORE_H}\" rx=\"4\"/>\
          <text x=\"{middle:.1}\" y=\"{base:.1}\" text-anchor=\"middle\">{count} more</text></g>",
         id = xml_escape(&node.invocation_id),
-        count = node.hidden,
         middle = x + MORE_W / 2.0,
         base = y + 16.0,
     );
@@ -232,7 +238,7 @@ fn more(out: &mut String, node: &FamilyTreeNode, x: f64, y: f64) {
 mod tests {
     use super::*;
 
-    fn node(id: &str, children: Vec<FamilyTreeNode>, hidden: usize) -> FamilyTreeNode {
+    fn node(id: &str, children: Vec<FamilyTreeNode>, hidden: u64) -> FamilyTreeNode {
         FamilyTreeNode {
             invocation_id: id.to_owned(),
             task_module: "rust::shop".to_owned(),
@@ -241,7 +247,7 @@ mod tests {
             created_at: "2026-10-31T08:26:00Z".parse().unwrap(),
             elapsed_secs: 1.24,
             children,
-            hidden,
+            hidden: Count::Exact(hidden),
         }
     }
 
@@ -274,10 +280,12 @@ mod tests {
     fn the_picture_names_the_runs_and_escapes_them() {
         let mut root = node("0123456789", vec![node("child", vec![], 0)], 7);
         root.task_func = "<b>".to_owned();
+        root.children[0].hidden = Count::AtLeast(10_000);
         let svg = render_family_tree_svg(&root, Some("child"));
         assert!(svg.contains("rust::shop") && svg.contains("&lt;b&gt;"));
         assert!(svg.contains(">01234567</text>") && svg.contains(">1.24 s</text>"));
         assert!(svg.contains("data-expand-id=\"0123456789\"") && svg.contains(">7 more<"));
+        assert!(svg.contains(">10,000+ more<") && svg.contains("of the 10,000+ runs that"));
         assert_eq!(svg.matches("ft-node ft-focus").count(), 1);
         assert!(svg.contains("data-parent-id=\"0123456789\" data-child-id=\"child\""));
         assert!(!svg.contains("<b>"));

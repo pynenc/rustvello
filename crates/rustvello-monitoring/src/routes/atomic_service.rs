@@ -8,20 +8,26 @@ use axum::response::IntoResponse;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use rustvello_core::orchestrator::AtomicServiceExecution;
+use rustvello_core::page::{Page, PageSize, TriggerRunFilter, TurnCursor};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::config::AppConfig;
 
 use crate::navigation::{MonitoringDestination, MonitoringLink, MonitoringScope, TimeWindow};
-use crate::query::{PageRequest, TotalCount};
-use crate::routes::runners::{minutes, process_name, read_contexts, stamp, Setting};
+use crate::query::CursorRequest;
+use crate::routes::runners::{minutes, process_name, read_contexts, stamp, unread, Setting};
+use crate::routes::store::read_story;
 use crate::runs::words;
 use crate::state::AppState;
+use crate::store_view::care_between;
 use crate::util::formatting::thousands;
 use crate::util::view_helpers::{get_active_app, render_error, AppResult, HtmlTemplate};
 use crate::view::{page_time_range, PaginationView, TemporalExtent};
+use crate::AppInstance;
 
 /// Most labels under the strip.
 const TICKS: usize = 6;
+/// Triggered runs on the page of one round, then a sign that there are more.
+const TRIGGER_RUNS: usize = 200;
 
 /// One round: a worker had its turn.
 pub(crate) struct Round {
@@ -38,6 +44,8 @@ pub(crate) struct Round {
     pub overlaps: bool,
     pub timeline_url: String,
     pub detail_url: String,
+    /// What it did for a store that keeps a diary.
+    pub care: Vec<String>,
 }
 
 /// The rounds of one worker on the strip.
@@ -75,7 +83,7 @@ struct AtomicExecutionQuery {
 
 #[derive(serde::Deserialize, Default)]
 struct AtomicListQuery {
-    page: Option<usize>,
+    after: Option<String>,
     limit: Option<usize>,
 }
 
@@ -97,8 +105,7 @@ struct AtomicServiceTimelineTemplate {
     facts: Vec<Setting>,
     strip: Strip,
     rounds: Vec<Round>,
-    pages: PaginationView,
-    pages_path: &'static str,
+    pagination: PaginationView,
 }
 
 #[derive(Template)]
@@ -114,7 +121,10 @@ struct AtomicServiceDetailTemplate {
     took: String,
     timeline_url: String,
     trigger_runs: Vec<AtomicTriggerRunRow>,
+    more_trigger_runs: bool,
     trigger_store_available: bool,
+    /// What this round did for the store: the sentence and its numbers.
+    care: Vec<(String, String)>,
 }
 
 pub fn router() -> Router<AppState> {
@@ -138,23 +148,11 @@ fn execution_urls(runner_id: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> 
 
 /// The settings of the service, in units a person reads.
 pub(crate) fn settings(config: &AppConfig) -> Vec<Setting> {
-    vec![
-        (
-            "Each worker has a turn every",
-            minutes(config.atomic_service_interval_minutes),
-            "atomic_service_interval_minutes",
-        ),
-        (
-            "Pause between two turns",
-            minutes(config.atomic_service_spread_margin_minutes),
-            "atomic_service_spread_margin_minutes",
-        ),
-        (
-            "A worker asks for its turn every",
-            minutes(config.atomic_service_check_interval_minutes),
-            "atomic_service_check_interval_minutes",
-        ),
-    ]
+    vec![(
+        "A worker asks for its turn every",
+        minutes(config.atomic_service_check_interval_minutes),
+        "atomic_service_check_interval_minutes",
+    )]
 }
 
 fn seconds_of(round: &AtomicServiceExecution) -> f64 {
@@ -203,6 +201,7 @@ pub(crate) fn rounds(
                 overlaps,
                 timeline_url,
                 detail_url,
+                care: Vec::new(),
             }
         })
         .collect()
@@ -264,6 +263,7 @@ fn strip(
     Strip { lanes, ticks }
 }
 
+/// About the rounds of the page only: the rounds of a month are not read for them.
 fn tiles(
     executions: &[AtomicServiceExecution],
     contexts: &HashMap<String, StoredRunnerContext>,
@@ -283,7 +283,7 @@ fn tiles(
     let between = first.zip(last).filter(|_| executions.len() > 1);
     vec![
         Tile {
-            label: "Rounds kept",
+            label: "Rounds on this page",
             value: thousands(executions.len()),
             detail: last.map_or_else(
                 || "no round yet".to_owned(),
@@ -323,7 +323,7 @@ fn tiles(
         Tile {
             label: "Workers with a round",
             value: thousands(workers.len()),
-            detail: "among the rounds kept".to_owned(),
+            detail: "among the rounds of this page".to_owned(),
         },
     ]
 }
@@ -334,36 +334,48 @@ async fn timeline(
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let now = Utc::now();
-    let mut executions = app
+    let request = CursorRequest::<TurnCursor>::read(query.after.as_deref(), query.limit)?;
+    let page = app
         .orchestrator
-        .get_atomic_service_timeline()
+        .service_turns(None, request.after.as_ref(), request.size)
         .await
-        .unwrap_or_default();
-    executions.sort_by_key(|round| std::cmp::Reverse(round.start));
+        .map_err(|error| unread("The rounds", &error))?;
+    let shown = page.items;
 
-    let ids: BTreeSet<String> = executions
-        .iter()
-        .map(|round| round.runner_id.clone())
-        .collect();
+    let ids: BTreeSet<String> = shown.iter().map(|round| round.runner_id.clone()).collect();
     let contexts = read_contexts(&app, ids.into_iter().collect()).await;
-
-    let page = PageRequest::new(query.page, query.limit);
-    let total = executions.len();
-    let start = page.offset().min(total);
-    let end = start.saturating_add(page.limit).min(total);
-    let shown = &executions[start..end];
+    let mut lines = rounds(&shown, &contexts, now);
+    add_care(&app, &shown, &mut lines).await;
+    let address = format!("/atomic-service?limit={}", request.size.get());
 
     Ok(HtmlTemplate(AtomicServiceTimelineTemplate {
         app_id: app.app_id.clone(),
         app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "atomic_service",
-        tiles: tiles(&executions, &contexts, now),
+        tiles: tiles(&shown, &contexts, now),
         facts: settings(&app.config),
-        strip: strip(shown, &contexts),
-        rounds: rounds(shown, &contexts, now),
-        pages: PaginationView::new(page, TotalCount::Exact(total), end < total),
-        pages_path: "/atomic-service",
+        strip: strip(&shown, &contexts),
+        rounds: lines,
+        pagination: PaginationView::new(&address, &request, page.next.as_ref()),
     }))
+}
+
+/// Write into the lines what their rounds did for the store.
+async fn add_care(app: &AppInstance, shown: &[AtomicServiceExecution], lines: &mut [Round]) {
+    let first = shown.iter().map(|round| round.start).min();
+    let last = shown.iter().map(|round| round.end).max();
+    let Some((first, last)) = first.zip(last) else {
+        return;
+    };
+    let Ok(Some(story)) = read_story(app, first, last).await else {
+        return;
+    };
+    for (round, line) in shown.iter().zip(lines) {
+        line.care = care_between(&story, &round.runner_id, round.start, round.end)
+            .into_iter()
+            .map(|event| event.text.clone())
+            .collect();
+    }
 }
 
 async fn execution_detail(
@@ -389,31 +401,47 @@ async fn execution_detail(
         .with_timezone(&Utc);
     let (_, timeline_url) = execution_urls(&query.runner_id, start, end);
     let trigger_store_available = app.trigger_store.is_some();
-    let trigger_runs = if let Some(store) = &app.trigger_store {
-        store
-            .get_trigger_runs(&rustvello_proto::trigger::TriggerRunQuery {
-                start: Some(start),
-                end: Some(end),
-                limit: Some(250),
-                ..rustvello_proto::trigger::TriggerRunQuery::default()
-            })
+    let in_this_round = TriggerRunFilter {
+        start: Some(start),
+        end: Some(end),
+        ..TriggerRunFilter::default()
+    };
+    let triggered = match &app.trigger_store {
+        Some(store) => store
+            .list_trigger_runs(&in_this_round, None, PageSize::new(TRIGGER_RUNS))
             .await
-            .unwrap_or_default()
+            .map_err(|error| unread("The triggered runs", &error))?,
+        None => Page::empty(),
+    };
+    let trigger_runs = triggered
+        .items
+        .into_iter()
+        .map(|run| {
+            let task_id = run.task_id.to_string();
+            AtomicTriggerRunRow {
+                task: words::task(&task_id).to_owned(),
+                task_id,
+                claimed: run.claimed_at.format("%H:%M:%S%.3f").to_string(),
+                claimed_title: stamp(run.claimed_at),
+                invocation_id: run.triggered_invocation_id.map(|id| id.to_string()),
+            }
+        })
+        .collect();
+    let story = read_story(&app, start, end).await.ok().flatten();
+    let care = story.map_or_else(Vec::new, |story| {
+        care_between(&story, &query.runner_id, start, end)
             .into_iter()
-            .map(|run| {
-                let task_id = run.task_id.to_string();
-                AtomicTriggerRunRow {
-                    task: words::task(&task_id).to_owned(),
-                    task_id,
-                    claimed: run.claimed_at.format("%H:%M:%S%.3f").to_string(),
-                    claimed_title: stamp(run.claimed_at),
-                    invocation_id: run.triggered_invocation_id.map(|id| id.to_string()),
-                }
+            .map(|event| {
+                let numbers: Vec<String> = event
+                    .facts
+                    .iter()
+                    .filter(|(name, _)| name != "by")
+                    .map(|(name, value)| format!("{} {value}", name.replace('_', " ")))
+                    .collect();
+                (event.text.clone(), numbers.join(", "))
             })
             .collect()
-    } else {
-        Vec::new()
-    };
+    });
     let context = app
         .state_backend
         .get_runner_context(&query.runner_id)
@@ -432,7 +460,9 @@ async fn execution_detail(
         took: words::duration(words::seconds_between(start, end).max(0.0)),
         timeline_url,
         trigger_runs,
+        more_trigger_runs: triggered.next.is_some(),
         trigger_store_available,
+        care,
     }))
 }
 

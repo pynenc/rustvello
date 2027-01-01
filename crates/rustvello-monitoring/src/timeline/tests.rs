@@ -49,6 +49,7 @@ fn run(id: &str, task: &str, state: RunState, segments: Vec<Segment>) -> Run {
             workflow: None,
         }),
         history: Vec::new(),
+        gap: None,
         segments,
         state,
         since: last,

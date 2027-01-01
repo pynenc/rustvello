@@ -3,12 +3,8 @@
 //! The lines are made directly in the rate limit store. The limits are per day, so
 //! nothing gets due while a test runs.
 
-#[allow(dead_code)]
-mod common;
-
 use std::sync::Arc;
 
-use common::{create_test_app, should_keep_alive, start_test_server, TestAppSetup, TestServer};
 use rustvello_core::publication::PublicationRoute;
 use rustvello_core::rate::{waited_message, RateAnswer, RateKey, RateLimitStore, RateRequest};
 use rustvello_core::runner::Runner;
@@ -18,6 +14,8 @@ use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::rate::{RateLimitBy, RatePolicy};
 use rustvello_proto::status::InvocationStatus;
+
+use crate::common::{create_test_app, start_test_server, TestAppSetup};
 
 fn store(setup: &TestAppSetup) -> Arc<dyn RateLimitStore> {
     setup
@@ -76,34 +74,6 @@ async fn submit(setup: &TestAppSetup, request: &RateRequest, order: usize) -> In
     id
 }
 
-async fn get(server: &TestServer, path: &str) -> (u16, String) {
-    let response = server
-        .client()
-        .get(format!("{}{path}", server.url))
-        .send()
-        .await
-        .unwrap();
-    (response.status().as_u16(), response.text().await.unwrap())
-}
-
-async fn get_text(server: &TestServer, path: &str) -> String {
-    let (status, body) = get(server, path).await;
-    assert_eq!(status, 200, "{path}: {body}");
-    body
-}
-
-async fn get_json(server: &TestServer, path: &str) -> serde_json::Value {
-    serde_json::from_str(&get_text(server, path).await).unwrap()
-}
-
-async fn finish(server: TestServer) {
-    if should_keep_alive(false) {
-        server.keep_alive_until_ctrlc().await;
-    } else {
-        server.shutdown().await;
-    }
-}
-
 #[tokio::test]
 async fn test_overview_shows_the_longest_line_first() {
     let setup = create_test_app("test-rate-overview");
@@ -116,7 +86,7 @@ async fn test_overview_shows_the_longest_line_first() {
     join(&setup, &request("report", ""), 1).await;
     let server = start_test_server(setup).await;
 
-    let body = get_text(&server, "/rate-limits").await;
+    let body = server.page("/rate-limits").await;
     for text in [
         "6 runs",
         "10 per day",
@@ -136,14 +106,16 @@ async fn test_overview_shows_the_longest_line_first() {
     assert!(!body.contains("<k1>"), "the label is escaped");
     assert!(body.contains("key?task_id=rust%3A%3Atest.send_mail"));
 
-    let part = get_text(&server, "/rate-limits/refresh?task_id=rust::test.report").await;
+    let part = server
+        .page("/rate-limits/refresh?task_id=rust::test.report")
+        .await;
     assert!(!part.contains("<html"));
     assert!(part.contains("Ready to start"));
     assert!(
         !part.contains("Holds back work"),
         "only the limits of the task"
     );
-    finish(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -155,22 +127,24 @@ async fn test_pages_are_bounded_with_many_keys() {
     let server = start_test_server(setup).await;
 
     let rows = |body: &str| body.matches("role=\"meter\"").count();
-    let first = get_text(&server, "/rate-limits").await;
+    let first = server.page("/rate-limits").await;
     assert_eq!(rows(&first), 50);
     assert!(first.contains("limit=50&#38;page=2") || first.contains("limit=50&page=2"));
-    let last = get_text(&server, "/rate-limits?page=3").await;
+    let last = server.page("/rate-limits?page=3").await;
     assert_eq!(rows(&last), 20);
-    let largest = get_text(&server, "/rate-limits?limit=100000").await;
+    let largest = server.page("/rate-limits?limit=100000").await;
     assert_eq!(rows(&largest), 100);
 
-    let page = get_json(&server, "/api/rate-limits?limit=100000&offset=100").await;
+    let page = server
+        .json("/api/rate-limits?limit=100000&offset=100")
+        .await;
     assert_eq!(page["limit"], 100);
     assert_eq!(page["count"], 20);
     assert_eq!(page["has_more"], false);
-    let page = get_json(&server, "/api/rate-limits").await;
+    let page = server.json("/api/rate-limits").await;
     assert_eq!(page["count"], 50);
     assert_eq!(page["has_more"], true);
-    finish(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -184,17 +158,19 @@ async fn test_page_of_one_limit() {
     let server = start_test_server(setup).await;
 
     let path = "?task_id=rust::test.send_mail&key=k1";
-    let body = get_text(&server, &format!("/rate-limits/key{path}")).await;
+    let body = server.page(&format!("/rate-limits/key{path}")).await;
     assert_eq!(body.matches("class=\"rate-window\"").count(), 60);
     assert!(body.contains("rate-column-current"));
     assert!(body.contains(">quota 10</span>"));
     assert!(body.contains("5 runs in line now. If no run joins"));
     assert!(body.contains("Holds back work"));
-    let part = get_text(&server, &format!("/rate-limits/key/refresh{path}")).await;
+    let part = server
+        .page(&format!("/rate-limits/key/refresh{path}"))
+        .await;
     assert!(!part.contains("<html"));
     assert!(part.contains("rate-quota-line"));
 
-    let report = get_json(&server, &format!("/api/rate-limits/key{path}")).await;
+    let report = server.json(&format!("/api/rate-limits/key{path}")).await;
     let limit = &report["rate_limit"];
     assert_eq!(limit["quota"], 10);
     assert_eq!(limit["window"], 86_400);
@@ -212,26 +188,26 @@ async fn test_page_of_one_limit() {
         ("/api/rate-limits/key", 400),
         ("/api/rate-limits?task_id=nonsense", 400),
     ] {
-        assert_eq!(get(&server, path).await.0, expected, "{path}");
+        assert_eq!(server.get(path).await.0, expected, "{path}");
     }
-    finish(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
 async fn test_without_a_limited_task() {
     let server = start_test_server(create_test_app("test-rate-none")).await;
-    let body = get_text(&server, "/rate-limits").await;
+    let body = server.page("/rate-limits").await;
     assert!(body.contains("waits for a rate limit"));
     assert!(body.contains("No limit to show"));
-    let page = get_json(&server, "/api/rate-limits").await;
+    let page = server.json("/api/rate-limits").await;
     assert_eq!(page["supported"], true);
     assert_eq!(page["count"], 0);
-    let queue = get_text(&server, "/broker/queue").await;
+    let queue = server.page("/broker/queue").await;
     assert!(!queue.contains("Waiting for a rate limit"));
-    let capabilities = get_json(&server, "/api/capabilities").await;
+    let capabilities = server.json("/api/capabilities").await;
     assert!(capabilities["json"]["rate_limits"].is_string());
     assert!(capabilities["investigation"]["rate_wait"].is_string());
-    finish(server).await;
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -242,14 +218,14 @@ async fn test_queue_page_counts_waiting_runs_apart() {
     join(&setup, &request("report", ""), 1).await;
     let server = start_test_server(setup).await;
 
-    let queue = get_text(&server, "/broker/queue").await;
+    let queue = server.page("/broker/queue").await;
     assert!(queue.contains("Waiting for a rate limit"));
     assert!(queue.contains("11 runs wait."));
     assert!(queue.contains("/rate-limits?task_id=rust%3A%3Atest.send_mail"));
-    let info = get_text(&server, "/broker/refresh").await;
+    let info = server.page("/broker/refresh").await;
     assert!(info.contains("11 runs wait for a"));
 
-    let report = get_json(&server, "/api/queues").await;
+    let report = server.json("/api/queues").await;
     assert_eq!(
         report["rate_limited"],
         serde_json::json!({
@@ -258,7 +234,13 @@ async fn test_queue_page_counts_waiting_runs_apart() {
             "tasks": { "rust::test.report": 1, "rust::test.send_mail": 10 },
         })
     );
-    finish(server).await;
+    let waiting = format!(
+        "rustvello_queue_waiting{{app_id=\"test-rate-queue\",queue=\"default\"}} {}\n",
+        report["queues"]["default"]
+    );
+    let metrics = server.page("/metrics").await;
+    assert!(metrics.contains(&waiting), "{waiting}{metrics}");
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -292,26 +274,28 @@ async fn test_run_page_and_timeline_show_the_wait() {
 
     // The last one is not called yet.
     let last = &runs[4];
-    let api = get_json(&server, &format!("/invocations/{last}/api")).await;
+    let api = server.json(&format!("/invocations/{last}/api")).await;
     assert_eq!(api["status"], "Registered", "its status does not change");
     let wait = &api["rate_wait"];
     assert_eq!(wait["limit"], "10/d");
     assert_eq!(wait["burst"], 3);
     assert!(wait["due"].is_null());
     assert_eq!(wait["runs_in_line"], 4);
-    let report = get_json(&server, &format!("/invocations/{last}/investigation")).await;
+    let report = server
+        .json(&format!("/invocations/{last}/investigation"))
+        .await;
     assert_eq!(report["rate_wait"], *wait);
-    let body = get_text(&server, &format!("/invocations/{last}")).await;
+    let body = server.page(&format!("/invocations/{last}")).await;
     assert!(body.contains("Waits for its rate limit (10 per day)"));
     assert!(body.contains("4 runs in line; the last one starts at about"));
     assert!(body.contains("/rate-limits/key?task_id=rust%3A%3Atest.process_order"));
 
-    let api = get_json(&server, &format!("/invocations/{started}/api")).await;
+    let api = server.json(&format!("/invocations/{started}/api")).await;
     assert!(api["rate_wait"].is_null());
-    let body = get_text(&server, &format!("/invocations/{started}")).await;
+    let body = server.page(&format!("/invocations/{started}")).await;
     assert!(body.contains("waited 1 min 30 s for its rate limit"));
 
-    let timeline = get_text(&server, "/invocations/timeline?time_range=5m").await;
+    let timeline = server.page("/invocations/timeline?time_range=5m").await;
     assert_eq!(
         timeline.matches("data-wait-kind=\"Rate limit\"").count(),
         1,
@@ -322,7 +306,7 @@ async fn test_run_page_and_timeline_show_the_wait() {
         "the four that wait now"
     );
     assert!(timeline.contains(" of 10/d</span>"), "in use, of limit");
-    finish(server).await;
+    server.finish().await;
 }
 
 /// A burst, the bar filling up, the line draining: the fixture of

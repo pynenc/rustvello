@@ -11,7 +11,7 @@
   </div>
   <p class="rl-facts n">
     <span title="{{ event.time_full }}">sent at {{ event.time }} UTC</span>
-    <span>started {{ event.started.len() }} {% if event.started.len() == 1 %}run{% else %}runs{% endif %}</span>
+    <span>started {{ event.started_number }} {% if event.started.len() == 1 %}run{% else %}runs{% endif %}</span>
   </p>
   <div class="rl-actions">
     <a class="bt p" href="{{ url }}" data-full>Open full page</a>
@@ -36,7 +36,7 @@
   </div>
   <div class="rl-right">
     <section class="rl-sec">
-      <h3>Runs that it started <span class="q n">{{ event.started.len() }}</span></h3>
+      <h3>Runs that it started <span class="q n">{{ event.started_number }}</span></h3>
       {% if event.started.is_empty() %}
       <p class="rl-none">{% if event.conditions.is_empty() %}None: no trigger waits for this event with this payload.{% else %}None yet.{% endif %}</p>
       {% else %}
@@ -52,7 +52,7 @@
       {% endif %}
     </section>
     <section class="rl-sec">
-      <h3>Triggers that acted <span class="q n">{{ event.triggers.len() }}</span></h3>
+      <h3>Triggers that acted <span class="q n">{{ event.triggers_number }}</span></h3>
       {% if event.triggers.is_empty() %}
       <p class="rl-none">No trigger acted on it.</p>
       {% else %}

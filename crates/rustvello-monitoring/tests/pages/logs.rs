@@ -1,17 +1,15 @@
 //! The log page: what pasted lines are linked to.
 
-#[allow(dead_code)]
-mod common;
-
-use common::{
-    create_test_app, seed_invocations, start_test_server, start_test_server_with,
-    submit_with_parent, TestAppSetup, TestServer,
-};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{ExecutorKind, InvocationId, TaskId, TaskLanguage};
 use rustvello_proto::invocation::WorkflowIdentity;
 use rustvello_proto::trigger::EventRecord;
+
+use crate::common::{
+    create_test_app, seed_invocations, start_test_server, start_test_server_with,
+    submit_with_parent, TestAppSetup, TestServer,
+};
 
 const RUNNER: &str = "a86ab1f8-1234-4678-9abc-def012345678";
 const WORKER: &str = "d1241003-aaaa-4bbb-8ccc-ddddeeee0001";
@@ -114,10 +112,20 @@ async fn every_format_links_run_task_and_worker() {
             "the message, in {line}"
         );
         assert!(!row.contains("PTR&quot;") && !row.contains("&#34;PTR"));
+        for short in ["a86ab1f8", "d1241003"] {
+            assert!(!body.contains(&format!("/runners/{short}\"")), "{line}");
+        }
         assert!(
             body.contains("log-svg-timeline-link"),
             "a picture, in {line}"
         );
+    }
+
+    let body = paste(&server, &lines.join("\n")).await;
+    let together: Vec<&str> = rows(&body).split("<li ").skip(1).collect();
+    assert_eq!(together.len(), lines.len());
+    for row in together {
+        assert!(row.contains(&format!("href=\"/invocations/{run}\"")));
     }
     server.shutdown().await;
 }
@@ -210,6 +218,9 @@ async fn other_text_is_shown_and_escaped() {
     )
     .await;
     assert!(!body.contains("<img src=x") && !rows(&body).contains("<b>"));
+
+    let body = paste(&server, "").await;
+    assert!(body.contains("<h1>Logs</h1>") && !body.contains("<ol class=\"lx-lines"));
     server.shutdown().await;
 }
 
@@ -289,6 +300,7 @@ async fn a_read_only_monitor_reads_logs_from_the_form_and_the_address() {
     let server = start_test_server_with(setup, true).await;
     let empty = open(&server, "").await;
     assert!(empty.contains("<h1>Logs</h1>") && !empty.contains("<ol class=\"lx-lines"));
+    assert!(empty.contains("<textarea") && empty.contains("Analyse"));
     assert!(
         empty.contains("method=\"post\""),
         "a log stays out of the address"

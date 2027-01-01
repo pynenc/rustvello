@@ -3,7 +3,6 @@
 //! Provides a browser-based UI for inspecting invocations, runners,
 //! workflows, and task execution timelines. Built with Axum + Askama.
 
-pub mod data;
 pub mod family_tree;
 pub mod health;
 pub mod histogram;
@@ -14,10 +13,12 @@ pub mod routes;
 pub mod runs;
 pub mod server;
 pub mod state;
+pub mod store_view;
 pub mod svg;
 pub mod timeline;
 pub mod util;
 pub mod view;
+mod visitor;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -44,7 +45,7 @@ pub struct MonitorConfig {
     pub bind: SocketAddr,
     /// Log level filter (e.g. "info", "debug").
     pub log_level: String,
-    /// Refuse purge, rerun and cancel and hide their buttons. Also enabled by
+    /// Refuse to purge, to sweep and to run again, and hide the buttons. Also enabled by
     /// [`READ_ONLY_ENV`].
     pub read_only: bool,
     /// Probe every backend before serving and fail to start when one refuses
@@ -125,7 +126,7 @@ pub struct AppInstance {
 ///
 /// # Arguments
 /// * `apps` — Map of app_id → `AppInstance` to monitor
-/// * `selected_app` — Initial active app ID
+/// * `selected_app` — The app of a visitor who did not choose another one in the menu
 /// * `monitor_config` — Server configuration
 pub async fn start_monitor(
     apps: std::collections::HashMap<String, AppInstance>,
@@ -170,7 +171,7 @@ pub async fn check_backends(
             message: format!("selected app '{selected_app}' not found in apps list"),
         }
     })?;
-    let report = health::health_report(app).await;
+    let report = health::full_health_report(app).await;
     if report.is_ok() {
         for problem in &report.problems {
             tracing::warn!("monitoring {selected_app}: {problem}");

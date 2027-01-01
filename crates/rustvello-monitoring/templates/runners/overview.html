@@ -11,8 +11,10 @@
       <a class="bt" href="/atomic-service">Atomic service</a>
     </div>
     {% if !list.runs_known %}<p class="note">The runs could not be read, so this page does not know which slots are busy.</p>{% endif %}
+    {% if !list.slots_known %}<p class="note">More than 1,000 slots answer, so this page shows only those that had a run in the last 15 min. The page of a worker has all of its slots.</p>{% endif %}
     <section class="cd" id="runners-table" aria-label="Workers and their slots">
       {% include "runners/partials/runners_table.html" %}
+      {% include "components/pager.html" %}
     </section>
   </div>
   <section class="cd" aria-label="Settings of the workers">

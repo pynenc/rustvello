@@ -111,7 +111,20 @@ pub fn is_wait(run: &Run, index: usize, waiting: Option<&Waiting>) -> bool {
 /// The number of the attempt at the entry at `index`. The last one is
 /// [`Run::attempts`].
 pub fn attempt(run: &Run, index: usize) -> usize {
-    super::model::attempts(&run.history[..=index])
+    super::model::attempts(&run.history[..=index], run.gap)
+}
+
+/// `attempt 5`, or `an attempt` after states that were not read: nobody counted them.
+pub fn attempt_words(run: &Run, index: usize) -> String {
+    if is_after_gap(run, index) {
+        "an attempt".to_owned()
+    } else {
+        format!("attempt {}", attempt(run, index))
+    }
+}
+
+pub(super) fn is_after_gap(run: &Run, index: usize) -> bool {
+    run.gap.is_some_and(|gap| index >= gap)
 }
 
 /// A duration that somebody chose, without zeros that say nothing: `3 s`, `16 s`.
@@ -131,7 +144,11 @@ fn time_of(entry: &InvocationHistory) -> DateTime<Utc> {
     entry.status_record.timestamp
 }
 
+/// The state before it, if it was read.
 fn before(run: &Run, index: usize) -> Option<&InvocationHistory> {
+    if run.gap == Some(index) {
+        return None;
+    }
     run.history.get(index.checked_sub(1)?)
 }
 
@@ -207,16 +224,22 @@ fn taken(run: &Run, index: usize) -> String {
 
 fn running(run: &Run, index: usize, facts: &Facts<'_>) -> String {
     let started = time_of(&run.history[index]);
-    let number = attempt(run, index);
+    let which = attempt_words(run, index);
     let place = run.segments.iter().rposition(|segment| {
         segment.start == started && matches!(segment.activity, Activity::Runs(_))
     });
     let Some(place) = place else {
-        return format!("attempt {number}");
+        return which;
     };
+    // What ran before the gap says nothing about a start after it.
+    let read_from = run
+        .gap
+        .filter(|gap| index >= *gap)
+        .map(|gap| time_of(&run.history[gap]));
     let resumed = run.segments[..place]
         .iter()
         .rev()
+        .take_while(|segment| read_from.is_none_or(|from| segment.start >= from))
         .find_map(|segment| match segment.activity {
             Activity::Runs(outcome) => Some(outcome),
             _ => None,
@@ -241,7 +264,7 @@ fn running(run: &Run, index: usize, facts: &Facts<'_>) -> String {
     } else {
         String::new()
     };
-    format!("attempt {number}{goes_on}{cut}")
+    format!("{which}{goes_on}{cut}")
 }
 
 /// Without a record of the worker the segments assume the shortest possible
@@ -255,7 +278,7 @@ fn will_retry(run: &Run, index: usize, facts: &Facts<'_>) -> String {
     let clock = |until: DateTime<Utc>| words::clock(until, at);
     match note_at(run, index, facts.waiting) {
         Some(HistoryNote::NextAttempt { at: next, error }) => {
-            let number = attempt(run, index);
+            let which = attempt_words(run, index);
             // The type is short; the whole error is in the title of the row.
             let error = error
                 .as_deref()
@@ -265,7 +288,7 @@ fn will_retry(run: &Run, index: usize, facts: &Facts<'_>) -> String {
                 || "back in its queue".to_owned(),
                 |next| format!("next in {}", planned(seconds_between(at, next).max(0.0))),
             );
-            format!("attempt {number}{error}, {next}")
+            format!("{which}{error}, {next}")
         }
         Some(HistoryNote::Sleep { name, until }) => {
             format!("sleeps until {}, {name}", clock(until))
@@ -316,6 +339,9 @@ fn queued_again(run: &Run, index: usize, facts: &Facts<'_>) -> String {
         return String::new();
     };
     match previous.status_record.status {
+        S::RunningRecovery | S::PendingRecovery if is_after_gap(run, index) => {
+            "same run, same id".to_owned()
+        }
         S::RunningRecovery | S::PendingRecovery => {
             let count = run.history[..index]
                 .iter()
@@ -357,11 +383,15 @@ fn no_place(facts: &Facts<'_>) -> String {
 fn failed(run: &Run, index: usize, facts: &Facts<'_>) -> String {
     use InvocationStatus as S;
     let ran = before(run, index).is_some_and(|entry| entry.status_record.status == S::Running);
-    if !ran {
+    if !ran && run.gap != Some(index) {
         return facts.error_type.map_or_else(
             || "ended without another attempt".to_owned(),
             |kind| format!("ended without another attempt: {kind}"),
         );
+    }
+    if is_after_gap(run, index) {
+        // Nobody counted its retries.
+        return format!("{} failed", attempt_words(run, index));
     }
     let number = attempt(run, index);
     let mut retries = 0;
@@ -409,6 +439,10 @@ mod tests {
     /// `(status, time in ms, slot, message)` for each entry; every worker was last
     /// seen at 6 s.
     fn run(entries: &[(S, i64, &str, Option<HistoryNote>)]) -> Run {
+        run_with_gap(entries, None)
+    }
+
+    fn run_with_gap(entries: &[(S, i64, &str, Option<HistoryNote>)], gap: Option<usize>) -> Run {
         let id = InvocationId::from("run");
         let history: Vec<InvocationHistory> = entries
             .iter()
@@ -429,6 +463,7 @@ mod tests {
                 rate_wait: None,
                 last_seen: &last_seen,
                 dead_after: 16,
+                gap,
             },
         );
         let identity = RunIdentity {
@@ -437,7 +472,14 @@ mod tests {
             parent: None,
             workflow: None,
         };
-        finish_run(id.to_string(), Arc::new(identity), history, segments, None)
+        finish_run(
+            id.to_string(),
+            Arc::new(identity),
+            history,
+            gap,
+            segments,
+            None,
+        )
     }
 
     fn name(slot: &str) -> String {
@@ -544,6 +586,44 @@ mod tests {
             "attempt 2 failed and is not tried again"
         );
         assert_eq!(why(&run, 5, &facts(None)), "attempt 2 failed");
+    }
+
+    /// The first states and the last ones: nobody knows how many attempts lie between.
+    #[test]
+    fn after_a_gap_nothing_is_counted() {
+        let mut config = TaskConfig::default();
+        config.max_retries = 1;
+        let run = run_with_gap(
+            &[
+                (S::Registered, 0, "", None),
+                (S::Running, 10, "known", None),
+                (S::Pending, 5_000, "known", None),
+                (S::Running, 5_000, "known", None),
+                (S::Retry, 5_100, "known", Some(retry(8_100))),
+                (S::Running, 5_200, "known", None),
+                (S::RunningRecovery, 25_000, "", None),
+                (S::Rerouted, 25_000, "", None),
+                (S::Running, 25_100, "known", None),
+                (S::Failed, 25_200, "known", None),
+            ],
+            Some(2),
+        );
+        let words = all(&run, &facts(Some(&config)));
+        assert_eq!(words[1], "attempt 1");
+        assert_eq!(words[2], "", "what it waited for was not read");
+        assert_eq!(words[3], "an attempt");
+        assert_eq!(words[4], "an attempt: ConnectionError, next in 3 s");
+        assert_eq!(words[7], "same run, same id");
+        assert_eq!(words[9], "an attempt failed");
+        // The first start after the gap may go on after a sleep.
+        assert_eq!((run.attempts, run.recovered), (3, 1));
+        let places: Vec<_> = run.segments.iter().map(|one| one.start).collect();
+        assert!(!places.contains(&at(10)), "no bar over the gap");
+        assert_eq!(run.waited_to_start(), Some(0.01));
+
+        let run = run_with_gap(&[(S::Running, 0, "other", None)], Some(0));
+        assert_eq!(why(&run, 0, &facts(None)), "an attempt");
+        assert_eq!((run.attempts, run.waited_to_start()), (1, None));
     }
 
     #[test]

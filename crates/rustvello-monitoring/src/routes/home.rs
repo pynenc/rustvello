@@ -11,23 +11,26 @@ use axum::response::IntoResponse;
 use axum::Router;
 use chrono::Utc;
 use futures_util::{stream, StreamExt};
+use rustvello_core::page::{Count, RunFilter, COUNT_MOST};
 use rustvello_core::rate::RateKey;
 use rustvello_proto::config::TaskConfig;
-use rustvello_proto::identifiers::{CallId, InvocationId};
+use rustvello_proto::identifiers::InvocationId;
 
 use crate::health::{health_report, HealthReport};
 use crate::routes::settings::retention_words;
 use crate::runs::overview::{
-    self, in_range, larger_ranges, length, refused_rows, Facts, Overview, RateLine, RefusedStore,
-    StoredError, Wrong, RUNNING_ROWS, RUNNING_STATUSES, WAITING_STATUSES, WAIT_ROWS,
+    self, count_of, in_range, larger_ranges, length, refused_rows, Facts, Overview, RateLine,
+    RefusedStore, StoredError, Wrong, RUNNING_ROWS, RUNNING_STATUSES, WAITING_STATUSES, WAIT_ROWS,
 };
+use crate::runs::texts::{read_arguments, read_errors};
 use crate::runs::{self, words, RangeParams, RunWindow, TimeRange, WaitReason};
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
+use crate::view::count_words;
 use crate::AppInstance;
 
-/// Reads at the same time.
-const PARALLEL: usize = 32;
+/// Lines of rate limits read at the same time.
+const PARALLEL: usize = 12;
 
 /// The card about the system, with a link to all settings.
 struct SystemCard {
@@ -49,19 +52,19 @@ struct NoRuns {
 
 impl NoRuns {
     /// `stored`: all runs of the app; `None` when they could not be counted.
-    fn new(range: &TimeRange, stored: Option<usize>) -> Self {
+    fn new(range: &TimeRange, stored: Option<Count>) -> Self {
         Self {
             range: in_range(range),
             larger: larger_ranges(range),
             stored: match stored {
                 None => "How many runs are stored could not be read.".to_owned(),
-                Some(0) => "This app has no stored run.".to_owned(),
-                Some(count) => format!(
-                    "{} stored from other times.",
-                    words::count(count, "run is", "runs are")
-                ),
+                Some(Count::Exact(0)) => "This app has no stored run.".to_owned(),
+                Some(Count::Exact(1)) => "1 run is stored from other times.".to_owned(),
+                Some(count) => {
+                    format!("{} runs are stored from other times.", count_words(count))
+                }
             },
-            never: stored == Some(0),
+            never: stored == Some(Count::Exact(0)),
         }
     }
 }
@@ -91,15 +94,18 @@ async fn index(
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let now = Utc::now();
-    let range = TimeRange::parse(&params, now);
+    let mut range = TimeRange::parse(&params, now);
     let (window, health) = tokio::join!(runs::load(&state, &app, &range), health_report(&app));
     let mut refused = refused_stores(&health);
 
     let (page, no_runs) = match window {
         Ok(window) => {
+            // The window can be a moment older than this look.
+            range = window.range.clone();
             let facts = read_facts(&app, &window, refused.clone()).await;
             let no_runs = if window.runs.is_empty() {
-                let stored = app.orchestrator.count_invocations(None, None).await;
+                let all = RunFilter::default();
+                let stored = app.orchestrator.count_runs(&all, COUNT_MOST).await;
                 Some(NoRuns::new(&range, stored.ok()))
             } else {
                 None
@@ -217,10 +223,13 @@ async fn read_facts(app: &AppInstance, window: &RunWindow, refused: Vec<RefusedS
         }
     }
 
-    let failed: Vec<String> = failed.into_iter().map(|(id, _)| id).collect();
+    let failed: Vec<InvocationId> = failed
+        .iter()
+        .map(|(id, _)| InvocationId::from(id.as_str()))
+        .collect();
     let (errors, arguments, rates, totals) = tokio::join!(
-        read_errors(app, failed),
-        read_arguments(app, calls),
+        stored_errors(app, &failed),
+        arguments_of(app, calls),
         read_rates(app, keys),
         read_totals(app, window.more_open > 0),
     );
@@ -235,44 +244,40 @@ async fn read_facts(app: &AppInstance, window: &RunWindow, refused: Vec<RefusedS
     }
 }
 
-async fn read_errors(app: &AppInstance, ids: Vec<String>) -> HashMap<String, StoredError> {
-    let store = &app.state_backend;
-    stream::iter(ids.into_iter().map(|id| async move {
-        let error = match store.get_error(&InvocationId::from(id.as_str())).await {
-            Ok(Some(error)) => StoredError::Is {
-                kind: error.error_type,
-                message: error.message,
-            },
-            Ok(None) => StoredError::Missing,
-            Err(_) => StoredError::Unreadable,
-        };
-        (id, error)
-    }))
-    .buffer_unordered(PARALLEL)
-    .collect()
-    .await
+/// `Unreadable` for all of them when the store does not answer.
+async fn stored_errors(app: &AppInstance, ids: &[InvocationId]) -> HashMap<String, StoredError> {
+    let found = read_errors(app, ids).await.map_err(|error| {
+        tracing::warn!(%error, "cannot read the errors of the failed runs");
+    });
+    ids.iter()
+        .map(|id| {
+            let error = match &found {
+                Ok(errors) => errors
+                    .get(id.as_str())
+                    .map_or(StoredError::Missing, |error| StoredError::Is {
+                        kind: error.error_type.clone(),
+                        message: error.message.clone(),
+                    }),
+                Err(()) => StoredError::Unreadable,
+            };
+            (id.to_string(), error)
+        })
+        .collect()
 }
 
 /// The arguments of `(run id, call id)`. A run whose call cannot be read is left out.
-async fn read_arguments(
+async fn arguments_of(
     app: &AppInstance,
-    calls: Vec<(String, String)>,
+    runs: Vec<(String, String)>,
 ) -> HashMap<String, overview::Arguments> {
-    let store = &app.state_backend;
-    let mode = app.config.argument_print_mode;
-    let length = app.config.truncate_arguments_length;
-    stream::iter(calls.into_iter().map(|(id, call_id)| async move {
-        let call_id = call_id.parse::<CallId>().ok()?;
-        let call = store.get_call(&call_id).await.ok()?;
-        Some((
-            id,
-            overview::arguments(&call.serialized_arguments, mode, length),
-        ))
-    }))
-    .buffer_unordered(PARALLEL)
-    .filter_map(|found| async move { found })
-    .collect()
-    .await
+    let calls = runs.iter().map(|(_, call_id)| call_id.clone()).collect();
+    let found = read_arguments(app, calls).await;
+    runs.into_iter()
+        .filter_map(|(id, call_id)| {
+            let arguments = found.get(&call_id)?.as_ref().ok()?;
+            Some((id, arguments.clone()))
+        })
+        .collect()
 }
 
 /// The lines of these keys. One that cannot be read is left out.
@@ -307,17 +312,20 @@ async fn read_rates(app: &AppInstance, keys: Vec<RateKey>) -> HashMap<(String, S
 }
 
 /// All waiting and all running runs, asked only when the window does not hold them.
-async fn read_totals(app: &AppInstance, needed: bool) -> (Option<usize>, Option<usize>) {
+async fn read_totals(app: &AppInstance, needed: bool) -> (Option<Count>, Option<Count>) {
     if !needed {
         return (None, None);
     }
-    let (waiting, running) = tokio::join!(
-        app.orchestrator
-            .count_invocations(None, Some(WAITING_STATUSES)),
-        app.orchestrator
-            .count_invocations(None, Some(RUNNING_STATUSES)),
-    );
-    (waiting.ok(), running.ok())
+    match app.orchestrator.count_by_status(None, COUNT_MOST).await {
+        Ok(counts) => (
+            Some(count_of(&counts, WAITING_STATUSES)),
+            Some(count_of(&counts, RUNNING_STATUSES)),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "cannot count the open runs");
+            (None, None)
+        }
+    }
 }
 
 #[cfg(test)]
