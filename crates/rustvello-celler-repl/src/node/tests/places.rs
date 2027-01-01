@@ -467,3 +467,82 @@ fn a_writer_that_hears_none_of_several_places_lets_them_go_on() {
     }
     assert!(bench.node.serving());
 }
+
+/// Fails if an answer that was long on its way says that somebody hears this writer now: it
+/// would take the others off the list and be the only place for good.
+#[test]
+fn a_late_answer_does_not_say_that_this_writer_is_heard() {
+    let first = frame(1, End::default(), 1);
+    let mut bench = writer_with(&first, &[2, 3]);
+    let (begin, silent) = (bench.now, bench.node.settings.silent_ms);
+    let mut out = bench.wait_with_referee(silent - 100);
+    // Keeper 4 is not on the list.
+    let late = Message::Mine {
+        epoch: 2,
+        at: Some(begin),
+        end: End::default(),
+        before: None,
+        accepted: 0,
+        state: None,
+        ground: Ground::default(),
+        holds: LIMIT,
+        refused: false,
+    };
+    out.extend(bench.from(4, late));
+    out.extend(bench.wait_with_referee(400));
+    assert!(!has_write(&out));
+    let told = |m: &&Message| matches!(m, Message::Gone { next: None, .. });
+    assert_eq!(sent(&out).into_iter().filter(told).count(), 2);
+}
+
+/// Fails if a keeper that hears nobody takes the role again before the others may take it:
+/// they are bound to the writer before it, and that one may have had a longer time limit.
+#[test]
+fn a_keeper_that_nobody_answers_gives_the_others_the_longer_time_limit() {
+    let first = frame(1, End::default(), 1);
+    let mut short = settings(1, PlaceKind::Keeper);
+    (short.limit_ms, short.silent_ms) = (LIMIT / 2, 800);
+    let mut bench = Bench::new(short, facts(1, 0), Some(&first));
+    bench.does(Input::Tick);
+    bench.read(1, record(1, 1, &[1, 2, 3]));
+    bench.wrote(2);
+    let gone = |out: &[Output]| {
+        let told = |m: &&Message| matches!(m, Message::Gone { next: None, .. });
+        sent(out).into_iter().any(|m| told(&m))
+    };
+    let begin = bench.now;
+    while !gone(&bench.wait_with_referee(50)) {
+        assert!(
+            bench.now < begin + 3 * LIMIT,
+            "it never gives the role away"
+        );
+    }
+    let begin = bench.now;
+    while !has_write(&bench.wait_with_referee(50)) {
+        assert!(bench.now < begin + 3 * LIMIT, "it never goes on");
+    }
+    assert!(bench.now >= begin + LIMIT);
+}
+
+/// Fails if a copy whose turn has come looks at the referee only now and then: one that hears
+/// nobody, and gave the role away for that, would have it again before this one looks.
+#[test]
+fn a_copy_takes_the_role_as_soon_as_its_promise_ends() {
+    let (mut bench, _) = copy();
+    let confirmed = bench.now;
+    bench.wait(150);
+    // It is still bound to keeper 1.
+    assert!(!confirms(&bench.from(3, Message::Ask { epoch: 2, at: 1 })));
+    bench.read(2, record(2, 3, &[1, 2, 3]));
+    let gone = Message::Gone {
+        epoch: 2,
+        next: None,
+        leaves: false,
+    };
+    bench.from(3, gone);
+    while !has_write(&bench.wait_with_referee(50)) {
+        assert!(bench.now < confirmed + 2 * LIMIT, "it never goes on");
+    }
+    let took = bench.now - confirmed;
+    assert!((LIMIT..=LIMIT + 50).contains(&took), "{took} ms");
+}

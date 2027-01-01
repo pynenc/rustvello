@@ -766,8 +766,9 @@ struct Pace {
 enum Reach {
     Somebody,
     /// As the writer it had no answer from anybody and gave the role away, so often
-    /// in a row. When nobody takes it they are gone, and it goes on alone.
-    Nobody(u32),
+    /// in a row. When nobody takes it they are gone, and it goes on alone. Until the
+    /// second number they may still be bound to the writer before this one.
+    Nobody(u32, u64),
     /// Nobody answered it, and yet another keeper took the role: the referee says
     /// so. That one gets time to take this one off the list.
     /// The time is that of the first one that did.
@@ -789,6 +790,8 @@ struct Reign {
     /// This one was there and gave the role away, to nobody by name: this keeper
     /// hears it. If it never answers, then it does not hear this one.
     given_by: Option<KeeperId>,
+    /// The longest time limit that the writer before this one may count with.
+    old_limit: u64,
     epoch: u64,
     /// When the referee named it.
     since: u64,
@@ -898,8 +901,12 @@ pub struct Node {
     /// The longer log of another place, for which this keeper gave up the role,
     /// and how often.
     left_to: Option<(End, u32)>,
+    /// Since when this keeper waits for the writer before it, which a person replaced.
+    forced_at: Option<u64>,
     reach: Reach,
 
+    /// The writer leaves the role to this keeper, for its log is longer.
+    has_more: bool,
     clock_off: bool,
     ground: Ground,
     /// See [`Self::has_files`].
@@ -978,8 +985,10 @@ impl Node {
             differs_at: None,
             short_until: known,
             left_to: None,
+            forced_at: None,
             reach: Reach::Somebody,
             linked: Vec::new(),
+            has_more: false,
             clock_off: false,
             ground: Ground {
                 life: settings.life,
@@ -1309,9 +1318,13 @@ impl Node {
     }
 
     fn wants_to_lead(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|pending| pending.wanted && matches!(pending.change, Change::Lead { .. }))
+        self.epoch_wanted().is_some()
+    }
+
+    /// The epoch that this keeper asks the referee for.
+    fn epoch_wanted(&self) -> Option<u64> {
+        let pending = self.pending.as_ref().filter(|pending| pending.wanted)?;
+        matches!(pending.change, Change::Lead { .. }).then_some(pending.record.epoch)
     }
 
     /// Confirmed to an older writer a moment ago: answers no other one yet.
@@ -1488,6 +1501,7 @@ impl Node {
         self.gone_at = None;
         self.writer_left = false;
         self.named = None;
+        self.has_more = false;
         self.leavers.clear();
         self.heard_at = self.now;
         self.epoch_since = self.now;
@@ -1740,10 +1754,20 @@ impl Node {
             self.send(from, Message::Refused { epoch });
             return false;
         }
-        if self.wants_to_lead() {
-            // The own write to the referee may have happened: confirm nothing to
-            // anybody before that is known.
-            return false;
+        if let Some(own) = self.epoch_wanted() {
+            if epoch < own {
+                // The own write to the referee may have happened: confirm nothing to
+                // anybody before that is known.
+                return false;
+            }
+            // Only one of two writes finds the record that both had read. So the own one
+            // did not happen, or this writer has replaced it already. A silent place would
+            // be taken off the list, and it may have frames that this writer lacks.
+            if let Some(pending) = &mut self.pending {
+                pending.wanted = false;
+            }
+            self.drop_force();
+            self.read_wanted = true;
         }
         if epoch > self.facts.epoch {
             if self.writer == Some(from) && self.promise.0 == self.facts.epoch {
@@ -1956,6 +1980,9 @@ impl Node {
             self.promise.1 = self.now;
             self.began_at = None;
         }
+        // A writer leaves the role before it serves when the log of another place is
+        // longer.
+        self.has_more = next == Some(self.settings.me) && !self.served;
         self.served = false;
         self.writer_left = true;
         self.heard_at = self.now;
@@ -2341,6 +2368,7 @@ impl Node {
             limit_ms: self.settings.limit_ms,
             list,
             epochs: vec![(epoch, self.log.written().position.saturating_add(1))],
+            forced: false,
             notes: note.into_iter().collect(),
         };
         self.begin(Change::Lead { wait: false }, None, record);
@@ -2497,8 +2525,10 @@ impl Node {
             return;
         }
         // A copy with a wrong clock leaves the others the time to take over and serve.
-        // When none does, a store with a wrong time is better than no store.
-        let waits = if self.clock_off && others {
+        // When none does, a store with a wrong time is better than no store. One with
+        // frames that the writer lacks goes at once: they may be accepted, and the
+        // writer offers the role only some times.
+        let waits = if self.clock_off && others && !self.has_more {
             self.settings.start_ms
         } else {
             0
@@ -2512,13 +2542,25 @@ impl Node {
             }
             _ => false,
         };
-        // What the other one has more may have been accepted.
-        let offered = self.left_to.map_or(0, |(_, offers)| {
+        // What the other one has more may have been accepted. But now the turn of this
+        // one has come, for its log is the longer one of two others.
+        let left_to = self.left_to.filter(|_| !self.has_more);
+        let offered = left_to.map_or(0, |(_, offers)| {
             let long = self.settings.limit_ms << offers.min(6);
             self.heard_at + long.min(self.settings.start_ms)
         });
+        let given = match self.reach {
+            Reach::Nobody(_, until) => until,
+            _ => 0,
+        };
         let silent = self.silent_since().is_some_and(|at| now >= at + waits);
-        let free = silent && now >= self.promise.1.max(offered) && !deaf;
+        let bound = self.promise.1.max(offered).max(given);
+        if silent && listed && now < bound {
+            // Looks again right then, and not a beat later: one that hears nobody would
+            // have the role again by that time.
+            self.next_read = self.next_read.min(bound);
+        }
+        let free = silent && now >= bound && !deaf;
         if listed && ((was_writer && waits == 0) || free || self.early()) {
             self.take_over(None);
         }
@@ -2564,9 +2606,23 @@ impl Node {
         let Some(epoch) = self.next_epoch(record.epoch.max(self.facts.epoch)) else {
             return;
         };
+        // A person named this keeper, and without a frame of its epoch it may have died
+        // before the writer before it was surely gone. Only this one waits again. That
+        // writer itself is the only other one that needs it, and it knows that it stopped.
+        let first = record.epochs.last().map_or(0, |(_, first)| *first);
+        let again = record.forced && old == me && self.log.written().position < first;
+        let wait = note.is_some() || again;
+        if !again {
+            self.forced_at = None;
+        }
+        record.forced = wait;
+        record.limit_ms = if wait {
+            self.old_limit()
+        } else {
+            self.settings.limit_ms
+        };
         record.epoch = epoch;
         record.writer = me;
-        record.limit_ms = self.settings.limit_ms;
         let place = self.place();
         match record.list.iter_mut().find(|listed| listed.id == me) {
             Some(listed) => *listed = place,
@@ -2575,7 +2631,6 @@ impl Node {
         record
             .epochs
             .push((epoch, self.log.written().position.saturating_add(1)));
-        let wait = note.is_some();
         record.notes.extend(note);
         let old_epochs = record.epochs.len().saturating_sub(MAX_HISTORY);
         record.epochs.drain(..old_epochs);
@@ -2587,7 +2642,9 @@ impl Node {
 
     // ---- writes to the referee ----
 
-    fn begin(&mut self, change: Change, expect: Option<Version>, record: Record) {
+    fn begin(&mut self, change: Change, expect: Option<Version>, mut record: Record) {
+        // One that serves has waited for the writer before it.
+        record.forced &= !self.serving();
         self.pending = Some(Pending {
             change,
             expect: expect.clone(),
@@ -2774,13 +2831,18 @@ impl Node {
         }
         // An old writer that no place has answered may still run: it has to look at the
         // referee by itself.
-        let limits = if wait { FORCED_WAITS } else { 0 };
+        // The time counts from the first try: a place may not wait as long as this.
+        let wait_until = if wait {
+            *self.forced_at.get_or_insert(now) + FORCED_WAITS * old_limit
+        } else {
+            now
+        };
         self.reign = Some(Reign {
             epoch: record.epoch,
             since: now,
             serving: false,
             served_at: 0,
-            wait_until: now + limits * old_limit,
+            wait_until,
             looked: true,
             look_after: now,
             by_person: self.force.is_some(),
@@ -2791,6 +2853,7 @@ impl Node {
             heard_at: None,
             outsider_at: None,
             given_by,
+            old_limit,
             answered: false,
             next_judgement: now + SLOW_LIMITS * self.settings.limit_ms,
             accepted: End::default(),
@@ -3139,7 +3202,7 @@ impl Node {
         let heard_by = reign.others.values().any(answered) || lately(reign.outsider_at);
         let cut_off = (struck.len() > 1 || one_way) && !heard_by;
         let (before, most) = match self.reach {
-            Reach::Nobody(times) => (times, if heard { MAX_GIVEN } else { 1 }),
+            Reach::Nobody(times, _) => (times, if heard { MAX_GIVEN } else { 1 }),
             _ => (0, 1),
         };
         // The word of a person holds.
@@ -3154,8 +3217,11 @@ impl Node {
             // goes on now. If not, it has the role again after the time limit, and then
             // goes on alone. One that did so at once would be the only place of the
             // store for good, with the others alive beside it.
+            // They may be bound to the writer before this one, with a limit of their own
+            // that is up to twice as long as the one of that writer.
+            let bound = reign.since + 5 * reign.old_limit / 2;
             self.hand_over(None, false);
-            self.reach = Reach::Nobody(before + 1);
+            self.reach = Reach::Nobody(before + 1, bound);
             return;
         }
         let mut record = record.clone();
@@ -3488,24 +3554,22 @@ impl Node {
                 }
             }
         }
-        let Some(other) = reign.others.get_mut(&from) else {
-            if at.is_some() {
-                reign.answered = true;
-                reign.outsider_at = Some(now);
-                self.reach = Reach::Somebody;
-            }
-            return;
-        };
+        // An answer says that its question arrived, not that one of now would: it may have
+        // been long on its way.
+        let at = at.filter(|at| *at <= now);
         if at.is_some() {
-            other.answered_at = Some(now);
             reign.answered = true;
             self.reach = Reach::Somebody;
         }
+        let Some(other) = reign.others.get_mut(&from) else {
+            reign.outsider_at = reign.outsider_at.max(at);
+            return;
+        };
+        other.answered_at = other.answered_at.max(at);
         other.heard_at = now;
         other.spoke_at = Some(now);
         other.nobody_there = false;
         other.speed.has(end.position, now);
-        let at = at.filter(|at| *at <= now);
         let good = end == newest || (reign.serving && end == reign.accepted) || unequal;
         if other.listed {
             // Its log goes on after this one. The frame may be accepted, when a

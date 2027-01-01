@@ -507,6 +507,7 @@ mod tests {
             list: Vec::new(),
             epochs: vec![(epoch, 1)],
             notes: Vec::new(),
+            forced: false,
         }
     }
 
@@ -635,7 +636,8 @@ mod tests {
         panic!("the keepers do not start: {last:?}");
     }
 
-    /// Until the writer has so many places and all is well.
+    /// Until the writer has so many places and all is well, but for a seat that is lost
+    /// with its keeper: the page says so soon after, or only after this has looked.
     async fn until_listed(keepers: &[Option<KeeperHandle>], places: usize) -> usize {
         let begin = Instant::now();
         loop {
@@ -645,7 +647,10 @@ mod tests {
                 .collect();
             let writes = pages.iter().position(|page| {
                 page.as_ref().is_some_and(|page| {
-                    page.role == KeeperRole::Writer && page.places.len() == places && page.is_ok()
+                    let well = |line: &Line| matches!(line, Line::Ok | Line::SeatLost { .. });
+                    page.role == KeeperRole::Writer
+                        && page.places.len() == places
+                        && page.lines.iter().all(well)
                 })
             });
             if let Some(writer) = writes {

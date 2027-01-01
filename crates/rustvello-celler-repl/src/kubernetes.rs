@@ -691,6 +691,7 @@ mod tests {
             }],
             epochs: vec![(epoch, 1)],
             notes: Vec::new(),
+            forced: false,
         }
     }
 

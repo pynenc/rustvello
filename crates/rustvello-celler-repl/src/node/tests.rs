@@ -41,6 +41,7 @@ fn record(epoch: u64, writer: u8, list: &[u8]) -> Record {
             .collect(),
         epochs: vec![(epoch, 1)],
         notes: Vec::new(),
+        forced: false,
     }
 }
 
@@ -692,6 +693,61 @@ fn a_copy_with_a_wrong_clock_goes_last_and_takes_over_when_no_other_one_does() {
     assert!(writes(&bench.wait_with_referee(1_000)));
 }
 
+/// Fails if the frames that only this copy has are lost because its clock does not fit: the
+/// writer comes back first each time, and offers the role only some times.
+#[test]
+fn a_copy_with_a_wrong_clock_goes_at_once_when_it_has_more_than_the_writer() {
+    let (mut bench, _) = copy();
+    bench.does(Input::ClockOff(true));
+    // The writer starts again, and its disk has lost the last frame.
+    let out = bench.from(1, Message::Ask { epoch: 2, at: 1 });
+    assert!(confirms(&out));
+    let gone = Message::Gone {
+        epoch: 2,
+        next: Some(id(2)),
+        leaves: false,
+    };
+    assert!(bench.from(1, gone).contains(&Output::ReadReferee));
+    let out = bench.read(2, record(2, 1, &[1, 2, 3]));
+    assert_eq!(Bench::written(&out).epoch, 3);
+}
+
+/// Fails if a keeper stays silent to the writer that was faster, because its own write has no
+/// clear answer: that writer takes it off the list, and may lack frames that are only here.
+#[test]
+fn a_keeper_with_an_unclear_write_answers_a_writer_that_was_faster() {
+    let (mut bench, _) = copy();
+    bench.wait(LIMIT);
+    let out = bench.read(1, record(1, 1, &[1, 2, 3]));
+    assert_eq!(Bench::written(&out).epoch, 2);
+    // An older writer says nothing about the own write.
+    assert!(!confirms(&bench.from(3, Message::Ask { epoch: 1, at: 1 })));
+    let unclear = RefereeError::Unclear("no answer".to_owned());
+    bench.does(Input::RefereeWrote(Err(unclear)));
+    bench.wait(LIMIT);
+    assert!(confirms(&bench.from(3, Message::Ask { epoch: 2, at: 2 })));
+    // And it does not write again what nobody wants any more.
+    let out = bench.read(2, record(2, 3, &[1, 2, 3]));
+    assert!(!has_write(&out) && !has_write(&bench.wait(100)));
+}
+
+/// Fails if a keeper that offered the role to a longer log still waits for that one when the
+/// role is offered to itself: then the writer with the shorter log comes back first.
+#[test]
+fn a_keeper_that_offered_the_role_takes_it_at_once_when_it_is_offered() {
+    let (mut bench, _) = copy();
+    bench.node.left_to = Some((End::default(), 5));
+    assert!(confirms(&bench.from(1, Message::Ask { epoch: 2, at: 1 })));
+    let gone = Message::Gone {
+        epoch: 2,
+        next: Some(id(2)),
+        leaves: false,
+    };
+    bench.from(1, gone);
+    let out = bench.read(2, record(2, 1, &[1, 2, 3]));
+    assert_eq!(Bench::written(&out).epoch, 3);
+}
+
 #[test]
 fn a_folder_with_a_log_never_begins_an_empty_store() {
     let first = frame(1, End::default(), 1);
@@ -740,6 +796,74 @@ fn a_keeper_off_the_list_takes_over_only_when_a_person_says_so_and_waits_the_lim
         .wrote(3)
         .iter()
         .any(|o| matches!(o, Output::Lead { epoch: 2, .. })));
+}
+
+/// Fails if two keepers answer because the one that a person named died before the one
+/// before it was surely gone: the process after it does not know of the person's word.
+#[test]
+fn a_forced_writer_that_starts_again_waits_as_long_as_before() {
+    let first = frame(1, End::default(), 1);
+    let mut bench = Bench::new(settings(4, PlaceKind::Keeper), facts(2, 1), Some(&first));
+    bench.does(Input::Tick);
+    let mut forced = record(2, 4, &[1, 4]);
+    // The one before it has a longer time limit.
+    (forced.forced, forced.limit_ms) = (true, 2 * LIMIT);
+    forced.epochs = vec![(1, 1), (2, 2)];
+    let out = bench.read(2, forced.clone());
+    let write = Bench::written(&out);
+    assert_eq!((write.epoch, write.limit_ms), (3, 2 * LIMIT));
+    assert!(write.forced);
+    bench.wrote(3);
+    let out = bench.wait_with_referee(FORCED_WAITS * 2 * LIMIT - 50);
+    assert!(!has_write(&out), "the other one may still answer");
+    let out = bench.wait_with_referee(100);
+    let write = Bench::written(&out);
+    assert_eq!(write.list.len(), 1);
+
+    // The writer before it knows that it stopped. If it waited too, each of the two would
+    // take the role from the other one before that one serves.
+    let mut bench = Bench::new(settings(1, PlaceKind::Keeper), facts(1, 1), Some(&first));
+    bench.does(Input::Tick);
+    bench.read(2, forced.clone());
+    let out = bench.wait_with_referee(2 * LIMIT + bench.node.settings.start_ms);
+    let write = Bench::written(&out);
+    assert_eq!((write.epoch, write.forced), (3, false));
+
+    // With a frame of its epoch it had waited already.
+    let second = frame(2, first.end(), 2);
+    let mut bench = Bench::new(settings(4, PlaceKind::Keeper), facts(2, 1), Some(&second));
+    bench.does(Input::Tick);
+    let out = bench.read(2, forced);
+    let write = Bench::written(&out);
+    assert_eq!((write.forced, write.limit_ms), (false, LIMIT));
+}
+
+/// Fails if the long wait for the writer before begins again with each try: the other places
+/// do not wait as long as that, so no try would ever reach its end.
+#[test]
+fn the_wait_of_a_forced_writer_counts_from_its_first_try() {
+    let first = frame(1, End::default(), 1);
+    let mut bench = Bench::new(settings(4, PlaceKind::Keeper), facts(2, 1), Some(&first));
+    bench.does(Input::Tick);
+    let mut forced = record(2, 4, &[1, 4]);
+    forced.forced = true;
+    forced.epochs = vec![(1, 1), (2, 2)];
+    bench.read(2, forced);
+    bench.wrote(3);
+    let first_try = bench.now;
+    bench.wait_with_referee(LIMIT);
+    bench.node.hand_over(None, false);
+    while !has_write(&bench.wait_with_referee(50)) {
+        assert!(
+            bench.now < first_try + FORCED_WAITS * LIMIT,
+            "no second try"
+        );
+    }
+    bench.wrote(4);
+    while !has_write(&bench.wait_with_referee(50)) {
+        assert!(bench.now <= first_try + FORCED_WAITS * LIMIT + 100);
+    }
+    assert!(bench.now >= first_try + FORCED_WAITS * LIMIT);
 }
 
 #[test]

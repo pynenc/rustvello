@@ -684,7 +684,7 @@ impl Sim {
                 // It lost some, and the record tells everybody that it may.
                 Some(folder) if folder.lost && place.ground.memory => false,
                 // The only place goes on with what it has, and says what it lost.
-                _ if self.memory_only_lost(place.id) => false,
+                _ if self.memory_only_lost(place.id, self.record.as_ref()) => false,
                 Some(_) if place.ground.lost => false,
                 Some(folder) => !folder.holds_as(last, place.ground) && !self.is_short(place.id),
                 None => false,
@@ -834,7 +834,10 @@ impl Sim {
     fn leads(&mut self, machine: usize, epoch: u64, after: End) -> Checked {
         let index = self.machines[machine].folder;
         let id = self.folders[index].id;
-        let forced = self.open_forces.iter().any(|by| *by <= epoch) || self.memory_only_lost(id);
+        // What it can know: since a moment the referee may name a newer writer.
+        let own = self.machines[machine].node.as_ref().and_then(Node::record);
+        let forced =
+            self.open_forces.iter().any(|by| *by <= epoch) || self.memory_only_lost(id, own);
         let folder = &self.folders[index];
         let beyond = folder.base.position > self.accepted.len() as u64;
         if forced && (beyond || !folder.holds(self.last_accepted())) {
@@ -979,9 +982,9 @@ impl Sim {
     }
 
     /// This keeper is the only place, and its machine lost its memory.
-    fn memory_only_lost(&self, id: KeeperId) -> bool {
+    fn memory_only_lost(&self, id: KeeperId, record: Option<&Record>) -> bool {
         self.folder_of(id).is_some_and(|folder| folder.lost)
-            && self.record.as_ref().is_some_and(|record| {
+            && record.is_some_and(|record| {
                 let mut list = record.list.iter();
                 list.all(|place| place.id == id)
             })
@@ -1147,6 +1150,7 @@ impl Sim {
                 }
             }
             19 => self.hand_over(),
+            _ if self.machines[machine].node.is_none() => {}
             _ => {
                 let life = self.machines[machine].life;
                 self.count("leaving");

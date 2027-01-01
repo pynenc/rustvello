@@ -52,13 +52,18 @@ pub struct Record {
     pub epoch: u64,
     pub writer: KeeperId,
     /// The time limit of the writer, in milliseconds. A keeper with a shorter one
-    /// has to know how long this writer may go on.
+    /// has to know how long this writer may go on. While [`Self::forced`], that of
+    /// the writer before it when it is longer.
     pub limit_ms: u64,
     pub list: Vec<Place>,
     /// First position of each epoch, oldest first.
     pub epochs: Vec<(u64, u64)>,
     /// Recorded steps of a person or of a start without a listed keeper (rule 7).
     pub notes: Vec<String>,
+    /// A person named the writer of this epoch, and it may not serve yet. The one
+    /// before it may still run: does this one start again, it waits for it again.
+    #[serde(default)]
+    pub forced: bool,
 }
 
 /// Names one version of the record, as the referee gives it.
@@ -344,6 +349,7 @@ mod tests {
             }],
             epochs: vec![(epoch, 1)],
             notes: Vec::new(),
+            forced: false,
         }
     }
 

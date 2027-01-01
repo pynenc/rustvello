@@ -863,6 +863,7 @@ fn record(epoch: u64) -> Record {
         list: Vec::new(),
         epochs: vec![(epoch, 1)],
         notes: Vec::new(),
+        forced: false,
     }
 }
 
