@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -9,6 +11,7 @@ use rustvello_core::error::{status_machine_error_to_rustvello, RustvelloError, R
 use rustvello_core::orchestrator::{
     claim_refused, require_not_started, OrchestratorConcurrency, OrchestratorStatus,
 };
+use rustvello_core::page::MAX_BATCH_IDS;
 use rustvello_core::publication::RuntimePublication;
 use rustvello_core::queue_intent::QueueIntents;
 use rustvello_core::rate::RateLimitStore;
@@ -18,8 +21,9 @@ use rustvello_proto::status::{status_record_transition, InvocationStatus, Invoca
 
 use super::intents::MongoQueueIntents;
 use super::rate::{self, Leaving, MongoRateLimits, Runs, RATED};
-use super::{deserialize_record, serialize_record, MongoOrchestrator, AUTO_PURGE_COL, STATUS_COL};
+use super::{deserialize_record, status_names, MongoOrchestrator, AUTO_PURGE_COL, STATUS_COL};
 use crate::connection::{is_duplicate_key, mongo_err};
+use crate::page::date;
 use crate::publication::{remove_entries, status_fields, MongoPublication};
 use crate::submission::{forget_submissions, SUBMISSIONS_COL};
 use crate::transaction::{self, TxError};
@@ -39,6 +43,11 @@ impl MongoOrchestrator {
     pub(crate) const HEARTBEAT_COL: &'static str = super::HEARTBEAT_COL;
     pub(crate) const RETRIES_COL: &'static str = "orch_retries";
 }
+
+/// Pauses between two looks of [`wait_for_end`](OrchestratorStatus::wait_for_end): a
+/// tenth of the wait so far, so that an end is seen at most that much late.
+const FIRST_PAUSE: Duration = Duration::from_millis(50);
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
 /// A status record, and the text it is stored as.
 pub(super) struct StoredStatus {
@@ -109,6 +118,28 @@ impl MongoOrchestrator {
     }
 }
 
+impl MongoOrchestrator {
+    /// Whether one of these runs has ended or is unknown.
+    async fn one_has_ended(&self, ids: &[&str]) -> RustvelloResult<bool> {
+        let db = self.pool.db().await?;
+        for block in ids.chunks(MAX_BATCH_IDS) {
+            let open = doc! {
+                "_id": { "$in": block },
+                "status_name": { "$nin": status_names(InvocationStatus::final_statuses()) },
+            };
+            let open = db
+                .collection::<Document>(STATUS_COL)
+                .count_documents(open)
+                .await
+                .map_err(mongo_err)?;
+            if open < block.len() as u64 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// Everything the orchestrator and the queue know of one run. The status document
 /// goes first, so no other transaction about this run commits beside it.
 async fn remove_records(
@@ -162,24 +193,9 @@ impl OrchestratorStatus for MongoOrchestrator {
     }
 
     async fn register_invocation(&self, call: &CallDTO) -> RustvelloResult<InvocationId> {
-        let inv_id = InvocationId::new();
-        let record = InvocationStatusRecord {
-            status: InvocationStatus::Registered,
-            timestamp: Utc::now(),
-            runner_id: None,
-        };
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(STATUS_COL);
-        let doc = doc! {
-            "_id": inv_id.to_string(),
-            "task_id": call.task_id.to_string(),
-            "call_id": call.call_id.to_string(),
-            "status_name": record.status.to_string(),
-            "runner_id": mongodb::bson::Bson::Null,
-            "record": serialize_record(&record)?,
-        };
-        col.insert_one(doc).await.map_err(mongo_err)?;
-        Ok(inv_id)
+        let id = InvocationId::new();
+        self.register_invocation_with_id(&id, call, None).await?;
+        Ok(id)
     }
 
     async fn get_invocation_status(
@@ -234,14 +250,13 @@ impl OrchestratorStatus for MongoOrchestrator {
         };
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(STATUS_COL);
-        let doc_to_insert = doc! {
+        let mut doc_to_insert = doc! {
             "_id": invocation_id.to_string(),
             "task_id": call.task_id.to_string(),
             "call_id": call.call_id.to_string(),
-            "status_name": record.status.to_string(),
-            "runner_id": runner_id.map(|r| r.as_str().to_string()),
-            "record": serialize_record(&record)?,
+            "created_at": date(record.timestamp),
         };
+        doc_to_insert.extend(status_fields(&record)?);
         // Insert only if not already present; ignore duplicate key error
         match col.insert_one(doc_to_insert).await {
             Ok(_) => {}
@@ -249,6 +264,21 @@ impl OrchestratorStatus for MongoOrchestrator {
             Err(e) => return Err(mongo_err(e)),
         }
         Ok(record)
+    }
+
+    /// Asks again and again: only a replica set could tell of a change by itself.
+    async fn wait_for_end(&self, ids: &[InvocationId], at_most: Duration) -> RustvelloResult<()> {
+        let ids: BTreeSet<&str> = ids.iter().map(InvocationId::as_str).collect();
+        let ids = Vec::from_iter(ids);
+        let started = tokio::time::Instant::now();
+        let look = async {
+            while !self.one_has_ended(&ids).await? {
+                let pause = started.elapsed() / 10;
+                tokio::time::sleep(pause.clamp(FIRST_PAUSE, LONGEST_PAUSE)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(at_most, look).await.unwrap_or(Ok(()))
     }
 
     async fn increment_invocation_retries(
@@ -324,6 +354,7 @@ impl OrchestratorStatus for MongoOrchestrator {
             super::CC_COL,
             super::ADMISSION_COL,
             super::HEARTBEAT_COL,
+            super::TURNS_COL,
             Self::RETRIES_COL,
             AUTO_PURGE_COL,
             super::PARKED_COL,

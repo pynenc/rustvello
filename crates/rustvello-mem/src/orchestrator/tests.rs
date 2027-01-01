@@ -8,6 +8,7 @@ use rustvello_core::orchestrator::{
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{RunnerId, TaskId};
 use rustvello_proto::status::InvocationStatus;
+use rustvello_test_suite::whole::WholeControl;
 
 use super::MemOrchestrator;
 
@@ -16,101 +17,6 @@ fn make_call() -> CallDTO {
     let mut args = SerializedArguments::new();
     args.insert("x", "42");
     CallDTO::new(task_id, args)
-}
-
-#[tokio::test]
-async fn test_register_and_get_status() {
-    let orch = MemOrchestrator::new();
-    let call = make_call();
-
-    let inv_id = orch.register_invocation(&call).await.unwrap();
-    let status = orch.get_invocation_status(&inv_id).await.unwrap();
-    assert_eq!(status.status, InvocationStatus::Registered);
-}
-
-#[tokio::test]
-async fn test_status_transitions() {
-    let orch = MemOrchestrator::new();
-    let call = make_call();
-    let inv_id = orch.register_invocation(&call).await.unwrap();
-    let runner = RunnerId::new();
-
-    // Registered -> Pending (runner claims ownership)
-    orch.set_invocation_status(&inv_id, InvocationStatus::Pending, Some(&runner))
-        .await
-        .unwrap();
-    // Pending -> Running
-    orch.set_invocation_status(&inv_id, InvocationStatus::Running, Some(&runner))
-        .await
-        .unwrap();
-    // Running -> Success
-    orch.set_invocation_status(&inv_id, InvocationStatus::Success, Some(&runner))
-        .await
-        .unwrap();
-
-    let status = orch.get_invocation_status(&inv_id).await.unwrap();
-    assert_eq!(status.status, InvocationStatus::Success);
-}
-
-#[tokio::test]
-async fn test_invalid_transition() {
-    let orch = MemOrchestrator::new();
-    let call = make_call();
-    let inv_id = orch.register_invocation(&call).await.unwrap();
-
-    // Registered -> Running is invalid (must go through Pending)
-    let result = orch
-        .set_invocation_status(&inv_id, InvocationStatus::Running, None)
-        .await;
-    assert!(result.is_err());
-}
-
-#[tokio::test]
-async fn test_query_by_status() {
-    let orch = MemOrchestrator::new();
-    let call = make_call();
-    let runner = RunnerId::from_string("test-runner");
-
-    let inv1 = orch.register_invocation(&call).await.unwrap();
-    let _inv2 = orch.register_invocation(&call).await.unwrap();
-
-    // Move inv1 to Pending
-    orch.set_invocation_status(&inv1, InvocationStatus::Pending, Some(&runner))
-        .await
-        .unwrap();
-
-    let registered = orch
-        .get_invocations_by_status(InvocationStatus::Registered, None)
-        .await
-        .unwrap();
-    assert_eq!(registered.len(), 1);
-
-    let pending = orch
-        .get_invocations_by_status(InvocationStatus::Pending, None)
-        .await
-        .unwrap();
-    assert_eq!(pending.len(), 1);
-}
-
-#[tokio::test]
-async fn test_waiting_for() {
-    let orch = MemOrchestrator::new();
-    let call = make_call();
-
-    let parent = orch.register_invocation(&call).await.unwrap();
-    let child = orch.register_invocation(&call).await.unwrap();
-
-    orch.set_waiting_for(&parent, &child).await.unwrap();
-
-    let waiters = orch.get_waiters(&child).await.unwrap();
-    assert_eq!(waiters.len(), 1);
-
-    let released = orch.release_waiters(&child).await.unwrap();
-    assert_eq!(released.len(), 1);
-
-    // After release, no more waiters
-    let waiters = orch.get_waiters(&child).await.unwrap();
-    assert_eq!(waiters.len(), 0);
 }
 
 #[tokio::test]
@@ -154,34 +60,6 @@ async fn test_stale_pending_invocations() {
     let stale = orch.get_stale_pending_invocations(60).await.unwrap();
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0], inv_id);
-}
-
-#[tokio::test]
-async fn test_stale_running_no_heartbeat() {
-    let orch = MemOrchestrator::new();
-    let call = make_call();
-    let runner_id = RunnerId::from_string("dead-runner");
-
-    // Create an invocation and move to Running
-    let inv_id = orch.register_invocation(&call).await.unwrap();
-    orch.set_invocation_status(&inv_id, InvocationStatus::Pending, Some(&runner_id))
-        .await
-        .unwrap();
-    orch.set_invocation_status(&inv_id, InvocationStatus::Running, Some(&runner_id))
-        .await
-        .unwrap();
-
-    // A runner without a heartbeat yet is not dead while its RUNNING status is
-    // fresh (a worker that just started)...
-    let stale = orch.get_stale_running_invocations(60).await.unwrap();
-    assert!(
-        stale.is_empty(),
-        "fresh RUNNING without a heartbeat is not stale"
-    );
-    // ...but it is once the status is older than the threshold.
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let stale = orch.get_stale_running_invocations(0).await.unwrap();
-    assert_eq!(stale, vec![inv_id]);
 }
 
 #[tokio::test]

@@ -7,23 +7,37 @@
 //! cargo test -p rustvello-rabbitmq -- --ignored          # only Docker tests
 //! cargo test -p rustvello-rabbitmq -- --include-ignored   # all tests
 //! ```
+//!
+//! Each test starts a server, unless `RUSTVELLO_RABBITMQ_URI` names one to share.
 
+use rustvello_proto::identifiers::RunnerId;
 use rustvello_rabbitmq::prelude::*;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::rabbitmq::RabbitMq;
 
-/// Start a RabbitMQ container and return the AMQP URI.
-async fn rabbitmq_uri() -> (testcontainers::ContainerAsync<RabbitMq>, String) {
+/// Keeps a started container alive; `None` when reusing a server.
+type Guard = Option<testcontainers::ContainerAsync<RabbitMq>>;
+
+/// The server named by `RUSTVELLO_RABBITMQ_URI`, or a freshly started container.
+async fn rabbitmq_uri() -> (Guard, String) {
+    if let Ok(uri) = std::env::var("RUSTVELLO_RABBITMQ_URI") {
+        return (None, uri);
+    }
     let container = RabbitMq::default().start().await.unwrap();
     let host = container.get_host().await.unwrap();
     let port = container.get_host_port_ipv4(5672).await.unwrap();
     let uri = format!("amqp://{host}:{port}");
-    (container, uri)
+    (Some(container), uri)
 }
 
-async fn make_broker() -> (testcontainers::ContainerAsync<RabbitMq>, RabbitMqBroker) {
-    let (c, uri) = rabbitmq_uri().await;
-    (c, RabbitMqBroker::new(&uri, "test"))
+/// A prefix that no other test has, so tests that share a server share no queue.
+fn new_prefix() -> String {
+    format!("suite-{}", RunnerId::new())
+}
+
+async fn make_broker() -> (Guard, RabbitMqBroker) {
+    let (guard, uri) = rabbitmq_uri().await;
+    (guard, RabbitMqBroker::new(&uri, &new_prefix()))
 }
 
 mod broker_suite {
@@ -32,6 +46,8 @@ mod broker_suite {
 }
 
 mod delivery {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use rustvello_core::broker::Broker;
     use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
@@ -53,36 +69,49 @@ mod delivery {
         Some((delivery.invocation_id, delivery.entry.unwrap()))
     }
 
+    /// Poll until something is delivered.
+    async fn next(broker: &RabbitMqBroker) -> (InvocationId, i64) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(delivery) = deliver(broker).await {
+                return delivery;
+            }
+            assert!(Instant::now() < deadline, "no message came back");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// End the worker `broker` with one message that it did not settle. RabbitMQ
+    /// gives that one back, and with it every other that the worker still had.
+    async fn end(broker: RabbitMqBroker, uri: &str, prefix: &str) -> RabbitMqBroker {
+        let open = queued(&broker).await;
+        assert_eq!(deliver(&broker).await.unwrap().0, open);
+        drop(broker);
+        let last = RabbitMqBroker::new(uri, prefix);
+        assert_eq!(next(&last).await.0, open);
+        last
+    }
+
     /// A worker that dies before it took the run gives the message back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires Docker"]
     async fn a_delivery_that_is_not_settled_comes_back() {
-        let (_guard, uri) = rabbitmq_uri().await;
-        let survivor = RabbitMqBroker::new(&uri, "test");
+        let ((_guard, uri), prefix) = (rabbitmq_uri().await, new_prefix());
+        let survivor = RabbitMqBroker::new(&uri, &prefix);
         let id = queued(&survivor).await;
 
-        let dead = RabbitMqBroker::new(&uri, "test");
+        let dead = RabbitMqBroker::new(&uri, &prefix);
         assert_eq!(deliver(&dead).await.unwrap().0, id);
         assert!(deliver(&survivor).await.is_none(), "handed out once");
         drop(dead);
 
-        let mut found = None;
-        for _ in 0..100 {
-            found = deliver(&survivor).await;
-            if found.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        let (again, entry) = found.expect("the message came back");
+        let (again, entry) = next(&survivor).await;
         assert_eq!(again, id);
 
         survivor.settle(&id, entry).await.unwrap();
         // Settled twice, or by a worker that is late: nothing happens.
         survivor.settle(&id, entry).await.unwrap();
-        drop(survivor);
-        let last = RabbitMqBroker::new(&uri, "test");
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let last = end(survivor, &uri, &prefix).await;
         assert!(deliver(&last).await.is_none(), "it is gone");
     }
 
@@ -90,13 +119,11 @@ mod delivery {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires Docker"]
     async fn a_plain_retrieval_removes_the_message() {
-        let (_guard, uri) = rabbitmq_uri().await;
-        let broker = RabbitMqBroker::new(&uri, "test");
+        let ((_guard, uri), prefix) = (rabbitmq_uri().await, new_prefix());
+        let broker = RabbitMqBroker::new(&uri, &prefix);
         let id = queued(&broker).await;
         assert_eq!(broker.retrieve_invocation(None).await.unwrap(), Some(id));
-        drop(broker);
-        let last = RabbitMqBroker::new(&uri, "test");
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let last = end(broker, &uri, &prefix).await;
         assert!(deliver(&last).await.is_none());
     }
 }

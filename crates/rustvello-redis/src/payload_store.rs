@@ -20,7 +20,7 @@ use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::payload::{PayloadStore, StoredPayload, CHUNK_SIZE};
 use rustvello_proto::payload::{Codec, PayloadRef};
 
-use crate::connection::{redis_err, scan_keys, RedisPool};
+use crate::connection::{delete_all, redis_err, RedisPool};
 
 /// Mark a digest used now; returns 1 when its manifest exists.
 const TOUCH_SCRIPT: &str = r"
@@ -60,6 +60,7 @@ return held
 
 /// Drop every hold of a holder. KEYS: holder index. ARGV: key root, holder.
 const RELEASE_SCRIPT: &str = r"
+-- short: the large values of one run.
 for _, d in ipairs(redis.call('SMEMBERS', KEYS[1])) do
     redis.call('SREM', ARGV[1] .. 'h:' .. d, ARGV[2])
 end
@@ -70,11 +71,12 @@ return 1
 /// Delete one payload if nobody holds it and it was not used since the
 /// cutoff. Also deletes chunks left by a crashed upload (written in order
 /// from 0). KEYS: manifest, holders, used, count, stored_bytes.
-/// ARGV: digest, cutoff (ms), chunk key root. Returns 1 if a manifest went.
+/// ARGV: digest, cutoff (ms), chunk key root. Returns how many manifests went, and how
+/// many digests stay as old as they are, because somebody holds them.
 const SWEEP_SCRIPT: &str = r"
 local score = redis.call('ZSCORE', KEYS[3], ARGV[1])
-if not score or tonumber(score) >= tonumber(ARGV[2]) then return 0 end
-if redis.call('SCARD', KEYS[2]) > 0 then return 0 end
+if not score or tonumber(score) >= tonumber(ARGV[2]) then return {0, 0} end
+if redis.call('SCARD', KEYS[2]) > 0 then return {0, 1} end
 local removed = 0
 local n = 0
 local chunks = redis.call('HGET', KEYS[1], 'chunks')
@@ -89,11 +91,11 @@ if chunks then
 end
 while redis.call('DEL', ARGV[3] .. n) == 1 do n = n + 1 end
 redis.call('ZREM', KEYS[3], ARGV[1])
-return removed
+return {removed, 0}
 ";
 
-/// Keys deleted per DEL command in a purge.
-const PURGE_BATCH: usize = 500;
+/// Digests that one step of a sweep asks for.
+const SWEEP_STEP: usize = 500;
 
 /// Redis-backed [`PayloadStore`].
 #[non_exhaustive]
@@ -300,47 +302,49 @@ impl PayloadStore for RedisPayloadStore {
     async fn sweep(&self, used_before: DateTime<Utc>) -> RustvelloResult<usize> {
         let cutoff = used_before.timestamp_millis();
         let mut conn = self.pool.conn().await?;
-        let candidates: Vec<String> = redis::cmd("ZRANGEBYSCORE")
-            .arg(&self.used_key)
-            .arg("-inf")
-            .arg(format!("({cutoff}"))
-            .query_async(&mut conn)
-            .await
-            .map_err(redis_err)?;
         let script = redis::Script::new(SWEEP_SCRIPT);
         let mut removed = 0;
-        // One script per payload: each removal is atomic on its own.
-        for digest in &candidates {
-            let gone: i64 = script
-                .key(self.manifest_key(digest))
-                .key(self.holders_key(digest))
-                .key(&self.used_key)
-                .key(&self.count_key)
-                .key(&self.bytes_key)
-                .arg(digest)
-                .arg(cutoff)
-                .arg(self.chunk_root(digest))
-                .invoke_async(&mut conn)
+        // The payloads that stay, because somebody holds them, are in front of the next
+        // step. One that goes or is used meanwhile moves the others: the next sweep
+        // finds what this one passed over.
+        let mut kept = 0;
+        loop {
+            let old: Vec<String> = redis::cmd("ZRANGEBYSCORE")
+                .arg(&self.used_key)
+                .arg("-inf")
+                .arg(format!("({cutoff}"))
+                .arg("LIMIT")
+                .arg(kept)
+                .arg(SWEEP_STEP)
+                .query_async(&mut conn)
                 .await
                 .map_err(redis_err)?;
-            if gone == 1 {
-                removed += 1;
+            // One script per payload: each removal is atomic on its own.
+            for digest in &old {
+                let (gone, stays): (usize, usize) = script
+                    .key(self.manifest_key(digest))
+                    .key(self.holders_key(digest))
+                    .key(&self.used_key)
+                    .key(&self.count_key)
+                    .key(&self.bytes_key)
+                    .arg(digest)
+                    .arg(cutoff)
+                    .arg(self.chunk_root(digest))
+                    .invoke_async(&mut conn)
+                    .await
+                    .map_err(redis_err)?;
+                removed += gone;
+                kept += stays;
+            }
+            if old.len() < SWEEP_STEP {
+                return Ok(removed);
             }
         }
-        Ok(removed)
     }
 
     async fn purge(&self) -> RustvelloResult<()> {
         let mut conn = self.pool.conn().await?;
-        let keys = scan_keys(&mut conn, &format!("{}*", self.root)).await?;
-        for batch in keys.chunks(PURGE_BATCH) {
-            redis::cmd("DEL")
-                .arg(batch)
-                .query_async::<()>(&mut conn)
-                .await
-                .map_err(redis_err)?;
-        }
-        Ok(())
+        delete_all(&mut conn, &self.root).await
     }
 
     fn backend_name(&self) -> &'static str {

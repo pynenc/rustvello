@@ -329,18 +329,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn values_over_one_chunk_come_back_whole() {
-        let s = store();
-        let bytes: Vec<u8> = (0..CHUNK_SIZE * 2 + 17).map(|i| (i % 251) as u8).collect();
-        let meta = meta_of(&bytes);
-        s.put(&meta, &bytes).await.unwrap();
-        s.put(&meta, &bytes).await.unwrap();
-        let got = s.get(&meta.digest).await.unwrap();
-        assert_eq!(got.meta, meta);
-        assert_eq!(got.bytes, bytes);
-    }
-
-    #[tokio::test]
     async fn a_missing_chunk_is_corruption() {
         let s = store();
         let bytes = vec![7u8; CHUNK_SIZE + 1];

@@ -1,26 +1,80 @@
 //! SQLite contention tests for the scheduled soak lane.
+//!
+//! Every test has several connections to one file, as several processes have, so
+//! SQLite's own locks decide and not the lock around one connection.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rustvello_core::broker::Broker;
-use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::orchestrator::{InvocationControlBackend, OrchestratorBlocking};
+use rustvello_core::trigger::TriggerStore;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 use rustvello_sqlite::broker::SqliteBroker;
-use rustvello_sqlite::db::Database;
+use rustvello_sqlite::db::{Database, SqliteOptions};
 use rustvello_sqlite::orchestrator::SqliteOrchestrator;
+use rustvello_sqlite::trigger::SqliteTriggerStore;
+use rustvello_test_suite::whole::WholeControl;
 use tempfile::TempDir;
 use tokio::sync::Barrier;
 
-fn persistent_db(name: &str) -> (TempDir, Arc<Database>) {
+const CONNECTIONS: usize = 4;
+
+/// How long a test waits for a lock, or for what must happen.
+const DEADLINE: Duration = Duration::from_secs(60);
+
+/// Several connections to one new file.
+fn connections(name: &str) -> (TempDir, Vec<Arc<Database>>) {
     let dir = tempfile::tempdir().expect("temporary SQLite directory");
     let path = dir.path().join("stress.db");
-    let db = Arc::new(Database::open(path, name).expect("open SQLite database"));
-    (dir, db)
+    let open = |_| {
+        let options = SqliteOptions {
+            busy_timeout: DEADLINE,
+            ..SqliteOptions::default()
+        };
+        let db = Database::open_with_options(&path, name, options);
+        Arc::new(db.expect("open SQLite database"))
+    };
+    let databases = (0..CONNECTIONS).map(open).collect();
+    (dir, databases)
+}
+
+fn brokers(name: &str) -> (TempDir, Vec<Arc<dyn Broker>>) {
+    let (dir, databases) = connections(name);
+    let brokers = databases
+        .into_iter()
+        .map(|db| Arc::new(SqliteBroker::new(db)) as Arc<dyn Broker>)
+        .collect();
+    (dir, brokers)
+}
+
+fn orchestrators(name: &str) -> (TempDir, Vec<Arc<dyn InvocationControlBackend>>) {
+    let (dir, databases) = connections(name);
+    let orchestrators = databases
+        .into_iter()
+        .map(|db| Arc::new(SqliteOrchestrator::new(db)) as Arc<dyn InvocationControlBackend>)
+        .collect();
+    (dir, orchestrators)
+}
+
+/// Whether this change was the first. Another error than that of a lost race, such
+/// as a locked file, fails the test.
+fn won<T>(changed: RustvelloResult<T>) -> bool {
+    match changed {
+        Ok(_) => true,
+        Err(
+            RustvelloError::InvalidStatusTransition { .. }
+            | RustvelloError::OwnershipViolation { .. }
+            | RustvelloError::StatusRaceCondition { .. },
+        ) => false,
+        Err(error) => panic!("not a lost race: {error}"),
+    }
 }
 
 fn call(task_id: &TaskId, args: &SerializedArguments) -> CallDTO {
@@ -30,15 +84,14 @@ fn call(task_id: &TaskId, args: &SerializedArguments) -> CallDTO {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "slow stress lane"]
 async fn sqlite_concurrent_route_and_retrieve_is_exactly_once() {
-    let (_dir, db) = persistent_db("route-retrieve");
-    let broker: Arc<dyn Broker> = Arc::new(SqliteBroker::new(db));
+    let (_dir, brokers) = brokers("route-retrieve");
     let count = 200;
     let ids: Vec<_> = (0..count).map(|_| InvocationId::new()).collect();
 
     let barrier = Arc::new(Barrier::new(count));
     let mut routes = Vec::with_capacity(count);
-    for id in &ids {
-        let broker = Arc::clone(&broker);
+    for (n, id) in ids.iter().enumerate() {
+        let broker = Arc::clone(&brokers[n % CONNECTIONS]);
         let barrier = Arc::clone(&barrier);
         let id = id.clone();
         routes.push(tokio::spawn(async move {
@@ -52,8 +105,8 @@ async fn sqlite_concurrent_route_and_retrieve_is_exactly_once() {
 
     let barrier = Arc::new(Barrier::new(count));
     let mut retrieves = Vec::with_capacity(count);
-    for _ in 0..count {
-        let broker = Arc::clone(&broker);
+    for n in 0..count {
+        let broker = Arc::clone(&brokers[n % CONNECTIONS]);
         let barrier = Arc::clone(&barrier);
         retrieves.push(tokio::spawn(async move {
             barrier.wait().await;
@@ -75,11 +128,10 @@ async fn sqlite_concurrent_route_and_retrieve_is_exactly_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "slow stress lane"]
 async fn sqlite_status_claim_has_one_winner() {
-    let (_dir, db) = persistent_db("status-claim");
-    let orchestrator: Arc<dyn InvocationControlBackend> = Arc::new(SqliteOrchestrator::new(db));
+    let (_dir, orchestrators) = orchestrators("status-claim");
     let task_id = TaskId::new("stress", "claim");
     let invocation_id = Arc::new(
-        orchestrator
+        orchestrators[0]
             .register_invocation(&call(&task_id, &SerializedArguments::new()))
             .await
             .expect("register invocation"),
@@ -88,19 +140,18 @@ async fn sqlite_status_claim_has_one_winner() {
     let winners = Arc::new(AtomicUsize::new(0));
     let barrier = Arc::new(Barrier::new(contenders));
     let mut tasks = Vec::with_capacity(contenders);
-    for _ in 0..contenders {
-        let orchestrator = Arc::clone(&orchestrator);
+    for n in 0..contenders {
+        let orchestrator = Arc::clone(&orchestrators[n % CONNECTIONS]);
         let invocation_id = Arc::clone(&invocation_id);
         let winners = Arc::clone(&winners);
         let barrier = Arc::clone(&barrier);
         tasks.push(tokio::spawn(async move {
             barrier.wait().await;
             let runner = RunnerId::new();
-            if orchestrator
+            let claimed = orchestrator
                 .set_invocation_status(&invocation_id, InvocationStatus::Pending, Some(&runner))
-                .await
-                .is_ok()
-            {
+                .await;
+            if won(claimed) {
                 winners.fetch_add(1, Ordering::Relaxed);
             }
         }));
@@ -114,8 +165,7 @@ async fn sqlite_status_claim_has_one_winner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "slow stress lane"]
 async fn sqlite_concurrency_slot_acquisition_is_atomic() {
-    let (_dir, db) = persistent_db("slot-claim");
-    let orchestrator: Arc<dyn InvocationControlBackend> = Arc::new(SqliteOrchestrator::new(db));
+    let (_dir, orchestrators) = orchestrators("slot-claim");
     let task_id = TaskId::new("stress", "slot");
     let mut args = SerializedArguments::new();
     args.insert("account", "same");
@@ -126,12 +176,12 @@ async fn sqlite_concurrency_slot_acquisition_is_atomic() {
     let contenders = 48;
     let mut ids = Vec::with_capacity(contenders);
     for _ in 0..contenders {
-        let id = orchestrator
+        let id = orchestrators[0]
             .register_invocation(&call(&task_id, &args))
             .await
             .expect("register invocation");
         let runner = RunnerId::new();
-        orchestrator
+        orchestrators[0]
             .set_invocation_status(&id, InvocationStatus::Pending, Some(&runner))
             .await
             .expect("set pending");
@@ -143,8 +193,8 @@ async fn sqlite_concurrency_slot_acquisition_is_atomic() {
     let config = Arc::new(config);
     let args = Arc::new(args);
     let mut tasks = Vec::with_capacity(contenders);
-    for id in ids {
-        let orchestrator = Arc::clone(&orchestrator);
+    for (n, id) in ids.into_iter().enumerate() {
+        let orchestrator = Arc::clone(&orchestrators[n % CONNECTIONS]);
         let task_id = task_id.clone();
         let winners = Arc::clone(&winners);
         let barrier = Arc::clone(&barrier);
@@ -170,40 +220,46 @@ async fn sqlite_concurrency_slot_acquisition_is_atomic() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "slow stress lane"]
 async fn sqlite_recovery_claims_each_stale_invocation_once() {
-    let (_dir, db) = persistent_db("recovery");
-    let orchestrator: Arc<dyn InvocationControlBackend> = Arc::new(SqliteOrchestrator::new(db));
+    let (_dir, orchestrators) = orchestrators("recovery");
     let task_id = TaskId::new("stress", "recovery");
     let count = 80;
     for _ in 0..count {
-        let id = orchestrator
+        let id = orchestrators[0]
             .register_invocation(&call(&task_id, &SerializedArguments::new()))
             .await
             .expect("register invocation");
-        orchestrator
+        orchestrators[0]
             .set_invocation_status(&id, InvocationStatus::Pending, Some(&RunnerId::new()))
             .await
             .expect("set pending");
     }
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    let stale = orchestrator
-        .get_stale_pending_invocations(0)
-        .await
-        .expect("query stale pending");
-    assert_eq!(stale.len(), count);
+    let started = Instant::now();
+    let stale = loop {
+        let stale = orchestrators[0]
+            .get_stale_pending_invocations(0)
+            .await
+            .expect("query stale pending");
+        // The last ones are stale from the next tick of the clock.
+        if stale.len() == count {
+            break stale;
+        }
+        assert!(started.elapsed() < DEADLINE, "{} stale", stale.len());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
 
     let recovered = Arc::new(AtomicUsize::new(0));
     let mut tasks = Vec::with_capacity(count * 2);
     for id in stale {
-        for _ in 0..2 {
-            let orchestrator = Arc::clone(&orchestrator);
+        // Two recovery passes, each with a connection of its own.
+        for orchestrator in &orchestrators[..2] {
+            let orchestrator = Arc::clone(orchestrator);
             let recovered = Arc::clone(&recovered);
             let id = id.clone();
             tasks.push(tokio::spawn(async move {
-                if orchestrator
+                let claimed = orchestrator
                     .set_invocation_status(&id, InvocationStatus::PendingRecovery, None)
-                    .await
-                    .is_ok()
-                {
+                    .await;
+                if won(claimed) {
                     recovered.fetch_add(1, Ordering::Relaxed);
                 }
             }));
@@ -213,4 +269,33 @@ async fn sqlite_recovery_claims_each_stale_invocation_once() {
         task.await.expect("recovery task");
     }
     assert_eq!(recovered.load(Ordering::Relaxed), count);
+}
+
+/// A transaction that reads before it writes fails as "locked" when another process
+/// wrote in between, whatever the time it may wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_processes_release_waiters_side_by_side() {
+    let (_dir, databases) = connections("release");
+    let barrier = Arc::new(Barrier::new(CONNECTIONS));
+    let mut processes = Vec::with_capacity(CONNECTIONS);
+    for db in databases {
+        let barrier = Arc::clone(&barrier);
+        processes.push(tokio::spawn(async move {
+            let runs = SqliteOrchestrator::new(Arc::clone(&db));
+            let triggers = SqliteTriggerStore::new(db);
+            barrier.wait().await;
+            for round in 0..100 {
+                let (waiter, child) = (InvocationId::new(), InvocationId::new());
+                runs.set_waiting_for(&waiter, &child).await.expect("wait");
+                let released = runs.release_waiters(&child).await.expect("release");
+                assert_eq!(released, [waiter]);
+                let task = TaskId::new("stress", format!("round_{round}"));
+                let removed = triggers.remove_triggers_for_task(&task).await;
+                assert_eq!(removed.expect("remove triggers"), 0);
+            }
+        }));
+    }
+    for process in processes {
+        process.await.expect("one process");
+    }
 }

@@ -27,7 +27,7 @@ use crate::error::RustvelloResult;
 pub const INTENT_GRACE: Duration = Duration::from_secs(60);
 
 /// What has to be queued. An invocation has at most one: a new one replaces it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct QueueIntent {
     pub invocation_id: InvocationId,

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::page::PageSize;
 use rustvello_core::payload::{PayloadManager, PayloadStore};
 use rustvello_core::state_backend::StateBackend;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
@@ -21,6 +22,7 @@ use rustvello_proto::payload::Payload;
 use rustvello_proto::status::InvocationStatus;
 
 use crate::helpers::test_task_id;
+use crate::whole::{WholeControl, WholeState};
 
 /// Control backend, state backend and payload store sharing one store.
 pub struct PurgeBackends {
@@ -153,11 +155,6 @@ pub async fn test_purge_removes_every_record(b: &PurgeBackends) {
         .await
         .unwrap();
     m.hold(old.as_str(), [&data]).await.unwrap();
-    let child = InvocationId::new();
-    b.state_backend
-        .store_workflow_sub_invocation(&old, &child)
-        .await
-        .unwrap();
 
     tokio::time::sleep(Duration::from_millis(20)).await;
     let cutoff = chrono::Utc::now();
@@ -206,12 +203,6 @@ pub async fn test_purge_removes_every_record(b: &PurgeBackends) {
         .await
         .unwrap()
         .contains(&old));
-    assert!(!b
-        .orchestrator
-        .get_invocation_ids_paginated(Some(&task_id), None, 100, 0)
-        .await
-        .unwrap()
-        .contains(&old));
     assert_eq!(
         b.orchestrator
             .count_invocations(Some(&task_id), None)
@@ -243,18 +234,15 @@ pub async fn test_purge_removes_every_record(b: &PurgeBackends) {
         .await
         .unwrap()
         .is_none());
-    assert!(b
+    let attempts = b
         .state_backend
-        .get_workflow_sub_invocations(&old)
+        .list_attempts(old_runner.as_str(), None, PageSize::MAX)
         .await
-        .unwrap()
-        .is_empty());
-    assert!(!b
-        .state_backend
-        .get_invocation_ids_by_runner(old_runner.as_str(), 0, 0)
-        .await
-        .unwrap()
-        .contains(&old));
+        .unwrap();
+    assert!(attempts
+        .items
+        .iter()
+        .all(|entry| entry.invocation_id != old));
     assert!(!b
         .state_backend
         .runner_is_referenced(old_runner.as_str())
@@ -368,48 +356,26 @@ pub async fn test_due_for_purge_is_ordered_and_bounded(b: &PurgeBackends) {
 #[macro_export]
 macro_rules! purge_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        async fn suite_purge_removes_every_record() {
-            let backends = $setup;
-            $crate::purge::test_purge_removes_every_record(&backends).await;
-        }
-
-        #[tokio::test]
-        async fn suite_purge_keeps_shared_records() {
-            let backends = $setup;
-            $crate::purge::test_purge_keeps_shared_records(&backends).await;
-        }
-
-        #[tokio::test]
-        async fn suite_purge_due_is_ordered_and_bounded() {
-            let backends = $setup;
-            $crate::purge::test_due_for_purge_is_ordered_and_bounded(&backends).await;
-        }
+        $crate::__purge_tests!([]((), $setup));
     };
 }
 
 #[macro_export]
 macro_rules! async_purge_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_purge_removes_every_record() {
-            let (_c, backends) = $setup.await;
-            $crate::purge::test_purge_removes_every_record(&backends).await;
-        }
+        $crate::__purge_tests!([ignore = "requires Docker"] $setup.await);
+    };
+}
 
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_purge_keeps_shared_records() {
-            let (_c, backends) = $setup.await;
-            $crate::purge::test_purge_keeps_shared_records(&backends).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_purge_due_is_ordered_and_bounded() {
-            let (_c, backends) = $setup.await;
-            $crate::purge::test_due_for_purge_is_ordered_and_bounded(&backends).await;
-        }
+/// The tests of [`purge_suite!`] and [`async_purge_suite!`]; not for direct use.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __purge_tests {
+    ($attr:tt $setup:expr) => {
+        $crate::__suite_tests!($attr $setup, backends {
+            suite_purge_removes_every_record: $crate::purge::test_purge_removes_every_record(&backends),
+            suite_purge_keeps_shared_records: $crate::purge::test_purge_keeps_shared_records(&backends),
+            suite_purge_due_is_ordered_and_bounded: $crate::purge::test_due_for_purge_is_ordered_and_bounded(&backends),
+        });
     };
 }

@@ -1,21 +1,62 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use tracing::instrument;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
+use rustvello_core::page::{
+    Count, HistoryCursor, Order, Page, PageSize, RunCursor, RunnerFilter, RunsOf, TimeRange,
+    WorkflowRun, WorkflowRunCursor,
+};
 use rustvello_core::purge::PurgedState;
 use rustvello_core::state_backend::{
-    StateBackendCore, StateBackendQuery, StateBackendRunner, StoredRunnerContext,
+    page_of_history, StateBackendCore, StateBackendQuery, StateBackendRunner, StoredRunnerContext,
 };
 use rustvello_proto::call::CallDTO;
-use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
+use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
 use rustvello_proto::payload::Payload;
+use rustvello_proto::status::InvocationStatus;
 
-struct BackendState {
+/// An entry of a history with its number in the order of writing, over all runs.
+struct Written {
+    number: u64,
+    entry: InvocationHistory,
+}
+
+impl Written {
+    fn at(&self) -> DateTime<Utc> {
+        let recorded = self.entry.status_record.timestamp;
+        self.entry.history_timestamp.unwrap_or(recorded)
+    }
+
+    fn cursor(&self) -> HistoryCursor {
+        HistoryCursor::new(self.at(), self.number.to_string())
+    }
+
+    fn runner(&self) -> Option<&str> {
+        let recorded = self.entry.status_record.runner_id.as_ref();
+        let runner = self.entry.runner_id.as_ref().or(recorded);
+        runner.map(RunnerId::as_str)
+    }
+
+    fn is_attempt_of(&self, runner_id: &str) -> bool {
+        self.entry.status_record.status == InvocationStatus::Running
+            && self.runner() == Some(runner_id)
+    }
+}
+
+/// Every time there is.
+const ALWAYS: TimeRange = TimeRange {
+    start: DateTime::<Utc>::MIN_UTC,
+    end: DateTime::<Utc>::MAX_UTC,
+};
+
+pub(crate) struct BackendState {
     invocations: HashMap<Arc<str>, InvocationDTO>,
     calls: HashMap<String, CallDTO>,
     /// call_id → invocations using that call (a call is removed with its last user)
@@ -24,7 +65,11 @@ struct BackendState {
     errors: HashMap<Arc<str>, TaskError>,
     /// invocation_id → retry carry
     retry_carries: HashMap<Arc<str>, Payload>,
-    histories: HashMap<Arc<str>, Vec<InvocationHistory>>,
+    histories: HashMap<Arc<str>, Vec<Written>>,
+    /// Time and number of each entry -> its run and its place in that history.
+    history_by_time: BTreeMap<(DateTime<Utc>, u64), (Arc<str>, usize)>,
+    /// Number of the next entry.
+    next_entry: u64,
     /// workflow_id → member invocation IDs
     workflow_members: HashMap<Arc<str>, Vec<InvocationId>>,
     /// parent_invocation_id → child invocation IDs
@@ -33,15 +78,77 @@ struct BackendState {
     runner_contexts: HashMap<String, StoredRunnerContext>,
     /// runner_id → invocation IDs processed by that runner
     runner_invocations: HashMap<String, Vec<InvocationId>>,
-    /// workflow_type (TaskId key) → set of WorkflowIdentity runs
     workflow_types: Vec<TaskId>,
-    workflow_runs: HashMap<String, Vec<WorkflowIdentity>>,
+    /// workflow_type (TaskId key) → its runs
+    workflow_runs: HashMap<String, Vec<WorkflowRun>>,
     /// workflow_id → { key → value }
     workflow_data: HashMap<Arc<str>, HashMap<String, Payload>>,
     /// app_id → info_json
     app_infos: HashMap<String, String>,
-    /// workflow_id → sub-invocation IDs
-    workflow_sub_invocations: HashMap<Arc<str>, Vec<InvocationId>>,
+}
+
+impl BackendState {
+    /// What a worker needs to start this run.
+    pub(crate) fn run_with_call(&self, id: &InvocationId) -> Option<(InvocationDTO, CallDTO)> {
+        let run = self.invocations.get(id.as_str())?;
+        let call = self.calls.get(&run.call_id.to_string())?;
+        Some((run.clone(), call.clone()))
+    }
+
+    fn related(&self, of: &RunsOf) -> &[InvocationId] {
+        let runs = match of {
+            RunsOf::Parent(id) => self.children.get(id.as_str()),
+            RunsOf::Workflow(id) => self.workflow_members.get(id.as_str()),
+        };
+        runs.map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// The entries of all histories in a stretch of time and behind `after`, from
+    /// either end.
+    fn written(
+        &self,
+        range: TimeRange,
+        after: Option<&HistoryCursor>,
+        order: Order,
+    ) -> Box<dyn Iterator<Item = &Written> + '_> {
+        let (first, last) = ((range.start, 0), (range.end, u64::MAX));
+        // A number that is none stands before all entries of its time.
+        let after = after.map(|cursor| (cursor.at, cursor.entry.parse().unwrap_or(0)));
+        let (from, to) = match (order, after) {
+            (Order::OldestFirst, Some(after)) if after >= first => {
+                (Bound::Excluded(after), Bound::Included(last))
+            }
+            (Order::NewestFirst, Some(after)) if after <= last => {
+                (Bound::Included(first), Bound::Excluded(after))
+            }
+            _ => (Bound::Included(first), Bound::Included(last)),
+        };
+        // A range that ends before it begins is a panic in the standard library.
+        let is_empty = first > last
+            || after.is_some_and(|after| match order {
+                Order::OldestFirst => after > last,
+                Order::NewestFirst => after < first,
+            });
+        if is_empty {
+            return Box::new(std::iter::empty());
+        }
+        let entries = self
+            .history_by_time
+            .range((from, to))
+            .filter_map(move |(_, (run, place))| self.histories.get(run)?.get(*place));
+        match order {
+            Order::OldestFirst => Box::new(entries),
+            Order::NewestFirst => Box::new(entries.rev()),
+        }
+    }
+
+    /// A run that was purged, or that never had a status, has not ended for a join.
+    fn has_ended(&self, id: &InvocationId) -> bool {
+        self.histories
+            .get(id.as_str())
+            .and_then(|history| history.last())
+            .is_some_and(|last| last.entry.status_record.status.is_terminal())
+    }
 }
 
 /// In-memory state backend.
@@ -49,14 +156,15 @@ struct BackendState {
 /// Stores invocations, calls, results, and history in process memory.
 /// Suitable for testing and development only.
 pub struct MemStateBackend {
-    state: Mutex<BackendState>,
+    /// Shared with the broker, which delivers runs with their call.
+    pub(crate) state: Arc<Mutex<BackendState>>,
     joins: Mutex<rustvello_core::join::InMemoryJoins>,
 }
 
 impl MemStateBackend {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(BackendState {
+            state: Arc::new(Mutex::new(BackendState {
                 invocations: HashMap::with_capacity(64),
                 calls: HashMap::with_capacity(64),
                 call_users: HashMap::with_capacity(64),
@@ -64,6 +172,8 @@ impl MemStateBackend {
                 errors: HashMap::new(),
                 retry_carries: HashMap::new(),
                 histories: HashMap::with_capacity(64),
+                history_by_time: BTreeMap::new(),
+                next_entry: 0,
                 workflow_members: HashMap::new(),
                 children: HashMap::new(),
                 runner_contexts: HashMap::new(),
@@ -72,8 +182,7 @@ impl MemStateBackend {
                 workflow_runs: HashMap::new(),
                 workflow_data: HashMap::new(),
                 app_infos: HashMap::new(),
-                workflow_sub_invocations: HashMap::new(),
-            }),
+            })),
             joins: Mutex::new(rustvello_core::join::InMemoryJoins::new()),
         }
     }
@@ -191,37 +300,45 @@ impl StateBackendCore for MemStateBackend {
     }
 
     async fn add_history(&self, history: &InvocationHistory) -> RustvelloResult<()> {
-        let mut state = self.state.lock().await;
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        let written = Written {
+            number: state.next_entry,
+            entry: history.clone(),
+        };
+        state.next_entry += 1;
         // Update runner → invocation reverse index
-        let rid = history
-            .runner_id
-            .as_ref()
-            .or(history.status_record.runner_id.as_ref());
-        if let Some(r) = rid {
+        if let Some(runner) = written.runner() {
             let inv_id = history.invocation_id.clone();
-            let entries = state.runner_invocations.entry(r.to_string()).or_default();
-            if !entries.iter().any(|e| e == &inv_id) {
+            let entries = state
+                .runner_invocations
+                .entry(runner.to_owned())
+                .or_default();
+            if !entries.contains(&inv_id) {
                 entries.push(inv_id);
             }
         }
+        let run: Arc<str> = Arc::from(history.invocation_id.as_str());
+        let entries = state.histories.entry(Arc::clone(&run)).or_default();
         state
-            .histories
-            .entry(Arc::from(history.invocation_id.as_str()))
-            .or_default()
-            .push(history.clone());
+            .history_by_time
+            .insert((written.at(), written.number), (run, entries.len()));
+        entries.push(written);
         Ok(())
     }
 
-    async fn get_history(
+    async fn list_history(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
         let state = self.state.lock().await;
-        Ok(state
-            .histories
-            .get(invocation_id.as_str())
-            .cloned()
-            .unwrap_or_default())
+        let history = state.histories.get(invocation_id.as_str());
+        let entries = history.into_iter().flatten();
+        let entries = entries.map(|written| written.entry.clone()).collect();
+        Ok(page_of_history(entries, after, size, order))
     }
 
     async fn set_retry_carry(
@@ -260,6 +377,7 @@ impl StateBackendCore for MemStateBackend {
         state.errors.clear();
         state.retry_carries.clear();
         state.histories.clear();
+        state.history_by_time.clear();
         state.workflow_members.clear();
         state.children.clear();
         state.runner_contexts.clear();
@@ -268,7 +386,6 @@ impl StateBackendCore for MemStateBackend {
         state.workflow_runs.clear();
         state.workflow_data.clear();
         state.app_infos.clear();
-        state.workflow_sub_invocations.clear();
         drop(state);
         self.joins.lock().await.clear();
         Ok(())
@@ -296,12 +413,15 @@ impl StateBackendCore for MemStateBackend {
         state.errors.remove(id);
         state.retry_carries.remove(id);
         if let Some(history) = state.histories.remove(id) {
-            for entry in history {
-                if let Some(runner) = entry.runner_id.or(entry.status_record.runner_id) {
-                    if let Some(ids) = state.runner_invocations.get_mut(runner.as_str()) {
+            for written in history {
+                state
+                    .history_by_time
+                    .remove(&(written.at(), written.number));
+                if let Some(runner) = written.runner() {
+                    if let Some(ids) = state.runner_invocations.get_mut(runner) {
                         ids.retain(|other| other != invocation_id);
                         if ids.is_empty() {
-                            state.runner_invocations.remove(runner.as_str());
+                            state.runner_invocations.remove(runner);
                         }
                     }
                 }
@@ -314,16 +434,10 @@ impl StateBackendCore for MemStateBackend {
             {
                 members.retain(|other| other != invocation_id);
             }
-            if let Some(subs) = state
-                .workflow_sub_invocations
-                .get_mut(workflow.workflow_id.as_str())
-            {
-                subs.retain(|other| other != invocation_id);
-            }
             if workflow.workflow_id == *invocation_id {
                 let type_key = workflow.workflow_type.to_string();
                 if let Some(runs) = state.workflow_runs.get_mut(&type_key) {
-                    runs.retain(|run| run.workflow_id != *invocation_id);
+                    runs.retain(|run| run.workflow.workflow_id != *invocation_id);
                 }
             }
         }
@@ -334,7 +448,6 @@ impl StateBackendCore for MemStateBackend {
         }
         // Records this invocation owns as a workflow root or parent.
         state.workflow_members.remove(id);
-        state.workflow_sub_invocations.remove(id);
         state.workflow_data.remove(id);
         state.children.remove(id);
         Ok(PurgedState::default())
@@ -347,11 +460,11 @@ impl StateBackendCore for MemStateBackend {
     async fn usage_stats(&self) -> Vec<(&'static str, String)> {
         let state = self.state.lock().await;
         let history_entries: usize = state.histories.values().map(std::vec::Vec::len).sum();
-        let mut oldest: Option<chrono::DateTime<chrono::Utc>> = None;
-        let mut newest: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut oldest: Option<DateTime<Utc>> = None;
+        let mut newest: Option<DateTime<Utc>> = None;
         for entries in state.histories.values() {
             for h in entries {
-                let ts = h.status_record.timestamp;
+                let ts = h.entry.status_record.timestamp;
                 oldest = Some(oldest.map_or(ts, |o| o.min(ts)));
                 newest = Some(newest.map_or(ts, |n| n.max(ts)));
             }
@@ -377,67 +490,6 @@ impl StateBackendCore for MemStateBackend {
 
 #[async_trait]
 impl StateBackendQuery for MemStateBackend {
-    async fn get_workflow_run_offset(
-        &self,
-        workflow_type: &TaskId,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Option<usize>> {
-        let state = self.state.lock().await;
-        let Some(runs) = state.workflow_runs.get(&workflow_type.to_string()) else {
-            return Ok(None);
-        };
-        if !runs.iter().any(|run| run.workflow_id == *workflow_id) {
-            return Ok(None);
-        }
-        Ok(Some(
-            runs.iter()
-                .filter(|run| run.workflow_id.as_str() > workflow_id.as_str())
-                .count(),
-        ))
-    }
-
-    async fn get_workflow_invocations_page(
-        &self,
-        workflow_id: &InvocationId,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<(Vec<InvocationId>, usize)> {
-        let state = self.state.lock().await;
-        let Some(members) = state.workflow_members.get(workflow_id.as_str()) else {
-            return Ok((Vec::new(), 0));
-        };
-        let mut ids = members.iter().collect::<Vec<_>>();
-        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        Ok((
-            ids.into_iter().skip(offset).take(limit).cloned().collect(),
-            members.len(),
-        ))
-    }
-
-    async fn get_workflow_invocations(
-        &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let state = self.state.lock().await;
-        Ok(state
-            .workflow_members
-            .get(workflow_id.as_str())
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    async fn get_child_invocations(
-        &self,
-        parent_invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let state = self.state.lock().await;
-        Ok(state
-            .children
-            .get(parent_invocation_id.as_str())
-            .cloned()
-            .unwrap_or_default())
-    }
-
     async fn store_workflow_run(&self, workflow: &WorkflowIdentity) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
         let type_key = workflow.workflow_type.to_string();
@@ -449,51 +501,76 @@ impl StateBackendQuery for MemStateBackend {
             state.workflow_types.push(workflow.workflow_type.clone());
         }
         let runs = state.workflow_runs.entry(type_key).or_default();
-        if !runs.iter().any(|r| r.workflow_id == workflow.workflow_id) {
-            runs.push(workflow.clone());
+        if !runs
+            .iter()
+            .any(|run| run.workflow.workflow_id == workflow.workflow_id)
+        {
+            runs.push(WorkflowRun {
+                workflow: workflow.clone(),
+                started: Utc::now(),
+            });
         }
         Ok(())
     }
 
-    async fn get_all_workflow_types(&self) -> RustvelloResult<Vec<TaskId>> {
+    async fn list_related(
+        &self,
+        of: &RunsOf,
+        after: Option<&RunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationDTO, RunCursor>> {
         let state = self.state.lock().await;
-        Ok(state.workflow_types.clone())
+        let runs = state
+            .related(of)
+            .iter()
+            .filter_map(|id| state.invocations.get(id.as_str()));
+        let place =
+            |run: &&InvocationDTO| RunCursor::new(run.created_at, run.invocation_id.clone());
+        let page = Page::pick(runs, after, size, Order::NewestFirst, place);
+        Ok(page.map(InvocationDTO::clone))
     }
 
-    async fn get_workflow_runs(
+    async fn count_related(&self, of: &RunsOf, most: u64) -> RustvelloResult<Count> {
+        let state = self.state.lock().await;
+        Ok(Count::up_to(state.related(of).len() as u64, most))
+    }
+
+    async fn workflow_types(
+        &self,
+        after: Option<&TaskId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TaskId, TaskId>> {
+        let state = self.state.lock().await;
+        let mut types = state.workflow_types.clone();
+        types.sort_by_cached_key(TaskId::to_string);
+        if let Some(after) = after.map(TaskId::to_string) {
+            types.retain(|task| task.to_string() > after);
+        }
+        Ok(Page::of(types, size, TaskId::clone))
+    }
+
+    async fn count_runs_of_type(
         &self,
         workflow_type: &TaskId,
-    ) -> RustvelloResult<Vec<WorkflowIdentity>> {
+        most: u64,
+    ) -> RustvelloResult<Count> {
         let state = self.state.lock().await;
-        Ok(state
-            .workflow_runs
-            .get(&workflow_type.to_string())
-            .cloned()
-            .unwrap_or_default())
+        let runs = state.workflow_runs.get(&workflow_type.to_string());
+        Ok(Count::up_to(runs.map_or(0, Vec::len) as u64, most))
     }
 
-    async fn count_workflow_runs(&self, workflow_type: &TaskId) -> RustvelloResult<usize> {
-        let state = self.state.lock().await;
-        Ok(state
-            .workflow_runs
-            .get(&workflow_type.to_string())
-            .map_or(0, Vec::len))
-    }
-
-    async fn get_workflow_runs_paginated(
+    async fn list_workflow_runs(
         &self,
         workflow_type: &TaskId,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<WorkflowIdentity>> {
+        after: Option<&WorkflowRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<WorkflowRun, WorkflowRunCursor>> {
         let state = self.state.lock().await;
-        let mut runs = state
-            .workflow_runs
-            .get(&workflow_type.to_string())
-            .cloned()
-            .unwrap_or_default();
-        runs.sort_by(|left, right| right.workflow_id.as_str().cmp(left.workflow_id.as_str()));
-        Ok(runs.into_iter().skip(offset).take(limit).collect())
+        let runs = state.workflow_runs.get(&workflow_type.to_string());
+        let place = |run: &&WorkflowRun| run.cursor();
+        let runs = runs.into_iter().flatten();
+        let page = Page::pick(runs, after, size, Order::NewestFirst, place);
+        Ok(page.map(WorkflowRun::clone))
     }
 
     async fn set_workflow_data(
@@ -562,37 +639,14 @@ impl StateBackendQuery for MemStateBackend {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect())
     }
+}
 
-    async fn store_workflow_sub_invocation(
-        &self,
-        workflow_id: &InvocationId,
-        sub_inv_id: &InvocationId,
-    ) -> RustvelloResult<()> {
-        let mut state = self.state.lock().await;
-        state
-            .workflow_sub_invocations
-            .entry(Arc::from(workflow_id.as_str()))
-            .or_default()
-            .push(sub_inv_id.clone());
-        Ok(())
-    }
-
-    async fn get_workflow_sub_invocations(
-        &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let state = self.state.lock().await;
-        Ok(state
-            .workflow_sub_invocations
-            .get(workflow_id.as_str())
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    async fn get_all_workflow_runs(&self) -> RustvelloResult<Vec<WorkflowIdentity>> {
-        let state = self.state.lock().await;
-        Ok(state.workflow_runs.values().flatten().cloned().collect())
-    }
+fn page_of<'a>(
+    entries: impl Iterator<Item = &'a Written>,
+    size: PageSize,
+) -> Page<InvocationHistory, HistoryCursor> {
+    let lines: Vec<&Written> = entries.take(size.and_one()).collect();
+    Page::of(lines, size, |written| written.cursor()).map(|written| written.entry.clone())
 }
 
 #[async_trait]
@@ -620,88 +674,65 @@ impl StateBackendRunner for MemStateBackend {
         Ok(())
     }
 
-    async fn get_runner_contexts_by_parent(
+    async fn list_runner_contexts(
         &self,
-        parent_runner_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
+        filter: &RunnerFilter,
+        after: Option<&RunnerId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<StoredRunnerContext, RunnerId>> {
         let state = self.state.lock().await;
-        Ok(state
-            .runner_contexts
-            .values()
-            .filter(|ctx| ctx.parent_runner_id.as_deref() == Some(parent_runner_id))
-            .cloned()
-            .collect())
+        let prefix = filter.id_prefix.as_deref().unwrap_or_default();
+        let parent = filter.parent.as_deref();
+        let fits = state.runner_contexts.values().filter(|context| {
+            context.runner_id.starts_with(prefix)
+                && parent.is_none_or(|id| context.parent_runner_id.as_deref() == Some(id))
+        });
+        let id = |context: &&StoredRunnerContext| RunnerId::from(context.runner_id.as_str());
+        let page = Page::pick(fits, after, size, Order::OldestFirst, id);
+        Ok(page.map(StoredRunnerContext::clone))
     }
 
-    async fn get_invocation_ids_by_runner(
+    async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool> {
+        let state = self.state.lock().await;
+        let mut entries = state.written(ALWAYS, None, Order::NewestFirst);
+        Ok(entries.any(|written| written.runner() == Some(runner_id)))
+    }
+
+    async fn list_attempts(
         &self,
         runner_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationId>> {
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
         let state = self.state.lock().await;
-        let ids = state
-            .runner_invocations
-            .get(runner_id)
-            .map(|v| {
-                let iter = v.iter().skip(offset);
-                if limit > 0 {
-                    iter.take(limit).cloned().collect()
-                } else {
-                    iter.cloned().collect()
-                }
-            })
-            .unwrap_or_default();
-        Ok(ids)
+        let attempts = state
+            .written(ALWAYS, after, Order::NewestFirst)
+            .filter(|written| written.is_attempt_of(runner_id));
+        Ok(page_of(attempts, size))
     }
 
-    async fn count_invocations_by_runner(&self, runner_id: &str) -> RustvelloResult<usize> {
+    async fn count_attempts(&self, runner_id: &str, most: u64) -> RustvelloResult<Count> {
         let state = self.state.lock().await;
-        Ok(state
-            .runner_invocations
-            .get(runner_id)
-            .map_or(0, std::vec::Vec::len))
+        let enough = usize::try_from(most)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        let found = state
+            .written(ALWAYS, None, Order::NewestFirst)
+            .filter(|written| written.is_attempt_of(runner_id))
+            .take(enough)
+            .count();
+        Ok(Count::up_to(found as u64, most))
     }
 
-    async fn get_history_in_timerange(
+    async fn history_page(
         &self,
-        start: chrono::DateTime<chrono::Utc>,
-        end: chrono::DateTime<chrono::Utc>,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
+        range: TimeRange,
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
         let state = self.state.lock().await;
-        let mut all: Vec<&InvocationHistory> = state
-            .histories
-            .values()
-            .flat_map(|v| v.iter())
-            .filter(|h| {
-                let ts = h.history_timestamp.unwrap_or(h.status_record.timestamp);
-                ts >= start && ts <= end
-            })
-            .collect();
-        // Sort by timestamp ascending
-        all.sort_by_key(|h| h.history_timestamp.unwrap_or(h.status_record.timestamp));
-        let result = all
-            .into_iter()
-            .skip(offset)
-            .take(if limit > 0 { limit } else { usize::MAX })
-            .cloned()
-            .collect();
-        Ok(result)
-    }
-
-    async fn get_matching_runner_contexts(
-        &self,
-        partial_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
-        let state = self.state.lock().await;
-        Ok(state
-            .runner_contexts
-            .values()
-            .filter(|ctx| ctx.runner_id.contains(partial_id))
-            .cloned()
-            .collect())
+        Ok(page_of(state.written(range, after, order), size))
     }
 }
 
@@ -725,6 +756,16 @@ impl rustvello_core::join::StateBackendJoin for MemStateBackend {
         Ok(self.joins.lock().await.member_joins(member))
     }
 
+    async fn first_member_joins(
+        &self,
+        member: &InvocationId,
+        limit: usize,
+    ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
+        let mut joins = self.joins.lock().await.member_joins(member);
+        joins.truncate(limit);
+        Ok(joins)
+    }
+
     async fn cancel_join_step(
         &self,
         join_id: &rustvello_proto::join::JoinId,
@@ -737,8 +778,17 @@ impl rustvello_core::join::StateBackendJoin for MemStateBackend {
         &self,
         join_id: &rustvello_proto::join::JoinId,
         member: &InvocationId,
-    ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+    ) -> RustvelloResult<Option<rustvello_core::join::JoinProgress>> {
         Ok(self.joins.lock().await.record_final(join_id, member))
+    }
+
+    async fn ready_joins(
+        &self,
+        limit: usize,
+    ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
+        let state = self.state.lock().await;
+        let joins = self.joins.lock().await;
+        Ok(joins.ready(limit, |member| state.has_ended(member)))
     }
 
     async fn claim_join(
@@ -771,287 +821,5 @@ impl rustvello_core::join::StateBackendJoin for MemStateBackend {
 
     async fn remove_finished_joins_of(&self, member: &InvocationId) -> RustvelloResult<usize> {
         Ok(self.joins.lock().await.remove_finished_of(member))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rustvello_proto::call::SerializedArguments;
-    use rustvello_proto::identifiers::TaskId;
-    use rustvello_proto::invocation::{InvocationDTO, WorkflowIdentity};
-    use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
-
-    fn make_fixtures() -> (InvocationDTO, CallDTO) {
-        let task_id = TaskId::new("test.module", "my_task");
-        let mut args = SerializedArguments::new();
-        args.insert("x", "42");
-        let call = CallDTO::new(task_id.clone(), args);
-        let inv_id = InvocationId::new();
-        let inv = InvocationDTO::new(inv_id, task_id, call.call_id.clone());
-        (inv, call)
-    }
-
-    #[tokio::test]
-    async fn test_upsert_and_get() {
-        let backend = MemStateBackend::new();
-        let (inv, call) = make_fixtures();
-
-        backend.upsert_invocation(&inv, &call).await.unwrap();
-
-        let retrieved_inv = backend.get_invocation(&inv.invocation_id).await.unwrap();
-        assert_eq!(retrieved_inv.invocation_id, inv.invocation_id);
-
-        let retrieved_call = backend.get_call(&call.call_id).await.unwrap();
-        assert_eq!(retrieved_call.call_id, call.call_id);
-    }
-
-    #[tokio::test]
-    async fn test_results() {
-        let backend = MemStateBackend::new();
-        let inv_id = InvocationId::new();
-
-        assert!(backend.get_result(&inv_id).await.unwrap().is_none());
-
-        backend
-            .store_result(&inv_id, &Payload::inline("42"))
-            .await
-            .unwrap();
-        let result = backend.get_result(&inv_id).await.unwrap();
-        assert_eq!(result, Some(Payload::inline("42")));
-    }
-
-    #[tokio::test]
-    async fn test_errors() {
-        let backend = MemStateBackend::new();
-        let inv_id = InvocationId::new();
-
-        let error = TaskError {
-            error_type: "ValueError".to_string(),
-            message: "something went wrong".to_string(),
-            traceback: None,
-        };
-
-        backend.store_error(&inv_id, &error).await.unwrap();
-        let retrieved = backend.get_error(&inv_id).await.unwrap().unwrap();
-        assert_eq!(retrieved.error_type, "ValueError");
-    }
-
-    #[tokio::test]
-    async fn test_history() {
-        let backend = MemStateBackend::new();
-        let inv_id = InvocationId::new();
-
-        let history = InvocationHistory::new(
-            inv_id.clone(),
-            InvocationStatusRecord::new(InvocationStatus::Registered, None),
-            None,
-        );
-        backend.add_history(&history).await.unwrap();
-
-        let histories = backend.get_history(&inv_id).await.unwrap();
-        assert_eq!(histories.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_purge() {
-        let backend = MemStateBackend::new();
-        let (inv, call) = make_fixtures();
-        backend.upsert_invocation(&inv, &call).await.unwrap();
-
-        backend.purge().await.unwrap();
-
-        assert!(backend.get_invocation(&inv.invocation_id).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_workflow_invocations() {
-        let backend = MemStateBackend::new();
-        let task_id = TaskId::new("mod", "task");
-        let mut args = SerializedArguments::new();
-        args.insert("x", "1");
-
-        // Create a root workflow invocation
-        let root_inv_id = InvocationId::from_string("root-1");
-        let wf = WorkflowIdentity::root(root_inv_id.clone(), task_id.clone());
-        let call = CallDTO::new(task_id.clone(), args.clone());
-        let inv = InvocationDTO::with_workflow(
-            root_inv_id.clone(),
-            task_id.clone(),
-            call.call_id.clone(),
-            None,
-            wf.clone(),
-        );
-        backend.upsert_invocation(&inv, &call).await.unwrap();
-
-        // Create a child in the same workflow
-        let child_inv_id = InvocationId::from_string("child-1");
-        let call2 = CallDTO::new(task_id.clone(), args);
-        let inv2 = InvocationDTO::with_workflow(
-            child_inv_id.clone(),
-            task_id.clone(),
-            call2.call_id.clone(),
-            Some(root_inv_id.clone()),
-            wf.clone(),
-        );
-        backend.upsert_invocation(&inv2, &call2).await.unwrap();
-
-        // Query workflow members
-        let members = backend
-            .get_workflow_invocations(&root_inv_id)
-            .await
-            .unwrap();
-        assert_eq!(members.len(), 2);
-
-        // Query children of root
-        let children = backend.get_child_invocations(&root_inv_id).await.unwrap();
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0], child_inv_id);
-    }
-
-    #[tokio::test]
-    async fn test_no_workflow_returns_empty() {
-        let backend = MemStateBackend::new();
-        let inv_id = InvocationId::from_string("nonexistent");
-        let members = backend.get_workflow_invocations(&inv_id).await.unwrap();
-        assert!(members.is_empty());
-    }
-
-    // --- Workflow discovery tests ---
-
-    #[tokio::test]
-    async fn test_store_and_get_workflow_runs() {
-        let backend = MemStateBackend::new();
-        let task_id = TaskId::new("mod", "my_workflow");
-        let wf_id = InvocationId::from_string("wf-run-1");
-        let wf = WorkflowIdentity::root(wf_id.clone(), task_id.clone());
-
-        backend.store_workflow_run(&wf).await.unwrap();
-
-        let types = backend.get_all_workflow_types().await.unwrap();
-        assert_eq!(types.len(), 1);
-        assert_eq!(types[0].to_string(), task_id.to_string());
-
-        let runs = backend.get_workflow_runs(&task_id).await.unwrap();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].workflow_id, wf_id);
-    }
-
-    #[tokio::test]
-    async fn test_multiple_workflow_types() {
-        let backend = MemStateBackend::new();
-        let task_a = TaskId::new("mod", "workflow_a");
-        let task_b = TaskId::new("mod", "workflow_b");
-
-        let wf_a = WorkflowIdentity::root(InvocationId::from_string("wf-a"), task_a.clone());
-        let wf_b = WorkflowIdentity::root(InvocationId::from_string("wf-b"), task_b.clone());
-
-        backend.store_workflow_run(&wf_a).await.unwrap();
-        backend.store_workflow_run(&wf_b).await.unwrap();
-
-        let types = backend.get_all_workflow_types().await.unwrap();
-        assert_eq!(types.len(), 2);
-
-        let runs_a = backend.get_workflow_runs(&task_a).await.unwrap();
-        assert_eq!(runs_a.len(), 1);
-        let runs_b = backend.get_workflow_runs(&task_b).await.unwrap();
-        assert_eq!(runs_b.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_multiple_runs_same_type() {
-        let backend = MemStateBackend::new();
-        let task_id = TaskId::new("mod", "my_workflow");
-
-        for i in 0..3 {
-            let wf = WorkflowIdentity::root(
-                InvocationId::from_string(format!("wf-{i}")),
-                task_id.clone(),
-            );
-            backend.store_workflow_run(&wf).await.unwrap();
-        }
-
-        let types = backend.get_all_workflow_types().await.unwrap();
-        assert_eq!(types.len(), 1);
-
-        let runs = backend.get_workflow_runs(&task_id).await.unwrap();
-        assert_eq!(runs.len(), 3);
-    }
-
-    // --- Workflow data tests ---
-
-    #[tokio::test]
-    async fn test_workflow_data_set_get() {
-        let backend = MemStateBackend::new();
-        let wf_id = InvocationId::from_string("wf-data-1");
-
-        // Set and get
-        backend
-            .set_workflow_data(&wf_id, "key1", &Payload::inline("value1"))
-            .await
-            .unwrap();
-        let val = backend.get_workflow_data(&wf_id, "key1").await.unwrap();
-        assert_eq!(val, Some(Payload::inline("value1")));
-
-        // Non-existent key returns None
-        let val = backend.get_workflow_data(&wf_id, "missing").await.unwrap();
-        assert!(val.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_workflow_data_update() {
-        let backend = MemStateBackend::new();
-        let wf_id = InvocationId::from_string("wf-data-2");
-
-        backend
-            .set_workflow_data(&wf_id, "counter", &Payload::inline("1"))
-            .await
-            .unwrap();
-        backend
-            .set_workflow_data(&wf_id, "counter", &Payload::inline("2"))
-            .await
-            .unwrap();
-        let val = backend.get_workflow_data(&wf_id, "counter").await.unwrap();
-        assert_eq!(val, Some(Payload::inline("2")));
-    }
-
-    #[tokio::test]
-    async fn test_workflow_data_isolation() {
-        let backend = MemStateBackend::new();
-        let wf1 = InvocationId::from_string("wf-iso-1");
-        let wf2 = InvocationId::from_string("wf-iso-2");
-
-        backend
-            .set_workflow_data(&wf1, "key", &Payload::inline("val1"))
-            .await
-            .unwrap();
-        backend
-            .set_workflow_data(&wf2, "key", &Payload::inline("val2"))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            backend.get_workflow_data(&wf1, "key").await.unwrap(),
-            Some(Payload::inline("val1"))
-        );
-        assert_eq!(
-            backend.get_workflow_data(&wf2, "key").await.unwrap(),
-            Some(Payload::inline("val2"))
-        );
-    }
-
-    #[tokio::test]
-    async fn test_workflow_data_purge() {
-        let backend = MemStateBackend::new();
-        let wf_id = InvocationId::from_string("wf-purge");
-
-        backend
-            .set_workflow_data(&wf_id, "key", &Payload::inline("val"))
-            .await
-            .unwrap();
-        backend.purge().await.unwrap();
-
-        let val = backend.get_workflow_data(&wf_id, "key").await.unwrap();
-        assert!(val.is_none());
     }
 }

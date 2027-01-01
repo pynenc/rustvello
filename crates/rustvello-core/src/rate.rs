@@ -94,7 +94,7 @@ pub const RATE_CALL_LOST_AFTER: Duration = Duration::from_secs(60);
 // ---------------------------------------------------------------------------
 
 /// The stored state of one key. A key without a row is `RateState::default()`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RateState {
     pub next_at: i64,
     /// Called runs that have not started or left yet.
@@ -103,7 +103,7 @@ pub struct RateState {
 }
 
 /// The answer for one run. `next_at` is to be stored in both cases.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RateDecision {
     Start {
         next_at: i64,
@@ -210,7 +210,7 @@ pub fn oldest_window_us(policy: RatePolicy, now: i64) -> i64 {
 // ---------------------------------------------------------------------------
 
 /// What one limit counts: a task, or one value of its key arguments.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct RateKey {
     pub task_id: TaskId,
     /// [`SerializedArguments::cc_key`](rustvello_proto::call::SerializedArguments::cc_key)
@@ -276,7 +276,7 @@ fn argument_words(argument: &str) -> String {
 }
 
 /// The rate limit of one run, resolved from the task's configuration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct RateRequest {
     pub key: RateKey,
@@ -317,7 +317,7 @@ impl RateRequest {
 
 /// Result of
 /// [`RuntimePublication::claim_rated`](crate::publication::RuntimePublication::claim_rated).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum RatedClaim {
     /// The run is `Pending` and belongs to the worker.
@@ -348,7 +348,7 @@ impl RatedClaim {
 
 /// A run to queue now with `delay`, because a [`RateLimitStore`] that does not
 /// own the queue called it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct RateCall {
     pub invocation_id: InvocationId,
@@ -375,7 +375,7 @@ impl RateCall {
 
 /// Answer of [`RateLimitStore::take_start`]. The caller queues `calls` first,
 /// in both cases; the run itself can be among them when it has to wait.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RateAnswer {
     /// The start is spent. The caller sets `Pending`.
     Start {
@@ -525,7 +525,7 @@ pub trait RateLimitStore: Send + Sync {
 // ---------------------------------------------------------------------------
 
 /// Which keys to list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RateLimitQuery {
     pub task_id: Option<TaskId>,
     /// At most [`MAX_RATE_PAGE`]; see [`Self::page_size`].
@@ -552,7 +552,7 @@ impl RateLimitQuery {
 }
 
 /// Keys ordered by runs in line (most first), then `(task id as text, key)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct RateLimitPage {
     pub rate_limits: Vec<RateLimitView>,
@@ -572,7 +572,7 @@ impl RateLimitPage {
 }
 
 /// Starts counted in one period.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct RateWindow {
     pub start: DateTime<Utc>,
     pub starts: u64,
@@ -592,7 +592,7 @@ pub struct RateRow {
 
 /// One key as the monitor, the API and `app.rate_limits()` show it. The words
 /// are those of the IETF draft on rate limit headers where it has one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct RateLimitView {
     /// The task id as text.
@@ -676,7 +676,7 @@ impl RateLimitView {
 }
 
 /// Why one run does not start yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct RateWait {
     pub invocation_id: InvocationId,

@@ -663,6 +663,22 @@ mod tests {
         assert_eq!(starts, 2);
     }
 
+    /// A worker that runs for months must not keep the count of every second.
+    #[test]
+    fn counted_starts_do_not_pile_up() {
+        let policy = RatePolicy::new("10/s".parse().unwrap(), None).unwrap();
+        let mut rates = RateLines::default();
+        for second in 0..1_000 {
+            rates.count_start(
+                (String::new(), String::new()),
+                policy,
+                second * policy.window_us(),
+            );
+        }
+        let kept = rates.starts.values().next().unwrap().len();
+        assert!((RATE_WINDOWS..=RATE_WINDOWS + 2).contains(&kept), "{kept}");
+    }
+
     #[tokio::test]
     async fn a_purge_leaves_no_line() {
         let orchestrator = MemOrchestrator::new();

@@ -37,7 +37,7 @@ pub struct ExecutionAttemptIdentity {
 ///
 /// Contains identity and metadata but not the call arguments themselves
 /// (those are in `CallDTO`, separated for efficient storage).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvocationDTO {
     pub invocation_id: InvocationId,
     pub task_id: TaskId,

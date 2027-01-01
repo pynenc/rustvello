@@ -1,7 +1,9 @@
 //! Shared tests for stored joins ([`StateBackendJoin`]).
 
 use std::collections::BTreeMap;
+use std::slice;
 
+use rustvello_core::join::JoinProgress;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_proto::identifiers::InvocationId;
 use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinState, JoinStep};
@@ -66,6 +68,11 @@ pub async fn test_member_index(sb: &dyn StateBackend) {
         vec![first.join_id.clone(), second.join_id.clone()]
     );
     assert_eq!(
+        sb.first_member_joins(&shared, 1).await.unwrap(),
+        slice::from_ref(&first.join_id)
+    );
+    assert_eq!(sb.first_member_joins(&shared, 9).await.unwrap().len(), 2);
+    assert_eq!(
         sb.get_member_joins(&first.members[1]).await.unwrap(),
         vec![first.join_id]
     );
@@ -82,38 +89,76 @@ pub async fn test_record_member_final_is_a_set(sb: &dyn StateBackend) {
     let b = InvocationId::new();
     let record = join(vec![a.clone(), b.clone()]);
     sb.create_join(&record).await.unwrap();
+    let join_id = &record.join_id;
 
-    let after_b = sb
-        .record_join_member_final(&record.join_id, &b)
+    let report = |member: InvocationId| async move {
+        sb.record_join_member_final(join_id, &member).await.unwrap()
+    };
+    let finished = || async move {
+        let join = sb.get_join(join_id).await.unwrap().unwrap();
+        join.finished
+    };
+    let waits = Some(JoinProgress {
+        open: true,
+        all_finished: false,
+    });
+    for member in [&b, &b, &InvocationId::new()] {
+        assert_eq!(report(member.clone()).await, waits, "one is missing");
+        assert_eq!(finished().await, slice::from_ref(&b));
+    }
+    let ready = Some(JoinProgress {
+        open: true,
+        all_finished: true,
+    });
+    assert_eq!(report(a.clone()).await, ready, "that was the last one");
+    assert_eq!(finished().await, [a, b.clone()], "member order");
+    assert_eq!(report(b.clone()).await, ready, "said again: still true");
+
+    sb.finish_join(join_id, JoinState::Completed, None)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(after_b.finished, vec![b.clone()]);
-    assert!(!after_b.all_finished());
-    let again = sb
-        .record_join_member_final(&record.join_id, &b)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(again.finished, vec![b.clone()]);
-    let stranger = sb
-        .record_join_member_final(&record.join_id, &InvocationId::new())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stranger.finished, vec![b.clone()]);
-    let all = sb
-        .record_join_member_final(&record.join_id, &a)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(all.finished, vec![a, b], "member order");
-    assert!(all.all_finished());
-    assert!(sb
+    let late = report(b).await;
+    assert!(late.is_some_and(|late| !late.open), "nobody completes it");
+    let unknown = sb
         .record_join_member_final(&JoinId::new(), &InvocationId::new())
+        .await;
+    assert_eq!(unknown.unwrap(), None);
+}
+
+/// The joins that may need somebody to complete them: all members ended, or somebody
+/// claimed it and did not finish. The others cost the sweep nothing.
+pub async fn test_ready_joins(sb: &dyn StateBackend) {
+    let mut ids = Vec::new();
+    let mut last_members = Vec::new();
+    for number in 0..4 {
+        let mut record = join(vec![InvocationId::new(), InvocationId::new()]);
+        record.created_at += chrono::Duration::milliseconds(5 * number);
+        sb.create_join(&record).await.unwrap();
+        // One member of each has ended, both of the third.
+        let ended = if number == 2 { 2 } else { 1 };
+        for member in &record.members[..ended] {
+            sb.record_join_member_final(&record.join_id, member)
+                .await
+                .unwrap();
+        }
+        last_members.push(record.members.remove(1));
+        ids.push(record.join_id);
+    }
+    let ready = |limit| async move { sb.ready_joins(limit).await.unwrap() };
+    assert_eq!(ready(100).await, ids[2..3]);
+
+    sb.record_join_member_final(&ids[0], &last_members[0])
         .await
-        .unwrap()
-        .is_none());
+        .unwrap();
+    sb.claim_join(&ids[1], 3600).await.unwrap().unwrap();
+    assert_eq!(ready(100).await, ids[..3], "the oldest first");
+    assert_eq!(ready(2).await, ids[..2]);
+    for id in &ids[..3] {
+        sb.finish_join(id, JoinState::Completed, None)
+            .await
+            .unwrap();
+    }
+    assert!(ready(100).await.is_empty());
 }
 
 /// One claim wins until it goes stale; a finished join cannot be claimed.
@@ -325,53 +370,7 @@ pub async fn test_cancel_step(sb: &dyn StateBackend) {
 #[macro_export]
 macro_rules! join_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        async fn suite_join_create_and_get() {
-            let sb = $setup;
-            $crate::join::test_create_and_get(&sb).await;
-        }
-
-        #[tokio::test]
-        async fn suite_join_member_index() {
-            let sb = $setup;
-            $crate::join::test_member_index(&sb).await;
-        }
-
-        #[tokio::test]
-        async fn suite_join_record_member_final_is_a_set() {
-            let sb = $setup;
-            $crate::join::test_record_member_final_is_a_set(&sb).await;
-        }
-
-        #[tokio::test]
-        async fn suite_join_claim_and_finish() {
-            let sb = $setup;
-            $crate::join::test_claim_and_finish(&sb).await;
-        }
-
-        #[tokio::test]
-        async fn suite_join_open_joins_and_purge() {
-            let sb = $setup;
-            $crate::join::test_open_joins_and_purge(&sb).await;
-        }
-
-        #[tokio::test]
-        async fn suite_join_remove_finished_joins_of() {
-            let sb = $setup;
-            $crate::join::test_remove_finished_joins_of(&sb).await;
-        }
-
-        #[tokio::test]
-        async fn suite_join_steps_are_indexed() {
-            let sb = $setup;
-            $crate::join::test_steps_are_indexed(&sb).await;
-        }
-
-        #[tokio::test]
-        async fn suite_join_cancel_step() {
-            let sb = $setup;
-            $crate::join::test_cancel_step(&sb).await;
-        }
+        $crate::__join_tests!([]((), $setup));
     };
 }
 
@@ -381,60 +380,25 @@ macro_rules! join_suite {
 #[macro_export]
 macro_rules! async_join_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_join_create_and_get() {
-            let (_c, sb) = $setup.await;
-            $crate::join::test_create_and_get(&sb).await;
-        }
+        $crate::__join_tests!([ignore = "requires Docker"] $setup.await);
+    };
+}
 
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_join_member_index() {
-            let (_c, sb) = $setup.await;
-            $crate::join::test_member_index(&sb).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_join_record_member_final_is_a_set() {
-            let (_c, sb) = $setup.await;
-            $crate::join::test_record_member_final_is_a_set(&sb).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_join_claim_and_finish() {
-            let (_c, sb) = $setup.await;
-            $crate::join::test_claim_and_finish(&sb).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_join_open_joins_and_purge() {
-            let (_c, sb) = $setup.await;
-            $crate::join::test_open_joins_and_purge(&sb).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_join_remove_finished_joins_of() {
-            let (_c, sb) = $setup.await;
-            $crate::join::test_remove_finished_joins_of(&sb).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_join_steps_are_indexed() {
-            let (_c, sb) = $setup.await;
-            $crate::join::test_steps_are_indexed(&sb).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_join_cancel_step() {
-            let (_c, sb) = $setup.await;
-            $crate::join::test_cancel_step(&sb).await;
-        }
+/// The tests of [`join_suite!`] and [`async_join_suite!`]; not for direct use.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __join_tests {
+    ($attr:tt $setup:expr) => {
+        $crate::__suite_tests!($attr $setup, sb {
+            suite_join_create_and_get: $crate::join::test_create_and_get(&sb),
+            suite_join_member_index: $crate::join::test_member_index(&sb),
+            suite_join_record_member_final_is_a_set: $crate::join::test_record_member_final_is_a_set(&sb),
+            suite_join_claim_and_finish: $crate::join::test_claim_and_finish(&sb),
+            suite_join_open_joins_and_purge: $crate::join::test_open_joins_and_purge(&sb),
+            suite_join_remove_finished_joins_of: $crate::join::test_remove_finished_joins_of(&sb),
+            suite_join_steps_are_indexed: $crate::join::test_steps_are_indexed(&sb),
+            suite_join_cancel_step: $crate::join::test_cancel_step(&sb),
+            suite_join_ready_joins: $crate::join::test_ready_joins(&sb),
+        });
     };
 }

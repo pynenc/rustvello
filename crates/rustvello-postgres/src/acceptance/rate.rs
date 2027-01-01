@@ -204,7 +204,7 @@ async fn no_statement_reads_the_whole_line() {
                 "waited for",
                 WAITED_FOR,
                 &[&statuses, &few],
-                "idx_waiting_for_waited_on",
+                "idx_waiting_for_waiters",
             ),
             (
                 "deliver waited",
@@ -221,8 +221,18 @@ async fn no_statement_reads_the_whole_line() {
         let mut wrong = Vec::new();
         for analyzed in [false, true] {
             if analyzed {
+                // Its own tables only: other tests may use the same server.
                 let client = f.db.conn().await.unwrap();
-                client.batch_execute("ANALYZE").await.unwrap();
+                let analyze: String = client
+                    .query_one(
+                        "SELECT string_agg('ANALYZE ' || quote_ident(tablename), '; ') \
+                         FROM pg_tables WHERE schemaname = current_schema()",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                client.batch_execute(&analyze).await.unwrap();
             }
             for (name, sql, params, index) in &statements {
                 let plan = plan(&f, sql, params).await;
@@ -283,6 +293,42 @@ async fn the_calls_are_those_of_the_algorithm() {
     assert_eq!(due.len(), 2);
     drop(client);
     assert_eq!(f.counters().await, [[3, 2, 3, 2]]);
+}
+
+/// A claim for another language shows a run that is due, and leaves it. The run keeps its
+/// turn: the one behind it does not move up.
+#[tokio::test]
+#[ignore = "isolated network gate"]
+async fn a_shown_run_keeps_its_turn() {
+    let f = Fixture::new().await;
+    let policy = policy("1/h", 2);
+    let key = limited(&f.id, KEY).rate.unwrap().key;
+    let submit = |id: InvocationId| {
+        let publication = f.publication();
+        async move { publication.submit(with_policy(&id, KEY, policy)).await }
+    };
+    submit(f.id.clone()).await.unwrap();
+    // The next one is due in an hour.
+    let next_at = chrono::Utc::now().timestamp_micros() + policy.gap_us();
+    let client = f.db.conn().await.unwrap();
+    client
+        .execute("UPDATE rate_limits SET next_at=$1", &[&next_at])
+        .await
+        .unwrap();
+    drop(client);
+    submit(InvocationId::new()).await.unwrap();
+
+    let queues = ["critical".to_owned()];
+    let next = f
+        .broker()
+        .next_delivery(TaskLanguage::Python, &queues)
+        .await;
+    assert!(next.unwrap().is_none());
+    let shown = "broker_queue WHERE reserved_until IS NULL";
+    assert_eq!(f.count(shown).await, 1);
+    f.rates().repair_line(&key, Some(policy)).await.unwrap();
+    let asleep = "broker_queue WHERE reserved_until > clock_timestamp()";
+    assert_eq!(f.count(asleep).await, 1);
 }
 
 /// A worker of an older version deletes the entry it was called for and nothing
@@ -432,7 +478,7 @@ fn is_done_or_lost<T>(result: &RustvelloResult<T>) -> bool {
 #[ignore = "isolated process-kill gate"]
 #[cfg(feature = "fault-injection")]
 async fn a_kill_at_each_failpoint_leaves_a_line_that_goes_on() {
-    use std::time::Duration;
+    use super::{DEADLINE, POLL};
     let points = [
         ("claim_rated", "claim_rated.before_begin"),
         ("claim_rated", "claim_rated.checked"),
@@ -472,8 +518,8 @@ async fn a_kill_at_each_failpoint_leaves_a_line_that_goes_on() {
         let started = std::time::Instant::now();
         while !marker.exists() {
             assert!(child.0.try_wait().unwrap().is_none(), "exited at {point}");
-            assert!(started.elapsed() < Duration::from_secs(15), "{point}");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(started.elapsed() < DEADLINE, "{point}");
+            tokio::time::sleep(POLL).await;
         }
         // Kills it at the barrier.
         drop(child);

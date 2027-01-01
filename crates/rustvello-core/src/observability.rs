@@ -21,6 +21,8 @@ use rustvello_proto::status::InvocationStatus;
 use serde::{Deserialize, Serialize};
 
 use crate::context::RunnerContext;
+use crate::gauges::{AppGauges, StoreGauges};
+use crate::store_story::{Footing, StoryEvent};
 
 /// Version of Rustvello's native lifecycle context.
 pub const LIFECYCLE_CONTEXT_VERSION: u16 = 1;
@@ -481,7 +483,15 @@ pub trait EventEmitter: Send + Sync {
         false
     }
 
-    fn on_queue_depth(&self, _queue: &str, _depth: usize) {}
+    /// The state of the queues and the workers, measured every few seconds by one
+    /// of the runners of an application. With no runner, nobody measures.
+    fn on_app_gauges(&self, _gauges: &AppGauges) {}
+
+    /// Whether this sink uses [`Self::on_app_gauges`]. Nothing is measured when no
+    /// sink wants it, so a sink that implements the callback also returns `true` here.
+    fn wants_app_gauges(&self) -> bool {
+        false
+    }
 
     fn on_cc_rejected(&self, _task_id: &TaskId) {}
 
@@ -491,6 +501,13 @@ pub trait EventEmitter: Send + Sync {
 
     /// A rate limit delayed a run, or a delayed run started.
     fn on_rate_limit(&self, _event: &RateLimitEvent) {}
+
+    /// Something happened to a store that looks after itself. Sent once, by the
+    /// keeper that wrote it into its diary.
+    fn on_store_event(&self, _event: &StoreEvent) {}
+
+    /// How a keeper of such a store does, every few seconds.
+    fn on_store_gauges(&self, _gauges: &StoreGauges) {}
 }
 
 pub struct NoopEmitter;
@@ -558,10 +575,16 @@ impl EventEmitter for CompositeEmitter {
         })
     }
 
-    fn on_queue_depth(&self, queue: &str, depth: usize) {
+    fn on_app_gauges(&self, gauges: &AppGauges) {
         self.for_level(EventLevel::QueueConcurrency, |sink| {
-            sink.on_queue_depth(queue, depth)
+            sink.on_app_gauges(gauges)
         });
+    }
+
+    fn wants_app_gauges(&self) -> bool {
+        self.sinks.iter().any(|(max_level, sink)| {
+            *max_level >= EventLevel::QueueConcurrency && sink.wants_app_gauges()
+        })
     }
 
     fn on_cc_rejected(&self, task_id: &TaskId) {
@@ -587,6 +610,36 @@ impl EventEmitter for CompositeEmitter {
             sink.on_rate_limit(event)
         });
     }
+
+    fn on_store_event(&self, event: &StoreEvent) {
+        self.for_level(EventLevel::WorkerHealth, |sink| sink.on_store_event(event));
+    }
+
+    fn on_store_gauges(&self, gauges: &StoreGauges) {
+        self.for_level(EventLevel::WorkerHealth, |sink| {
+            sink.on_store_gauges(gauges)
+        });
+    }
+}
+
+/// The keeper of a store that an event or a measurement comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreSource {
+    /// The id of the store; empty as long as the keeper does not know it.
+    pub store: String,
+    /// Its address: stays the same when its process is a new one.
+    pub keeper: String,
+    pub host: String,
+    pub pid: u32,
+}
+
+/// Something that happened to a store that looks after itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreEvent {
+    pub source: StoreSource,
+    /// What the answers of the keeper stood on at that moment.
+    pub footing: Footing,
+    pub event: StoryEvent,
 }
 
 /// Owned event passed from task paths to asynchronous exporters.
@@ -597,6 +650,9 @@ pub enum LifecycleEvent {
     Task(Box<TaskLifecycleEvent>),
     Workflow(Box<WorkflowLifecycleEvent>),
     RateLimit(Box<RateLimitEvent>),
+    Gauges(Box<AppGauges>),
+    Store(Box<StoreEvent>),
+    StoreGauges(Box<StoreGauges>),
 }
 
 /// Transport-neutral batch exporter for native lifecycle events.
@@ -902,6 +958,22 @@ impl EventEmitter for BoundedAsyncEmitter {
     }
 
     fn wants_workflow_events(&self) -> bool {
+        true
+    }
+
+    fn on_app_gauges(&self, gauges: &AppGauges) {
+        self.enqueue(LifecycleEvent::Gauges(Box::new(gauges.clone())));
+    }
+
+    fn on_store_event(&self, event: &StoreEvent) {
+        self.enqueue(LifecycleEvent::Store(Box::new(event.clone())));
+    }
+
+    fn on_store_gauges(&self, gauges: &StoreGauges) {
+        self.enqueue(LifecycleEvent::StoreGauges(Box::new(gauges.clone())));
+    }
+
+    fn wants_app_gauges(&self) -> bool {
         true
     }
 }
@@ -1281,6 +1353,35 @@ mod tests {
             *seen.lock().unwrap(),
             [RateLimitKind::Delayed, RateLimitKind::Started { waited }]
         );
+        assert!(hidden.lock().unwrap().is_empty());
+    }
+
+    struct GaugeSink(Arc<Mutex<Vec<AppGauges>>>);
+
+    impl EventEmitter for GaugeSink {
+        fn on_app_gauges(&self, gauges: &AppGauges) {
+            self.0.lock().unwrap().push(gauges.clone());
+        }
+
+        fn wants_app_gauges(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn app_gauges_are_wanted_only_at_the_queue_level() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hidden = Arc::new(Mutex::new(Vec::new()));
+        let mut composite = CompositeEmitter::new();
+        composite.add_sink(EventLevel::QueueConcurrency, CountingSink::default());
+        composite.add_sink(EventLevel::TaskLifecycle, GaugeSink(Arc::clone(&hidden)));
+        assert!(!composite.wants_app_gauges());
+        composite.add_sink(EventLevel::QueueConcurrency, GaugeSink(Arc::clone(&seen)));
+        assert!(composite.wants_app_gauges());
+
+        let gauges = AppGauges::new("shop");
+        composite.on_app_gauges(&gauges);
+        assert_eq!(*seen.lock().unwrap(), [gauges]);
         assert!(hidden.lock().unwrap().is_empty());
     }
 

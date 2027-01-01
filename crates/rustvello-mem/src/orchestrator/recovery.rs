@@ -1,16 +1,87 @@
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::orchestrator::{
-    ActiveRunnerInfo, AtomicServiceExecution, OrchestratorRecovery,
+    page_of_turns, ActiveRunnerInfo, AtomicServiceExecution, OrchestratorRecovery,
+};
+use rustvello_core::page::{
+    ActiveRunnerFilter, Order, Page, PageSize, SinceCursor, StaleRun, TurnCursor,
 };
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
-use super::MemOrchestrator;
+use super::{MemOrchestrator, OrchestratorState};
+
+/// The time that was `ago` before now.
+fn before(ago: Duration) -> DateTime<Utc> {
+    chrono::Duration::from_std(ago)
+        .ok()
+        .and_then(|ago| Utc::now().checked_sub_signed(ago))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+/// The older methods count whole seconds: `0` still takes what is half a second old.
+fn whole_seconds(timeout_seconds: u64) -> Duration {
+    Duration::from_secs(timeout_seconds.saturating_add(1))
+}
+
+impl OrchestratorState {
+    fn sign_of_life(&mut self, runner_id: &RunnerId, can_run_atomic_service: bool) {
+        let id: Arc<str> = Arc::from(runner_id.as_str());
+        let now = Utc::now();
+        self.heartbeats.insert(Arc::clone(&id), now);
+        self.runner_created.entry(Arc::clone(&id)).or_insert(now);
+        self.runner_atomic_eligible
+            .insert(id, can_run_atomic_service);
+    }
+
+    /// Whether nobody works on a run any more: see `stale_runs` for the rules.
+    fn is_stale(&self, record: &InvocationStatusRecord, before: DateTime<Utc>) -> bool {
+        let seen = match (record.status, &record.runner_id) {
+            (InvocationStatus::Running, Some(runner)) => self.heartbeats.get(runner.as_str()),
+            _ => None,
+        };
+        *seen.unwrap_or(&record.timestamp) < before
+    }
+
+    fn is_atomic(&self, runner_id: &str) -> bool {
+        self.runner_atomic_eligible
+            .get(runner_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The runners with a sign of life since `since`, in any order.
+    fn active(
+        &self,
+        since: DateTime<Utc>,
+        can_run_atomic_service: Option<bool>,
+    ) -> impl Iterator<Item = ActiveRunnerInfo> + '_ {
+        self.heartbeats
+            .iter()
+            .filter(move |(id, seen)| {
+                **seen >= since
+                    && can_run_atomic_service.is_none_or(|wanted| self.is_atomic(id) == wanted)
+            })
+            .map(move |(id, seen)| self.worker(id, *seen))
+    }
+
+    fn worker(&self, id: &Arc<str>, seen: DateTime<Utc>) -> ActiveRunnerInfo {
+        ActiveRunnerInfo {
+            runner_id: RunnerId::from_string(Arc::clone(id)),
+            creation_time: self.runner_created.get(id).copied().unwrap_or(seen),
+            last_heartbeat: seen,
+            can_run_atomic_service: self.is_atomic(id),
+            last_service_start: self.runner_last_service_start.get(id).copied(),
+            last_service_end: self.runner_last_service_end.get(id).copied(),
+        }
+    }
+}
 
 #[async_trait]
 impl OrchestratorRecovery for MemOrchestrator {
@@ -19,130 +90,122 @@ impl OrchestratorRecovery for MemOrchestrator {
         runner_id: &RunnerId,
         can_run_atomic_service: bool,
     ) -> RustvelloResult<()> {
+        self.register_heartbeats(std::slice::from_ref(runner_id), can_run_atomic_service)
+            .await
+    }
+
+    async fn register_heartbeats(
+        &self,
+        runner_ids: &[RunnerId],
+        can_run_atomic_service: bool,
+    ) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
-        state
-            .heartbeats
-            .insert(Arc::from(runner_id.as_str()), Utc::now());
-        state
-            .runner_created
-            .entry(Arc::from(runner_id.as_str()))
-            .or_insert_with(Utc::now);
-        state
-            .runner_atomic_eligible
-            .insert(Arc::from(runner_id.as_str()), can_run_atomic_service);
+        for runner_id in runner_ids {
+            state.sign_of_life(runner_id, can_run_atomic_service);
+        }
         Ok(())
     }
 
-    async fn get_stale_pending_invocations(
-        &self,
-        max_pending_seconds: u64,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let state = self.state.lock().await;
-        let threshold = chrono::Utc::now()
-            - chrono::Duration::seconds(i64::try_from(max_pending_seconds).unwrap_or(i64::MAX));
-
-        let stale: Vec<InvocationId> = state
-            .status_records
-            .iter()
-            .filter(|(_, record)| record.status == InvocationStatus::Pending)
-            .filter(|(_, record)| record.timestamp < threshold)
-            .map(|(id, _)| InvocationId::from_string(Arc::clone(id)))
-            .collect();
-
-        Ok(stale)
+    async fn leave(&self, runner_ids: &[RunnerId]) -> RustvelloResult<()> {
+        let mut state = self.state.lock().await;
+        for runner_id in runner_ids {
+            state.forget_runner(runner_id.as_str());
+        }
+        Ok(())
     }
 
-    async fn get_stale_running_invocations(
-        &self,
-        runner_dead_after_seconds: u64,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let state = self.state.lock().await;
-        let now = Utc::now();
-        let dead_seconds = i64::try_from(runner_dead_after_seconds).unwrap_or(i64::MAX);
-
-        let stale: Vec<InvocationId> = state
+    /// The contexts are in the state backend, which this store does not know: they
+    /// stay until the process ends.
+    async fn forget_runners(&self, older: Duration, most: usize) -> RustvelloResult<usize> {
+        let before = before(older);
+        let mut state = self.state.lock().await;
+        let named: HashSet<&str> = state
             .status_records
-            .iter()
-            .filter(|(_, record)| record.status == InvocationStatus::Running)
-            .filter(|(_, record)| {
-                // Check if the runner that owns this invocation is dead
-                if let Some(ref runner_id) = record.runner_id {
-                    match state.heartbeats.get(runner_id.as_str()) {
-                        Some(last_hb) => (now - *last_hb).num_seconds() > dead_seconds,
-                        // No heartbeat yet (a worker that just started): stale
-                        // only once the RUNNING status itself is old.
-                        None => record.timestamp < now - chrono::Duration::seconds(dead_seconds),
-                    }
-                } else {
-                    // No runner_id on a Running invocation — shouldn't happen but treat as stale
-                    true
-                }
-            })
-            .map(|(id, _)| InvocationId::from_string(Arc::clone(id)))
+            .values()
+            .filter_map(|record| record.runner_id.as_ref().map(RunnerId::as_str))
             .collect();
-
-        Ok(stale)
-    }
-
-    async fn get_active_runner_ids(&self, timeout_seconds: u64) -> RustvelloResult<Vec<RunnerId>> {
-        let state = self.state.lock().await;
-        let now = Utc::now();
-        let timeout = i64::try_from(timeout_seconds).unwrap_or(i64::MAX);
-        let active: Vec<RunnerId> = state
+        let mut gone: Vec<(DateTime<Utc>, Arc<str>)> = state
             .heartbeats
             .iter()
-            .filter(|(_, last_hb)| (now - **last_hb).num_seconds() <= timeout)
-            .map(|(id, _)| RunnerId::from_string(Arc::clone(id)))
+            .filter(|(id, seen)| **seen < before && !named.contains::<str>(id))
+            .map(|(id, seen)| (*seen, Arc::clone(id)))
             .collect();
-        Ok(active)
+        gone.sort_unstable();
+        gone.truncate(most);
+        for (_, id) in &gone {
+            state.forget_runner(id);
+        }
+        Ok(gone.len())
     }
 
-    async fn get_active_runners(
+    async fn take_turn(
         &self,
-        timeout_seconds: u64,
-        can_run_atomic_service: Option<bool>,
+        service: &str,
+        runner_id: &RunnerId,
+        hold: Duration,
+    ) -> RustvelloResult<bool> {
+        let mut state = self.state.lock().await;
+        let now = tokio::time::Instant::now();
+        let held = state.turns.get(service);
+        if held.is_some_and(|(holder, until)| **holder != *runner_id.as_str() && *until > now) {
+            return Ok(false);
+        }
+        let turn = (Arc::from(runner_id.as_str()), now + hold);
+        state.turns.insert(service.to_owned(), turn);
+        Ok(true)
+    }
+
+    async fn stale_runs(
+        &self,
+        status: InvocationStatus,
+        older: Duration,
+        after: Option<&SinceCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<StaleRun, SinceCursor>> {
+        let before = before(older);
+        let state = self.state.lock().await;
+        let stale = state
+            .status_records
+            .iter()
+            .filter(|(_, record)| record.status == status && state.is_stale(record, before))
+            .map(|(id, record)| StaleRun {
+                invocation_id: InvocationId::from_string(Arc::clone(id)),
+                since: record.timestamp,
+            });
+        let place = StaleRun::cursor;
+        Ok(Page::pick(stale, after, size, Order::OldestFirst, place))
+    }
+
+    async fn list_active_runners(
+        &self,
+        filter: &ActiveRunnerFilter,
+        after: Option<&RunnerId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ActiveRunnerInfo, RunnerId>> {
+        let since = before(filter.seen_within);
+        let state = self.state.lock().await;
+        let runners = state.active(since, filter.can_run_atomic_service);
+        let id = |runner: &ActiveRunnerInfo| runner.runner_id.clone();
+        Ok(Page::pick(runners, after, size, Order::OldestFirst, id))
+    }
+
+    async fn signs_of_life(
+        &self,
+        runner_ids: &[RunnerId],
     ) -> RustvelloResult<Vec<ActiveRunnerInfo>> {
         let state = self.state.lock().await;
-        let now = Utc::now();
-        let timeout = i64::try_from(timeout_seconds).unwrap_or(i64::MAX);
-        let mut runners: Vec<ActiveRunnerInfo> = state
-            .heartbeats
+        let records = runner_ids
             .iter()
-            .filter(|(_, last_hb)| (now - **last_hb).num_seconds() <= timeout)
-            .filter(|(id, _)| {
-                if let Some(filter) = can_run_atomic_service {
-                    state
-                        .runner_atomic_eligible
-                        .get(*id)
-                        .copied()
-                        .unwrap_or(false)
-                        == filter
-                } else {
-                    true
-                }
-            })
-            .map(|(id, last_hb)| {
-                let creation = state.runner_created.get(id).copied().unwrap_or(*last_hb);
-                let eligible = state
-                    .runner_atomic_eligible
-                    .get(id)
-                    .copied()
-                    .unwrap_or(false);
-                let last_service_start = state.runner_last_service_start.get(id).copied();
-                let last_service_end = state.runner_last_service_end.get(id).copied();
-                ActiveRunnerInfo {
-                    runner_id: RunnerId::from_string(Arc::clone(id)),
-                    creation_time: creation,
-                    last_heartbeat: *last_hb,
-                    can_run_atomic_service: eligible,
-                    last_service_start,
-                    last_service_end,
-                }
-            })
-            .collect();
-        // Sort by creation time (oldest first) for stable ordering
-        runners.sort_by_key(|r| r.creation_time);
-        Ok(runners)
+            .filter_map(|id| state.heartbeats.get_key_value(id.as_str()))
+            .map(|(id, seen)| state.worker(id, *seen));
+        Ok(records.collect())
+    }
+
+    async fn count_active_runners(&self, timeout_seconds: u64) -> RustvelloResult<Option<usize>> {
+        let since = before(whole_seconds(timeout_seconds));
+        let state = self.state.lock().await;
+        let active = state.active(since, Some(true)).count();
+        Ok(Some(active))
     }
 
     async fn record_atomic_service_execution(
@@ -170,10 +233,14 @@ impl OrchestratorRecovery for MemOrchestrator {
         Ok(())
     }
 
-    async fn get_atomic_service_timeline(&self) -> RustvelloResult<Vec<AtomicServiceExecution>> {
+    async fn service_turns(
+        &self,
+        runner_id: Option<&RunnerId>,
+        after: Option<&TurnCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<AtomicServiceExecution, TurnCursor>> {
         let state = self.state.lock().await;
-        let mut timeline = state.atomic_timeline.clone();
-        timeline.sort_by_key(|a| std::cmp::Reverse(a.start)); // newest first
-        Ok(timeline)
+        let turns = state.atomic_timeline.iter().cloned();
+        Ok(page_of_turns(turns, runner_id, after, size))
     }
 }

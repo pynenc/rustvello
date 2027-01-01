@@ -4,17 +4,17 @@ use async_trait::async_trait;
 use rusqlite::OptionalExtension;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
+use rustvello_core::page::{HistoryCursor, Order, Page, PageSize};
 use rustvello_core::state_backend::StateBackendCore;
 
-use rustvello_proto::call::{CallDTO, SerializedArguments};
-use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
-use rustvello_proto::invocation::{
-    InvocationDTO, InvocationHistory, TraceContextCarrier, WorkflowIdentity,
-};
+use rustvello_proto::call::CallDTO;
+use rustvello_proto::identifiers::{CallId, InvocationId};
+use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
 use rustvello_proto::payload::Payload;
-use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
-use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err};
+use crate::db::{blocking, id_list, lock_err, sql_err};
+use crate::page::{get, Query};
+use crate::{history, runs};
 
 use super::{decode_payload, SqliteStateBackend};
 
@@ -29,8 +29,6 @@ const STATE_RECORDS: &[(&str, &str)] = &[
     ("submission_publications", "invocation_id"),
     ("workflow_runs", "workflow_id"),
     ("workflow_data", "workflow_id"),
-    ("workflow_sub_invocations", "workflow_id"),
-    ("workflow_sub_invocations", "sub_invocation_id"),
     ("invocations", "invocation_id"),
 ];
 
@@ -83,8 +81,10 @@ impl StateBackendCore for SqliteStateBackend {
             };
 
             tx.execute(
+                // Lists look for the status here: it is that of the status record.
                 "INSERT OR REPLACE INTO invocations (invocation_id, task_id, call_id, status, created_at, updated_at, parent_invocation_id, workflow_id, workflow_type, workflow_depth, traceparent, tracestate)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 VALUES (?1, ?2, ?3, COALESCE((SELECT status FROM status_records WHERE invocation_id = ?1), ?4),
+                         ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 rusqlite::params![
                     &invocation.invocation_id.as_str(),
                     &invocation.task_id.to_string(),
@@ -123,115 +123,35 @@ impl StateBackendCore for SqliteStateBackend {
     }
 
     async fn get_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<InvocationDTO> {
-        let db = Arc::clone(&self.db);
-        let invocation_id = invocation_id.clone();
-        blocking(move || {
-
-            let conn = db.conn.lock().map_err(lock_err)?;
-
-            let (task_id_str, call_id_str, status_str, created_str, updated_str, parent_inv_id, wf_id, wf_type, wf_depth, traceparent, tracestate): (
-                String,
-                String,
-                String,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<i64>,
-                Option<String>,
-                Option<String>,
-            ) = conn
-                .query_row(
-                    "SELECT task_id, call_id, status, created_at, updated_at, parent_invocation_id, workflow_id, workflow_type, workflow_depth, traceparent, tracestate FROM invocations WHERE invocation_id = ?1",
-                    [invocation_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?)),
-                )
-                .map_err(|_| RustvelloError::InvocationNotFound { invocation_id: invocation_id.clone() })?;
-
-            let task_id: TaskId = task_id_str
-                .parse()
-                .map_err(|e| RustvelloError::state_backend(format!("invalid task_id in database: {e}")))?;
-
-            let args_id = call_id_str
-                .rsplit_once(':')
-                .map_or(call_id_str.as_str(), |(_, a)| a);
-            let call_id = CallId::new(task_id.clone(), args_id);
-
-            let created_at = parse_timestamp(&created_str)?;
-            let updated_at = parse_timestamp(&updated_str)?;
-
-            let parent_invocation_id = parent_inv_id.map(InvocationId::from_string);
-
-            let workflow = match (wf_id, wf_type) {
-                (Some(wf_id_str), Some(wf_type_str)) => {
-                    let wf_task_id: TaskId = wf_type_str.parse().map_err(|e| {
-                        RustvelloError::state_backend(format!("invalid workflow task_id in database: {e}"))
-                    })?;
-                    Some(WorkflowIdentity {
-                        workflow_id: InvocationId::from_string(wf_id_str),
-                        workflow_type: wf_task_id,
-                        parent_id: conn.query_row("SELECT workflow_parent_id FROM invocations WHERE invocation_id=?1", [invocation_id.as_str()], |row| row.get::<_, Option<String>>(0)).map_err(sql_err)?.map(InvocationId::from_string),
-                        depth: u32::try_from(wf_depth.unwrap_or(0)).unwrap_or(0),
-                    })
-                }
-                _ => None,
-            };
-
-            Ok(InvocationDTO {
+        let found = self
+            .get_invocations(std::slice::from_ref(invocation_id))
+            .await?;
+        found
+            .into_iter()
+            .next()
+            .ok_or_else(|| RustvelloError::InvocationNotFound {
                 invocation_id: invocation_id.clone(),
-                task_id,
-                call_id,
-                status: parse_status(&status_str)?,
-                created_at,
-                updated_at,
-                parent_invocation_id,
-                workflow,
-                trace_context: TraceContextCarrier {
-                    traceparent,
-                    tracestate,
-                },
             })
+    }
 
-        })
-        .await
+    async fn get_invocations(&self, ids: &[InvocationId]) -> RustvelloResult<Vec<InvocationDTO>> {
+        let ids = ids.to_vec();
+        self.db
+            .read(move |conn| runs::invocations(conn, &ids))
+            .await
     }
 
     async fn get_call(&self, call_id: &CallId) -> RustvelloResult<CallDTO> {
-        let db = Arc::clone(&self.db);
-        let call_id = call_id.clone();
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let call_id_str = call_id.to_string();
+        let found = self.get_calls(std::slice::from_ref(call_id)).await?;
+        found
+            .into_iter()
+            .next()
+            .ok_or_else(|| RustvelloError::state_backend(format!("call not found: {call_id}")))
+    }
 
-            let (task_id_str, args_json): (String, String) = conn
-                .query_row(
-                    "SELECT task_id, serialized_arguments FROM calls WHERE call_id = ?1",
-                    [&call_id_str],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(|_| {
-                    RustvelloError::state_backend(format!("call not found: {}", call_id_str))
-                })?;
-
-            let task_id: TaskId = task_id_str.parse().map_err(|e| {
-                RustvelloError::state_backend(format!("invalid task_id in database: {e}"))
-            })?;
-
-            let args_map: std::collections::BTreeMap<String, Payload> =
-                serde_json::from_str(&args_json).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-
-            let args = SerializedArguments(args_map);
-
-            Ok(CallDTO {
-                call_id: call_id.clone(),
-                task_id,
-                serialized_arguments: args,
-            })
-        })
-        .await
+    async fn get_calls(&self, ids: &[CallId]) -> RustvelloResult<Vec<CallDTO>> {
+        let ids = ids.to_vec();
+        self.db.read(move |conn| runs::calls(conn, &ids)).await
     }
 
     async fn store_result(
@@ -288,7 +208,8 @@ impl StateBackendCore for SqliteStateBackend {
                     [invocation_id.as_str()],
                     |row| row.get(0),
                 )
-                .ok();
+                .optional()
+                .map_err(sql_err)?;
             result.as_deref().map(decode_payload).transpose()
         })
         .await
@@ -340,25 +261,33 @@ impl StateBackendCore for SqliteStateBackend {
     }
 
     async fn get_error(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<TaskError>> {
-        let db = Arc::clone(&self.db);
-        let invocation_id = invocation_id.clone();
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let result: Option<(String, String, Option<String>)> = conn
-                .query_row(
-                    "SELECT error_type, message, traceback FROM errors WHERE invocation_id = ?1",
-                    [invocation_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .ok();
+        let found = self.get_errors(std::slice::from_ref(invocation_id)).await?;
+        Ok(found.into_iter().next().map(|(_, error)| error))
+    }
 
-            Ok(result.map(|(error_type, message, traceback)| TaskError {
-                error_type,
-                message,
-                traceback,
-            }))
-        })
-        .await
+    async fn get_errors(
+        &self,
+        ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, TaskError)>> {
+        let ids = id_list(ids)?;
+        self.db
+            .read(move |conn| {
+                let mut query =
+                    Query::new("SELECT invocation_id, error_type, message, traceback FROM errors");
+                query.filter(
+                    "invocation_id IN (SELECT value FROM json_each(?))",
+                    [ids.into()],
+                );
+                query.rows(conn, |row| {
+                    let error = TaskError {
+                        error_type: get(row, 1)?,
+                        message: get(row, 2)?,
+                        traceback: get(row, 3)?,
+                    };
+                    Ok((InvocationId::from_string(get::<String>(row, 0)?), error))
+                })
+            })
+            .await
     }
 
     async fn add_history(&self, history: &InvocationHistory) -> RustvelloResult<()> {
@@ -386,73 +315,32 @@ impl StateBackendCore for SqliteStateBackend {
         .await
     }
 
-    async fn get_history(
+    async fn list_history(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
-        let db = Arc::clone(&self.db);
-        let invocation_id = invocation_id.clone();
-        blocking(move || {
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let (id, after) = (invocation_id.clone(), after.cloned());
+        self.db
+            .read(move |conn| history::of_run(conn, &id, after.as_ref(), size, order))
+            .await
+    }
 
-            let conn = db.conn.lock().map_err(lock_err)?;
+    async fn get_histories(
+        &self,
+        ids: &[InvocationId],
+        most: PageSize,
+    ) -> RustvelloResult<Vec<(InvocationId, Vec<InvocationHistory>)>> {
+        let ids = ids.to_vec();
+        self.db
+            .read(move |conn| history::of_runs(conn, &ids, most))
+            .await
+    }
 
-            let mut stmt = conn
-                .prepare(
-                    "SELECT status, runner_id, timestamp, message, history_timestamp FROM history WHERE invocation_id = ?1 ORDER BY id",
-                )
-                .map_err(sql_err)?;
-
-            let histories: Vec<InvocationHistory> = stmt
-                .query_map([invocation_id.as_str()], |row| {
-                    let status_str: String = row.get(0)?;
-                    let runner_id: Option<String> = row.get(1)?;
-                    let timestamp_str: String = row.get(2)?;
-                    let message: Option<String> = row.get(3)?;
-                    let hist_ts_str: Option<String> = row.get(4)?;
-
-                    let timestamp = chrono::DateTime::parse_from_rfc3339(&timestamp_str)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                2,
-                                rusqlite::types::Type::Text,
-                                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
-                            )
-                        })?;
-
-                    let history_timestamp = hist_ts_str
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-                        .map(|dt| dt.with_timezone(&chrono::Utc));
-
-                    let status = status_str.parse::<InvocationStatus>().map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-                        )
-                    })?;
-
-                    Ok(InvocationHistory {
-                        invocation_id: invocation_id.clone(),
-                        status_record: InvocationStatusRecord {
-                            status,
-                            runner_id: runner_id.clone().map(RunnerId::from_string),
-                            timestamp,
-                        },
-                        message,
-                        runner_id: runner_id.map(RunnerId::from_string),
-                        registered_by_inv_id: None,
-                        history_timestamp,
-                    })
-                })
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?;
-
-            Ok(histories)
-
-        })
-        .await
+    async fn ping(&self) -> RustvelloResult<()> {
+        self.db.ping().await
     }
 
     async fn set_retry_carry(
@@ -507,7 +395,6 @@ impl StateBackendCore for SqliteStateBackend {
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<rustvello_core::purge::PurgedState> {
-        use rusqlite::OptionalExtension;
         let db = Arc::clone(&self.db);
         let invocation_id = invocation_id.clone();
         blocking(move || {
@@ -575,7 +462,6 @@ impl StateBackendCore for SqliteStateBackend {
                  DELETE FROM workflow_runs;
                  DELETE FROM workflow_data;
                  DELETE FROM app_infos;
-                 DELETE FROM workflow_sub_invocations;
                  DELETE FROM runner_contexts;",
             )
             .map_err(sql_err)?;

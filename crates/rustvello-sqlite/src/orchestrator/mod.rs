@@ -1,6 +1,7 @@
 mod blocking;
 mod concurrency;
 pub(crate) mod parking;
+pub(crate) mod places;
 mod query;
 pub(crate) mod rate;
 mod recovery;

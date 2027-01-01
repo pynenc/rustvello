@@ -15,7 +15,6 @@ use rustvello_core::rate::{
 use rustvello_proto::identifiers::{InvocationId, TaskLanguage};
 use rustvello_proto::rate::RatePolicy;
 use rustvello_proto::status::InvocationStatusRecord;
-use rustvello_test_suite::lifecycle::BackendTriple;
 
 use super::kills::kill_at;
 use super::{owner, profile, replacement, statements, Fixture, Status};
@@ -27,22 +26,6 @@ const CANCEL: PublicationChange = PublicationChange::Status(Status::Cancelled);
 
 /// The gap of a limit `1/h`, and a second against rounding.
 const GAP: Duration = Duration::from_secs(3601);
-
-mod suite {
-    use super::*;
-
-    async fn make_triple() -> ((), BackendTriple) {
-        let f = Fixture::new().await;
-        let triple = BackendTriple {
-            broker: Arc::new(f.broker),
-            orchestrator: Arc::new(f.control),
-            state_backend: Arc::new(f.state),
-        };
-        ((), triple)
-    }
-
-    rustvello_test_suite::rate_publication_suite!(ignored: make_triple().await);
-}
 
 fn policy(limit: &str, burst: u32) -> RatePolicy {
     RatePolicy::new(limit.parse().unwrap(), Some(burst)).unwrap()

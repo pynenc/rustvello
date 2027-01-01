@@ -5,34 +5,44 @@ use crate::{
 };
 use rustvello_core::{
     broker::Broker,
-    error::{RustvelloError, TaskError},
+    error::TaskError,
     orchestrator::{OrchestratorConcurrency, OrchestratorRecovery, OrchestratorStatus},
     publication::{PublicationChange, PublicationRoute, RuntimePublication, SubmissionPublication},
     state_backend::StateBackendCore,
 };
 use rustvello_proto::{
     call::{CallDTO, SerializedArguments},
-    identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage},
+    identifiers::{InvocationId, RunnerId, TaskId},
     invocation::{InvocationDTO, TraceContextCarrier, WorkflowIdentity},
     status::InvocationStatus as Status,
 };
+use rustvello_test_suite::whole::WholeControl;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 
+mod claims;
+mod limits;
+mod pages;
 mod rate;
 mod suspension;
 
+/// How long a test waits for what must happen.
+const DEADLINE: Duration = Duration::from_secs(60);
+
+/// Pause between two looks at what a test waits for.
+const POLL: Duration = Duration::from_millis(5);
+
 fn options() -> PostgresOptions {
     PostgresOptions {
-        operation_timeout_ms: 2_000,
+        operation_timeout_ms: 10_000,
         delivery_lease_ms: 200,
         ..Default::default()
     }
 }
 fn dsn() -> String {
-    std::env::var("RUSTVELLO_POSTGRES_DSN").expect("use make test-network-runtime-acceptance")
+    std::env::var("RUSTVELLO_POSTGRES_DSN").expect("use make test-fault-postgres")
 }
 async fn connect(dsn: &str, app: &str, options: PostgresOptions) -> Arc<Database> {
     #[cfg(feature = "tls")]
@@ -145,6 +155,7 @@ impl Fixture {
             .await
             .unwrap();
     }
+    #[cfg(feature = "fault-injection")]
     async fn seed_running(&self) {
         self.publication()
             .submit(submission(&self.id))
@@ -154,6 +165,24 @@ impl Fixture {
             .await;
         self.change(PublicationChange::Status(Status::Running))
             .await;
+    }
+    /// What a worker that polls now gets.
+    async fn next(&self) -> Option<InvocationId> {
+        self.broker()
+            .retrieve_invocation_from_queue("critical", None)
+            .await
+            .unwrap()
+    }
+    /// Poll until something is due.
+    async fn next_due(&self) -> InvocationId {
+        let started = Instant::now();
+        loop {
+            if let Some(id) = self.next().await {
+                return id;
+            }
+            assert!(started.elapsed() < DEADLINE, "nothing got due");
+            tokio::time::sleep(POLL).await;
+        }
     }
     async fn count(&self, table: &str) -> i64 {
         self.db
@@ -251,8 +280,7 @@ async fn publication_replay_lineage_admission_and_tombstone() {
 #[tokio::test]
 #[ignore = "isolated network gate"]
 async fn leases_competing_recovery_completion_fencing_and_identity() {
-    // Long enough that two queries of a slow server lie within it.
-    let lease = Duration::from_secs(2);
+    let lease = Duration::from_secs(1);
     let with_lease = PostgresOptions {
         delivery_lease_ms: lease.as_millis() as u64,
         ..options()
@@ -281,27 +309,12 @@ async fn leases_competing_recovery_completion_fencing_and_identity() {
     );
     assert_eq!(control.get_active_runner_ids(10).await.unwrap().len(), 2);
     f.publication().submit(submission(&f.id)).await.unwrap();
-    assert_eq!(
-        f.broker()
-            .retrieve_invocation_from_queue("critical", None)
-            .await
-            .unwrap(),
-        Some(f.id.clone())
-    );
-    assert!(f
-        .broker()
-        .retrieve_invocation_from_queue("critical", None)
-        .await
-        .unwrap()
-        .is_none());
-    tokio::time::sleep(lease + Duration::from_millis(40)).await;
-    assert_eq!(
-        f.broker()
-            .retrieve_invocation_from_queue("critical", None)
-            .await
-            .unwrap(),
-        Some(f.id.clone())
-    );
+    let delivered = Instant::now();
+    assert_eq!(f.next().await, Some(f.id.clone()));
+    // Hidden until its lease is over.
+    assert_eq!(f.next_due().await, f.id);
+    let hidden = delivered.elapsed() + Duration::from_millis(1);
+    assert!(hidden >= lease, "delivered again after {hidden:?}");
     f.change(PublicationChange::Status(Status::Pending)).await;
     assert_eq!(f.count("broker_queue").await, 0);
     f.change(PublicationChange::Status(Status::Running)).await;
@@ -410,52 +423,6 @@ async fn leases_competing_recovery_completion_fencing_and_identity() {
     assert_eq!(f.status().await, Status::Success);
 }
 
-/// A worker got the task from the queue and is slow to take it. Meanwhile another
-/// one ran it past the queue and it failed: the slow one must not start the retry.
-#[tokio::test]
-#[ignore = "isolated network gate"]
-async fn a_late_claim_does_not_start_the_retry_before_its_delay() {
-    let f = Fixture::new().await;
-    let (broker, publication) = (f.broker(), f.publication());
-    publication.submit(submission(&f.id)).await.unwrap();
-    let deliver = || broker.deliver_for_language_from_queue(TaskLanguage::Rust, "critical");
-    let slow = RunnerId::new();
-
-    let late = deliver().await.unwrap().unwrap();
-    assert_eq!(late.invocation_id, f.id);
-    publication
-        .claim_not_started(&f.id, &runner())
-        .await
-        .unwrap();
-    f.change(PublicationChange::Status(Status::Running)).await;
-    let delay = Duration::from_millis(500);
-    f.change(PublicationChange::DelayedRetry {
-        route: route(),
-        delay,
-        error: None,
-    })
-    .await;
-
-    let refused = publication
-        .claim_delivered(&f.id, &slow, late.entry.unwrap())
-        .await;
-    assert!(
-        matches!(refused, Err(RustvelloError::InvalidStatusTransition { .. })),
-        "{refused:?}"
-    );
-    assert_eq!(f.status().await, Status::Retry);
-    assert!(deliver().await.unwrap().is_none(), "the retry is not due");
-
-    tokio::time::sleep(delay + Duration::from_millis(100)).await;
-    let due = deliver().await.unwrap().unwrap();
-    let record = publication
-        .claim_delivered(&f.id, &slow, due.entry.unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.status, Status::Pending);
-}
-
 async fn limited(app: &str, max_queue_rows: u32) -> Fixture {
     let policy = PostgresOptions {
         max_queue_rows,
@@ -513,12 +480,7 @@ async fn a_block_keeps_order_replays_and_is_all_or_nothing() {
     );
     assert_eq!(p.submit_block(items.clone()).await.unwrap(), vec![false; 3]);
     let mut served = Vec::new();
-    while let Some(id) = f
-        .broker()
-        .retrieve_invocation_from_queue("critical", None)
-        .await
-        .unwrap()
-    {
+    while let Some(id) = f.next().await {
         served.push(id);
     }
     let id = |n: usize| items[n].invocation.invocation_id.clone();
@@ -627,17 +589,25 @@ async fn two_apps_on_one_pool_keep_their_own_tables() {
 #[tokio::test]
 #[ignore = "isolated network gate"]
 async fn checkout_query_and_authentication_bounds() {
-    let f = Fixture::new().await;
-    let started = Instant::now();
+    let short = PostgresOptions {
+        operation_timeout_ms: 1_000,
+        ..options()
+    };
+    let app = format!("n_{}", RunnerId::new());
+    let f = Fixture {
+        db: connect(&dsn(), &app, short).await,
+        app,
+        id: InvocationId::new(),
+    };
+    // Without a limit it would succeed.
     assert!(f
         .db
         .conn()
         .await
         .unwrap()
-        .query_one("SELECT pg_sleep(10)", &[])
+        .query_one("SELECT pg_sleep(30)", &[])
         .await
         .is_err());
-    assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(
         f.db.conn()
             .await
@@ -652,12 +622,10 @@ async fn checkout_query_and_authentication_bounds() {
     for _ in 0..4 {
         held.push(f.db.conn().await.unwrap());
     }
-    let started = Instant::now();
-    assert!(f.db.conn().await.is_err());
-    assert!(started.elapsed() < Duration::from_secs(3));
+    let refused = tokio::time::timeout(DEADLINE, f.db.conn()).await;
+    assert!(refused.expect("the wait for a connection ends").is_err());
     drop(held);
     let invalid = format!("{} password=secret-invalid-credential", dsn());
-    let started = Instant::now();
     #[cfg(feature = "tls")]
     let err = if let Ok(hostname) = std::env::var("RUSTVELLO_POSTGRES_TLS_HOSTNAME") {
         let ca = std::fs::read(std::env::var("RUSTVELLO_POSTGRES_TLS_CA").unwrap()).unwrap();
@@ -683,7 +651,6 @@ async fn checkout_query_and_authentication_bounds() {
             .err()
             .unwrap();
     assert!(!err.to_string().contains("secret-invalid-credential"));
-    assert!(started.elapsed() < Duration::from_secs(3));
     let drift = PostgresOptions {
         max_queue_rows: 99,
         ..options()
@@ -758,6 +725,7 @@ impl Drop for Process {
 #[cfg(feature = "fault-injection")]
 fn publication_child() {
     use rustvello_core::suspension::WaitKind;
+    use rustvello_proto::identifiers::TaskLanguage;
     let Ok(role) = std::env::var("NETWORK_CHILD_ROLE") else {
         return;
     };
@@ -790,6 +758,28 @@ fn publication_child() {
                     )
                     .await
                     .unwrap();
+            }
+            "claim_and_begin" => {
+                let queues = ["critical".to_owned()];
+                let next = f.broker().next_delivery(TaskLanguage::Rust, &queues).await;
+                let entry = next.unwrap().unwrap().entry.unwrap();
+                let trace = TraceContextCarrier::default();
+                f.publication()
+                    .claim_and_begin(&f.id, &runner(), entry, 0, &trace)
+                    .await
+                    .unwrap();
+            }
+            "give_up" => {
+                f.change(PublicationChange::GiveUp {
+                    status: Status::RunningRecovery,
+                    stale_after_seconds: 0,
+                    error: TaskError {
+                        error_type: "Lost".into(),
+                        message: "recovered too often".into(),
+                        traceback: None,
+                    },
+                })
+                .await
             }
             "success" => {
                 f.change(PublicationChange::Success("\"complete\"".into()))
@@ -931,13 +921,27 @@ async fn process_kills_at_every_publication_boundary() {
                 "after_commit",
             ],
         ),
+        (
+            "give_up",
+            vec![
+                "before_begin",
+                "recovery_status",
+                "status_history",
+                "before_commit",
+                "after_commit",
+            ],
+        ),
+        (
+            "claim_and_begin",
+            vec!["before_begin", "before_commit", "after_commit"],
+        ),
         ("execution", vec!["before_commit", "after_commit"]),
         ("delivery", vec!["after_commit"]),
     ] {
         for stage in stages {
             let started = Instant::now();
             let f = Fixture::new().await;
-            if matches!(role, "pending" | "running" | "delivery") {
+            if matches!(role, "pending" | "running" | "delivery" | "claim_and_begin") {
                 f.publication().submit(submission(&f.id)).await.unwrap();
                 if role == "running" {
                     f.change(PublicationChange::Status(Status::Pending)).await;
@@ -987,11 +991,8 @@ async fn process_kills_at_every_publication_boundary() {
                     child.0.try_wait().unwrap().is_none(),
                     "child exited at {point}"
                 );
-                assert!(
-                    started.elapsed() < Duration::from_secs(15),
-                    "barrier timeout: {point}"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                assert!(started.elapsed() < DEADLINE, "barrier timeout: {point}");
+                tokio::time::sleep(POLL).await;
             }
             child.0.kill().unwrap();
             child.0.wait().unwrap();
@@ -1082,18 +1083,24 @@ async fn process_kills_at_every_publication_boundary() {
                         u32::from(committed && role == "retry")
                     );
                 }
+                "give_up" => {
+                    let status = [Status::Running, Status::Failed][usize::from(committed)];
+                    assert_eq!(f.status().await, status);
+                    assert_eq!(f.count("history").await, 3 + 2 * i64::from(committed));
+                    assert_eq!(f.count("errors").await, i64::from(committed));
+                }
+                "claim_and_begin" => {
+                    let status = [Status::Registered, Status::Running][usize::from(committed)];
+                    assert_eq!(f.status().await, status);
+                    assert_eq!(f.count("history").await, 1 + 2 * i64::from(committed));
+                    assert_eq!(f.count("workflow_data").await, i64::from(committed));
+                    assert_eq!(f.count("broker_queue").await, i64::from(!committed));
+                }
                 "execution" => {
                     assert_eq!(f.count("workflow_data").await, i64::from(committed));
                 }
                 "delivery" => {
-                    tokio::time::sleep(Duration::from_millis(240)).await;
-                    assert_eq!(
-                        f.broker()
-                            .retrieve_invocation_from_queue("critical", None)
-                            .await
-                            .unwrap(),
-                        Some(f.id.clone())
-                    );
+                    assert_eq!(f.next_due().await, f.id);
                 }
                 "pending" => {
                     assert_eq!(

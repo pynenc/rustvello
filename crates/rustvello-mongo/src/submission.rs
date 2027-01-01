@@ -1,9 +1,9 @@
 //! Submissions, one transaction per block: every run of the block or none.
 //!
 //! What runs share is written before the transaction, because a transaction may
-//! only write documents of its own runs: the arguments, the runner, and the entries
-//! of `route_call` with `index_cc`. If the transaction then fails, they are left
-//! over: other runs use the same ones, or a later cleanup removes them.
+//! only write documents of its own runs: the arguments and the runner. If the
+//! transaction then fails, they are left over: other runs use the same ones, or a later
+//! cleanup removes them.
 //!
 //! A run with a rate limit is counted in its line before the transaction, saved as
 //! waiting in it, and the next runs of the line are called after it.
@@ -18,8 +18,8 @@ use mongodb::options::ReturnDocument;
 use mongodb::{ClientSession, Collection, Database};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::orchestrator::OrchestratorConcurrency;
 use rustvello_core::publication::{SubmissionPublication, MAX_SUBMIT_BLOCK};
+use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
@@ -27,7 +27,8 @@ use crate::broker::QUEUE_COL;
 use crate::connection::{is_duplicate_key, mongo_err, MongoPool};
 use crate::failpoints::boundary;
 use crate::orchestrator::rate::{waiting_entry, Joining, Runs, RATED};
-use crate::orchestrator::{MongoOrchestrator, STATUS_COL};
+use crate::orchestrator::{ARGUMENTS, STATUS_COL};
+use crate::page::date;
 use crate::payload_store::only_duplicates;
 use crate::publication::{
     find_all, invalid, next_count, queue_entry, server_time, status_fields, validate_route,
@@ -107,19 +108,6 @@ pub(crate) async fn submit_block(
 
     let db = pool.db().await?;
     try_join(save_calls(&db, &items), save_runners(&db, &items)).await?;
-    let orchestrator = MongoOrchestrator {
-        pool: Arc::clone(pool),
-    };
-    for item in items.iter().filter(|item| item.cc_arguments.is_some()) {
-        let run = &item.invocation;
-        orchestrator
-            .index_for_concurrency_control(
-                &run.invocation_id,
-                &run.task_id,
-                item.cc_arguments.as_ref(),
-            )
-            .await?;
-    }
     boundary("submit.call", first.as_str()).await?;
     let limits: Vec<_> = items.iter().map(|item| item.rate.as_ref()).collect();
     let joining = Joining::raise(pool, &limits).await?;
@@ -254,9 +242,17 @@ impl Block {
             };
             let id = run.invocation_id.as_str();
             let task = run.task_id.to_string();
-            let mut about = doc! { "task_id": &task, "call_id": run.call_id.to_string(), "n": 1 };
+            let mut about = doc! {
+                "task_id": &task,
+                "call_id": run.call_id.to_string(),
+                "created_at": date(at),
+                "n": 1,
+            };
             if item.rate.is_some() {
                 about.insert(RATED, true);
+            }
+            if let Some(args) = &item.cc_arguments {
+                about.insert(ARGUMENTS, SerializedArguments::cc_key(Some(args)));
             }
             statuses.push(with_id(id, about, status_fields(&record)?));
             runs.push(with_id(
@@ -267,7 +263,7 @@ impl Block {
             if let Some(workflow) = run.workflow.as_ref().filter(|_| item.workflow_root) {
                 workflows.push(with_id(
                     workflow.workflow_id.as_str(),
-                    Document::new(),
+                    doc! { "started_at": date(at) },
                     workflow_run_fields(workflow),
                 ));
             }

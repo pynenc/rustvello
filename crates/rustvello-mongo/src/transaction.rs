@@ -188,6 +188,23 @@ where
     }
 }
 
+/// Run one `update` command outside a transaction, on documents that a transaction may also
+/// write, for no longer than [`SUSPICIOUS_AFTER`]. If that is too short, the rest stays as
+/// it was, so this is only for changes that somebody makes again soon.
+pub(crate) async fn brief(pool: &MongoPool, mut update: Document) -> RustvelloResult<()> {
+    let db = pool.db().await?;
+    let time = i64::try_from(SUSPICIOUS_AFTER.as_millis()).unwrap_or(i64::MAX);
+    update.insert("maxTimeMS", time);
+    match db.run_command(update).await {
+        Ok(_) => Ok(()),
+        Err(error) if out_of_time(&error) => {
+            end_abandoned(pool).await;
+            Ok(())
+        }
+        Err(error) => Err(mongo_err(error)),
+    }
+}
+
 /// Only an error of the command itself: nothing was written. See [`applied_late`].
 fn out_of_time(error: &Error) -> bool {
     command_code(error) == Some(MAX_TIME_EXPIRED)

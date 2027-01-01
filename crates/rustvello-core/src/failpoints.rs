@@ -5,6 +5,11 @@
 //! `RUSTVELLO_FAILPOINT` either fails (`RUSTVELLO_FAULT=error`) or parks the
 //! process on a barrier file (`RUSTVELLO_BARRIER_FILE`) so a test can kill it
 //! there. In-process tests can arm a failure with [`arm_error`] instead.
+//!
+//! Such a test also need not wait a minute until others may have what the dead
+//! process had: see [`grace`].
+
+use std::time::Duration;
 
 use crate::error::RustvelloResult;
 
@@ -24,6 +29,26 @@ pub fn arm_error(name: Option<&str>) {
     *ARMED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = name.map(str::to_owned);
+}
+
+/// How long others leave alone what a process holds that may be dead: `normal`. Only
+/// with the `fault-injection` feature `RUSTVELLO_GRACE_MS` replaces it, in milliseconds.
+/// It is read once and holds for the whole process.
+#[inline]
+pub fn grace(normal: Duration) -> Duration {
+    #[cfg(feature = "fault-injection")]
+    {
+        static SHORT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+        let short = SHORT.get_or_init(|| {
+            let text = std::env::var("RUSTVELLO_GRACE_MS").ok()?;
+            let ms = text.parse().expect("RUSTVELLO_GRACE_MS is a number");
+            Some(Duration::from_millis(ms))
+        });
+        if let Some(short) = short {
+            return *short;
+        }
+    }
+    normal
 }
 
 /// Pass one named boundary; see the module docs.

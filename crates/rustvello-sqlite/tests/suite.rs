@@ -49,6 +49,21 @@ mod rate_suite {
     rustvello_test_suite::rate_publication_suite!(((), make_triple()));
 }
 
+mod publication_suite {
+    use super::*;
+    rustvello_test_suite::publication_suite!(((), make_triple()));
+}
+
+mod next_delivery_suite {
+    use super::*;
+    rustvello_test_suite::next_delivery_suite!(((), make_triple()));
+}
+
+mod suspension_suite {
+    use super::*;
+    rustvello_test_suite::suspension_suite!(((), make_triple()));
+}
+
 mod state_backend_suite {
     use super::*;
     use rustvello_sqlite::state_backend::SqliteStateBackend;
@@ -70,7 +85,7 @@ mod trigger_suite {
 mod payload_store_suite {
     use super::*;
     use rustvello_sqlite::payload_store::SqlitePayloadStore;
-    rustvello_test_suite::payload_store_suite!(SqlitePayloadStore::new(make_db()));
+    rustvello_test_suite::payload_store_suite!(in_process: SqlitePayloadStore::new(make_db()));
 }
 
 mod concurrency_suite {

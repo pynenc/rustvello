@@ -1,13 +1,19 @@
 use async_trait::async_trait;
 
 use rustvello_proto::call::CallDTO;
-use rustvello_proto::identifiers::{CallId, ExecutorKind, InvocationId, RunnerId, TaskLanguage};
+use rustvello_proto::identifiers::{
+    CallId, ExecutorKind, InvocationId, RunnerId, TaskId, TaskLanguage,
+};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
 use rustvello_proto::payload::Payload;
 
 use crate::context::RunnerContext;
 
-use crate::error::{RustvelloResult, TaskError};
+use crate::error::{InfraErrorKind, RustvelloError, RustvelloResult, TaskError};
+use crate::page::{
+    Count, HistoryCursor, Order, Page, PageSize, RunCursor, RunnerFilter, RunsOf, TimeRange,
+    WorkflowRun, WorkflowRunCursor,
+};
 
 /// Runner execution context — metadata about the environment running an invocation.
 ///
@@ -154,7 +160,8 @@ pub use crate::join::StateBackendJoin;
 
 /// Core state persistence — invocation storage, results, history, and cleanup.
 ///
-/// All methods in this sub-trait are required (no defaults).
+/// Batch reads and pages have defaults made of the single reads; a store that can answer
+/// them in one statement overrides them.
 #[async_trait]
 pub trait StateBackendCore: Send + Sync {
     fn publication_domain(&self) -> Option<crate::publication::PublicationDomain> {
@@ -175,6 +182,37 @@ pub trait StateBackendCore: Send + Sync {
 
     /// Retrieve a call by ID.
     async fn get_call(&self, call_id: &CallId) -> RustvelloResult<CallDTO>;
+
+    /// Those of `ids` that exist, in any order: one statement, for the lines of a page.
+    /// At most [`MAX_BATCH_IDS`](crate::page::MAX_BATCH_IDS) ids.
+    async fn get_invocations(&self, ids: &[InvocationId]) -> RustvelloResult<Vec<InvocationDTO>> {
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.get_invocation(id).await {
+                Ok(invocation) => found.push(invocation),
+                Err(RustvelloError::InvocationNotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(found)
+    }
+
+    /// The same for calls.
+    async fn get_calls(&self, ids: &[CallId]) -> RustvelloResult<Vec<CallDTO>> {
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.get_call(id).await {
+                Ok(call) => found.push(call),
+                // What `get_call` says of a call that is gone.
+                Err(RustvelloError::Infrastructure {
+                    kind: InfraErrorKind::Query,
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(found)
+    }
 
     // --- Result storage ---
 
@@ -225,16 +263,54 @@ pub trait StateBackendCore: Send + Sync {
     /// Retrieve error information for a failed invocation.
     async fn get_error(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<TaskError>>;
 
+    /// The errors of those of `ids` that have one, in any order: one statement. At most
+    /// [`MAX_BATCH_IDS`](crate::page::MAX_BATCH_IDS) ids.
+    async fn get_errors(
+        &self,
+        ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, TaskError)>> {
+        let mut found = Vec::new();
+        for id in ids {
+            if let Some(error) = self.get_error(id).await? {
+                found.push((id.clone(), error));
+            }
+        }
+        Ok(found)
+    }
+
     // --- History ---
 
     /// Record a status change in the audit log.
     async fn add_history(&self, history: &InvocationHistory) -> RustvelloResult<()>;
 
-    /// Get the full status history for an invocation.
-    async fn get_history(
+    /// One page of the history of a run, from either end. The order is that of writing.
+    async fn list_history(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationHistory>>;
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>>;
+
+    /// The last `most` entries of each of `ids`, oldest first, for the lines of a page:
+    /// one statement. At most [`MAX_BATCH_IDS`](crate::page::MAX_BATCH_IDS) ids and a
+    /// page per run. A run without a history is left out.
+    async fn get_histories(
+        &self,
+        ids: &[InvocationId],
+        most: PageSize,
+    ) -> RustvelloResult<Vec<(InvocationId, Vec<InvocationHistory>)>> {
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            let page = self
+                .list_history(id, None, most, Order::NewestFirst)
+                .await?;
+            if !page.items.is_empty() {
+                found.push((id.clone(), page.items.into_iter().rev().collect()));
+            }
+        }
+        Ok(found)
+    }
 
     // --- Retry carry ---
 
@@ -260,7 +336,7 @@ pub trait StateBackendCore: Send + Sync {
 
     /// Remove every state record of one finished invocation: the invocation,
     /// its history, result and error, its submission record, the workflow
-    /// records it owns (runs, data, sub-invocation links) and its entries in
+    /// records it owns (runs, data) and its entries in
     /// runner and workflow indexes. Its call (arguments) is removed only when
     /// no other invocation shares it. Idempotent; transactional where the
     /// backend has transactions.
@@ -271,6 +347,12 @@ pub trait StateBackendCore: Send + Sync {
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<crate::purge::PurgedState>;
+
+    /// Whether the store answers: one read by key, for health probes.
+    async fn ping(&self) -> RustvelloResult<()> {
+        let nobody = InvocationId::from_string("health-check");
+        self.get_error(&nobody).await.map(drop)
+    }
 
     /// Human-readable name of this backend implementation.
     fn backend_name(&self) -> &'static str {
@@ -283,6 +365,29 @@ pub trait StateBackendCore: Send + Sync {
     }
 }
 
+/// One page of the whole history of a run, as it was written, for a store that has it
+/// at hand. The cursor names an entry by its place in it.
+pub fn page_of_history(
+    history: Vec<InvocationHistory>,
+    after: Option<&HistoryCursor>,
+    size: PageSize,
+    order: Order,
+) -> Page<InvocationHistory, HistoryCursor> {
+    let after = after.and_then(|cursor| cursor.entry.parse::<usize>().ok());
+    let lines = history.into_iter().enumerate();
+    let page = Page::pick(lines, after.as_ref(), size, order, |(place, _)| *place);
+    let next = page.items.last().map(|(place, entry)| {
+        let at = entry
+            .history_timestamp
+            .unwrap_or(entry.status_record.timestamp);
+        HistoryCursor::new(at, place.to_string())
+    });
+    Page {
+        next: page.next.and(next),
+        items: page.items.into_iter().map(|(_, entry)| entry).collect(),
+    }
+}
+
 // ===========================================================================
 // Sub-trait: StateBackendQuery
 // ===========================================================================
@@ -292,31 +397,18 @@ pub trait StateBackendCore: Send + Sync {
 pub trait StateBackendQuery: Send + Sync {
     // --- Workflow queries ---
 
-    /// Get all invocation IDs that belong to a workflow.
-    async fn get_workflow_invocations(
+    /// One page of the runs that belong to another one, the last submitted first. Runs
+    /// of the same moment: the larger id first. The status in the lines may be old: ask
+    /// [`get_invocation_statuses`](crate::orchestrator::OrchestratorQuery::get_invocation_statuses).
+    async fn list_related(
         &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>>;
+        of: &RunsOf,
+        after: Option<&RunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationDTO, RunCursor>>;
 
-    /// Read a bounded page of workflow members and their total count.
-    /// Backends should override this compatibility implementation to page in storage.
-    async fn get_workflow_invocations_page(
-        &self,
-        workflow_id: &InvocationId,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<(Vec<InvocationId>, usize)> {
-        let mut ids = self.get_workflow_invocations(workflow_id).await?;
-        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        let total = ids.len();
-        Ok((ids.into_iter().skip(offset).take(limit).collect(), total))
-    }
-
-    /// Get direct child invocations of a parent invocation.
-    async fn get_child_invocations(
-        &self,
-        parent_invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>>;
+    /// How many runs belong to another one, counted no further than `most`.
+    async fn count_related(&self, of: &RunsOf, most: u64) -> RustvelloResult<Count>;
 
     // --- Workflow discovery ---
 
@@ -326,56 +418,25 @@ pub trait StateBackendQuery: Send + Sync {
         workflow: &rustvello_proto::invocation::WorkflowIdentity,
     ) -> RustvelloResult<()>;
 
-    /// Retrieve all distinct workflow types (task IDs that have started workflows).
-    async fn get_all_workflow_types(
+    /// One page of the tasks that have started workflows, by the task id as text. The
+    /// last line is the cursor.
+    async fn workflow_types(
         &self,
-    ) -> RustvelloResult<Vec<rustvello_proto::identifiers::TaskId>>;
+        after: Option<&TaskId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TaskId, TaskId>>;
 
-    /// Retrieve workflow run identities for a specific workflow type.
-    async fn get_workflow_runs(
+    /// One page of the runs of a workflow type, the last started first.
+    async fn list_workflow_runs(
         &self,
-        workflow_type: &rustvello_proto::identifiers::TaskId,
-    ) -> RustvelloResult<Vec<rustvello_proto::invocation::WorkflowIdentity>>;
+        workflow_type: &TaskId,
+        after: Option<&WorkflowRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<WorkflowRun, WorkflowRunCursor>>;
 
-    /// Count workflow runs for a type without materializing their members.
-    async fn count_workflow_runs(
-        &self,
-        workflow_type: &rustvello_proto::identifiers::TaskId,
-    ) -> RustvelloResult<usize> {
-        Ok(self.get_workflow_runs(workflow_type).await?.len())
-    }
-
-    /// Retrieve one stable page of workflow runs.
-    ///
-    /// Backends should override this compatibility implementation and apply
-    /// ordering, limit, and offset in storage.
-    async fn get_workflow_runs_paginated(
-        &self,
-        workflow_type: &rustvello_proto::identifiers::TaskId,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<rustvello_proto::invocation::WorkflowIdentity>> {
-        let mut runs = self.get_workflow_runs(workflow_type).await?;
-        runs.sort_by(|left, right| right.workflow_id.as_str().cmp(left.workflow_id.as_str()));
-        Ok(runs.into_iter().skip(offset).take(limit).collect())
-    }
-
-    /// Offset of a run in the stable descending-ID run order, for deep links.
-    async fn get_workflow_run_offset(
-        &self,
-        workflow_type: &rustvello_proto::identifiers::TaskId,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Option<usize>> {
-        let runs = self.get_workflow_runs(workflow_type).await?;
-        if !runs.iter().any(|run| run.workflow_id == *workflow_id) {
-            return Ok(None);
-        }
-        Ok(Some(
-            runs.iter()
-                .filter(|run| run.workflow_id.as_str() > workflow_id.as_str())
-                .count(),
-        ))
-    }
+    /// How many runs a workflow type has, counted no further than `most`.
+    async fn count_runs_of_type(&self, workflow_type: &TaskId, most: u64)
+        -> RustvelloResult<Count>;
 
     // --- Workflow data (key-value store scoped to a workflow) ---
 
@@ -424,39 +485,6 @@ pub trait StateBackendQuery: Send + Sync {
 
     /// Get all stored application infos as (app_id, info_json) pairs.
     async fn get_all_app_infos(&self) -> RustvelloResult<Vec<(String, String)>>;
-
-    // --- Workflow sub-invocations ---
-
-    /// Record a sub-invocation belonging to a workflow.
-    async fn store_workflow_sub_invocation(
-        &self,
-        workflow_id: &InvocationId,
-        sub_inv_id: &InvocationId,
-    ) -> RustvelloResult<()>;
-
-    /// Get all sub-invocations for a workflow.
-    async fn get_workflow_sub_invocations(
-        &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>>;
-
-    // --- Aggregated workflow queries ---
-
-    /// Get all workflow runs across all types.
-    ///
-    /// Default implementation calls `get_all_workflow_types()` then
-    /// `get_workflow_runs()` for each. Backends can override for efficiency.
-    async fn get_all_workflow_runs(
-        &self,
-    ) -> RustvelloResult<Vec<rustvello_proto::invocation::WorkflowIdentity>> {
-        let types = self.get_all_workflow_types().await?;
-        let mut all = Vec::new();
-        for t in &types {
-            let runs = self.get_workflow_runs(t).await?;
-            all.extend(runs);
-        }
-        Ok(all)
-    }
 }
 
 // ===========================================================================
@@ -481,53 +509,83 @@ pub trait StateBackendRunner: Send + Sync {
     /// invocation refers to the runner any more.
     async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()>;
 
-    /// Get all runner contexts whose `parent_runner_id` matches the given runner.
-    async fn get_runner_contexts_by_parent(
+    /// The contexts of those of `runner_ids` that have one, in any order: one statement.
+    /// At most [`MAX_BATCH_IDS`](crate::page::MAX_BATCH_IDS) ids.
+    async fn get_runner_contexts(
         &self,
-        parent_runner_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>>;
+        runner_ids: &[String],
+    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
+        let mut found = Vec::with_capacity(runner_ids.len());
+        for runner_id in runner_ids {
+            found.extend(self.get_runner_context(runner_id).await?);
+        }
+        Ok(found)
+    }
 
-    /// Get invocation IDs that were processed by a specific runner (by runner_id in history).
-    ///
-    /// Returns paginated results. `limit` of 0 means no limit.
-    async fn get_invocation_ids_by_runner(
+    /// One page of the stored contexts, by the runner id. The last id is the cursor.
+    async fn list_runner_contexts(
+        &self,
+        filter: &RunnerFilter,
+        after: Option<&RunnerId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<StoredRunnerContext, RunnerId>>;
+
+    /// One page of what this runner started, the last start first: the `Running` entries
+    /// of the histories, one per attempt.
+    async fn list_attempts(
         &self,
         runner_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationId>>;
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>>;
 
-    /// Count invocations that were processed by a specific runner.
-    async fn count_invocations_by_runner(&self, runner_id: &str) -> RustvelloResult<usize>;
+    /// How many attempts this runner started, counted no further than `most`.
+    async fn count_attempts(&self, runner_id: &str, most: u64) -> RustvelloResult<Count>;
 
     /// Whether any stored invocation still refers to this runner.
     ///
     /// Backends should override it with an indexed existence check.
-    async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool> {
-        Ok(!self
-            .get_invocation_ids_by_runner(runner_id, 1, 0)
-            .await?
-            .is_empty())
-    }
+    async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool>;
 
     // --- Time-range queries ---
 
-    /// Get history entries within a time range, for monitoring log explorers.
-    async fn get_history_in_timerange(
+    /// One page of the history of all runs in a stretch of time, from either end.
+    async fn history_page(
         &self,
-        start: chrono::DateTime<chrono::Utc>,
-        end: chrono::DateTime<chrono::Utc>,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationHistory>>;
+        range: TimeRange,
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>>;
 
     // --- Matching runner contexts ---
 
-    /// Get runner contexts whose runner_id contains the given partial string.
-    ///
-    /// Used for prefix/partial matching on runner IDs.
-    async fn get_matching_runner_contexts(
+    // --- A store that looks after itself ---
+
+    /// The diary of the store, if it keeps one: a database server does not.
+    async fn store_story(
         &self,
-        partial_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>>;
+        query: &crate::store_story::StoryQuery,
+    ) -> RustvelloResult<Option<crate::store_story::StoreStory>> {
+        let _ = query;
+        Ok(None)
+    }
+
+    /// What every keeper says of itself, asked directly and all at once: it also works
+    /// without a writer, when [`Self::store_story`] does not. One that does not answer
+    /// within a second is `Away`. `None`: this store has no keepers.
+    async fn store_keepers(&self) -> RustvelloResult<Option<Vec<crate::store_story::KeeperPage>>> {
+        Ok(None)
+    }
+
+    /// One turn of the atomic service for the store: look at its health and
+    /// help where it can. `by` is the runner whose turn it is. `None`: this
+    /// store has nobody to look after.
+    async fn care_for_store(
+        &self,
+        by: &str,
+    ) -> RustvelloResult<Option<crate::store_story::CareReport>> {
+        let _ = by;
+        Ok(None)
+    }
 }

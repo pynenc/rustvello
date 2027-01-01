@@ -1,105 +1,297 @@
-use std::sync::Arc;
+//! Conditions, triggers, events and trigger runs on Redis.
+//!
+//! Records are JSON texts, and what is listed is written in the same step as its record.
+//! Under the app prefix:
+//!
+//! - `trg:cond:<id>` and `trg:def:<id>`: conditions and triggers. Sets of their ids:
+//!   `trg:cond_ids` (all conditions), `trg:cron_ids`, `trg:cond_task:<task>`,
+//!   `trg:event:<code>`, `trg:cond_trg:<condition>` and `trg:trg_task:<task>`;
+//! - `trg:valid:<id>`: a pending valid condition; `trg:valid_of:<condition>`: those of one
+//!   condition, by id; `trg:satisfied`: the conditions that have one, by id;
+//!   `trg:consumed:<id>`: one key per consumed one, for a week;
+//! - `trg:event_record:<id>`, and by time `trg:events`, `trg:events_of:<code>`,
+//!   `trg:events_by:<run that emitted it>`, `trg:events_matched`, `trg:events_triggered`;
+//! - `trg:run_record:<id>`, and by the time of the claim `trg:runs`,
+//!   `trg:runs_of_event:<event>`, `trg:runs_of_source:<run>`, `trg:runs_started:<run>`,
+//!   and either `trg:run_pending`, the ones without their run yet, or `trg:runs_done`,
+//!   the ones that may be forgotten; `trg:run:<id>`: a claim;
+//! - `trg:report_notes` and `trg:report_times`: notes of status changes to report.
+
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
-use tracing;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::page::{
+    EventCursor, EventFilter, Order, Page, PageSize, TriggerRunCursor, TriggerRunFilter, MAX_PAGE,
+};
 use rustvello_core::trigger::{ReportNote, TriggerStore, CONSUMED_KEPT_SECONDS};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::trigger::{
-    ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
-    TriggerDefinitionId, TriggerRunId, TriggerRunQuery, TriggerRunRecord, ValidCondition,
+    ConditionId, EventRecord, TriggerCondition, TriggerDefinitionDTO, TriggerDefinitionId,
+    TriggerRunId, TriggerRunRecord, ValidCondition,
 };
 
-use crate::connection::{redis_err, scan_keys, RedisPool};
+use crate::connection::{delete_all, redis_err, RedisPool};
+use crate::lists::{decode, encode, names, place, texts, time, Listing, Place};
 
-/// Batch-fetch conditions by ID using MGET instead of N individual GETs.
-async fn batch_get_conditions(
-    conn: &mut redis::aio::MultiplexedConnection,
-    member_ids: &[String],
-    cond_prefix: &str,
-) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>> {
-    if member_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let keys: Vec<String> = member_ids
-        .iter()
-        .map(|id| {
-            let mut k = String::with_capacity(cond_prefix.len() + id.len());
-            k.push_str(cond_prefix);
-            k.push_str(id);
-            k
-        })
-        .collect();
-    let values: Vec<Option<String>> = redis::cmd("MGET")
-        .arg(&keys)
-        .query_async(conn)
-        .await
-        .map_err(redis_err)?;
-    let mut result = Vec::with_capacity(member_ids.len());
-    for (cid_str, val) in member_ids.iter().zip(values) {
-        if let Some(json) = val {
-            match serde_json::from_str::<TriggerCondition>(&json) {
-                Ok(cond) => result.push((ConditionId::from(cid_str.clone()), cond)),
-                Err(e) => {
-                    tracing::warn!("Failed to deserialize condition {}: {}", cid_str, e);
-                }
-            }
-        }
-    }
-    Ok(result)
-}
+/// How long the claim of a trigger run is kept. Its record stays, and says the same.
+const CLAIM_KEPT_SECONDS: u64 = 3600;
 
-/// Redis-backed trigger store.
+/// ARGV: prefix of the trigger keys, id, condition and record. A consumed id changes
+/// nothing, and neither does one that is pending.
+const RECORD_VALID: &str = r"
+local p, id, condition = ARGV[1], ARGV[2], ARGV[3]
+if redis.call('EXISTS', p .. 'consumed:' .. id) == 1 then return 0 end
+if not redis.call('SET', p .. 'valid:' .. id, ARGV[4], 'NX') then return 0 end
+redis.call('ZADD', p .. 'valid_of:' .. condition, 0, id)
+redis.call('ZADD', p .. 'satisfied', 0, condition)
+return 1
+";
+
+/// ARGV: prefix of the trigger keys, how long an id is remembered (s), then the ids.
+const CLEAR_VALID: &str = r"
+local p = ARGV[1]
+for n = 3, #ARGV do
+    local id = ARGV[n]
+    local record = redis.call('GET', p .. 'valid:' .. id)
+    if record then
+        local condition = cjson.decode(record).condition_id
+        local pending = p .. 'valid_of:' .. condition
+        redis.call('ZREM', pending, id)
+        if redis.call('EXISTS', pending) == 0 then
+            redis.call('ZREM', p .. 'satisfied', condition)
+        end
+        redis.call('DEL', p .. 'valid:' .. id)
+    end
+    -- Forgotten by Redis itself, so there is nothing to clean up.
+    redis.call('SET', p .. 'consumed:' .. id, '1', 'EX', ARGV[2])
+end
+return 1
+";
+
+/// Redis-backed trigger store. The module says where it keeps what.
 #[non_exhaustive]
 pub struct RedisTriggerStore {
     pool: Arc<RedisPool>,
-    cond_prefix: String,
-    cond_task_prefix: String,
-    trigger_prefix: String,
-    cond_trigger_prefix: String,
-    valid_cond_prefix: String,
-    /// One key per consumed condition: recording its id again changes nothing.
-    consumed_prefix: String,
-    cron_exec_prefix: String,
-    run_prefix: String,
-    trigger_task_prefix: String,
-    cron_index: String,
-    event_index_prefix: String,
-    event_record_prefix: String,
-    trigger_run_record_prefix: String,
-    /// Sorted set of pending outbox run ids, scored by claim time.
-    pending_runs: String,
-    /// Hash of report notes by id, and a sorted set of the ids by time.
-    report_notes: String,
-    report_times: String,
 }
 
 impl RedisTriggerStore {
     pub fn new(pool: Arc<RedisPool>) -> Self {
-        let p = pool.prefix();
-        Self {
-            cond_prefix: format!("{p}trg:cond:"),
-            cond_task_prefix: format!("{p}trg:cond_task:"),
-            trigger_prefix: format!("{p}trg:def:"),
-            cond_trigger_prefix: format!("{p}trg:cond_trg:"),
-            valid_cond_prefix: format!("{p}trg:valid:"),
-            consumed_prefix: format!("{p}trg:consumed:"),
-            cron_exec_prefix: format!("{p}trg:cron_exec:"),
-            run_prefix: format!("{p}trg:run:"),
-            trigger_task_prefix: format!("{p}trg:trg_task:"),
-            cron_index: format!("{p}trg:cron_ids"),
-            event_index_prefix: format!("{p}trg:event:"),
-            event_record_prefix: format!("{p}trg:event_record:"),
-            trigger_run_record_prefix: format!("{p}trg:run_record:"),
-            pending_runs: format!("{p}trg:run_pending"),
-            report_notes: format!("{p}trg:report_notes"),
-            report_times: format!("{p}trg:report_times"),
-            pool,
-        }
+        Self { pool }
     }
+
+    /// The whole key of what `name` is among the triggers of this app.
+    fn key(&self, name: &str) -> String {
+        format!("{}trg:{name}", self.pool.prefix())
+    }
+
+    async fn read(&self, name: &str) -> RustvelloResult<Option<String>> {
+        let mut conn = self.pool.conn().await?;
+        conn.get(self.key(name)).await.map_err(redis_err)
+    }
+
+    /// The ids in one of the sets of conditions and triggers.
+    async fn defined(&self, set: &str) -> RustvelloResult<Vec<String>> {
+        let mut conn = self.pool.conn().await?;
+        // short: what the code of the app defines, not what it runs.
+        conn.smembers(self.key(set)).await.map_err(redis_err)
+    }
+
+    async fn conditions_in(
+        &self,
+        set: &str,
+    ) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>> {
+        let ids = self.defined(set).await?;
+        let keys: Vec<String> = ids
+            .iter()
+            .map(|id| self.key(&format!("cond:{id}")))
+            .collect();
+        let mut conn = self.pool.conn().await?;
+        let records = texts(&mut conn, &keys).await?;
+        let mut conditions = Vec::with_capacity(ids.len());
+        for (id, record) in ids.into_iter().zip(records) {
+            let Some(record) = record else { continue };
+            // One that another version wrote must not stop all others.
+            match decode::<TriggerCondition>(&record) {
+                Ok(condition) => conditions.push((ConditionId::from(id), condition)),
+                Err(error) => tracing::warn!("condition {id} is left out: {error}"),
+            }
+        }
+        Ok(conditions)
+    }
+
+    /// One transaction that writes a record and its line in each of `lists`. An event or
+    /// a trigger run leaves a list only when it is forgotten: what is written later only
+    /// adds to it.
+    fn listed(
+        &self,
+        record: &str,
+        text: String,
+        lists: &[String],
+        id: &str,
+        at: DateTime<Utc>,
+    ) -> redis::Pipeline {
+        let mut pipe = redis::pipe();
+        pipe.atomic().set(self.key(record), text);
+        for list in lists {
+            pipe.zadd(self.key(list), id, at.timestamp_micros());
+        }
+        pipe
+    }
+
+    /// Remove the oldest records from before `before` that are in the list `from`, at most
+    /// `limit`, and their lines in all lists that `lists` names. How many.
+    async fn forget_before<T: serde::de::DeserializeOwned>(
+        &self,
+        before: DateTime<Utc>,
+        limit: usize,
+        from: &str,
+        record: &str,
+        lists: impl Fn(&T) -> Vec<String> + Send + Sync,
+    ) -> RustvelloResult<usize> {
+        let mut conn = self.pool.conn().await?;
+        let mut forgotten = 0;
+        while forgotten < limit {
+            let most = (limit - forgotten).min(MAX_PAGE);
+            let ids: Vec<String> = redis::cmd("ZRANGEBYSCORE")
+                .arg(self.key(from))
+                .arg("-inf")
+                .arg(format!("({}", before.timestamp_micros()))
+                .arg("LIMIT")
+                .arg(0)
+                .arg(most)
+                .query_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            if ids.is_empty() {
+                break;
+            }
+            let key = |id: &String| self.key(&format!("{record}{id}"));
+            let keys: Vec<String> = ids.iter().map(key).collect();
+            let records = texts(&mut conn, &keys).await?;
+            let mut pipe = redis::pipe();
+            pipe.atomic();
+            for ((id, key), text) in ids.iter().zip(&keys).zip(records) {
+                pipe.del(key).zrem(self.key(from), id);
+                // One that nobody can read goes too.
+                let value = text.and_then(|text| decode::<T>(&text).ok());
+                for list in value.iter().flat_map(&lists) {
+                    pipe.zrem(self.key(&list), id);
+                }
+            }
+            pipe.query_async::<()>(&mut conn).await.map_err(redis_err)?;
+            forgotten += ids.len();
+        }
+        Ok(forgotten)
+    }
+
+    /// The shortest of the lists that have all wanted lines, or `all` if there is none.
+    async fn shortest(&self, mut lists: Vec<String>, all: &str) -> RustvelloResult<String> {
+        if lists.len() < 2 {
+            return Ok(lists.pop().unwrap_or_else(|| all.to_owned()));
+        }
+        let mut pipe = redis::pipe();
+        for list in &lists {
+            pipe.zcard(self.key(list));
+        }
+        let mut conn = self.pool.conn().await?;
+        let lengths: Vec<u64> = pipe.query_async(&mut conn).await.map_err(redis_err)?;
+        let shortest = lengths.into_iter().zip(lists).min();
+        Ok(shortest.map_or_else(|| all.to_owned(), |(_, list)| list))
+    }
+}
+
+/// The lists that an event is in.
+fn lists_of_event(event: &EventRecord) -> Vec<String> {
+    let mut lists = vec![
+        "events".to_owned(),
+        format!("events_of:{}", event.event_code),
+    ];
+    if let Some(run) = &event.emitted_by_invocation_id {
+        lists.push(format!("events_by:{run}"));
+    }
+    if event.is_matched() {
+        lists.push("events_matched".to_owned());
+    }
+    if event.is_triggered() {
+        lists.push("events_triggered".to_owned());
+    }
+    lists
+}
+
+/// The lists that have every event of a filter. Whatever else they have, the filter
+/// leaves out.
+fn lists_with_events(filter: &EventFilter) -> Vec<String> {
+    let mut lists = Vec::new();
+    if let Some(code) = &filter.event_code {
+        lists.push(format!("events_of:{code}"));
+    }
+    if let Some(run) = &filter.emitted_by {
+        lists.push(format!("events_by:{run}"));
+    }
+    if filter.matched == Some(true) {
+        lists.push("events_matched".to_owned());
+    }
+    if filter.triggered == Some(true) {
+        lists.push("events_triggered".to_owned());
+    }
+    lists
+}
+
+fn event_fits(filter: &EventFilter, event: &EventRecord) -> bool {
+    let is = |wanted: Option<bool>, found: bool| wanted.is_none_or(|wanted| wanted == found);
+    let code = filter.event_code.as_ref();
+    let run = filter.emitted_by.as_ref();
+    code.is_none_or(|code| *code == event.event_code)
+        && run.is_none_or(|run| event.emitted_by_invocation_id.as_ref() == Some(run))
+        && is(filter.matched, event.is_matched())
+        && is(filter.triggered, event.is_triggered())
+}
+
+/// The lists that a trigger run is in.
+fn lists_of_run(run: &TriggerRunRecord) -> Vec<String> {
+    let mut lists = vec!["runs".to_owned()];
+    for event in run.event_ids() {
+        lists.push(format!("runs_of_event:{event}"));
+    }
+    for source in run.source_invocation_ids() {
+        lists.push(format!("runs_of_source:{source}"));
+    }
+    if let Some(started) = &run.triggered_invocation_id {
+        lists.push(format!("runs_started:{started}"));
+    }
+    lists
+}
+
+/// As [`lists_with_events`], for trigger runs.
+fn lists_with_runs(filter: &TriggerRunFilter) -> Vec<String> {
+    let mut lists = Vec::new();
+    if let Some(event) = &filter.event_id {
+        lists.push(format!("runs_of_event:{event}"));
+    }
+    if let Some(source) = &filter.source {
+        lists.push(format!("runs_of_source:{source}"));
+    }
+    if let Some(started) = &filter.started {
+        lists.push(format!("runs_started:{started}"));
+    }
+    lists
+}
+
+fn run_cursor((at, id): Place) -> TriggerRunCursor {
+    TriggerRunCursor::new(time(at), TriggerRunId::from(id))
+}
+
+fn run_fits(filter: &TriggerRunFilter, run: &TriggerRunRecord) -> bool {
+    let event = filter.event_id.as_deref();
+    let source = filter.source.as_ref();
+    let started = filter.started.as_ref();
+    event.is_none_or(|event| run.event_ids().contains(&event))
+        && source.is_none_or(|source| run.source_invocation_ids().contains(&source))
+        && started.is_none_or(|started| run.triggered_invocation_id.as_ref() == Some(started))
 }
 
 #[async_trait]
@@ -108,315 +300,227 @@ impl TriggerStore for RedisTriggerStore {
         &self,
         condition: &TriggerCondition,
     ) -> RustvelloResult<ConditionId> {
-        let cond_id = condition.condition_id();
-        let mut conn = self.pool.conn().await?;
-        let json = serde_json::to_string(condition).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        conn.set::<_, _, ()>(format!("{}{}", self.cond_prefix, cond_id.as_str()), &json)
-            .await
-            .map_err(redis_err)?;
-
-        // Index by task if the condition references one
+        let id = condition.condition_id();
+        let mut sets = vec!["cond_ids".to_owned()];
         for task_id in condition.source_task_ids() {
-            conn.sadd::<_, _, ()>(
-                format!("{}{}", self.cond_task_prefix, task_id),
-                cond_id.as_str().to_owned(),
-            )
-            .await
-            .map_err(redis_err)?;
+            sets.push(format!("cond_task:{task_id}"));
         }
-
-        // Secondary index by condition type for efficient lookup
         if matches!(condition, TriggerCondition::Cron(_)) {
-            conn.sadd::<_, _, ()>(&self.cron_index, cond_id.as_str().to_owned())
-                .await
-                .map_err(redis_err)?;
+            sets.push("cron_ids".to_owned());
         }
-        if let TriggerCondition::Event(ev) = condition {
-            conn.sadd::<_, _, ()>(
-                format!("{}{}", self.event_index_prefix, ev.event_code),
-                cond_id.as_str().to_owned(),
-            )
-            .await
-            .map_err(redis_err)?;
+        if let TriggerCondition::Event(event) = condition {
+            sets.push(format!("event:{}", event.event_code));
         }
-
-        Ok(cond_id)
+        let mut pipe = redis::pipe();
+        pipe.atomic().set(
+            self.key(&format!("cond:{id}")),
+            encode(condition, "condition")?,
+        );
+        for set in &sets {
+            pipe.sadd(self.key(set), id.as_str());
+        }
+        let mut conn = self.pool.conn().await?;
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)?;
+        Ok(id)
     }
 
     async fn get_condition(&self, id: &ConditionId) -> RustvelloResult<Option<TriggerCondition>> {
-        let mut conn = self.pool.conn().await?;
-        let val: Option<String> = conn
-            .get(format!("{}{}", self.cond_prefix, id.as_str()))
-            .await
-            .map_err(redis_err)?;
-        match val {
-            Some(s) => {
-                let c: TriggerCondition =
-                    serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                Ok(Some(c))
-            }
-            None => Ok(None),
-        }
+        let record = self.read(&format!("cond:{id}")).await?;
+        record.as_deref().map(decode).transpose()
     }
 
     async fn get_conditions_for_task(
         &self,
         task_id: &TaskId,
     ) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>> {
-        let mut conn = self.pool.conn().await?;
-        let members: Vec<String> = conn
-            .smembers(format!("{}{}", self.cond_task_prefix, task_id))
-            .await
-            .map_err(redis_err)?;
-
-        batch_get_conditions(&mut conn, &members, &self.cond_prefix).await
+        self.conditions_in(&format!("cond_task:{task_id}")).await
     }
 
     async fn get_cron_conditions(&self) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>> {
-        let mut conn = self.pool.conn().await?;
-        // Use secondary index instead of full keyspace SCAN
-        let members: Vec<String> = conn.smembers(&self.cron_index).await.map_err(redis_err)?;
-
-        batch_get_conditions(&mut conn, &members, &self.cond_prefix).await
+        self.conditions_in("cron_ids").await
     }
 
     async fn get_event_conditions(
         &self,
         event_code: &str,
     ) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>> {
-        let mut conn = self.pool.conn().await?;
-        // Use per-event-code secondary index instead of full keyspace SCAN
-        let members: Vec<String> = conn
-            .smembers(format!("{}{}", self.event_index_prefix, event_code))
-            .await
-            .map_err(redis_err)?;
-
-        batch_get_conditions(&mut conn, &members, &self.cond_prefix).await
+        self.conditions_in(&format!("event:{event_code}")).await
     }
 
     async fn register_trigger(&self, trigger: &TriggerDefinitionDTO) -> RustvelloResult<()> {
-        let mut conn = self.pool.conn().await?;
-        let json = serde_json::to_string(trigger).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        conn.set::<_, _, ()>(
-            format!("{}{}", self.trigger_prefix, trigger.trigger_id.as_str()),
-            &json,
-        )
-        .await
-        .map_err(redis_err)?;
-
-        // Index by condition
-        for cid in &trigger.condition_ids {
-            conn.sadd::<_, _, ()>(
-                format!("{}{}", self.cond_trigger_prefix, cid.as_str()),
-                trigger.trigger_id.as_str().to_owned(),
-            )
-            .await
-            .map_err(redis_err)?;
+        let id = &trigger.trigger_id;
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .set(self.key(&format!("def:{id}")), encode(trigger, "trigger")?)
+            .sadd(
+                self.key(&format!("trg_task:{}", trigger.task_id)),
+                id.as_str(),
+            );
+        for condition in &trigger.condition_ids {
+            pipe.sadd(self.key(&format!("cond_trg:{condition}")), id.as_str());
         }
-
-        // Index by task
-        conn.sadd::<_, _, ()>(
-            format!("{}{}", self.trigger_task_prefix, trigger.task_id),
-            trigger.trigger_id.as_str().to_owned(),
-        )
-        .await
-        .map_err(redis_err)?;
-
-        Ok(())
+        let mut conn = self.pool.conn().await?;
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
     }
 
     async fn get_trigger(
         &self,
         id: &TriggerDefinitionId,
     ) -> RustvelloResult<Option<TriggerDefinitionDTO>> {
-        let mut conn = self.pool.conn().await?;
-        let val: Option<String> = conn
-            .get(format!("{}{}", self.trigger_prefix, id.as_str()))
-            .await
-            .map_err(redis_err)?;
-        match val {
-            Some(s) => {
-                let t: TriggerDefinitionDTO =
-                    serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                Ok(Some(t))
-            }
-            None => Ok(None),
-        }
+        let record = self.read(&format!("def:{id}")).await?;
+        record.as_deref().map(decode).transpose()
     }
 
     async fn get_triggers_for_condition(
         &self,
         cond_id: &ConditionId,
     ) -> RustvelloResult<Vec<TriggerDefinitionDTO>> {
-        let mut conn = self.pool.conn().await?;
-        let members: Vec<String> = conn
-            .smembers(format!("{}{}", self.cond_trigger_prefix, cond_id.as_str()))
-            .await
-            .map_err(redis_err)?;
-
-        if members.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let keys: Vec<String> = members
+        let ids = self.defined(&format!("cond_trg:{cond_id}")).await?;
+        let keys: Vec<String> = ids
             .iter()
-            .map(|tid| format!("{}{}", self.trigger_prefix, tid))
+            .map(|id| self.key(&format!("def:{id}")))
             .collect();
-        let values: Vec<Option<String>> = redis::cmd("MGET")
-            .arg(&keys)
-            .query_async(&mut conn)
-            .await
-            .map_err(redis_err)?;
-
-        let mut result = Vec::new();
-        for val in values.into_iter().flatten() {
-            let t: TriggerDefinitionDTO =
-                serde_json::from_str(&val).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            result.push(t);
-        }
-        Ok(result)
+        let mut conn = self.pool.conn().await?;
+        let records = texts(&mut conn, &keys).await?;
+        records
+            .iter()
+            .flatten()
+            .map(|record| decode(record))
+            .collect()
     }
 
     async fn remove_triggers_for_task(&self, task_id: &TaskId) -> RustvelloResult<u32> {
+        let set = format!("trg_task:{task_id}");
+        let ids = self.defined(&set).await?;
+        let keys: Vec<String> = ids
+            .iter()
+            .map(|id| self.key(&format!("def:{id}")))
+            .collect();
         let mut conn = self.pool.conn().await?;
-        let members: Vec<String> = conn
-            .smembers(format!("{}{}", self.trigger_task_prefix, task_id))
-            .await
-            .map_err(redis_err)?;
-
-        let count = u32::try_from(members.len()).unwrap_or(u32::MAX);
-        for tid_str in &members {
-            // Read trigger data to find its condition_ids so we can clean up
-            // the reverse index (&self.cond_trigger_prefix:{cond_id} sets)
-            let val: Option<String> = conn
-                .get(format!("{}{}", self.trigger_prefix, tid_str))
-                .await
-                .map_err(redis_err)?;
-            if let Some(json) = val {
-                if let Ok(trigger) = serde_json::from_str::<TriggerDefinitionDTO>(&json) {
-                    for cid in &trigger.condition_ids {
-                        conn.srem::<_, _, ()>(
-                            format!("{}{}", self.cond_trigger_prefix, cid.as_str()),
-                            tid_str.as_str(),
-                        )
-                        .await
-                        .map_err(redis_err)?;
-                    }
-                }
+        let records = texts(&mut conn, &keys).await?;
+        let mut pipe = redis::pipe();
+        pipe.atomic().del(self.key(&set));
+        for ((id, key), record) in ids.iter().zip(&keys).zip(records) {
+            pipe.del(key);
+            // A trigger that nobody can read goes too.
+            let trigger = record.and_then(|text| decode::<TriggerDefinitionDTO>(&text).ok());
+            for condition in trigger.iter().flat_map(|trigger| &trigger.condition_ids) {
+                pipe.srem(self.key(&format!("cond_trg:{condition}")), id);
             }
-            conn.del::<_, ()>(format!("{}{}", self.trigger_prefix, tid_str))
-                .await
-                .map_err(redis_err)?;
         }
-        conn.del::<_, ()>(format!("{}{}", self.trigger_task_prefix, task_id))
-            .await
-            .map_err(redis_err)?;
-        Ok(count)
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)?;
+        Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
     }
 
     async fn record_valid_condition(&self, vc: &ValidCondition) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(RECORD_VALID));
+        let record = encode(vc, "valid condition")?;
         let mut conn = self.pool.conn().await?;
-        let json = serde_json::to_string(vc).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        let script = redis::Script::new(
-            r"
-            if redis.call('EXISTS', KEYS[2]) == 1 then
-                return 0
-            end
-            redis.call('SET', KEYS[1], ARGV[1], 'NX')
-            return 1
-            ",
-        );
-        script
-            .key(format!(
-                "{}{}",
-                self.valid_cond_prefix, vc.valid_condition_id
-            ))
-            .key(format!("{}{}", self.consumed_prefix, vc.valid_condition_id))
-            .arg(&json)
-            .invoke_async::<i32>(&mut conn)
+        SCRIPT
+            .arg(self.key(""))
+            .arg(&vc.valid_condition_id)
+            .arg(vc.condition_id.as_str())
+            .arg(record)
+            .invoke_async::<()>(&mut conn)
             .await
-            .map_err(redis_err)?;
-        Ok(())
+            .map_err(redis_err)
     }
 
-    async fn get_valid_conditions(&self) -> RustvelloResult<Vec<ValidCondition>> {
+    async fn satisfied_conditions(
+        &self,
+        after: Option<&ConditionId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ConditionId, ConditionId>> {
         let mut conn = self.pool.conn().await?;
-        let keys = scan_keys(&mut conn, &format!("{}*", self.valid_cond_prefix)).await?;
+        let after = after.map(ConditionId::as_str);
+        let ids = names(&mut conn, &self.key("satisfied"), "", after, size.and_one()).await?;
+        let ids = ids.into_iter().map(ConditionId::from).collect();
+        Ok(Page::of(ids, size, ConditionId::clone))
+    }
 
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let values: Vec<Option<String>> = redis::cmd("MGET")
-            .arg(&keys)
-            .query_async(&mut conn)
-            .await
-            .map_err(redis_err)?;
-
-        let mut result = Vec::new();
-        for val in values.into_iter().flatten() {
-            let vc: ValidCondition =
-                serde_json::from_str(&val).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            result.push(vc);
-        }
-        Ok(result)
+    async fn valid_conditions(
+        &self,
+        condition: &ConditionId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ValidCondition, String>> {
+        let mut conn = self.pool.conn().await?;
+        let pending = self.key(&format!("valid_of:{condition}"));
+        let ids = names(&mut conn, &pending, "", after, size.and_one()).await?;
+        let page = Page::of(ids, size, String::clone);
+        let keys: Vec<String> = page
+            .items
+            .iter()
+            .map(|id| self.key(&format!("valid:{id}")))
+            .collect();
+        // One that is gone was consumed between the two reads.
+        let records = texts(&mut conn, &keys).await?;
+        Ok(Page {
+            items: records
+                .iter()
+                .flatten()
+                .map(|record| decode(record))
+                .collect::<RustvelloResult<_>>()?,
+            next: page.next,
+        })
     }
 
     async fn clear_valid_conditions(&self, ids: &[String]) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(CLEAR_VALID));
         if ids.is_empty() {
             return Ok(());
         }
         let mut conn = self.pool.conn().await?;
-        let mut pipe = redis::pipe();
-        pipe.atomic();
-        for id in ids {
-            pipe.del(format!("{}{}", self.valid_cond_prefix, id));
-            // Forgotten by Redis itself, so there is nothing to clean up.
-            pipe.set_ex(
-                format!("{}{}", self.consumed_prefix, id),
-                "1",
-                CONSUMED_KEPT_SECONDS.unsigned_abs(),
-            );
-        }
-        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
+        SCRIPT
+            .arg(self.key(""))
+            .arg(CONSUMED_KEPT_SECONDS)
+            .arg(ids)
+            .invoke_async::<()>(&mut conn)
+            .await
+            .map_err(redis_err)
+    }
+
+    async fn forget_events(&self, before: DateTime<Utc>, limit: usize) -> RustvelloResult<usize> {
+        let events = self
+            .forget_before(before, limit, "events", "event_record:", lists_of_event)
+            .await?;
+        // A pending run has still to start something, so it is not in this list. Redis
+        // itself forgets the claim of a run, much earlier.
+        let runs = self
+            .forget_before(
+                before,
+                limit - events,
+                "runs_done",
+                "run_record:",
+                lists_of_run,
+            )
+            .await?;
+        Ok(events + runs)
     }
 
     async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
-        let json = serde_json::to_string(note).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        let mut conn = self.pool.conn().await?;
         let mut pipe = redis::pipe();
         pipe.atomic()
-            .hset(&self.report_notes, &note.note_id, json)
+            .hset(
+                self.key("report_notes"),
+                &note.note_id,
+                encode(note, "report note")?,
+            )
             .zadd(
-                &self.report_times,
+                self.key("report_times"),
                 &note.note_id,
                 note.noted_at.timestamp_micros(),
             );
+        let mut conn = self.pool.conn().await?;
         pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
     }
 
     async fn clear_report(&self, note_id: &str) -> RustvelloResult<()> {
-        let mut conn = self.pool.conn().await?;
         let mut pipe = redis::pipe();
         pipe.atomic()
-            .hdel(&self.report_notes, note_id)
-            .zrem(&self.report_times, note_id);
+            .hdel(self.key("report_notes"), note_id)
+            .zrem(self.key("report_times"), note_id);
+        let mut conn = self.pool.conn().await?;
         pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
     }
 
@@ -428,7 +532,7 @@ impl TriggerStore for RedisTriggerStore {
     ) -> RustvelloResult<Vec<ReportNote>> {
         let mut conn = self.pool.conn().await?;
         let ids: Vec<String> = redis::cmd("ZRANGEBYSCORE")
-            .arg(&self.report_times)
+            .arg(self.key("report_times"))
             .arg("-inf")
             .arg(noted_before.timestamp_micros())
             .arg("LIMIT")
@@ -441,42 +545,28 @@ impl TriggerStore for RedisTriggerStore {
             return Ok(Vec::new());
         }
         let notes: Vec<Option<String>> = redis::cmd("HMGET")
-            .arg(&self.report_notes)
+            .arg(self.key("report_notes"))
             .arg(&ids)
             .query_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        notes
-            .into_iter()
-            .flatten()
-            .map(|json| {
-                serde_json::from_str(&json).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })
-            })
-            .collect()
+        notes.iter().flatten().map(|note| decode(note)).collect()
     }
 
     async fn get_last_cron_execution(
         &self,
         cond_id: &ConditionId,
     ) -> RustvelloResult<Option<DateTime<Utc>>> {
-        let mut conn = self.pool.conn().await?;
-        let val: Option<String> = conn
-            .get(format!("{}{}", self.cron_exec_prefix, cond_id.as_str()))
-            .await
-            .map_err(redis_err)?;
-        match val {
-            Some(s) => {
-                let dt = DateTime::parse_from_rfc3339(&s)
-                    .map(|d| d.with_timezone(&Utc))
+        let stored = self.read(&format!("cron_exec:{cond_id}")).await?;
+        stored
+            .map(|text| {
+                DateTime::parse_from_rfc3339(&text)
+                    .map(|at| at.with_timezone(&Utc))
                     .map_err(|e| RustvelloError::Serialization {
-                        message: format!("cron timestamp: {}", e),
-                    })?;
-                Ok(Some(dt))
-            }
-            None => Ok(None),
-        }
+                        message: format!("cron timestamp: {e}"),
+                    })
+            })
+            .transpose()
     }
 
     async fn store_cron_execution(
@@ -485,306 +575,228 @@ impl TriggerStore for RedisTriggerStore {
         time: DateTime<Utc>,
         expected_last: Option<DateTime<Utc>>,
     ) -> RustvelloResult<bool> {
-        let key = format!("{}{}", self.cron_exec_prefix, cond_id.as_str());
+        // An empty text: there is no time yet.
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+            redis::Script::new(
+                r"
+                if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
+                redis.call('SET', KEYS[1], ARGV[2])
+                return 1
+                ",
+            )
+        });
+        let expected = expected_last.map_or_else(String::new, |at| at.to_rfc3339());
         let mut conn = self.pool.conn().await?;
-
-        // Atomic compare-and-swap via Lua script
-        let expected_val = match expected_last {
-            Some(dt) => dt.to_rfc3339(),
-            None => String::new(), // empty string sentinel for "no previous value"
-        };
-        let new_val = time.to_rfc3339();
-
-        // Lua CAS: if expected is "" (no previous), check key doesn't exist;
-        // otherwise check current value matches expected. Set new value on match.
-        let script = redis::Script::new(
-            r"
-            local current = redis.call('GET', KEYS[1])
-            local expected = ARGV[1]
-            if expected == '' then
-                if current == false then
-                    redis.call('SET', KEYS[1], ARGV[2])
-                    return 1
-                else
-                    return 0
-                end
-            else
-                if current == expected then
-                    redis.call('SET', KEYS[1], ARGV[2])
-                    return 1
-                else
-                    return 0
-                end
-            end
-            ",
-        );
-        let result: i32 = script
-            .key(&key)
-            .arg(&expected_val)
-            .arg(&new_val)
+        SCRIPT
+            .key(self.key(&format!("cron_exec:{cond_id}")))
+            .arg(expected)
+            .arg(time.to_rfc3339())
             .invoke_async(&mut conn)
             .await
-            .map_err(redis_err)?;
-        Ok(result == 1)
+            .map_err(redis_err)
     }
 
     async fn claim_trigger_run(&self, run_id: &TriggerRunId) -> RustvelloResult<bool> {
-        let key = format!("{}{}", self.run_prefix, run_id.as_str());
         let mut conn = self.pool.conn().await?;
-        // SETNX — returns true if the key was set (i.e. we claimed it)
-        let set: bool = conn.set_nx(&key, "1").await.map_err(redis_err)?;
-        if set {
-            // Auto-expire after 1 hour to prevent leaks
-            conn.expire::<_, ()>(&key, 3600).await.map_err(redis_err)?;
-        }
-        Ok(set)
+        let claimed: Option<String> = redis::cmd("SET")
+            .arg(self.key(&format!("run:{run_id}")))
+            .arg("1")
+            .arg("NX")
+            .arg("EX")
+            .arg(CLAIM_KEPT_SECONDS)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(claimed.is_some())
     }
 
     async fn store_event(&self, event: &EventRecord) -> RustvelloResult<()> {
-        let mut conn = self.pool.conn().await?;
-        let json = serde_json::to_string(event).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        conn.set::<_, _, ()>(
-            format!("{}{}", self.event_record_prefix, event.event_id),
-            json,
-        )
-        .await
-        .map_err(redis_err)
-    }
-
-    async fn get_event(&self, event_id: &str) -> RustvelloResult<Option<EventRecord>> {
-        let mut conn = self.pool.conn().await?;
-        let json: Option<String> = conn
-            .get(format!("{}{}", self.event_record_prefix, event_id))
-            .await
-            .map_err(redis_err)?;
-        json.map(|value| {
-            serde_json::from_str(&value).map_err(|e| RustvelloError::Serialization {
-                message: e.to_string(),
-            })
-        })
-        .transpose()
-    }
-
-    async fn get_events(&self, query: &EventQuery) -> RustvelloResult<Vec<EventRecord>> {
-        let mut conn = self.pool.conn().await?;
-        let keys = scan_keys(&mut conn, &format!("{}*", self.event_record_prefix)).await?;
-        let values: Vec<Option<String>> = if keys.is_empty() {
-            Vec::new()
-        } else {
-            redis::cmd("MGET")
-                .arg(&keys)
-                .query_async(&mut conn)
-                .await
-                .map_err(redis_err)?
-        };
-        let mut events = Vec::new();
-        for value in values.into_iter().flatten() {
-            let event: EventRecord =
-                serde_json::from_str(&value).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            if query
-                .event_code
-                .as_ref()
-                .is_some_and(|code| code != &event.event_code)
-                || query
-                    .emitted_by_invocation_id
-                    .as_ref()
-                    .is_some_and(|id| event.emitted_by_invocation_id.as_ref() != Some(id))
-                || query.start.is_some_and(|start| event.timestamp < start)
-                || query.end.is_some_and(|end| event.timestamp > end)
-            {
-                continue;
-            }
-            events.push(event);
-        }
-        events.sort_by_key(|left| std::cmp::Reverse(left.timestamp));
-        if let Some(limit) = query.limit {
-            events.truncate(limit);
-        }
-        Ok(events)
-    }
-
-    async fn store_trigger_run(&self, run: &TriggerRunRecord) -> RustvelloResult<()> {
-        let mut conn = self.pool.conn().await?;
-        let json = serde_json::to_string(run).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        let mut pipe = redis::pipe();
-        pipe.atomic().set(
-            format!(
-                "{}{}",
-                self.trigger_run_record_prefix,
-                run.trigger_run_id.as_str()
-            ),
-            json,
+        let id = &event.event_id;
+        let pipe = self.listed(
+            &format!("event_record:{id}"),
+            encode(event, "event")?,
+            &lists_of_event(event),
+            id,
+            event.timestamp,
         );
-        if run.is_pending() {
-            pipe.zadd(
-                &self.pending_runs,
-                run.trigger_run_id.as_str(),
-                run.claimed_at.timestamp_micros(),
-            );
-        } else {
-            pipe.zrem(&self.pending_runs, run.trigger_run_id.as_str());
-        }
+        let mut conn = self.pool.conn().await?;
         pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
     }
 
-    async fn get_pending_trigger_runs(
+    async fn get_event(&self, event_id: &str) -> RustvelloResult<Option<EventRecord>> {
+        let record = self.read(&format!("event_record:{event_id}")).await?;
+        record.as_deref().map(decode).transpose()
+    }
+
+    async fn list_events(
         &self,
-        limit: usize,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
+        filter: &EventFilter,
+        after: Option<&EventCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<EventRecord, EventCursor>> {
+        let list = self.shortest(lists_with_events(filter), "events").await?;
+        let listing = Listing {
+            list: format!("trg:{list}"),
+            records: "trg:event_record:",
+            order: Order::NewestFirst,
+            start: filter.start,
+            end: filter.end,
+        };
+        let after = after.map(|after| place(after.at, after.id.as_str()));
+        let page = listing
+            .page(&self.pool, after, size, |event| event_fits(filter, event))
+            .await?;
+        Ok(Page {
+            items: page.items,
+            next: page.next.map(|(at, id)| EventCursor::new(time(at), id)),
+        })
+    }
+
+    async fn store_trigger_run(&self, run: &TriggerRunRecord) -> RustvelloResult<()> {
+        let id = run.trigger_run_id.as_str();
+        let mut pipe = self.listed(
+            &format!("run_record:{id}"),
+            encode(run, "trigger run")?,
+            &lists_of_run(run),
+            id,
+            run.claimed_at,
+        );
+        let (pending, done) = (self.key("run_pending"), self.key("runs_done"));
+        let (list, other) = if run.is_pending() {
+            (pending, done)
+        } else {
+            (done, pending)
+        };
+        pipe.zadd(list, id, run.claimed_at.timestamp_micros())
+            .zrem(other, id);
         let mut conn = self.pool.conn().await?;
-        let stop = isize::try_from(limit).unwrap_or(isize::MAX) - 1;
-        let ids: Vec<String> = conn
-            .zrange(&self.pending_runs, 0, stop)
-            .await
-            .map_err(redis_err)?;
-        let mut runs = Vec::with_capacity(ids.len());
-        for id in ids {
-            let json: Option<String> = conn
-                .get(format!("{}{}", self.trigger_run_record_prefix, id))
-                .await
-                .map_err(redis_err)?;
-            let run = json
-                .map(|value| {
-                    serde_json::from_str::<TriggerRunRecord>(&value).map_err(|e| {
-                        RustvelloError::Serialization {
-                            message: e.to_string(),
-                        }
-                    })
-                })
-                .transpose()?;
-            match run {
-                Some(run) if run.is_pending() => runs.push(run),
-                _ => conn
-                    .zrem::<_, _, ()>(&self.pending_runs, &id)
-                    .await
-                    .map_err(redis_err)?,
-            }
-        }
-        Ok(runs)
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
+    }
+
+    async fn pending_trigger_runs(
+        &self,
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>> {
+        let listing = Listing {
+            list: "trg:run_pending".to_owned(),
+            records: "trg:run_record:",
+            order: Order::OldestFirst,
+            start: None,
+            end: None,
+        };
+        let after = after.map(|after| place(after.claimed, after.id.as_str()));
+        let page = listing
+            .page(&self.pool, after, size, TriggerRunRecord::is_pending)
+            .await?;
+        Ok(Page {
+            items: page.items,
+            next: page.next.map(run_cursor),
+        })
     }
 
     async fn get_trigger_run(
         &self,
         run_id: &TriggerRunId,
     ) -> RustvelloResult<Option<TriggerRunRecord>> {
-        let mut conn = self.pool.conn().await?;
-        let json: Option<String> = conn
-            .get(format!(
-                "{}{}",
-                self.trigger_run_record_prefix,
-                run_id.as_str()
-            ))
-            .await
-            .map_err(redis_err)?;
-        json.map(|value| {
-            serde_json::from_str(&value).map_err(|e| RustvelloError::Serialization {
-                message: e.to_string(),
-            })
-        })
-        .transpose()
+        let record = self.read(&format!("run_record:{run_id}")).await?;
+        record.as_deref().map(decode).transpose()
     }
 
-    async fn get_trigger_runs(
+    async fn list_trigger_runs(
         &self,
-        query: &TriggerRunQuery,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        let mut conn = self.pool.conn().await?;
-        let keys = scan_keys(&mut conn, &format!("{}*", self.trigger_run_record_prefix)).await?;
-        let values: Vec<Option<String>> = if keys.is_empty() {
-            Vec::new()
-        } else {
-            redis::cmd("MGET")
-                .arg(&keys)
-                .query_async(&mut conn)
-                .await
-                .map_err(redis_err)?
+        filter: &TriggerRunFilter,
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>> {
+        let list = self.shortest(lists_with_runs(filter), "runs").await?;
+        let listing = Listing {
+            list: format!("trg:{list}"),
+            records: "trg:run_record:",
+            order: Order::NewestFirst,
+            start: filter.start,
+            end: filter.end,
         };
-        let mut runs = Vec::new();
-        for value in values.into_iter().flatten() {
-            let run: TriggerRunRecord =
-                serde_json::from_str(&value).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            if query
-                .event_id
-                .as_ref()
-                .is_some_and(|event_id| !run.event_ids().contains(&event_id.as_str()))
-                || query
-                    .source_invocation_id
-                    .as_ref()
-                    .is_some_and(|invocation_id| {
-                        !run.source_invocation_ids().contains(&invocation_id)
-                    })
-                || query
-                    .triggered_invocation_id
-                    .as_ref()
-                    .is_some_and(|invocation_id| {
-                        run.triggered_invocation_id.as_ref() != Some(invocation_id)
-                    })
-                || query.start.is_some_and(|start| run.claimed_at < start)
-                || query.end.is_some_and(|end| run.claimed_at > end)
-            {
-                continue;
-            }
-            runs.push(run);
-        }
-        runs.sort_by_key(|left| std::cmp::Reverse(left.claimed_at));
-        if let Some(limit) = query.limit {
-            runs.truncate(limit);
-        }
-        Ok(runs)
+        let after = after.map(|after| place(after.claimed, after.id.as_str()));
+        let page = listing
+            .page(&self.pool, after, size, |run| run_fits(filter, run))
+            .await?;
+        Ok(Page {
+            items: page.items,
+            next: page.next.map(run_cursor),
+        })
     }
 
     async fn purge(&self) -> RustvelloResult<()> {
-        let prefixes = [
-            &self.cond_prefix,
-            &self.cond_task_prefix,
-            &self.trigger_prefix,
-            &self.cond_trigger_prefix,
-            &self.valid_cond_prefix,
-            &self.consumed_prefix,
-            &self.cron_exec_prefix,
-            &self.run_prefix,
-            &self.trigger_task_prefix,
-            &self.event_index_prefix,
-            &self.event_record_prefix,
-            &self.trigger_run_record_prefix,
-        ];
         let mut conn = self.pool.conn().await?;
-        for prefix in prefixes {
-            let keys = scan_keys(&mut conn, &format!("{}*", prefix)).await?;
-            if !keys.is_empty() {
-                conn.del::<_, ()>(keys).await.map_err(redis_err)?;
-            }
+        delete_all(&mut conn, &self.key("")).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustvello_proto::identifiers::InvocationId;
+
+    fn event() -> EventRecord {
+        EventRecord {
+            event_id: "event-1".to_owned(),
+            event_code: "paid".to_owned(),
+            payload: serde_json::json!({}),
+            timestamp: time(1),
+            matched_condition_ids: vec![ConditionId::from("condition")],
+            valid_condition_ids: Vec::new(),
+            triggered_invocation_ids: vec![InvocationId::from_string("started")],
+            emitted_by_invocation_id: Some(InvocationId::from_string("source")),
+            emitted_by_task_id: None,
+            emitted_by_runner_id: None,
         }
-        // Also delete the singleton cron index and outbox keys
-        conn.del::<_, ()>(&[
-            &self.cron_index,
-            &self.pending_runs,
-            &self.report_notes,
-            &self.report_times,
-        ])
-        .await
-        .map_err(redis_err)?;
-        Ok(())
     }
 
-    async fn get_all_conditions(&self) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>> {
-        let mut conn = self.pool.conn().await?;
-        let keys = scan_keys(&mut conn, &format!("{}*", self.cond_prefix)).await?;
-        let ids: Vec<String> = keys
-            .iter()
-            .filter_map(|k| k.strip_prefix(&self.cond_prefix).map(String::from))
-            .collect();
-        batch_get_conditions(&mut conn, &ids, &self.cond_prefix).await
+    /// A page reads one list and trusts it to have every event that fits.
+    #[test]
+    fn an_event_is_in_each_list_that_a_filter_reads() {
+        let event = event();
+        let filter = EventFilter {
+            event_code: Some("paid".to_owned()),
+            emitted_by: Some(InvocationId::from_string("source")),
+            matched: Some(true),
+            triggered: Some(true),
+            ..EventFilter::default()
+        };
+        assert!(event_fits(&filter, &event));
+        let read = lists_with_events(&filter);
+        assert_eq!(read.len(), 4, "one for each filter: {read:?}");
+        let written = lists_of_event(&event);
+        assert!(
+            read.iter().all(|list| written.contains(list)),
+            "{written:?}"
+        );
+    }
+
+    #[test]
+    fn each_filter_of_events_counts() {
+        let event = event();
+        for filter in [
+            EventFilter {
+                event_code: Some("sent".to_owned()),
+                ..EventFilter::default()
+            },
+            EventFilter {
+                emitted_by: Some(InvocationId::from_string("other")),
+                ..EventFilter::default()
+            },
+            EventFilter {
+                matched: Some(false),
+                ..EventFilter::default()
+            },
+            EventFilter {
+                triggered: Some(false),
+                ..EventFilter::default()
+            },
+        ] {
+            assert!(!event_fits(&filter, &event), "{filter:?}");
+        }
+        assert!(event_fits(&EventFilter::default(), &event));
     }
 }

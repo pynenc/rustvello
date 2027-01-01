@@ -13,8 +13,9 @@
 //! [`release_stale_places`](OrchestratorConcurrency::release_stale_places) repeats
 //! a release lost in a crash.
 //!
-//! Workers before 0.17 list their runs in [`CC_COL`], one document per argument
-//! pair, and so does `route_call` with `index_cc`. Those runs count too, each once.
+//! A run that was submitted under a limit is *listed*: its status has the field
+//! [`ARGUMENTS`] until its attempt ends. A listed run that a worker has counts too, once,
+//! also if it has no place. All reads stop at the limit.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -28,97 +29,60 @@ use mongodb::Collection;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
+use rustvello_core::page::{Page, PageSize, SinceCursor};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
 use super::rate::RATED;
-use super::{
-    cc_pair_mongo_key, parking, status_names, MongoOrchestrator, ADMISSION_COL, CC_COL, STATUS_COL,
-};
+use super::{parking, status_names, MongoOrchestrator, ADMISSION_COL, ARGUMENTS, STATUS_COL};
 use crate::connection::{is_duplicate_key, mongo_err, MongoPool};
+use crate::indexes;
+use crate::page::{self, Lines};
 
 /// Two first claims of a task may both try to create its document; the server
 /// then refuses one of them.
 const MAX_CREATE_RACES: usize = 5;
 
+/// The statuses of a run that a worker has.
+const HELD: [InvocationStatus; 2] = [InvocationStatus::Pending, InvocationStatus::Running];
+
 /// The place of a run as it was when it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Place {
-    invocation_id: String,
-    /// The task's document and the token in it.
-    taken: Option<(String, ObjectId)>,
-    /// Documents of [`CC_COL`] that list the run.
-    listed: Vec<String>,
+    /// `_id` of the task's document.
+    task: String,
+    token: ObjectId,
 }
 
-/// The place `invocation_id` holds, in one statement. Read it before the end of
-/// the attempt is saved: afterwards another worker may take the run again.
+/// The place `invocation_id` holds. Read it before the end of the attempt is saved:
+/// afterwards another worker may take the run again.
 pub(crate) async fn place_of(
     pool: &MongoPool,
     invocation_id: &InvocationId,
 ) -> RustvelloResult<Option<Place>> {
     let id = invocation_id.as_str();
-    let documents: Vec<Document> = admission(pool)
+    let document = admission(pool)
         .await?
-        .aggregate([
-            doc! { "$match": { "places.i": id } },
-            doc! { "$project": { "places": { "$filter": {
-                "input": "$places",
-                "cond": { "$eq": ["$$this.i", { "$literal": id }] },
-            } } } },
-            doc! { "$unionWith": { "coll": CC_COL, "pipeline": [
-                { "$match": { "invocations": id } },
-                { "$project": { "_id": 1 } },
-            ] } },
-        ])
-        .await
-        .map_err(mongo_err)?
-        .try_collect()
+        .find_one(doc! { "places.i": id })
+        .projection(doc! { "places": { "$elemMatch": { "i": id } } })
         .await
         .map_err(mongo_err)?;
-    Ok(place_from(id, &documents))
+    Ok(document.as_ref().and_then(read_place))
 }
 
-fn place_from(id: &str, documents: &[Document]) -> Option<Place> {
-    let mut place = Place {
-        invocation_id: id.to_owned(),
-        taken: None,
-        listed: Vec::new(),
-    };
-    for document in documents {
-        let Ok(key) = document.get_str("_id") else {
-            continue;
-        };
-        if let Ok(places) = document.get_array("places") {
-            place.taken = places
-                .iter()
-                .filter_map(Bson::as_document)
-                .find_map(|entry| entry.get_object_id("t").ok())
-                .map(|token| (key.to_owned(), token));
-        } else {
-            place.listed.push(key.to_owned());
-        }
-    }
-    (place.taken.is_some() || !place.listed.is_empty()).then_some(place)
+fn read_place(document: &Document) -> Option<Place> {
+    let place = document.get_array("places").ok()?.first()?.as_document()?;
+    Some(Place {
+        task: document.get_str("_id").ok()?.to_owned(),
+        token: place.get_object_id("t").ok()?,
+    })
 }
 
 /// Give back exactly the place that was read. Safe to repeat.
 pub(crate) async fn release(pool: &MongoPool, place: &Place) -> RustvelloResult<()> {
-    if let Some((task, token)) = &place.taken {
-        remove_places(pool, task, &[*token]).await?;
-    }
-    if !place.listed.is_empty() {
-        listed(pool)
-            .await?
-            .update_many(
-                doc! { "_id": { "$in": &place.listed } },
-                doc! { "$pull": { "invocations": &place.invocation_id } },
-            )
-            .await
-            .map_err(mongo_err)?;
-    }
+    remove_places(pool, &place.task, &[place.token]).await?;
     Ok(())
 }
 
@@ -145,18 +109,13 @@ pub(super) async fn take(
     args: &SerializedArguments,
 ) -> RustvelloResult<bool> {
     let own = invocation_id.as_str();
-    let pairs = args.cc_arg_pairs();
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut others = listed_runs(pool, task_id, &pairs).await?;
-    others.remove(own);
+    let others = listed_runs(pool, task_id, args, Some(own), limit).await?;
     if others.len() >= limit {
-        forget_finished(pool, task_id, &pairs, &mut others).await?;
-        if others.len() >= limit {
-            return Ok(false);
-        }
+        return Ok(false);
     }
     let token = ObjectId::new();
-    let update = take_update(own, &pair_texts(&pairs), &others, limit, token);
+    let update = take_update(own, &pair_texts(args), &others, limit, token);
     let places = admission(pool).await?;
     let mut races = 0;
     loop {
@@ -181,7 +140,7 @@ pub(super) async fn take(
 }
 
 /// Add the run's place if fewer than `limit` other runs hold one of the same
-/// arguments. `listed` are the runs that [`CC_COL`] adds to them.
+/// arguments. `listed` are the [`listed_runs`], which count too.
 ///
 /// The place of the run itself never counts: a run that recovery put back in its
 /// queue finds its own place there.
@@ -203,7 +162,7 @@ fn take_update(
         "input": "$$others",
         "cond": { "$and": [
             { "$not": [{ "$in": ["$$this.i", { "$literal": listed }] }] },
-            { "$setIsSubset": [{ "$literal": pairs }, "$$this.a"] },
+            { "$setEquals": [{ "$literal": pairs }, "$$this.a"] },
         ] },
     } };
     let place = doc! {
@@ -222,21 +181,61 @@ fn take_update(
     } } } }
 }
 
-fn pair_texts(pairs: &[(String, String)]) -> Vec<String> {
-    pairs
+/// The field `a` of a place.
+fn pair_texts(args: &SerializedArguments) -> Vec<String> {
+    args.cc_arg_pairs()
         .iter()
         .map(|(key, value)| format!("{key}\x1f{value}"))
         .collect()
 }
 
-/// Every run that holds or lists all of `pairs`, whatever its status.
-pub(super) async fn runs_with(
+/// Runs of other ids than `own` that are listed under the same arguments and that a
+/// worker has; at most `most`.
+async fn listed_runs(
     pool: &MongoPool,
     task_id: &TaskId,
-    pairs: &[(String, String)],
+    args: &SerializedArguments,
+    own: Option<&str>,
+    most: usize,
 ) -> RustvelloResult<HashSet<String>> {
-    let mut runs = listed_runs(pool, task_id, pairs).await?;
-    let wanted = pair_texts(pairs);
+    let mut filter = doc! {
+        "task_id": task_id.to_string(),
+        ARGUMENTS: SerializedArguments::cc_key(Some(args)),
+        "status_name": { "$in": status_names(&HELD) },
+    };
+    if let Some(own) = own {
+        filter.insert("_id", doc! { "$ne": own });
+    }
+    let index = indexes::runs_by_arguments();
+    ids(pool, filter, index, most).await
+}
+
+/// The ids of at most `most` runs by their status.
+async fn ids(
+    pool: &MongoPool,
+    filter: Document,
+    index: Document,
+    most: usize,
+) -> RustvelloResult<HashSet<String>> {
+    let runs = Lines {
+        collection: STATUS_COL,
+        filter,
+        index,
+        fields: indexes::by_id(),
+        most,
+        ..Lines::default()
+    };
+    let runs = runs.read(pool).await?;
+    let ids = runs.iter().filter_map(|run| run.get_str("_id").ok());
+    Ok(ids.map(ToOwned::to_owned).collect())
+}
+
+/// The runs that hold a place of these arguments. There are as many as the limit allows.
+async fn holders(
+    pool: &MongoPool,
+    task_id: &TaskId,
+    args: &SerializedArguments,
+) -> RustvelloResult<Vec<String>> {
     let document = admission(pool)
         .await?
         .find_one(doc! { "_id": task_id.to_string() })
@@ -245,106 +244,19 @@ pub(super) async fn runs_with(
     let places = document
         .as_ref()
         .and_then(|document| document.get_array("places").ok());
-    for place in places.into_iter().flatten().filter_map(Bson::as_document) {
-        let (Ok(run), Ok(held)) = (place.get_str("i"), place.get_array("a")) else {
-            continue;
-        };
-        if wanted
-            .iter()
-            .all(|pair| held.iter().any(|held| held.as_str() == Some(pair.as_str())))
-        {
-            runs.insert(run.to_owned());
-        }
-    }
-    Ok(runs)
-}
-
-/// The runs in [`CC_COL`] listed under every one of `pairs`.
-async fn listed_runs(
-    pool: &MongoPool,
-    task_id: &TaskId,
-    pairs: &[(String, String)],
-) -> RustvelloResult<HashSet<String>> {
-    let documents: Vec<Document> = listed(pool)
-        .await?
-        .find(doc! { "_id": { "$in": pair_keys(task_id, pairs) } })
-        .await
-        .map_err(mongo_err)?
-        .try_collect()
-        .await
-        .map_err(mongo_err)?;
-    // A pair without a document has no runs.
-    if documents.len() < pairs.len() {
-        return Ok(HashSet::new());
-    }
-    let mut runs: Option<HashSet<String>> = None;
-    for document in &documents {
-        let members: HashSet<String> = document
-            .get_array("invocations")
-            .into_iter()
-            .flatten()
-            .filter_map(|run| run.as_str().map(ToOwned::to_owned))
-            .collect();
-        runs = Some(match runs {
-            Some(runs) => runs.intersection(&members).cloned().collect(),
-            None => members,
-        });
-    }
-    Ok(runs.unwrap_or_default())
-}
-
-/// Drop listed runs that have ended or were purged: a worker before 0.17 that is
-/// killed after the end was saved leaves them behind, and nothing says when. Only
-/// done when they stand in somebody's way.
-async fn forget_finished(
-    pool: &MongoPool,
-    task_id: &TaskId,
-    pairs: &[(String, String)],
-    runs: &mut HashSet<String>,
-) -> RustvelloResult<()> {
-    let ids: Vec<&str> = runs.iter().map(String::as_str).collect();
-    let unfinished: Vec<Document> = pool
-        .db()
-        .await?
-        .collection::<Document>(STATUS_COL)
-        .find(doc! {
-            "_id": { "$in": &ids },
-            "status_name": { "$nin": status_names(InvocationStatus::final_statuses()) },
-        })
-        .projection(doc! { "_id": 1 })
-        .await
-        .map_err(mongo_err)?
-        .try_collect()
-        .await
-        .map_err(mongo_err)?;
-    let unfinished: HashSet<&str> = unfinished
-        .iter()
-        .filter_map(|status| status.get_str("_id").ok())
-        .collect();
-    let finished: Vec<&str> = ids
+    let wanted = pair_texts(args);
+    let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let same = |place: &&Document| {
+        let held = place.get_array("a").into_iter().flatten();
+        held.filter_map(Bson::as_str).collect::<HashSet<_>>() == wanted
+    };
+    Ok(places
         .into_iter()
-        .filter(|id| !unfinished.contains(id))
-        .collect();
-    if finished.is_empty() {
-        return Ok(());
-    }
-    listed(pool)
-        .await?
-        .update_many(
-            doc! { "_id": { "$in": pair_keys(task_id, pairs) } },
-            doc! { "$pull": { "invocations": { "$in": finished } } },
-        )
-        .await
-        .map_err(mongo_err)?;
-    runs.retain(|run| unfinished.contains(run.as_str()));
-    Ok(())
-}
-
-fn pair_keys(task_id: &TaskId, pairs: &[(String, String)]) -> Vec<String> {
-    pairs
-        .iter()
-        .map(|(key, value)| cc_pair_mongo_key(task_id, key, value))
-        .collect()
+        .flatten()
+        .filter_map(Bson::as_document)
+        .filter(same)
+        .filter_map(|place| place.get_str("i").ok().map(ToOwned::to_owned))
+        .collect())
 }
 
 /// Places older than `held_for` whose run cannot use them any more. Each place is
@@ -392,8 +304,8 @@ async fn admission(pool: &MongoPool) -> RustvelloResult<Collection<Document>> {
     Ok(pool.db().await?.collection(ADMISSION_COL))
 }
 
-async fn listed(pool: &MongoPool) -> RustvelloResult<Collection<Document>> {
-    Ok(pool.db().await?.collection(CC_COL))
+async fn statuses(pool: &MongoPool) -> RustvelloResult<Collection<Document>> {
+    Ok(pool.db().await?.collection(STATUS_COL))
 }
 
 #[async_trait]
@@ -404,25 +316,31 @@ impl OrchestratorConcurrency for MongoOrchestrator {
         task_config: &TaskConfig,
         cc_args: Option<&SerializedArguments>,
     ) -> RustvelloResult<bool> {
-        let mut filter = doc! { "status_name": { "$in": ["PENDING", "RUNNING"] } };
-        match cc_args {
-            Some(args) => {
-                let runs = runs_with(&self.pool, task_id, &args.cc_arg_pairs()).await?;
-                filter.insert("_id", doc! { "$in": Vec::from_iter(runs) });
-            }
-            None => {
-                filter.insert("task_id", task_id.to_string());
-            }
+        if task_config.concurrency_control == ConcurrencyControlType::Unlimited {
+            return Ok(true);
         }
-        let count = self
-            .pool
-            .db()
-            .await?
-            .collection::<Document>(STATUS_COL)
-            .count_documents(filter)
-            .await
-            .map_err(mongo_err)?;
-        Ok(count < u64::from(task_config.running_concurrency.unwrap_or(1)))
+        let limit = task_config.running_concurrency.unwrap_or(1);
+        let Some(args) = cc_args else {
+            let running = doc! {
+                "task_id": task_id.to_string(),
+                "status_name": { "$in": status_names(&HELD) },
+            };
+            let (index, limit) = (indexes::runs_by_task(), u64::from(limit));
+            let running = page::count(&self.pool, STATUS_COL, running, index, limit).await?;
+            return Ok(running.number() < limit);
+        };
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut running = listed_runs(&self.pool, task_id, args, None, limit).await?;
+        if running.len() < limit {
+            let holders = holders(&self.pool, task_id, args).await?;
+            let most = holders.len();
+            let filter = doc! {
+                "_id": { "$in": holders },
+                "status_name": { "$in": status_names(&HELD) },
+            };
+            running.extend(ids(&self.pool, filter, indexes::by_id(), most).await?);
+        }
+        Ok(running.len() < limit)
     }
 
     async fn index_for_concurrency_control(
@@ -434,17 +352,14 @@ impl OrchestratorConcurrency for MongoOrchestrator {
         let Some(args) = cc_args else {
             return Ok(());
         };
-        let listed = listed(&self.pool).await?;
-        for key in pair_keys(task_id, &args.cc_arg_pairs()) {
-            listed
-                .update_one(
-                    doc! { "_id": key },
-                    doc! { "$addToSet": { "invocations": invocation_id.as_str() } },
-                )
-                .upsert(true)
-                .await
-                .map_err(mongo_err)?;
-        }
+        statuses(&self.pool)
+            .await?
+            .update_one(
+                doc! { "_id": invocation_id.as_str(), "task_id": task_id.to_string() },
+                doc! { "$set": { ARGUMENTS: SerializedArguments::cc_key(Some(args)) } },
+            )
+            .await
+            .map_err(mongo_err)?;
         Ok(())
     }
 
@@ -452,6 +367,14 @@ impl OrchestratorConcurrency for MongoOrchestrator {
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<()> {
+        statuses(&self.pool)
+            .await?
+            .update_one(
+                doc! { "_id": invocation_id.as_str() },
+                doc! { "$unset": { ARGUMENTS: "" } },
+            )
+            .await
+            .map_err(mongo_err)?;
         match place_of(&self.pool, invocation_id).await? {
             Some(place) => release(&self.pool, &place).await,
             None => Ok(()),
@@ -528,19 +451,41 @@ impl OrchestratorConcurrency for MongoOrchestrator {
         parking::wake_next(&self.pool, task_id, cc_key).await
     }
 
-    async fn get_parked_keys(
-        &self,
-        task_id: Option<&TaskId>,
-    ) -> RustvelloResult<Vec<(TaskId, String)>> {
-        parking::keys(&self.pool, task_id).await
+    async fn has_parked(&self, task_id: &TaskId) -> RustvelloResult<bool> {
+        parking::has(&self.pool, task_id).await
     }
 
-    async fn get_parked_invocations(
+    async fn parked_keys(
+        &self,
+        task_id: Option<&TaskId>,
+        after: Option<&(TaskId, String)>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<(TaskId, String), (TaskId, String)>> {
+        parking::keys(&self.pool, task_id, after, size).await
+    }
+
+    async fn list_parked(
         &self,
         task_id: &TaskId,
         cc_key: &str,
-    ) -> RustvelloResult<Vec<ParkedInvocation>> {
-        parking::list(&self.pool, task_id, cc_key).await
+        after: Option<&SinceCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ParkedInvocation, SinceCursor>> {
+        parking::list(&self.pool, task_id, cc_key, after, size).await
+    }
+
+    async fn parked_among(&self, ids: &[InvocationId]) -> RustvelloResult<Vec<InvocationId>> {
+        parking::among(&self.pool, ids).await
+    }
+
+    async fn raise_parked_limit(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+        limit: u32,
+        most: usize,
+    ) -> RustvelloResult<usize> {
+        parking::raise_limit(&self.pool, task_id, cc_key, limit, most).await
     }
 
     async fn remove_parked_invocation(

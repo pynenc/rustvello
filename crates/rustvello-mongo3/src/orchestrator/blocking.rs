@@ -2,25 +2,37 @@
 
 use async_trait::async_trait;
 use mongodb::bson::{doc, Bson, Document};
+use mongodb::options::FindOneOptions;
+use mongodb::Database;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{OrchestratorBlocking, MAX_WAITING_BLOCK};
+use rustvello_core::page::{Page, PageSize};
 use rustvello_proto::identifiers::InvocationId;
 
 use super::{Mongo3Orchestrator, WAITERS_COL};
 use crate::connection::mongo_err;
+use crate::indexes;
+use crate::page;
 
-/// Two waiters created the same document at the same moment.
+/// Somebody else created the same document at the same moment.
 const DUPLICATE_KEY: i32 = 11000;
 
-fn waiters(document: &Document) -> Vec<InvocationId> {
-    document
-        .get_array("waiters")
-        .into_iter()
-        .flatten()
-        .filter_map(Bson::as_str)
-        .map(|id| InvocationId::from_string(id.to_owned()))
-        .collect()
+/// A page of the waiters in the one document of `waited_on`, and one more.
+fn waiter_page(
+    waited_on: &InvocationId,
+    after: Option<&InvocationId>,
+    size: PageSize,
+) -> Vec<Document> {
+    let after = after.map_or("", InvocationId::as_str);
+    vec![
+        doc! { "$match": { "_id": waited_on.as_str() } },
+        doc! { "$unwind": "$waiters" },
+        doc! { "$match": { "waiters": { "$gt": after } } },
+        doc! { "$sort": { "waiters": 1 } },
+        doc! { "$limit": size.and_one() as i64 },
+        doc! { "$project": { "waiters": 1 } },
+    ]
 }
 
 /// One `update` command that adds `waiter` to each of `waited_on`.
@@ -38,10 +50,29 @@ fn add_waiter(waiter: &InvocationId, waited_on: &[InvocationId]) -> Document {
     doc! { "update": WAITERS_COL, "updates": updates, "ordered": false }
 }
 
+/// Run one `update` command with updates by `_id`. False: some upserts were not written,
+/// because others created and removed the document at the same moment. `doing` is for the
+/// text of an error.
+pub(crate) async fn update_all(
+    db: &Database,
+    command: Document,
+    doing: &str,
+) -> RustvelloResult<bool> {
+    let answer = db
+        .run_command(command.clone(), None)
+        .await
+        .map_err(mongo_err)?;
+    if !must_repeat(&answer, doing)? {
+        return Ok(true);
+    }
+    let answer = db.run_command(command, None).await.map_err(mongo_err)?;
+    Ok(!must_repeat(&answer, doing)?)
+}
+
 /// The errors of single updates, which the driver does not look at in the answer
-/// to a plain command. `Ok(true)`: only documents that another waiter created at
-/// the same moment, so the same command works now.
-fn must_repeat(answer: &Document) -> RustvelloResult<bool> {
+/// to a plain command. `Ok(true)`: only documents that somebody else created at the
+/// same moment, so the same command works now.
+fn must_repeat(answer: &Document, doing: &str) -> RustvelloResult<bool> {
     let mut repeat = false;
     let errors = answer.get_array("writeErrors").into_iter().flatten();
     for error in errors.filter_map(Bson::as_document) {
@@ -50,7 +81,7 @@ fn must_repeat(answer: &Document) -> RustvelloResult<bool> {
             .is_ok_and(|code| code == DUPLICATE_KEY)
         {
             return Err(RustvelloError::state_backend(format!(
-                "MongoDB: recording what a run waits for: {error}"
+                "MongoDB: {doing}: {error}"
             )));
         }
         repeat = true;
@@ -77,16 +108,9 @@ impl OrchestratorBlocking for Mongo3Orchestrator {
         let db = self.pool.db().await?;
         for block in waited_on.chunks(MAX_WAITING_BLOCK) {
             let command = add_waiter(waiter, block);
-            let answer = db
-                .run_command(command.clone(), None)
-                .await
-                .map_err(mongo_err)?;
-            if must_repeat(&answer)? {
-                let answer = db.run_command(command, None).await.map_err(mongo_err)?;
-                if must_repeat(&answer)? {
-                    // Purged and created again in between: these lose their priority.
-                    tracing::debug!(%waiter, "some waits were not recorded");
-                }
+            if !update_all(&db, command, "recording what a run waits for").await? {
+                // Purged and created again in between: these lose their priority.
+                tracing::debug!(%waiter, "some waits were not recorded");
             }
         }
         Ok(())
@@ -105,27 +129,43 @@ impl OrchestratorBlocking for Mongo3Orchestrator {
         Ok(())
     }
 
-    async fn get_waiters(&self, waited_on: &InvocationId) -> RustvelloResult<Vec<InvocationId>> {
+    async fn has_waiters(&self, waited_on: &InvocationId) -> RustvelloResult<bool> {
         let db = self.pool.db().await?;
-        let document = db
+        let waited_for = doc! { "_id": waited_on.as_str(), "waiters.0": { "$exists": true } };
+        let only_id = FindOneOptions::builder()
+            .projection(doc! { "_id": 1 })
+            .build();
+        let found = db
             .collection::<Document>(WAITERS_COL)
-            .find_one(doc! { "_id": waited_on.as_str() }, None)
+            .find_one(waited_for, only_id)
             .await
             .map_err(mongo_err)?;
-        Ok(document.as_ref().map(waiters).unwrap_or_default())
+        Ok(found.is_some())
     }
 
-    async fn release_waiters(
+    async fn list_waiters(
         &self,
-        completed: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
+        waited_on: &InvocationId,
+        after: Option<&InvocationId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationId, InvocationId>> {
+        let stages = waiter_page(waited_on, after, size);
+        let found = page::aggregate(&self.pool, WAITERS_COL, indexes::by_id(), stages).await?;
+        let waiters = found
+            .iter()
+            .filter_map(|line| line.get_str("waiters").ok())
+            .map(|id| InvocationId::from_string(id.to_owned()))
+            .collect();
+        Ok(Page::of(waiters, size, InvocationId::clone))
+    }
+
+    async fn clear_waiters(&self, completed: &InvocationId) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
-        let document = db
-            .collection::<Document>(WAITERS_COL)
-            .find_one_and_delete(doc! { "_id": completed.as_str() }, None)
+        db.collection::<Document>(WAITERS_COL)
+            .delete_one(doc! { "_id": completed.as_str() }, None)
             .await
             .map_err(mongo_err)?;
-        Ok(document.as_ref().map(waiters).unwrap_or_default())
+        Ok(())
     }
 }
 
@@ -135,21 +175,23 @@ mod tests {
 
     #[test]
     fn many_waits_are_one_command() {
+        let waiter = InvocationId::new();
         let targets = [InvocationId::new(), InvocationId::new()];
-        let command = add_waiter(&InvocationId::new(), &targets);
-        assert_eq!(command.keys().next().map(String::as_str), Some("update"));
+        let command = add_waiter(&waiter, &targets);
+        assert_eq!(command.get_str("update").unwrap(), WAITERS_COL);
         assert_eq!(command.get_array("updates").unwrap().len(), 2);
+        assert_eq!(command.keys().next().map(String::as_str), Some("update"));
     }
 
     #[test]
     fn only_a_race_to_create_the_document_is_repeated() {
-        assert!(!must_repeat(&doc! { "ok": 1, "n": 2 }).unwrap());
+        assert!(!must_repeat(&doc! { "ok": 1, "n": 2 }, "testing").unwrap());
         let race = doc! { "writeErrors": [{ "index": 0, "code": DUPLICATE_KEY }] };
-        assert!(must_repeat(&race).unwrap());
+        assert!(must_repeat(&race, "testing").unwrap());
         let refused = doc! { "writeErrors": [
             { "index": 0, "code": DUPLICATE_KEY },
             { "index": 1, "code": 13 },
         ] };
-        assert!(must_repeat(&refused).is_err());
+        assert!(must_repeat(&refused, "testing").is_err());
     }
 }

@@ -11,6 +11,8 @@ pub fn boundary(name: &str, invocation: &str) -> RustvelloResult<()> {
     {
         use rustvello_core::error::RustvelloError;
         use std::time::{Duration, Instant};
+        #[cfg(test)]
+        crate::publication_tests::boundaries::passes(name, invocation);
         if std::env::var("RUSTVELLO_SQLITE_FAILPOINT").ok().as_deref() == Some(name) {
             if std::env::var("RUSTVELLO_SQLITE_FAULT").ok().as_deref() == Some("error") {
                 return Err(RustvelloError::state_backend(

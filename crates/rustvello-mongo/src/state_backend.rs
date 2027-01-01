@@ -1,10 +1,17 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures_util::future::try_join_all;
+use mongodb::bson::oid::ObjectId;
 use mongodb::bson::{doc, Bson, Document};
 use mongodb::{ClientSession, Database};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
+use rustvello_core::page::{
+    Count, HistoryCursor, Order, Page, PageSize, RunCursor, RunnerFilter, RunsOf, TimeRange,
+    WorkflowRun, WorkflowRunCursor, MAX_BATCH_IDS,
+};
 use rustvello_core::state_backend::{
     StateBackendCore, StateBackendQuery, StateBackendRunner, StoredRunnerContext,
 };
@@ -16,7 +23,9 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::connection::{mongo_err, MongoPool};
 use crate::fence;
+use crate::indexes;
 use crate::orchestrator::{deserialize_record, STATUS_COL};
+use crate::page::{self, date, from_data, Lines};
 use crate::publication::{lock, upsert};
 use crate::submission::{forget_submissions, SUBMISSIONS_COL};
 use crate::transaction::{self, TxError};
@@ -30,7 +39,6 @@ pub(crate) const HISTORY_COL: &str = "state_history";
 pub(crate) const WF_RUNS_COL: &str = "state_workflow_runs";
 pub(crate) const WF_DATA_COL: &str = "state_workflow_data";
 const APP_INFOS_COL: &str = "state_app_infos";
-const WF_SUB_COL: &str = "state_workflow_sub_invocations";
 pub(crate) const RUNNER_CTX_COL: &str = "state_runner_contexts";
 
 /// PURGE RECORDS (state, MongoDB): `(collection, field holding the invocation
@@ -43,8 +51,6 @@ const STATE_RECORDS: &[(&str, &str)] = &[
     (HISTORY_COL, "invocation_id"),
     (WF_RUNS_COL, "_id"),
     (WF_DATA_COL, "workflow_id"),
-    (WF_SUB_COL, "workflow_id"),
-    (WF_SUB_COL, "sub_invocation_id"),
     (INV_COL, "_id"),
 ];
 
@@ -96,6 +102,7 @@ pub(crate) fn invocation_fields(
         "call_id": call_id.to_string(),
         "workflow_id": invocation.workflow.as_ref().map(|w| w.workflow_id.to_string()),
         "parent_invocation_id": invocation.parent_invocation_id.as_ref().map(ToString::to_string),
+        "created_at": date(invocation.created_at),
     })
 }
 
@@ -107,7 +114,10 @@ pub(crate) fn error_fields(error: &TaskError) -> RustvelloResult<Document> {
     Ok(doc! { "error": serde_json::to_string(error).map_err(serialization)? })
 }
 
-/// A whole history document; the server or the caller adds the `_id`.
+/// A whole history document; the driver or the caller adds the `_id`.
+///
+/// `written` puts the history of a run in order. It is the server's time: a transaction
+/// has that in the record, and [`StateBackendCore::add_history`] asks for it.
 pub(crate) fn history_document(history: &InvocationHistory) -> RustvelloResult<Document> {
     let runner_id = history
         .runner_id
@@ -120,7 +130,9 @@ pub(crate) fn history_document(history: &InvocationHistory) -> RustvelloResult<D
     Ok(doc! {
         "invocation_id": history.invocation_id.to_string(),
         "runner_id": runner_id,
-        "timestamp": mongodb::bson::DateTime::from_millis(ts.timestamp_millis()),
+        "status": history.status_record.status.to_string(),
+        "timestamp": date(ts),
+        "written": date(ts),
         "data": serde_json::to_string(history).map_err(serialization)?,
     })
 }
@@ -137,6 +149,7 @@ pub(crate) fn runner_context_fields(context: &StoredRunnerContext) -> RustvelloR
     Ok(doc! {
         "data": serde_json::to_string(context).map_err(serialization)?,
         "parent_runner_id": &context.parent_runner_id,
+        "started_at": date(context.started_at),
     })
 }
 
@@ -182,6 +195,74 @@ pub(crate) fn call_from_document(document: &Document) -> RustvelloResult<CallDTO
     })
 }
 
+fn id_of(document: &Document) -> &str {
+    document.get_str("_id").unwrap_or_default()
+}
+
+fn run_id(document: &Document) -> InvocationId {
+    InvocationId::from_string(id_of(document))
+}
+
+fn task_id(text: &str) -> RustvelloResult<TaskId> {
+    text.parse::<TaskId>()
+        .map_err(|e| RustvelloError::state_backend(format!("invalid task_id in database: {e}")))
+}
+
+/// The run stored by [`workflow_run_fields`].
+fn workflow_run(document: &Document) -> RustvelloResult<WorkflowIdentity> {
+    let parent = document.get_str("parent_workflow_id").ok();
+    Ok(WorkflowIdentity {
+        workflow_id: run_id(document),
+        workflow_type: task_id(document.get_str("workflow_type").map_err(serialization)?)?,
+        parent_id: parent
+            .filter(|parent| !parent.is_empty())
+            .map(|parent| InvocationId::from_string(parent.to_owned())),
+        depth: u32::try_from(document.get_i32("depth").unwrap_or(0)).unwrap_or(0),
+    })
+}
+
+/// The runs of a type, the last started first; the caller says how many.
+fn workflow_runs(workflow_type: &TaskId) -> Lines {
+    Lines {
+        collection: WF_RUNS_COL,
+        filter: doc! { "workflow_type": workflow_type.to_string() },
+        index: indexes::workflow_runs(),
+        sort: page::sorted_by("started_at", Order::NewestFirst),
+        ..Lines::default()
+    }
+}
+
+/// The ids of the runs that belong to another one, the oldest first; the caller says
+/// how many.
+fn related_runs(of: &RunsOf) -> Lines {
+    let (field, id) = match of {
+        RunsOf::Parent(id) => ("parent_invocation_id", id),
+        RunsOf::Workflow(id) => ("workflow_id", id),
+    };
+    Lines {
+        collection: INV_COL,
+        filter: doc! { field: id.as_str() },
+        index: indexes::related_runs(field),
+        sort: page::sorted_by("created_at", Order::OldestFirst),
+        fields: doc! { "_id": 1 },
+        ..Lines::default()
+    }
+}
+
+/// What the JSON in `data` has when an attempt began. In an entry of an older version
+/// nothing else says so.
+const BEGAN: &str = r#""status_record":\{"status":"Running""#;
+
+/// What this runner started.
+fn attempts(runner_id: &str) -> Document {
+    let running = InvocationStatus::Running.to_string();
+    doc! {
+        "runner_id": runner_id,
+        "status": { "$in": [running, Bson::Null] },
+        "data": { "$regex": BEGAN },
+    }
+}
+
 /// MongoDB-backed state backend.
 ///
 /// Uses separate collections for invocations, calls, results, errors,
@@ -209,6 +290,90 @@ impl MongoStateBackend {
             .await
             .map_err(mongo_err)?;
         Ok(())
+    }
+
+    /// Those of `ids` that exist.
+    async fn by_ids(
+        &self,
+        collection: &'static str,
+        ids: Vec<String>,
+    ) -> RustvelloResult<Vec<Document>> {
+        let mut found = Vec::with_capacity(ids.len());
+        for block in ids.chunks(MAX_BATCH_IDS) {
+            let block = Lines {
+                collection,
+                filter: doc! { "_id": { "$in": block } },
+                index: indexes::by_id(),
+                most: block.len(),
+                ..Lines::default()
+            };
+            found.extend(block.read(&self.pool).await?);
+        }
+        Ok(found)
+    }
+
+    /// The tasks that have started workflows, by their id as text. The server reads one
+    /// index line per task.
+    async fn types_after(&self, after: Option<&TaskId>) -> RustvelloResult<Vec<TaskId>> {
+        let filter = after.map_or_else(Document::new, |after| {
+            doc! { "workflow_type": { "$gt": after.to_string() } }
+        });
+        let db = self.pool.db().await?;
+        let types = db
+            .collection::<Document>(WF_RUNS_COL)
+            .distinct("workflow_type", filter)
+            .await
+            .map_err(mongo_err)?;
+        let mut types: Vec<&str> = types.iter().filter_map(Bson::as_str).collect();
+        types.sort_unstable();
+        types.into_iter().map(task_id).collect()
+    }
+
+    /// One page of the history entries that fit `filter`, by their time in `field`. The
+    /// entry in the cursor is the `_id`.
+    async fn history_lines(
+        &self,
+        (mut filter, index): (Document, Document),
+        field: &str,
+        range: (Option<DateTime<Utc>>, Option<DateTime<Utc>>),
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let after = match after {
+            Some(after) => {
+                let id = ObjectId::parse_str(&after.entry).map_err(|_| {
+                    RustvelloError::Configuration {
+                        message: format!(
+                            "{:?} names no entry of this history; start again at its first page",
+                            after.entry
+                        ),
+                    }
+                })?;
+                Some((after.at, Bson::from(id)))
+            }
+            None => None,
+        };
+        filter.extend(page::part(field, range, after, order));
+        let entries = Lines {
+            collection: HISTORY_COL,
+            filter,
+            index,
+            sort: page::sorted_by(field, order),
+            most: size.and_one(),
+            ..Lines::default()
+        }
+        .read(&self.pool)
+        .await?;
+        let page = Page::of(entries, size, |entry| {
+            let id = entry.get_object_id("_id").map(ObjectId::to_hex);
+            HistoryCursor::new(page::time(entry, field), id.unwrap_or_default())
+        });
+        let items = page.items.iter().map(from_data);
+        Ok(Page {
+            items: items.collect::<RustvelloResult<_>>()?,
+            next: page.next,
+        })
     }
 
     /// Store the end of an attempt only while `runner_id` runs it.
@@ -612,36 +777,83 @@ impl StateBackendCore for MongoStateBackend {
     }
 
     async fn add_history(&self, history: &InvocationHistory) -> RustvelloResult<()> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(HISTORY_COL);
-        col.insert_one(history_document(history)?)
+        let mut entry = history_document(history)?;
+        entry.remove("written");
+        let now = doc! { "written": true };
+        // Only an update can ask for the server's time.
+        self.pool
+            .db()
+            .await?
+            .collection::<Document>(HISTORY_COL)
+            .update_one(
+                doc! { "_id": ObjectId::new() },
+                doc! { "$set": entry, "$currentDate": now },
+            )
+            .upsert(true)
             .await
             .map_err(mongo_err)?;
         Ok(())
     }
 
-    async fn get_history(
+    async fn list_history(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(HISTORY_COL);
-        let filter = doc! { "invocation_id": invocation_id.to_string() };
-        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let of_run = doc! { "invocation_id": invocation_id.as_str() };
+        let which = (of_run, indexes::history_of_run());
+        self.history_lines(which, "written", (None, None), after, size, order)
+            .await
+    }
 
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(s) = d.get_str("data") {
-                let h: InvocationHistory =
-                    serde_json::from_str(s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                result.push(h);
+    /// One read from the end of the index per run, some at once: a single statement
+    /// would load the whole history of each run.
+    async fn get_histories(
+        &self,
+        ids: &[InvocationId],
+        most: PageSize,
+    ) -> RustvelloResult<Vec<(InvocationId, Vec<InvocationHistory>)>> {
+        const AT_ONCE: usize = 16;
+        let mut found = Vec::with_capacity(ids.len());
+        for block in ids.chunks(AT_ONCE) {
+            let pages = block
+                .iter()
+                .map(|id| self.list_history(id, None, most, Order::NewestFirst));
+            let pages = try_join_all(pages).await?;
+            for (id, page) in block.iter().zip(pages) {
+                if !page.items.is_empty() {
+                    found.push((id.clone(), page.items.into_iter().rev().collect()));
+                }
             }
         }
-        Ok(result)
+        Ok(found)
+    }
+
+    async fn get_invocations(&self, ids: &[InvocationId]) -> RustvelloResult<Vec<InvocationDTO>> {
+        let ids = ids.iter().map(ToString::to_string).collect();
+        let found = self.by_ids(INV_COL, ids).await?;
+        found.iter().map(from_data).collect()
+    }
+
+    async fn get_calls(&self, ids: &[CallId]) -> RustvelloResult<Vec<CallDTO>> {
+        let ids = ids.iter().map(ToString::to_string).collect();
+        let found = self.by_ids(CALL_COL, ids).await?;
+        found.iter().map(call_from_document).collect()
+    }
+
+    async fn get_errors(
+        &self,
+        ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, TaskError)>> {
+        let ids = ids.iter().map(ToString::to_string).collect();
+        let found = self.by_ids(ERROR_COL, ids).await?;
+        found
+            .iter()
+            .filter_map(|document| Some((run_id(document), document.get_str("error").ok()?)))
+            .map(|(id, error)| Ok((id, serde_json::from_str(error).map_err(serialization)?)))
+            .collect()
     }
 
     async fn set_retry_carry(
@@ -703,15 +915,15 @@ impl StateBackendCore for MongoStateBackend {
             .await
             .map_err(mongo_err)?
             .and_then(|d| d.get_str("call_id").ok().map(ToString::to_string));
-        if let Some(call_id) = call_id {
+        if let Some(call_id) = &call_id {
             let shared = inv_col
-                .find_one(doc! { "call_id": &call_id, "_id": { "$ne": &id } })
+                .find_one(doc! { "call_id": call_id, "_id": { "$ne": &id } })
                 .await
                 .map_err(mongo_err)?
                 .is_some();
             if !shared {
                 db.collection::<mongodb::bson::Document>(CALL_COL)
-                    .delete_one(doc! { "_id": &call_id })
+                    .delete_one(doc! { "_id": call_id })
                     .await
                     .map_err(mongo_err)?;
             }
@@ -721,6 +933,19 @@ impl StateBackendCore for MongoStateBackend {
                 .delete_many(doc! { field: &id })
                 .await
                 .map_err(mongo_err)?;
+        }
+        // Another run with this call can have gone at the same moment: each saw the other.
+        if let Some(call_id) = &call_id {
+            let used = inv_col
+                .find_one(doc! { "call_id": call_id })
+                .await
+                .map_err(mongo_err)?;
+            if used.is_none() {
+                db.collection::<mongodb::bson::Document>(CALL_COL)
+                    .delete_one(doc! { "_id": call_id })
+                    .await
+                    .map_err(mongo_err)?;
+            }
         }
         Ok(rustvello_core::purge::PurgedState::default())
     }
@@ -741,7 +966,6 @@ impl StateBackendCore for MongoStateBackend {
             WF_RUNS_COL,
             WF_DATA_COL,
             APP_INFOS_COL,
-            WF_SUB_COL,
             RUNNER_CTX_COL,
         ] {
             let col = db.collection::<mongodb::bson::Document>(col_name);
@@ -754,86 +978,44 @@ impl StateBackendCore for MongoStateBackend {
 
 #[async_trait]
 impl StateBackendQuery for MongoStateBackend {
-    async fn get_workflow_invocations(
+    async fn list_related(
         &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(INV_COL);
-        let filter = doc! { "workflow_id": workflow_id.to_string() };
-        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
-
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(id) = d.get_str("_id") {
-                result.push(InvocationId::from_string(id.to_string()));
-            }
-        }
-        Ok(result)
+        of: &RunsOf,
+        after: Option<&RunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationDTO, RunCursor>> {
+        let order = Order::NewestFirst;
+        let after = after.map(|after| (after.submitted, after.id.as_str().into()));
+        let mut lines = related_runs(of);
+        let part = page::part("created_at", (None, None), after, order);
+        lines.filter.extend(part);
+        lines.sort = page::sorted_by("created_at", order);
+        lines.fields = Document::new();
+        lines.most = size.and_one();
+        let runs = lines.read(&self.pool).await?;
+        let page = Page::of(runs, size, |run| {
+            RunCursor::new(page::time(run, "created_at"), run_id(run))
+        });
+        let items = page.items.iter().map(from_data);
+        Ok(Page {
+            items: items.collect::<RustvelloResult<_>>()?,
+            next: page.next,
+        })
     }
 
-    async fn get_workflow_invocations_page(
-        &self,
-        workflow_id: &InvocationId,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<(Vec<InvocationId>, usize)> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(INV_COL);
-        let filter = doc! { "workflow_id": workflow_id.to_string() };
-        let total = col
-            .count_documents(filter.clone())
-            .await
-            .map_err(mongo_err)?;
-        if limit == 0 {
-            return Ok((Vec::new(), total as usize));
-        }
-        let mut cursor = col
-            .find(filter)
-            .sort(doc! { "_id": 1 })
-            .projection(doc! { "_id": 1 })
-            .skip(offset as u64)
-            .limit(i64::try_from(limit).unwrap_or(i64::MAX))
-            .await
-            .map_err(mongo_err)?;
-        let mut ids = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(item) = StreamExt::next(&mut cursor).await {
-            let item = item.map_err(mongo_err)?;
-            if let Ok(id) = item.get_str("_id") {
-                ids.push(InvocationId::from_string(id.to_owned()));
-            }
-        }
-        Ok((ids, total as usize))
-    }
-
-    async fn get_child_invocations(
-        &self,
-        parent_invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(INV_COL);
-        let filter = doc! { "parent_invocation_id": parent_invocation_id.to_string() };
-        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
-
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(id) = d.get_str("_id") {
-                result.push(InvocationId::from_string(id.to_string()));
-            }
-        }
-        Ok(result)
+    async fn count_related(&self, of: &RunsOf, most: u64) -> RustvelloResult<Count> {
+        let Lines { filter, index, .. } = related_runs(of);
+        page::count(&self.pool, INV_COL, filter, index, most).await
     }
 
     async fn store_workflow_run(&self, workflow: &WorkflowIdentity) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(WF_RUNS_COL);
         let filter = doc! { "_id": workflow.workflow_id.as_str() };
-        let update = doc! { "$set": workflow_run_fields(workflow) };
+        let update = doc! {
+            "$set": workflow_run_fields(workflow),
+            "$setOnInsert": { "started_at": date(Utc::now()) },
+        };
         col.update_one(filter, update)
             .upsert(true)
             .await
@@ -841,106 +1023,45 @@ impl StateBackendQuery for MongoStateBackend {
         Ok(())
     }
 
-    async fn get_all_workflow_types(&self) -> RustvelloResult<Vec<TaskId>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(WF_RUNS_COL);
-        let mut cursor = col.find(doc! {}).await.map_err(mongo_err)?;
-        let mut types = std::collections::HashSet::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(t) = d.get_str("workflow_type") {
-                types.insert(t.to_string());
-            }
-        }
-        types
-            .into_iter()
-            .map(|s| {
-                s.parse::<TaskId>().map_err(|e| {
-                    RustvelloError::state_backend(format!("invalid task_id in database: {e}"))
-                })
+    async fn workflow_types(
+        &self,
+        after: Option<&TaskId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TaskId, TaskId>> {
+        let types = self.types_after(after).await?;
+        Ok(Page::of(types, size, TaskId::clone))
+    }
+
+    async fn list_workflow_runs(
+        &self,
+        workflow_type: &TaskId,
+        after: Option<&WorkflowRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<WorkflowRun, WorkflowRunCursor>> {
+        let order = Order::NewestFirst;
+        let after = after.map(|after| (after.started, after.id.as_str().into()));
+        let mut lines = workflow_runs(workflow_type);
+        let part = page::part("started_at", (None, None), after, order);
+        lines.filter.extend(part);
+        lines.most = size.and_one();
+        let runs = lines.read(&self.pool).await?;
+        let runs = runs.iter().map(|run| {
+            Ok(WorkflowRun {
+                workflow: workflow_run(run)?,
+                started: page::time(run, "started_at"),
             })
-            .collect()
+        });
+        let runs = runs.collect::<RustvelloResult<Vec<_>>>()?;
+        Ok(Page::of(runs, size, WorkflowRun::cursor))
     }
 
-    async fn get_workflow_runs(
+    async fn count_runs_of_type(
         &self,
         workflow_type: &TaskId,
-    ) -> RustvelloResult<Vec<WorkflowIdentity>> {
-        self.get_workflow_runs_paginated(workflow_type, usize::MAX, 0)
-            .await
-    }
-
-    async fn get_workflow_run_offset(
-        &self,
-        workflow_type: &TaskId,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Option<usize>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(WF_RUNS_COL);
-        let filter =
-            doc! { "workflow_type": workflow_type.to_string(), "_id": workflow_id.to_string() };
-        if col.count_documents(filter).await.map_err(mongo_err)? == 0 {
-            return Ok(None);
-        }
-        let filter = doc! { "workflow_type": workflow_type.to_string(), "_id": { "$gt": workflow_id.to_string() } };
-        Ok(Some(
-            col.count_documents(filter).await.map_err(mongo_err)? as usize
-        ))
-    }
-
-    async fn count_workflow_runs(&self, workflow_type: &TaskId) -> RustvelloResult<usize> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(WF_RUNS_COL);
-        let filter = doc! { "workflow_type": workflow_type.to_string() };
-        Ok(col.count_documents(filter).await.map_err(mongo_err)? as usize)
-    }
-
-    async fn get_workflow_runs_paginated(
-        &self,
-        workflow_type: &TaskId,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<WorkflowIdentity>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(WF_RUNS_COL);
-        let filter = doc! { "workflow_type": workflow_type.to_string() };
-        let mut cursor = col
-            .find(filter)
-            .sort(doc! { "_id": -1 })
-            .skip(offset as u64)
-            .limit(i64::try_from(limit).unwrap_or(i64::MAX))
-            .await
-            .map_err(mongo_err)?;
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            let wf_id = d
-                .get_str("_id")
-                .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-            let wf_type = d
-                .get_str("workflow_type")
-                .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-            let parent_id = d
-                .get_str("parent_workflow_id")
-                .ok()
-                .map(std::string::ToString::to_string);
-            let depth = d.get_i32("depth").unwrap_or(0);
-            let task_id = wf_type.parse::<TaskId>().map_err(|e| {
-                RustvelloError::state_backend(format!("invalid workflow task_id in database: {e}"))
-            })?;
-            result.push(WorkflowIdentity {
-                workflow_id: InvocationId::from_string(wf_id.to_string()),
-                workflow_type: task_id,
-                parent_id: parent_id.map(InvocationId::from_string),
-                depth: u32::try_from(depth).unwrap_or(0),
-            });
-        }
-        Ok(result)
+        most: u64,
+    ) -> RustvelloResult<Count> {
+        let Lines { filter, index, .. } = workflow_runs(workflow_type);
+        page::count(&self.pool, WF_RUNS_COL, filter, index, most).await
     }
 
     async fn set_workflow_data(
@@ -1039,74 +1160,6 @@ impl StateBackendQuery for MongoStateBackend {
         }
         Ok(result)
     }
-
-    async fn store_workflow_sub_invocation(
-        &self,
-        workflow_id: &InvocationId,
-        sub_inv_id: &InvocationId,
-    ) -> RustvelloResult<()> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(WF_SUB_COL);
-        let doc_id = format!("{}:{}", workflow_id.as_str(), sub_inv_id.as_str());
-        let filter = doc! { "_id": &doc_id };
-        let update = doc! { "$set": {
-            "workflow_id": workflow_id.as_str(),
-            "sub_invocation_id": sub_inv_id.as_str(),
-        }};
-        col.update_one(filter, update)
-            .upsert(true)
-            .await
-            .map_err(mongo_err)?;
-        Ok(())
-    }
-
-    async fn get_workflow_sub_invocations(
-        &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(WF_SUB_COL);
-        let filter = doc! { "workflow_id": workflow_id.as_str() };
-        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(id) = d.get_str("sub_invocation_id") {
-                result.push(InvocationId::from_string(id.to_string()));
-            }
-        }
-        Ok(result)
-    }
-
-    async fn get_all_workflow_runs(&self) -> RustvelloResult<Vec<WorkflowIdentity>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(WF_RUNS_COL);
-        let mut cursor = col.find(doc! {}).await.map_err(mongo_err)?;
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            let wf_id = d.get_str("_id").unwrap_or_default().to_string();
-            let wf_type_str = d.get_str("workflow_type").unwrap_or_default();
-            let task_id = wf_type_str.parse::<TaskId>().map_err(|e| {
-                RustvelloError::state_backend(format!("invalid workflow task_id in database: {e}"))
-            })?;
-            let parent_id = d
-                .get_str("parent_workflow_id")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| InvocationId::from_string(s.to_string()));
-            let depth = u32::try_from(d.get_i32("depth").unwrap_or(0)).unwrap_or(0);
-            result.push(WorkflowIdentity {
-                workflow_id: InvocationId::from_string(wf_id),
-                workflow_type: task_id,
-                parent_id,
-                depth,
-            });
-        }
-        Ok(result)
-    }
 }
 
 #[async_trait]
@@ -1130,73 +1183,103 @@ impl StateBackendRunner for MongoStateBackend {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(RUNNER_CTX_COL);
         let filter = doc! { "_id": runner_id };
-        let result = col.find_one(filter).await.map_err(mongo_err)?;
-        match result {
-            Some(d) => {
-                let s = d
-                    .get_str("data")
-                    .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-                let ctx: StoredRunnerContext =
-                    serde_json::from_str(s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                Ok(Some(ctx))
-            }
-            None => Ok(None),
-        }
+        let context = col.find_one(filter).await.map_err(mongo_err)?;
+        context.as_ref().map(from_data).transpose()
     }
 
-    async fn get_runner_contexts_by_parent(
+    async fn get_runner_contexts(
         &self,
-        parent_runner_id: &str,
+        runner_ids: &[String],
     ) -> RustvelloResult<Vec<StoredRunnerContext>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(RUNNER_CTX_COL);
-        let filter = doc! { "parent_runner_id": parent_runner_id };
-        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(s) = d.get_str("data") {
-                let ctx: StoredRunnerContext =
-                    serde_json::from_str(s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                result.push(ctx);
-            }
-        }
-        Ok(result)
+        let found = self.by_ids(RUNNER_CTX_COL, runner_ids.to_vec()).await?;
+        found.iter().map(from_data).collect()
     }
 
-    async fn get_invocation_ids_by_runner(
+    async fn list_runner_contexts(
+        &self,
+        filter: &RunnerFilter,
+        after: Option<&RunnerId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<StoredRunnerContext, RunnerId>> {
+        let mut ids = Document::new();
+        if let Some(prefix) = &filter.id_prefix {
+            // The last letter there is, and no id has it.
+            let end = format!("{prefix}\u{10FFFF}");
+            ids.insert("$gte", prefix.as_str());
+            ids.insert("$lt", end);
+        }
+        if let Some(after) = after {
+            ids.insert("$gt", after.as_str());
+        }
+        let mut wanted = Document::new();
+        if !ids.is_empty() {
+            wanted.insert("_id", ids);
+        }
+        let mut index = indexes::by_id();
+        if let Some(parent) = &filter.parent {
+            wanted.insert("parent_runner_id", parent.as_str());
+            index = indexes::contexts_of_parent();
+        }
+        let contexts = Lines {
+            collection: RUNNER_CTX_COL,
+            filter: wanted,
+            index,
+            sort: indexes::by_id(),
+            most: size.and_one(),
+            ..Lines::default()
+        }
+        .read(&self.pool)
+        .await?;
+        let page = Page::of(contexts, size, |last| RunnerId::from_string(id_of(last)));
+        let items = page.items.iter().map(from_data);
+        Ok(Page {
+            items: items.collect::<RustvelloResult<_>>()?,
+            next: page.next,
+        })
+    }
+
+    async fn list_attempts(
         &self,
         runner_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(HISTORY_COL);
-        let filter = doc! { "runner_id": runner_id };
-        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
-        let mut seen = std::collections::HashSet::new();
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(inv_id) = d.get_str("invocation_id") {
-                if seen.insert(inv_id.to_string()) {
-                    result.push(InvocationId::from_string(inv_id.to_string()));
-                }
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let which = (attempts(runner_id), indexes::history_of_runner());
+        let order = Order::NewestFirst;
+        self.history_lines(which, "timestamp", (None, None), after, size, order)
+            .await
+    }
+
+    /// The index alone answers for the entries that have their status.
+    async fn count_attempts(&self, runner_id: &str, most: u64) -> RustvelloResult<Count> {
+        let mut began = attempts(runner_id);
+        began.remove("data");
+        began.insert("status", InvocationStatus::Running.to_string());
+        let mut older = attempts(runner_id);
+        older.insert("status", Bson::Null);
+        let mut found = 0;
+        for filter in [began, older] {
+            let index = indexes::history_of_runner();
+            let more = page::count(&self.pool, HISTORY_COL, filter, index, most - found).await?;
+            found += more.number();
+            if let Count::AtLeast(_) = more {
+                return Ok(Count::AtLeast(most));
             }
         }
-        let iter = result.into_iter().skip(offset);
-        let ids: Vec<InvocationId> = if limit > 0 {
-            iter.take(limit).collect()
-        } else {
-            iter.collect()
-        };
-        Ok(ids)
+        Ok(Count::Exact(found))
+    }
+
+    async fn history_page(
+        &self,
+        range: TimeRange,
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let which = (Document::new(), indexes::history_by_time());
+        let range = (Some(range.start), Some(range.end));
+        self.history_lines(which, "timestamp", range, after, size, order)
+            .await
     }
 
     async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()> {
@@ -1216,84 +1299,6 @@ impl StateBackendRunner for MongoStateBackend {
             .await
             .map_err(mongo_err)?
             .is_some())
-    }
-
-    async fn count_invocations_by_runner(&self, runner_id: &str) -> RustvelloResult<usize> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(HISTORY_COL);
-        let filter = doc! { "runner_id": runner_id };
-        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
-        let mut seen = std::collections::HashSet::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(inv_id) = d.get_str("invocation_id") {
-                seen.insert(inv_id.to_string());
-            }
-        }
-        Ok(seen.len())
-    }
-
-    async fn get_history_in_timerange(
-        &self,
-        start: chrono::DateTime<chrono::Utc>,
-        end: chrono::DateTime<chrono::Utc>,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(HISTORY_COL);
-        let start_bson = mongodb::bson::DateTime::from_millis(start.timestamp_millis());
-        let end_bson = mongodb::bson::DateTime::from_millis(end.timestamp_millis());
-        let filter = doc! {
-            "timestamp": { "$gte": start_bson, "$lte": end_bson }
-        };
-        let opts = mongodb::options::FindOptions::builder()
-            .sort(doc! { "timestamp": 1 })
-            .skip(Some(offset as u64))
-            .limit(if limit > 0 { Some(limit as i64) } else { None })
-            .build();
-        let mut cursor = col
-            .find(filter)
-            .with_options(opts)
-            .await
-            .map_err(mongo_err)?;
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(s) = d.get_str("data") {
-                let h: InvocationHistory =
-                    serde_json::from_str(s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                result.push(h);
-            }
-        }
-        Ok(result)
-    }
-
-    async fn get_matching_runner_contexts(
-        &self,
-        partial_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(RUNNER_CTX_COL);
-        let filter = doc! { "_id": { "$regex": partial_id } };
-        let mut cursor = col.find(filter).await.map_err(mongo_err)?;
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(s) = d.get_str("data") {
-                let ctx: StoredRunnerContext =
-                    serde_json::from_str(s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                result.push(ctx);
-            }
-        }
-        Ok(result)
     }
 }
 
@@ -1323,6 +1328,23 @@ mod tests {
         assert_eq!(back.call_id, call.call_id);
         assert_eq!(back.task_id, call.task_id);
         assert_eq!(back.serialized_arguments, call.serialized_arguments);
+    }
+
+    /// The only sign of an attempt in the history of an older version.
+    #[test]
+    fn the_beginning_of_an_attempt_shows_in_the_stored_text() {
+        let entry = |status| {
+            let runner = Some(RunnerId::from_string("runner"));
+            let record = InvocationStatusRecord::new(status, runner);
+            let entry = InvocationHistory::new(InvocationId::new(), record, None);
+            history_document(&entry).unwrap()
+        };
+        let began = BEGAN.replace('\\', "");
+        let running = entry(InvocationStatus::Running);
+        assert!(running.get_str("data").unwrap().contains(&began));
+        assert_eq!(running.get_str("status").unwrap(), "RUNNING");
+        let success = entry(InvocationStatus::Success);
+        assert!(!success.get_str("data").unwrap().contains(&began));
     }
 
     #[test]

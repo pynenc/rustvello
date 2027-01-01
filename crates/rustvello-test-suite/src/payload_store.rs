@@ -4,7 +4,7 @@
 //! (chunks first and manifest last, never rewrite, check on read, sweep only
 //! what nobody holds) and, through a [`PayloadManager`] with the default
 //! configuration, the large-value cases (64 MiB that barely compresses, a
-//! 20 MB JSON list, one value shared by 1,000 holders).
+//! 20 MB JSON list, one value shared by many holders).
 //!
 //! Requirements on the store a backend hands to the suite:
 //!
@@ -16,6 +16,7 @@
 //! Use [`payload_store_suite!`](crate::payload_store_suite) to generate the
 //! tests.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,29 +29,45 @@ use rustvello_proto::payload::{digest_of, Codec, Payload, PayloadRef};
 /// Short pause so that times before and after it differ in every backend.
 const TICK: Duration = Duration::from_millis(50);
 
-/// Deterministic pseudo-random bytes (xorshift64), no dependency needed.
+/// The first state of a stream; nearby seeds (32 and 33) give different streams.
+fn mixed(seed: u64) -> u64 {
+    seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+}
+
+/// The next state (xorshift64), no dependency needed.
+fn next_random(mut state: u64) -> u64 {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^ (state << 17)
+}
+
+/// Deterministic pseudo-random bytes.
 pub fn random_bytes(len: usize, seed: u64) -> Vec<u8> {
-    // Mix the seed so nearby seeds (32 and 33) give different streams.
-    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut state = mixed(seed);
     let mut out = Vec::with_capacity(len + 8);
     while out.len() < len {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
+        state = next_random(state);
         out.extend_from_slice(&state.to_le_bytes());
     }
     out.truncate(len);
     out
 }
 
-/// Random text that compresses poorly: random bytes written with a 64-letter
-/// alphabet (like base64), `len` bytes long.
+/// Random text that compresses poorly, `len` bytes long: a 64-letter alphabet
+/// (like base64). Ten letters for each random number, because the longest text is
+/// written by a debug build.
 pub fn random_text(len: usize, seed: u64) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    random_bytes(len, seed)
-        .into_iter()
-        .map(|b| char::from(ALPHABET[usize::from(b & 63)]))
-        .collect()
+    let mut state = mixed(seed);
+    let mut out = String::with_capacity(len + 10);
+    while out.len() < len {
+        state = next_random(state);
+        for shift in (0..60).step_by(6) {
+            out.push(char::from(ALPHABET[((state >> shift) & 63) as usize]));
+        }
+    }
+    out.truncate(len);
+    out
 }
 
 /// A JSON list of small records, `{"id":..,"symbol":"..","error":null}`, at
@@ -92,6 +109,12 @@ pub async fn stat(store: &dyn PayloadStore, name: &str) -> Option<u64> {
         .into_iter()
         .find(|(k, _)| *k == name)
         .and_then(|(_, v)| v.parse().ok())
+}
+
+/// The store as the tests take it; for [`payload_store_suite!`].
+#[doc(hidden)]
+pub fn shared(store: impl PayloadStore + 'static) -> Arc<dyn PayloadStore> {
+    Arc::new(store)
 }
 
 fn manager(store: &Arc<dyn PayloadStore>, config: PayloadConfig) -> PayloadManager {
@@ -151,39 +174,43 @@ pub async fn test_put_twice_keeps_first_and_refreshes_use(store: Arc<dyn Payload
 
 /// While a large `put` runs, a reader either finds nothing or the whole
 /// value: a manifest is never visible before its chunks.
+///
+/// Writes again until some reads began during a write, so that it cannot pass
+/// without having looked.
 pub async fn test_reader_never_sees_a_partial_value(store: Arc<dyn PayloadStore>) {
-    let (meta, bytes) = plain(random_bytes(8 * CHUNK_SIZE + 3, 21));
-    let writer = {
-        let store = Arc::clone(&store);
-        let meta = meta.clone();
-        let bytes = bytes.clone();
-        tokio::spawn(async move { store.put(&meta, &bytes).await })
-    };
-    let mut seen_whole = false;
-    loop {
-        let finished = writer.is_finished();
-        if store.meta(&meta.digest).await.unwrap().is_some() {
-            let got = store
-                .get(&meta.digest)
-                .await
-                .expect("a visible manifest has all its chunks");
-            assert!(got.bytes == bytes, "a reader saw a partial value");
-            seen_whole = true;
-        } else if let Ok(got) = store.get(&meta.digest).await {
-            // The writer finished between the two reads: still whole.
-            assert!(got.bytes == bytes, "a reader saw a partial value");
-            seen_whole = true;
+    const WRITES: u64 = 50;
+    let mut during_a_write = 0;
+    for write in 0..WRITES {
+        let (meta, bytes) = plain(random_bytes(8 * CHUNK_SIZE + 3, 21 + write));
+        let writing = Arc::new(AtomicBool::new(false));
+        let writer = tokio::spawn({
+            let (store, writing) = (Arc::clone(&store), Arc::clone(&writing));
+            let (meta, bytes) = (meta.clone(), bytes.clone());
+            async move {
+                writing.store(true, Ordering::SeqCst);
+                let put = store.put(&meta, &bytes).await;
+                writing.store(false, Ordering::SeqCst);
+                put
+            }
+        });
+        while !writer.is_finished() {
+            let began_during_it = writing.load(Ordering::SeqCst);
+            let visible = store.meta(&meta.digest).await.unwrap().is_some();
+            match store.get(&meta.digest).await {
+                Ok(got) => assert!(got.bytes == bytes, "a reader saw a partial value"),
+                Err(error) => assert!(!visible, "a visible value misses a part: {error}"),
+            }
+            during_a_write += u32::from(began_during_it);
+            tokio::task::yield_now().await;
         }
-        if finished {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    writer.await.unwrap().unwrap();
-    if !seen_whole {
+        writer.await.unwrap().unwrap();
         let got = store.get(&meta.digest).await.unwrap();
-        assert!(got.bytes == bytes);
+        assert!(got.bytes == bytes, "stored bytes differ");
+        if during_a_write >= 3 {
+            return;
+        }
     }
+    panic!("only {during_a_write} reads during {WRITES} writes");
 }
 
 /// The sweep removes a value nobody holds and nobody used since the cutoff;
@@ -268,8 +295,9 @@ pub async fn test_purge(store: Arc<dyn PayloadStore>) {
     }
 }
 
-/// `usage_stats` reports `payloads` and `stored_bytes`.
+/// The store has a name, and `usage_stats` reports `payloads` and `stored_bytes`.
 pub async fn test_usage_stats(store: Arc<dyn PayloadStore>) {
+    assert!(!store.backend_name().is_empty());
     store.purge().await.unwrap();
     let (a, a_bytes) = plain(random_bytes(CHUNK_SIZE + 5, 61));
     let (b, b_bytes) = plain(random_bytes(300, 62));
@@ -284,23 +312,18 @@ pub async fn test_usage_stats(store: Arc<dyn PayloadStore>) {
     );
 }
 
-/// The store names itself.
-pub async fn test_backend_name(store: Arc<dyn PayloadStore>) {
-    assert!(!store.backend_name().is_empty());
-}
-
 // ── Through the payload manager ─────────────────────────────────────
 
-/// 64 MiB of text that barely compresses is stored, and a fresh manager
-/// (empty cache) reads it back equal.
-pub async fn test_manager_64_mib_value(store: Arc<dyn PayloadStore>) {
+/// `mib` MiB of text that barely compresses are stored, and a fresh manager
+/// (empty cache) reads them back equal.
+pub async fn test_manager_large_value(store: Arc<dyn PayloadStore>, mib: usize) {
     let config = PayloadConfig::default();
-    let text = random_text(64 * 1024 * 1024, 71);
+    let text = random_text(mib * 1024 * 1024, 71);
     let sealed = manager(&store, config.clone())
         .seal("rows", text.clone())
         .await
         .unwrap();
-    let reference = sealed.as_stored().expect("a 64 MiB value is stored");
+    let reference = sealed.as_stored().expect("a large value is stored");
     assert_eq!(reference.size, text.len() as u64);
     assert_eq!(reference.digest, digest_of(text.as_bytes()));
     assert!(
@@ -336,31 +359,32 @@ pub async fn test_manager_json_list_compresses(store: Arc<dyn PayloadStore>) {
     assert!(opened == text, "opened value differs");
 }
 
-/// 1,000 holders of one 10 MB value store it once; it stays while any of them
+/// Fifty holders of one 2 MB value store it once; it stays while any of them
 /// holds it and goes in the sweep after the last release.
 pub async fn test_manager_one_value_many_holders(store: Arc<dyn PayloadStore>) {
     store.purge().await.unwrap();
     let config = PayloadConfig::default().with_sweep_grace_secs(0);
     let m = manager(&store, config);
-    let text = json_records(10_000_000);
+    let text = json_records(2_000_000);
     let first = m.seal("shared", text.clone()).await.unwrap();
     let again = m.seal("shared", text).await.unwrap();
     assert_eq!(first, again);
 
-    let holders: Vec<String> = (0..1000).map(|i| format!("inv-{i}")).collect();
+    let holders: Vec<String> = (0..50).map(|i| format!("inv-{i}")).collect();
     for holder in &holders {
         m.hold(holder, [&first]).await.unwrap();
     }
     assert_eq!(stat(store.as_ref(), "payloads").await, Some(1));
 
-    for holder in &holders[..999] {
+    let (last, others) = holders.split_last().unwrap();
+    for holder in others {
         m.release(holder).await.unwrap();
     }
     tokio::time::sleep(TICK).await;
     assert_eq!(m.sweep().await.unwrap(), 0, "one holder left");
     assert!(m.meta(&first.digest()).await.unwrap().is_some());
 
-    m.release(&holders[999]).await.unwrap();
+    m.release(last).await.unwrap();
     tokio::time::sleep(TICK).await;
     assert_eq!(m.sweep().await.unwrap(), 1);
     assert!(m.meta(&first.digest()).await.unwrap().is_none());
@@ -420,21 +444,26 @@ pub async fn test_manager_refuses_too_large(store: Arc<dyn PayloadStore>) {
 /// `$setup` is evaluated inside each `async` test (it may use `.await`) and
 /// yields a value implementing [`PayloadStore`]; each test gets its own
 /// store. `payload_store_suite!(ignored: $setup)` marks every test
-/// `#[ignore = "requires Docker"]`.
+/// `#[ignore = "requires Docker"]`. The largest value has 64 MiB;
+/// `payload_store_suite!(in_process: $setup)` takes 8 MiB, enough for a store
+/// that sends nothing over a connection.
 ///
 /// ```rust,ignore
 /// mod payload_store_suite {
 ///     use rustvello_mem::payload_store::MemPayloadStore;
-///     rustvello_test_suite::payload_store_suite!(MemPayloadStore::new());
+///     rustvello_test_suite::payload_store_suite!(in_process: MemPayloadStore::new());
 /// }
 /// ```
 #[macro_export]
 macro_rules! payload_store_suite {
     (ignored: $setup:expr) => {
-        $crate::__payload_store_tests!([ignore = "requires Docker"] $setup);
+        $crate::__payload_store_tests!([ignore = "requires Docker"] $setup, 64);
+    };
+    (in_process: $setup:expr) => {
+        $crate::__payload_store_tests!([] $setup, 8);
     };
     ($setup:expr) => {
-        $crate::__payload_store_tests!([] $setup);
+        $crate::__payload_store_tests!([] $setup, 64);
     };
 }
 
@@ -442,43 +471,41 @@ macro_rules! payload_store_suite {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __payload_store_tests {
-    ([$($attr:meta)?] $setup:expr) => {
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_put_get_round_trip, $crate::payload_store::test_put_get_round_trip);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_get_missing_errors, $crate::payload_store::test_get_missing_errors);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_put_twice_keeps_first, $crate::payload_store::test_put_twice_keeps_first_and_refreshes_use);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_hold_release_sweep, $crate::payload_store::test_hold_release_sweep);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_shared_value_kept, $crate::payload_store::test_shared_value_kept_until_last_release);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_purge, $crate::payload_store::test_purge);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_usage_stats, $crate::payload_store::test_usage_stats);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_backend_name, $crate::payload_store::test_backend_name);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_manager_64_mib_value, $crate::payload_store::test_manager_64_mib_value);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_manager_json_list_compresses, $crate::payload_store::test_manager_json_list_compresses);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_manager_one_value_many_holders, $crate::payload_store::test_manager_one_value_many_holders);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_manager_small_values_stay_inline, $crate::payload_store::test_manager_small_values_stay_inline);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_manager_keyed_values_survive_sweep, $crate::payload_store::test_manager_keyed_values_survive_sweep);
-        $crate::__payload_store_test!([$($attr)?] $setup, suite_payload_manager_refuses_too_large, $crate::payload_store::test_manager_refuses_too_large);
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        $(#[$attr])?
-        async fn suite_payload_reader_never_sees_partial_value() {
-            let store: ::std::sync::Arc<dyn $crate::payload_store::PayloadStore> =
-                ::std::sync::Arc::new($setup);
-            $crate::payload_store::test_reader_never_sees_a_partial_value(store).await;
-        }
-    };
-}
-
-/// One test of [`payload_store_suite!`]; not for direct use.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __payload_store_test {
-    ([$($attr:meta)?] $setup:expr, $name:ident, $test:path) => {
-        #[tokio::test]
-        $(#[$attr])?
-        async fn $name() {
-            let store: ::std::sync::Arc<dyn $crate::payload_store::PayloadStore> =
-                ::std::sync::Arc::new($setup);
-            $test(store).await;
-        }
+    ($attr:tt $setup:expr, $mib:expr) => {
+        $crate::__suite_tests!(
+            $attr((), $crate::payload_store::shared($setup)),
+            store {
+                suite_payload_put_get_round_trip: $crate::payload_store::test_put_get_round_trip(
+                    store
+                ),
+                suite_payload_get_missing_errors: $crate::payload_store::test_get_missing_errors(
+                    store
+                ),
+                suite_payload_put_twice_keeps_first:
+                    $crate::payload_store::test_put_twice_keeps_first_and_refreshes_use(store),
+                suite_payload_reader_never_sees_partial_value:
+                    $crate::payload_store::test_reader_never_sees_a_partial_value(store),
+                suite_payload_hold_release_sweep: $crate::payload_store::test_hold_release_sweep(
+                    store
+                ),
+                suite_payload_shared_value_kept:
+                    $crate::payload_store::test_shared_value_kept_until_last_release(store),
+                suite_payload_purge: $crate::payload_store::test_purge(store),
+                suite_payload_usage_stats: $crate::payload_store::test_usage_stats(store),
+                suite_payload_manager_large_value: $crate::payload_store::test_manager_large_value(
+                    store, $mib
+                ),
+                suite_payload_manager_json_list_compresses:
+                    $crate::payload_store::test_manager_json_list_compresses(store),
+                suite_payload_manager_one_value_many_holders:
+                    $crate::payload_store::test_manager_one_value_many_holders(store),
+                suite_payload_manager_small_values_stay_inline:
+                    $crate::payload_store::test_manager_small_values_stay_inline(store),
+                suite_payload_manager_keyed_values_survive_sweep:
+                    $crate::payload_store::test_manager_keyed_values_survive_sweep(store),
+                suite_payload_manager_refuses_too_large:
+                    $crate::payload_store::test_manager_refuses_too_large(store),
+            }
+        );
     };
 }

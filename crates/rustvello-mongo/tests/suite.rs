@@ -20,20 +20,25 @@ use rustvello_core::guarantees::{MONGODB, MONGODB_STANDALONE};
 use rustvello_core::orchestrator::OrchestratorStatus as _;
 use rustvello_core::payload::{PayloadStore, StoredPayload};
 use rustvello_mongo::prelude::*;
-use rustvello_proto::identifiers::RunnerId;
 use rustvello_proto::payload::PayloadRef;
 use rustvello_test_suite::lifecycle::BackendTriple;
 use rustvello_test_suite::purge::PurgeBackends;
 use testcontainers::{runners::AsyncRunner, ImageExt};
 use testcontainers_modules::mongo::Mongo;
 
-/// Keeps a started container alive; `None` when reusing a server.
-type Guard = Option<testcontainers::ContainerAsync<Mongo>>;
+use databases::TestDatabase;
+
+#[path = "common/databases.rs"]
+mod databases;
+
+/// A started container; `None` when the server is shared.
+type Container = Option<testcontainers::ContainerAsync<Mongo>>;
+
+/// Keeps the databases of a test from other tests, and its container alive.
+type Guard = (Vec<TestDatabase>, Container);
 
 /// The server named by `RUSTVELLO_MONGODB_URI`, or a freshly started container.
-/// Every pool below has a unique app id, so tests sharing one server stay
-/// isolated in separate databases.
-async fn mongo_server() -> (Guard, String) {
+async fn mongo_server() -> (Container, String) {
     if let Ok(uri) = std::env::var("RUSTVELLO_MONGODB_URI") {
         return (None, uri);
     }
@@ -43,19 +48,19 @@ async fn mongo_server() -> (Guard, String) {
     (Some(container), format!("mongodb://{host}:{port}/"))
 }
 
-/// Connected as an application does it, so that transactions are used when the
-/// server has them.
-async fn connect(uri: &str) -> Arc<MongoPool> {
-    let app_id = RunnerId::new().to_string();
-    let pool = Arc::new(MongoPool::new(uri, "suite", &app_id));
+/// A database that no other test uses now. The pool is connected as an application
+/// does it, so that transactions are used when the server has them.
+async fn connect(uri: &str) -> (TestDatabase, Arc<MongoPool>) {
+    let database = TestDatabase::lease(uri).await;
+    let pool = MongoPool::with_exact_database(uri, &database.name, None);
     pool.connect().await.unwrap();
-    pool
+    (database, Arc::new(pool))
 }
 
 async fn mongo_pool() -> (Guard, Arc<MongoPool>) {
     let (container, uri) = mongo_server().await;
-    let pool = connect(&uri).await;
-    (container, pool)
+    let (database, pool) = connect(&uri).await;
+    ((vec![database], container), pool)
 }
 
 async fn make_broker() -> (Guard, MongoBroker) {
@@ -173,9 +178,20 @@ mod waited_delivery_suite {
     rustvello_test_suite::waited_delivery_suite!(ignored: make_broker().await);
 }
 
+/// This broker does not pick the next run itself, and says so.
+mod next_delivery_suite {
+    use super::*;
+    rustvello_test_suite::next_delivery_suite!(ignored: make_triple().await);
+}
+
 mod orchestrator_suite {
     use super::*;
     rustvello_test_suite::async_orchestrator_suite!(make_orchestrator());
+}
+
+mod waiting_suite {
+    use super::*;
+    rustvello_test_suite::waiting_suite!(ignored: make_orchestrator().await);
 }
 
 mod state_backend_suite {
@@ -204,7 +220,7 @@ mod concurrency_suite {
 }
 
 /// The store beside another queue. The publication of a replica set runs its suite
-/// in `src/acceptance/rate.rs`.
+/// in `src/acceptance/suites.rs`.
 mod rate_suite {
     use super::*;
     rustvello_test_suite::rate_store_suite!(ignored: make_triple().await);
@@ -221,7 +237,7 @@ mod lifecycle_suite {
     rustvello_test_suite::async_lifecycle_suite!(make_triple());
 }
 
-/// Create two full backend sets with different app_ids sharing the same server.
+/// Two full backend sets with a database each on the same server.
 async fn make_isolation_pair() -> (
     Guard,
     MongoBroker,
@@ -236,10 +252,10 @@ async fn make_isolation_pair() -> (
     MongoPayloadStore,
 ) {
     let (container, uri) = mongo_server().await;
-    let pool_a = connect(&uri).await;
-    let pool_b = connect(&uri).await;
+    let (database_a, pool_a) = connect(&uri).await;
+    let (database_b, pool_b) = connect(&uri).await;
     (
-        container,
+        (vec![database_a, database_b], container),
         MongoBroker::new(Arc::clone(&pool_a)),
         MongoBroker::new(Arc::clone(&pool_b)),
         MongoOrchestrator::new(Arc::clone(&pool_a)),
@@ -258,6 +274,16 @@ mod isolation_suite {
     rustvello_test_suite::async_isolation_suite!(make_isolation_pair());
 }
 
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn declared_guarantees_match_ports() {
+    let (_container, pool) = mongo_pool().await;
+    rustvello_test_suite::trigger::test_declared_guarantees(
+        &MongoOrchestrator::new(Arc::clone(&pool)),
+        &MongoTriggerStore::new(pool),
+    );
+}
+
 /// The server decides, and the matrix row, the publication and the pool agree.
 /// Fails if a standalone server is taken for one with transactions: the driver
 /// itself says that it has them.
@@ -272,7 +298,7 @@ async fn the_server_decides_what_is_promised() {
         .await
         .unwrap();
     let replica_set = hello.contains_key("setName");
-    let pool = connect(&uri).await;
+    let (_database, pool) = connect(&uri).await;
     let orchestrator = MongoOrchestrator::new(Arc::clone(&pool));
     assert_eq!(pool.transactions(), replica_set);
     assert_eq!(orchestrator.runtime_publication().is_some(), replica_set);

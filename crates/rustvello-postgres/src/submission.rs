@@ -11,14 +11,17 @@ use chrono::{DateTime, Utc};
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::publication::{SubmissionPublication, MAX_SUBMIT_BLOCK};
 use rustvello_core::state_backend::StoredRunnerContext;
-use rustvello_proto::{call::SerializedArguments, identifiers::InvocationId};
+use rustvello_proto::identifiers::InvocationId;
 use tokio_postgres::{types::ToSql, Row};
 
 use crate::{
     bounded::{Client, Step},
     db::Database,
     failpoints::{armed, boundary},
-    orchestrator::rate::{Joining, CALL_NEXT, JOIN},
+    orchestrator::{
+        places,
+        rate::{Joining, CALL_NEXT, JOIN},
+    },
     publication::{invalid, validate_route, QUEUE_DEPTH, QUEUE_FULL},
 };
 
@@ -54,8 +57,8 @@ const CALLS: &str = "INSERT INTO calls (call_id,task_id,serialized_arguments) \
     SELECT * FROM unnest($1::text[],$2::text[],$3::text[]) AS n(c,t,a) ORDER BY c \
     ON CONFLICT (call_id) DO NOTHING";
 const WORKFLOW_RUNS: &str =
-    "INSERT INTO workflow_runs (workflow_id,workflow_type,parent_workflow_id,depth) \
-    SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::int[])";
+    "INSERT INTO workflow_runs (workflow_id,workflow_type,parent_workflow_id,depth,started_at) \
+    SELECT w,t,p,d,$5 FROM unnest($1::text[],$2::text[],$3::text[],$4::int[]) AS n(w,t,p,d)";
 const RUNNER_CONTEXT: &str =
     "INSERT INTO runner_contexts (runner_id,runner_cls,runner_language,executor_kind,pid,\
     hostname,thread_id,started_at,parent_runner_id,parent_runner_cls) \
@@ -63,8 +66,10 @@ const RUNNER_CONTEXT: &str =
 const HISTORY: &str = "INSERT INTO history (invocation_id,status,runner_id,timestamp,history_timestamp,message) \
     SELECT i,'REGISTERED',r,$3,$3,m FROM unnest($1::text[],$2::text[],$4::text[]) WITH ORDINALITY AS n(i,r,m,o) \
     ORDER BY o";
-const CC_PAIRS: &str = "INSERT INTO cc_arg_pairs (invocation_id,task_id,arg_key,arg_value) \
-    SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::text[])";
+/// Who has which arguments, see [`places`].
+const CC_PAIRS: &str =
+    "INSERT INTO cc_arg_pairs (invocation_id,task_id,arg_key,arg_value,place,submitted) \
+    SELECT i,t,k,v,p,$6 FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[]) AS n(i,t,k,v,p)";
 const UNQUEUE: &str = "DELETE FROM broker_queue WHERE invocation_id = ANY($1::text[])";
 /// Queue IDs follow the order of the block: first submitted, first served.
 const QUEUE: &str = "INSERT INTO broker_queue (invocation_id,task_id,queue_name,priority) \
@@ -353,17 +358,19 @@ async fn write(
         })
         .collect();
 
-    let mut cc: [Vec<String>; 4] = Default::default();
+    let mut cc: [Vec<String>; 5] = Default::default();
     for s in items {
-        for (key, value) in s
-            .cc_arguments
-            .iter()
-            .flat_map(SerializedArguments::cc_arg_pairs)
-        {
+        let Some(arguments) = &s.cc_arguments else {
+            continue;
+        };
+        let pairs = arguments.cc_arg_pairs();
+        let place = places::place_of(&pairs);
+        for (key, value) in pairs {
             cc[0].push(s.invocation.invocation_id.to_string());
             cc[1].push(s.invocation.task_id.to_string());
             cc[2].push(key);
             cc[3].push(value);
+            cc[4].push(place.clone());
         }
     }
 
@@ -383,8 +390,14 @@ async fn write(
     let records: [&(dyn ToSql + Sync); 3] = [&ids, &runners, &timestamp];
     let history: [&(dyn ToSql + Sync); 4] = [&ids, &runners, &timestamp, &messages];
     let call_rows: [&(dyn ToSql + Sync); 3] = [&calls, &tasks, &arguments];
-    let runs: [&(dyn ToSql + Sync); 4] = [&root_ids, &root_types, &root_parents, &root_depths];
-    let cc_rows: [&(dyn ToSql + Sync); 4] = [&cc[0], &cc[1], &cc[2], &cc[3]];
+    let runs: [&(dyn ToSql + Sync); 5] = [
+        &root_ids,
+        &root_types,
+        &root_parents,
+        &root_depths,
+        &timestamp,
+    ];
+    let cc_rows: [&(dyn ToSql + Sync); 6] = [&cc[0], &cc[1], &cc[2], &cc[3], &cc[4], &timestamp];
     let unqueue: [&(dyn ToSql + Sync); 1] = [&ids];
     let queue: [&(dyn ToSql + Sync); 4] = [&ids, &tasks, &queues, &priorities];
 

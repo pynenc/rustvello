@@ -10,17 +10,21 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 
-use rustvello_core::orchestrator::OrchestratorStatus as _;
+use rustvello_core::broker::Broker as _;
+use rustvello_core::orchestrator::{
+    OrchestratorConcurrency as _, OrchestratorStatus as _, ParkedInvocation,
+};
 use rustvello_core::publication::{
     PublicationChange, PublicationRoute, RuntimePublication, SubmissionPublication,
 };
 use rustvello_core::rate::{RateKey, RateRequest, RatedClaim};
 use rustvello_postgres::prelude::*;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
-use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
-use rustvello_proto::invocation::InvocationDTO;
+use rustvello_proto::config::TaskConfig;
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
+use rustvello_proto::invocation::{InvocationDTO, TraceContextCarrier};
 use rustvello_proto::rate::RatePolicy;
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -298,6 +302,102 @@ async fn a_claim_has_a_fixed_cost() {
             }
         }
     }
+    drop(container);
+}
+
+/// A worker waits once for its next run, with all that it needs to start it, and twice
+/// for the claim and the start.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Docker"]
+async fn a_worker_waits_three_times_for_a_run() {
+    let (container, waits, credentials) = counted_server().await;
+    let options = PostgresOptions {
+        max_pool_size: 1,
+        ..Default::default()
+    };
+    let db = Database::connect_with_options(&credentials, &unique("taking"), options)
+        .await
+        .unwrap();
+    let db = Arc::new(db);
+    let broker = PostgresBroker::new(Arc::clone(&db));
+    let own = PostgresOrchestrator::new(db).runtime_publication().unwrap();
+    let runner = RunnerId::from_string("worker");
+    let queues = ["default".to_owned()];
+    submit(&*own, vec![submission(), submission()]).await;
+    let mut costs = Vec::new();
+    for _ in 0..2 {
+        waits.reset();
+        let next = broker.next_delivery(TaskLanguage::Rust, &queues).await;
+        let next = next.unwrap().unwrap();
+        let taking = waits.seen();
+        assert!(next.run.is_some());
+
+        waits.reset();
+        let trace = TraceContextCarrier::default();
+        let entry = next.entry.unwrap();
+        own.claim_and_begin(&next.invocation_id, &runner, entry, 0, &trace)
+            .await
+            .unwrap()
+            .unwrap();
+        costs.push((taking, waits.seen()));
+    }
+    // The first round also prepares the statements. The next run: what came due, then the
+    // lease. A claim: BEGIN, status, entry, clock; then all changes, COMMIT.
+    assert_eq!(costs[1], ((1, 2), (2, 6)));
+    drop(container);
+}
+
+/// With a key for each customer the end of a run looks at its own key only, however many
+/// there are. The maintenance looks at all of them.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Docker"]
+async fn a_freed_place_looks_at_one_of_many_parked_keys() {
+    let (container, waits, credentials) = counted_server().await;
+    let db = Database::connect(&credentials, &unique("parked")).await;
+    let control = PostgresOrchestrator::new(Arc::new(db.unwrap()));
+    let own = control.runtime_publication().unwrap();
+    let (runner, task) = (RunnerId::from_string("worker"), submission().call.task_id);
+    let parked = |id: &InvocationId, customer: u32| {
+        let mut args = SerializedArguments::default();
+        args.insert("customer", customer.to_string());
+        ParkedInvocation::new(id.clone(), task.clone(), Some(&args), 1, "default", 0.0)
+    };
+    let mut config = TaskConfig::default();
+    config.concurrency_control = ConcurrencyControlType::Argument;
+    config.running_concurrency = Some(1);
+
+    let ids = submit(&*own, vec![submission(), submission()]).await;
+    let (holder, waiter) = (&ids[0], &ids[1]);
+    let customer = parked(holder, 7).cc_args;
+    let place = control
+        .try_acquire_concurrency_slot(holder, &task, &config, Some(&customer))
+        .await;
+    assert!(place.unwrap());
+    for customer in (0..40).filter(|customer| *customer != 7) {
+        let other = parked(&InvocationId::new(), customer);
+        control.park_invocation(&other).await.unwrap();
+    }
+    for (id, change) in [
+        (waiter, PublicationChange::Park(parked(waiter, 7))),
+        (holder, PublicationChange::Status(InvocationStatus::Pending)),
+        (holder, PublicationChange::Status(InvocationStatus::Running)),
+    ] {
+        own.change(id, &runner, change, false).await.unwrap();
+    }
+
+    waits.reset();
+    let success = PublicationChange::Success("1".into());
+    own.change(holder, &runner, success, false).await.unwrap();
+    let (_, statements) = waits.seen();
+    assert!(statements < 50, "{statements} statements");
+    let status = control.get_invocation_status(waiter).await.unwrap();
+    assert_eq!(status.status, InvocationStatus::Rerouted);
+
+    // The others have no record, so the walk over all keys drops them.
+    assert!(control.has_parked(&task).await.unwrap());
+    let woken = own.wake_parked(&task, &runner).await.unwrap();
+    assert!(woken.is_empty());
+    assert!(!control.has_parked(&task).await.unwrap());
     drop(container);
 }
 

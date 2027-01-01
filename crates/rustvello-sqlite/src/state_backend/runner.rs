@@ -3,18 +3,100 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use rustvello_core::error::RustvelloResult;
+use rustvello_core::page::{Count, HistoryCursor, Order, Page, PageSize, RunnerFilter, TimeRange};
 use rustvello_core::state_backend::{StateBackendRunner, StoredRunnerContext};
 
-use rustvello_proto::identifiers::{ExecutorKind, InvocationId, RunnerId, TaskLanguage};
+use rustvello_proto::identifiers::{ExecutorKind, RunnerId, TaskLanguage};
 use rustvello_proto::invocation::InvocationHistory;
-use rustvello_proto::status::InvocationStatusRecord;
 
-use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err};
+use crate::db::{blocking, id_list, lock_err, sql_err};
+use crate::history;
+use crate::page::Query;
 
 use super::SqliteStateBackend;
 
+/// The columns of [`parse_runner_context`].
+const CONTEXT: &str = "SELECT runner_id, runner_cls, runner_language, executor_kind, pid,
+        hostname, thread_id, started_at, parent_runner_id, parent_runner_cls
+    FROM runner_contexts";
+
 #[async_trait]
 impl StateBackendRunner for SqliteStateBackend {
+    async fn get_runner_contexts(
+        &self,
+        runner_ids: &[String],
+    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
+        let mut query = Query::new(CONTEXT);
+        query.filter(
+            "runner_id IN (SELECT value FROM json_each(?))",
+            [id_list(runner_ids)?.into()],
+        );
+        self.db.read(move |conn| contexts(conn, &query)).await
+    }
+
+    async fn list_runner_contexts(
+        &self,
+        filter: &RunnerFilter,
+        after: Option<&RunnerId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<StoredRunnerContext, RunnerId>> {
+        let mut query = Query::new(CONTEXT);
+        if let Some(parent) = &filter.parent {
+            query.filter("parent_runner_id = ?", [parent.clone().into()]);
+        }
+        let prefix = filter.id_prefix.as_deref().unwrap_or_default();
+        // Two limits on the same side: only the one that is farther on.
+        match after.map(RunnerId::as_str) {
+            Some(after) if after >= prefix => {
+                query.filter("runner_id > ?", [after.to_owned().into()]);
+            }
+            _ => query.filter("runner_id >= ?", [prefix.to_owned().into()]),
+        }
+        if !prefix.is_empty() {
+            // The last character there is: every id with this prefix sorts before it.
+            query.filter("runner_id < ?", [format!("{prefix}\u{10FFFF}").into()]);
+        }
+        query.add(&format!(" ORDER BY runner_id LIMIT {}", size.and_one()));
+        self.db
+            .read(move |conn| {
+                let id = |context: &StoredRunnerContext| RunnerId::from(context.runner_id.as_str());
+                Ok(Page::of(contexts(conn, &query)?, size, id))
+            })
+            .await
+    }
+
+    async fn list_attempts(
+        &self,
+        runner_id: &str,
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let (runner_id, after) = (runner_id.to_owned(), after.cloned());
+        self.db
+            .read(move |conn| history::attempts(conn, &runner_id, after.as_ref(), size))
+            .await
+    }
+
+    async fn count_attempts(&self, runner_id: &str, most: u64) -> RustvelloResult<Count> {
+        let runner_id = runner_id.to_owned();
+        self.db
+            .read(move |conn| history::count_attempts(conn, &runner_id, most))
+            .await
+    }
+
+    async fn history_page(
+        &self,
+        range: TimeRange,
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let after = after.cloned();
+        self.db
+            .read(move |conn| history::between(conn, range, after.as_ref(), size, order))
+            .await
+    }
+
     async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()> {
         let db = Arc::clone(&self.db);
         let runner_id = runner_id.to_owned();
@@ -95,169 +177,13 @@ impl StateBackendRunner for SqliteStateBackend {
         })
         .await
     }
+}
 
-    async fn get_runner_contexts_by_parent(
-        &self,
-        parent_runner_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
-        let db = Arc::clone(&self.db);
-        let parent_runner_id = parent_runner_id.to_owned();
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT runner_id, runner_cls, runner_language, executor_kind, pid, hostname, thread_id, started_at,
-                            parent_runner_id, parent_runner_cls
-                     FROM runner_contexts WHERE parent_runner_id = ?1",
-                )
-                .map_err(sql_err)?;
-            let contexts = stmt
-                .query_map([parent_runner_id], parse_runner_context)
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?;
-            Ok(contexts)
-        })
-        .await
-    }
-
-    async fn get_invocation_ids_by_runner(
-        &self,
-        runner_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let db = Arc::clone(&self.db);
-        let runner_id = runner_id.to_owned();
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let sql = if limit > 0 {
-                "SELECT DISTINCT invocation_id FROM history WHERE runner_id = ?1 LIMIT ?2 OFFSET ?3"
-            } else {
-                "SELECT DISTINCT invocation_id FROM history WHERE runner_id = ?1 LIMIT -1 OFFSET ?3"
-            };
-            let mut stmt = conn.prepare(sql).map_err(sql_err)?;
-            let ids = stmt
-                .query_map(
-                    rusqlite::params![runner_id, limit as i64, offset as i64],
-                    |row| {
-                        let id: String = row.get(0)?;
-                        Ok(InvocationId::from_string(id))
-                    },
-                )
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?;
-            Ok(ids)
-        })
-        .await
-    }
-
-    async fn count_invocations_by_runner(&self, runner_id: &str) -> RustvelloResult<usize> {
-        let db = Arc::clone(&self.db);
-        let runner_id = runner_id.to_owned();
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(DISTINCT invocation_id) FROM history WHERE runner_id = ?1",
-                    rusqlite::params![runner_id],
-                    |row| row.get(0),
-                )
-                .map_err(sql_err)?;
-            Ok(count as usize)
-        })
-        .await
-    }
-
-    async fn get_history_in_timerange(
-        &self,
-        start: chrono::DateTime<chrono::Utc>,
-        end: chrono::DateTime<chrono::Utc>,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
-        let db = Arc::clone(&self.db);
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let start_str = start.to_rfc3339();
-            let end_str = end.to_rfc3339();
-            let effective_ts = "COALESCE(history_timestamp, timestamp)";
-            let sql = format!(
-                "SELECT invocation_id, status, runner_id, timestamp, message, history_timestamp
-                 FROM history WHERE {effective_ts} >= ?1 AND {effective_ts} <= ?2
-                 ORDER BY {effective_ts} ASC LIMIT ?3 OFFSET ?4"
-            );
-            let limit_val: i64 = if limit > 0 { limit as i64 } else { -1 };
-            let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
-            let histories = stmt
-                .query_map(
-                    rusqlite::params![&start_str, &end_str, limit_val, offset as i64],
-                    |row| {
-                        let inv_id: String = row.get(0)?;
-                        let status_str: String = row.get(1)?;
-                        let runner_id: Option<String> = row.get(2)?;
-                        let ts_str: String = row.get(3)?;
-                        let message: Option<String> = row.get(4)?;
-                        let hist_ts_str: Option<String> = row.get(5)?;
-                        Ok((inv_id, status_str, runner_id, ts_str, message, hist_ts_str))
-                    },
-                )
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?
-                .into_iter()
-                .map(
-                    |(inv_id, status_str, runner_id, ts_str, message, hist_ts_str)| {
-                        let status = parse_status(&status_str)?;
-                        let timestamp = parse_timestamp(&ts_str)?;
-                        let history_timestamp =
-                            hist_ts_str.map(|s| parse_timestamp(&s)).transpose()?;
-                        Ok(InvocationHistory {
-                            invocation_id: InvocationId::from_string(inv_id),
-                            status_record: InvocationStatusRecord {
-                                status,
-                                runner_id: runner_id.clone().map(RunnerId::from_string),
-                                timestamp,
-                            },
-                            message,
-                            runner_id: runner_id.map(RunnerId::from_string),
-                            registered_by_inv_id: None,
-                            history_timestamp,
-                        })
-                    },
-                )
-                .collect::<RustvelloResult<Vec<_>>>()?;
-            Ok(histories)
-        })
-        .await
-    }
-
-    async fn get_matching_runner_contexts(
-        &self,
-        partial_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
-        let db = Arc::clone(&self.db);
-        let partial_id = partial_id.to_owned();
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let pattern = format!("%{partial_id}%");
-            let mut stmt = conn
-                .prepare(
-                    "SELECT runner_id, runner_cls, runner_language, executor_kind, pid, hostname, thread_id, started_at,
-                            parent_runner_id, parent_runner_cls
-                     FROM runner_contexts WHERE runner_id LIKE ?1",
-                )
-                .map_err(sql_err)?;
-            let contexts = stmt
-                .query_map([&pattern], parse_runner_context)
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?;
-            Ok(contexts)
-        })
-        .await
-    }
+fn contexts(
+    conn: &rusqlite::Connection,
+    query: &Query,
+) -> RustvelloResult<Vec<StoredRunnerContext>> {
+    query.rows(conn, |row| parse_runner_context(row).map_err(sql_err))
 }
 
 /// Parse a `runner_contexts` row into a `StoredRunnerContext`.

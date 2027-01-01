@@ -224,13 +224,11 @@ fn compute_owner_release() {
 fn compute_owner_keep() {
     let record =
         InvocationStatusRecord::new(InvocationStatus::Running, Some(RunnerId::from_string("r1")));
-    // Paused does not acquire or release
-    let owner = compute_new_owner(
-        Some(&record),
-        InvocationStatus::Paused,
-        Some(RunnerId::from_string("r1")),
-    );
-    assert_eq!(owner, Some(RunnerId::from_string("r1")));
+    // Paused does not acquire or release, whoever asks.
+    for asked_by in [None, Some(RunnerId::from_string("r2"))] {
+        let owner = compute_new_owner(Some(&record), InvocationStatus::Paused, asked_by);
+        assert_eq!(owner, Some(RunnerId::from_string("r1")));
+    }
 }
 
 // --- Full state machine transition ---

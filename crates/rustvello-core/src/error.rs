@@ -261,6 +261,15 @@ impl RustvelloError {
         }
     }
 
+    /// No answer in time (retriable).
+    pub fn timeout_err(message: impl Into<String>) -> Self {
+        Self::Infrastructure {
+            kind: InfraErrorKind::Timeout,
+            message: message.into(),
+            source: None,
+        }
+    }
+
     /// Connection failure (retriable).
     pub fn connection_err(message: impl Into<String>) -> Self {
         Self::Infrastructure {

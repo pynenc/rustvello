@@ -32,13 +32,17 @@ use rustvello_proto::invocation::{
 };
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus as Status};
+use rustvello_test_suite::whole::WholeState;
 
+use crate::databases::TestDatabase;
+use crate::orchestrator::upgrade::adopt_listed_runs;
 use crate::prelude::*;
 
 mod abandoned;
 mod kills;
 mod races;
 mod rate;
+mod suites;
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -73,6 +77,8 @@ struct Fixture {
     state: MongoStateBackend,
     broker: MongoBroker,
     id: InvocationId,
+    /// `None` when the caller has the database.
+    lease: Option<Arc<TestDatabase>>,
 }
 
 impl Fixture {
@@ -91,12 +97,21 @@ impl Fixture {
             broker: MongoBroker::new(Arc::clone(&pool)),
             pool,
             id,
+            lease: None,
         }
     }
 
-    /// In a new database on the replica set.
+    /// In a database that no other test uses now.
+    async fn leased(uri: String) -> Self {
+        let database = TestDatabase::lease(&uri).await;
+        let mut f = Self::open(uri, database.name.clone(), InvocationId::new()).await;
+        f.lease = Some(Arc::new(database));
+        f
+    }
+
+    /// In such a database on the replica set.
     async fn new() -> Self {
-        let f = Self::open(replica_set(), new_db(), InvocationId::new()).await;
+        let f = Self::leased(replica_set()).await;
         assert!(f.pool.transactions(), "the server must be a replica set");
         f
     }
@@ -104,7 +119,9 @@ impl Fixture {
     /// Another run in the same database.
     fn another(&self) -> Self {
         let (uri, db) = (self.uri.clone(), self.db.clone());
-        Self::on(Arc::clone(&self.pool), uri, db, InvocationId::new())
+        let mut other = Self::on(Arc::clone(&self.pool), uri, db, InvocationId::new());
+        other.lease = self.lease.clone();
+        other
     }
 
     fn publication(&self) -> Arc<dyn RuntimePublication> {
@@ -581,6 +598,9 @@ async fn runs_of_an_old_version_go_on() {
             let collection = f.collection(collection).await;
             collection.insert_one(document).await.unwrap();
         }
+        // As the first process of the new version does when it connects.
+        let db = f.pool.db().await.unwrap();
+        adopt_listed_runs(&db).await.unwrap();
 
         assert!(f.publication().submit(submission).await.is_err(), "{what}");
         let recovery = match status {

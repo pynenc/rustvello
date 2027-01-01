@@ -5,10 +5,14 @@ use tracing::instrument;
 
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::TaskConfig;
-use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
 
 use crate::error::{RustvelloError, RustvelloResult};
+use crate::page::{
+    ActiveRunnerFilter, Count, Order, Page, PageSize, RunCursor, RunFilter, RunRow, SinceCursor,
+    StaleRun, TurnCursor,
+};
 
 /// A recorded execution of the atomic global service by a specific runner.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,7 +32,7 @@ impl AtomicServiceExecution {
 ///
 /// All timestamps use wall-clock `DateTime<Utc>` so the struct can cross
 /// FFI boundaries and be serialized/persisted by any backend.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveRunnerInfo {
     pub runner_id: RunnerId,
     pub creation_time: DateTime<Utc>,
@@ -116,6 +120,13 @@ pub fn claim_refused(invocation_id: &InvocationId, status: InvocationStatus) -> 
 /// (purge / auto-purge).
 #[async_trait]
 pub trait OrchestratorStatus: Send + Sync {
+    /// How many calls the upkeep of one worker may have open at a time, when the store
+    /// has only some connections and its runs and heartbeats need them as well. `None`:
+    /// as many as it likes, which are few.
+    fn room_for_upkeep(&self) -> Option<usize> {
+        None
+    }
+
     fn runtime_publication(
         &self,
     ) -> Option<std::sync::Arc<dyn crate::publication::RuntimePublication>> {
@@ -221,7 +232,31 @@ pub trait OrchestratorStatus: Send + Sync {
             .await
     }
 
+    /// Return when one of `ids` may have ended, or after `at_most`. Only a hint: the
+    /// caller reads the statuses itself, and calls this again. A run that ended before
+    /// the call, or that is unknown, ends the wait at once where the backend can tell.
+    ///
+    /// The default sleeps, at most 250 ms.
+    async fn wait_for_end(
+        &self,
+        ids: &[InvocationId],
+        at_most: std::time::Duration,
+    ) -> RustvelloResult<()> {
+        let _ = ids;
+        tokio::time::sleep(at_most.min(std::time::Duration::from_millis(250))).await;
+        Ok(())
+    }
+
     // --- Introspection ---
+
+    /// Whether the store answers: one read by key, for health probes.
+    async fn ping(&self) -> RustvelloResult<()> {
+        let nobody = InvocationId::from_string("health-check");
+        match self.get_invocation_status(&nobody).await {
+            Ok(_) | Err(RustvelloError::InvocationNotFound { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 
     /// Human-readable name of the orchestrator backend (e.g. "In-Memory", "SQLite").
     fn backend_name(&self) -> &'static str {
@@ -337,6 +372,10 @@ impl ParkedInvocation {
             priority,
             parked_at: Utc::now(),
         }
+    }
+
+    pub fn cursor(&self) -> SinceCursor {
+        SinceCursor::new(self.parked_at, self.invocation_id.clone())
     }
 }
 
@@ -463,18 +502,62 @@ pub trait OrchestratorConcurrency: Send + Sync {
         cc_key: &str,
     ) -> RustvelloResult<Option<ParkedInvocation>>;
 
-    /// Keys `(task_id, cc_key)` that have parked runs, optionally for one task.
-    async fn get_parked_keys(
+    /// Whether a run of this task is parked. Asked after each run of a task with a
+    /// limit, so the cost does not depend on how many are.
+    async fn has_parked(&self, task_id: &TaskId) -> RustvelloResult<bool>;
+
+    /// One page of the keys that have parked runs, by the task id as text, then the
+    /// key. The last line is the cursor. For the sweep.
+    async fn parked_keys(
         &self,
         task_id: Option<&TaskId>,
-    ) -> RustvelloResult<Vec<(TaskId, String)>>;
+        after: Option<&(TaskId, String)>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<(TaskId, String), (TaskId, String)>>;
 
-    /// Parked runs of one key, oldest first.
-    async fn get_parked_invocations(
+    /// The run of this key that was parked first.
+    async fn oldest_parked(
         &self,
         task_id: &TaskId,
         cc_key: &str,
-    ) -> RustvelloResult<Vec<ParkedInvocation>>;
+    ) -> RustvelloResult<Option<ParkedInvocation>> {
+        let page = self
+            .list_parked(task_id, cc_key, None, PageSize::new(1))
+            .await?;
+        Ok(page.items.into_iter().next())
+    }
+
+    /// One page of the parked runs of a key, oldest first.
+    async fn list_parked(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+        after: Option<&SinceCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ParkedInvocation, SinceCursor>>;
+
+    /// Those of `ids` that are parked, in any order. At most
+    /// [`MAX_BATCH_IDS`](crate::page::MAX_BATCH_IDS) ids. The sweep parks the others again.
+    ///
+    /// The default leaves all of them out. That is right too, and only slower: to park a
+    /// run that is parked changes nothing.
+    async fn parked_among(&self, ids: &[InvocationId]) -> RustvelloResult<Vec<InvocationId>> {
+        let _ = ids;
+        Ok(Vec::new())
+    }
+
+    /// The limit of a task was raised: give this one to the `most` oldest parked runs of
+    /// the key that have a smaller one. Returns how many.
+    ///
+    /// One bounded statement: it looks only among the `most` oldest of the key. A run with
+    /// an equal or larger limit stays as it is.
+    async fn raise_parked_limit(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+        limit: u32,
+        most: usize,
+    ) -> RustvelloResult<usize>;
 
     /// Remove a run from the parked set (cancellation). Returns whether it was parked.
     async fn remove_parked_invocation(&self, invocation_id: &InvocationId)
@@ -497,12 +580,7 @@ where
     O: OrchestratorConcurrency + OrchestratorStatus + ?Sized,
 {
     for _ in 0..MAX_WAKES_PER_KEY {
-        let Some(candidate) = orchestrator
-            .get_parked_invocations(task_id, cc_key)
-            .await?
-            .into_iter()
-            .next()
-        else {
+        let Some(candidate) = orchestrator.oldest_parked(task_id, cc_key).await? else {
             return Ok(None);
         };
         let waiting = matches!(
@@ -584,12 +662,20 @@ pub trait OrchestratorBlocking: Send + Sync {
         Ok(())
     }
 
-    /// Get invocations that are waiting on the given invocation.
-    async fn get_waiters(&self, waited_on: &InvocationId) -> RustvelloResult<Vec<InvocationId>>;
+    /// Whether somebody waits for this run.
+    async fn has_waiters(&self, waited_on: &InvocationId) -> RustvelloResult<bool>;
 
-    /// Release all invocations waiting on the given completed invocation.
-    async fn release_waiters(&self, completed: &InvocationId)
-        -> RustvelloResult<Vec<InvocationId>>;
+    /// One page of the runs that wait for `waited_on`, by id. The last line is the
+    /// cursor.
+    async fn list_waiters(
+        &self,
+        waited_on: &InvocationId,
+        after: Option<&InvocationId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationId, InvocationId>>;
+
+    /// Nobody waits for `completed` any more: it has ended. Idempotent.
+    async fn clear_waiters(&self, completed: &InvocationId) -> RustvelloResult<()>;
 }
 
 // ===========================================================================
@@ -599,40 +685,39 @@ pub trait OrchestratorBlocking: Send + Sync {
 /// Query operations for finding and filtering invocations.
 #[async_trait]
 pub trait OrchestratorQuery: OrchestratorStatus {
-    /// Get all invocation IDs for a given task.
-    async fn get_invocations_by_task(&self, task_id: &TaskId)
-        -> RustvelloResult<Vec<InvocationId>>;
-
-    /// Get all invocation IDs for a given call.
-    async fn get_invocations_by_call(&self, call_id: &CallId)
-        -> RustvelloResult<Vec<InvocationId>>;
-
-    /// Get invocations with a specific status, optionally filtered by task.
-    async fn get_invocations_by_status(
+    /// One page of runs, the last submitted first. Runs of the same moment: the larger
+    /// id first. A run that changes its status while somebody reads page after page is
+    /// neither shown twice nor missed, as long as it fits the filter all the time.
+    async fn list_runs(
         &self,
-        status: InvocationStatus,
-        task_id: Option<&TaskId>,
-    ) -> RustvelloResult<Vec<InvocationId>>;
+        filter: &RunFilter,
+        after: Option<&RunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<RunRow, RunCursor>>;
 
-    /// Count invocations, optionally filtered by task and/or statuses.
-    ///
-    /// Mirrors pynenc's `BaseOrchestrator.count_invocations`.
-    async fn count_invocations(
-        &self,
-        task_id: Option<&TaskId>,
-        statuses: Option<&[InvocationStatus]>,
-    ) -> RustvelloResult<usize>;
+    /// How many runs fit, counted no further than `most`
+    /// (usually [`COUNT_MOST`](crate::page::COUNT_MOST)).
+    async fn count_runs(&self, filter: &RunFilter, most: u64) -> RustvelloResult<Count>;
 
-    /// Get paginated invocation IDs, optionally filtered by task and statuses.
-    ///
-    /// Mirrors pynenc's `BaseOrchestrator.get_invocation_ids_paginated`.
-    async fn get_invocation_ids_paginated(
+    /// The runs in each status, of all tasks or of one, each counted no further than
+    /// `most`, in one statement. A status without runs may be left out.
+    async fn count_by_status(
         &self,
-        task_id: Option<&TaskId>,
-        statuses: Option<&[InvocationStatus]>,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationId>>;
+        task: Option<&TaskId>,
+        most: u64,
+    ) -> RustvelloResult<Vec<(InvocationStatus, Count)>>;
+
+    /// How many runs are `Running`, for [`crate::gauges`]. It is asked every few
+    /// seconds, and there are no more of them than slots. `None`: this store would have
+    /// to read every run for it.
+    async fn count_running(&self) -> RustvelloResult<Option<usize>> {
+        let running = RunFilter {
+            statuses: vec![InvocationStatus::Running],
+            ..RunFilter::default()
+        };
+        let count = self.count_runs(&running, 1_000_000).await?;
+        Ok(Some(usize::try_from(count.number()).unwrap_or(usize::MAX)))
+    }
 
     /// Filter a set of invocation IDs by status.
     ///
@@ -697,24 +782,36 @@ pub trait OrchestratorQuery: OrchestratorStatus {
         Ok(statuses)
     }
 
-    /// Find existing invocations for a task, filtered by concurrency-control
-    /// key arguments and statuses.
+    /// The run submitted first among those of a task that are in one of `statuses` (any
+    /// status when empty) and, with `cc_args`, were indexed with these arguments. Asked
+    /// at each submit of a task with registration control, so the cost does not depend
+    /// on how many there are.
     ///
-    /// Used by `route_call()` to reuse a run that is still in the queue. The
-    /// search and the new submission are two operations on every backend, so two
-    /// callers at the same moment can both submit.
-    ///
-    /// Mirrors pynenc's `BaseOrchestrator.get_existing_invocations`.
-    ///
-    /// - `cc_args`: When `Some`, only return invocations whose CC key matches.
-    ///   When `None`, return all invocations for the task (task-level CC).
-    /// - `statuses`: Only return invocations in one of these statuses.
-    async fn get_existing_invocations(
+    /// The search and the new submission are two operations, so two callers at the same
+    /// moment can both submit. The default returns any of them.
+    async fn find_existing(
         &self,
         task_id: &TaskId,
         cc_args: Option<&SerializedArguments>,
         statuses: &[InvocationStatus],
-    ) -> RustvelloResult<Vec<InvocationId>>;
+    ) -> RustvelloResult<Option<InvocationId>>;
+}
+
+/// One page of the turns of the atomic service from all of them: for a store that keeps
+/// few.
+pub fn page_of_turns(
+    turns: impl IntoIterator<Item = AtomicServiceExecution>,
+    runner_id: Option<&RunnerId>,
+    after: Option<&TurnCursor>,
+    size: PageSize,
+) -> Page<AtomicServiceExecution, TurnCursor> {
+    let turns = turns
+        .into_iter()
+        .filter(|turn| runner_id.is_none_or(|id| turn.runner_id == id.as_str()));
+    let place = |turn: &AtomicServiceExecution| {
+        TurnCursor::new(turn.start, RunnerId::from(turn.runner_id.as_str()))
+    };
+    Page::pick(turns, after, size, Order::NewestFirst, place)
 }
 
 // ===========================================================================
@@ -735,37 +832,96 @@ pub trait OrchestratorRecovery: Send + Sync {
         can_run_atomic_service: bool,
     ) -> RustvelloResult<()>;
 
-    /// Get invocations stuck in Pending beyond the configured threshold.
-    ///
-    /// Returns invocation IDs that have been in Pending status for longer
-    /// than `max_pending_seconds`.
-    async fn get_stale_pending_invocations(
+    /// One sign of life for a worker and all its slots, `can_run_atomic_service` as in
+    /// [`Self::register_heartbeat`] for all of them: one statement.
+    async fn register_heartbeats(
         &self,
-        max_pending_seconds: u64,
-    ) -> RustvelloResult<Vec<InvocationId>>;
+        runner_ids: &[RunnerId],
+        can_run_atomic_service: bool,
+    ) -> RustvelloResult<()> {
+        for runner_id in runner_ids {
+            self.register_heartbeat(runner_id, can_run_atomic_service)
+                .await?;
+        }
+        Ok(())
+    }
 
-    /// Get Running invocations owned by runners that haven't sent a
-    /// heartbeat within `runner_dead_after_seconds`.
-    async fn get_stale_running_invocations(
-        &self,
-        runner_dead_after_seconds: u64,
-    ) -> RustvelloResult<Vec<InvocationId>>;
-
-    /// Get the IDs of all runners that have registered a heartbeat within the
-    /// given timeout window.
+    /// Goodbye at an orderly stop: the signs of life of these runners are removed, and
+    /// the turns they hold ([`Self::take_turn`]) are free at once. Idempotent.
     ///
-    /// Mirrors pynenc's `BaseOrchestrator.get_active_runners`.
-    async fn get_active_runner_ids(&self, timeout_seconds: u64) -> RustvelloResult<Vec<RunnerId>>;
+    /// The default does nothing: they are then forgotten when their time is over.
+    async fn leave(&self, runner_ids: &[RunnerId]) -> RustvelloResult<()> {
+        let _ = runner_ids;
+        Ok(())
+    }
 
-    /// Get detailed info for active runners, optionally filtered by
-    /// `can_run_atomic_service` eligibility.
+    /// Forget runners without a sign of life for `older` that no stored run names, with
+    /// their contexts where this store has them too; at most `most`, the oldest first.
+    /// Returns how many. Part of every maintenance pass.
     ///
-    /// Mirrors pynenc's `BaseOrchestrator.get_active_runners`.
-    async fn get_active_runners(
+    /// The default forgets nobody.
+    async fn forget_runners(
         &self,
-        timeout_seconds: u64,
-        can_run_atomic_service: Option<bool>,
+        older: std::time::Duration,
+        most: usize,
+    ) -> RustvelloResult<usize> {
+        let _ = (older, most);
+        Ok(0)
+    }
+
+    /// "I do `service` for `hold`, unless somebody else holds it." One row per service,
+    /// checked and written in one step, on the store's clock. Asking again while
+    /// holding it makes it longer, counted from now. Returns whether `runner_id` has
+    /// the turn now.
+    async fn take_turn(
+        &self,
+        service: &str,
+        runner_id: &RunnerId,
+        hold: std::time::Duration,
+    ) -> RustvelloResult<bool>;
+
+    /// One page of the runs that need a recovery, those longest in their status first:
+    ///
+    /// - `Pending`, `PendingRecovery` and `RunningRecovery`: in this status for more
+    ///   than `older`;
+    /// - `Running`: the last sign of life of the runner that has it is older than
+    ///   `older`, or there is none and the run is `Running` for that long.
+    ///
+    /// The answer is a hint: whoever recovers a run looks again in the same step as the
+    /// change.
+    async fn stale_runs(
+        &self,
+        status: InvocationStatus,
+        older: std::time::Duration,
+        after: Option<&SinceCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<StaleRun, SinceCursor>>;
+
+    /// One page of the runners with a recent sign of life, by id. The last id is the
+    /// cursor.
+    async fn list_active_runners(
+        &self,
+        filter: &ActiveRunnerFilter,
+        after: Option<&RunnerId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ActiveRunnerInfo, RunnerId>>;
+
+    /// The last sign of life of each of these workers and slots, in any order, however old
+    /// it is. Who has no record is left out. At most
+    /// [`MAX_BATCH_IDS`](crate::page::MAX_BATCH_IDS) ids. The cost does not depend on how
+    /// many others there are.
+    async fn signs_of_life(
+        &self,
+        runner_ids: &[RunnerId],
     ) -> RustvelloResult<Vec<ActiveRunnerInfo>>;
+
+    /// How many runners gave a heartbeat within `timeout_seconds`, without the
+    /// workers inside them, for [`crate::gauges`]. It counts; it does not load them.
+    /// `None`, the default, says that the backend does not keep the two apart.
+    async fn count_active_runners(&self, timeout_seconds: u64) -> RustvelloResult<Option<usize>> {
+        let _ = timeout_seconds;
+        Ok(None)
+    }
 
     // --- Atomic service coordination ---
 
@@ -779,6 +935,12 @@ pub trait OrchestratorRecovery: Send + Sync {
         end: DateTime<Utc>,
     ) -> RustvelloResult<()>;
 
-    /// Get the timeline of atomic service executions (most recent first).
-    async fn get_atomic_service_timeline(&self) -> RustvelloResult<Vec<AtomicServiceExecution>>;
+    /// One page of the turns of the atomic service, of all runners or of one, the last
+    /// one first.
+    async fn service_turns(
+        &self,
+        runner_id: Option<&RunnerId>,
+        after: Option<&TurnCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<AtomicServiceExecution, TurnCursor>>;
 }

@@ -289,7 +289,7 @@ async fn cost_does_not_grow_with_the_backlog() {
         let allowed = match *name {
             // From an index in the order of the answer, up to its limit.
             "list" => "SCAN rate_limits USING INDEX idx_rate_limits_backlog",
-            "waited for" => "SCAN wf USING COVERING INDEX idx_waiting_for_waited_on",
+            "waited for" => "SCAN wf USING COVERING INDEX idx_waiting_for_waiters",
             // Only the keys that have a line are in this index.
             "by task" => "SCAN rate_limits USING INDEX idx_rate_limits_line",
             _ => "none",

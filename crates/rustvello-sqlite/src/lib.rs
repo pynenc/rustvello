@@ -7,11 +7,17 @@ pub mod broker;
 mod completion;
 pub mod db;
 pub mod failpoints;
+mod history;
 pub mod orchestrator;
+mod page;
+#[cfg(test)]
+mod page_tests;
 pub mod payload_store;
 mod publication;
 #[cfg(test)]
 mod publication_tests;
+mod runs;
+mod schema;
 pub mod state_backend;
 pub mod trigger;
 

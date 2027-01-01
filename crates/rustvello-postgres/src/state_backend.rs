@@ -1,25 +1,32 @@
 //! PostgreSQL-backed [`StateBackend`] implementation.
 
+pub(crate) mod runner;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use tokio_postgres::Row;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
-use rustvello_core::state_backend::{
-    StateBackendCore, StateBackendQuery, StateBackendRunner, StoredRunnerContext,
+use rustvello_core::page::{
+    Count, HistoryCursor, Order, Page, PageSize, RunCursor, RunsOf, WorkflowRun, WorkflowRunCursor,
 };
-use rustvello_proto::call::{CallDTO, SerializedArguments};
-use rustvello_proto::identifiers::{
-    CallId, ExecutorKind, InvocationId, RunnerId, TaskId, TaskLanguage,
-};
-use rustvello_proto::invocation::{
-    InvocationDTO, InvocationHistory, TraceContextCarrier, WorkflowIdentity,
-};
+use rustvello_core::state_backend::{StateBackendCore, StateBackendQuery};
+use rustvello_proto::call::CallDTO;
+use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
+use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
 use rustvello_proto::payload::Payload;
-use rustvello_proto::status::InvocationStatusRecord;
 
-use crate::db::{parse_status, pg_err, Database};
+use crate::db::{parse_task, pg_err, Database};
+use crate::page::{distinct, value, Place, Query};
+use crate::{history, runs};
+
+/// As in the index `idx_workflow_runs_started`.
+const OF_TYPE: &str = "workflow_type COLLATE \"C\" = ?";
+const STARTED: Place = Place {
+    time: "started_at",
+    id: "workflow_id COLLATE \"C\"",
+};
 
 /// PURGE RECORDS (state, PostgreSQL): every table holding one invocation's
 /// state records, as `(table, invocation column)`, deleted in one transaction.
@@ -32,8 +39,6 @@ const STATE_RECORDS: &[(&str, &str)] = &[
     ("submission_publications", "invocation_id"),
     ("workflow_runs", "workflow_id"),
     ("workflow_data", "workflow_id"),
-    ("workflow_sub_invocations", "workflow_id"),
-    ("workflow_sub_invocations", "sub_invocation_id"),
     ("invocations", "invocation_id"),
 ];
 
@@ -99,13 +104,15 @@ impl StateBackendCore for PostgresStateBackend {
             ),
         };
 
+        // Lists look for the status here: it is that of the status record.
         tx
             .execute(
                 "INSERT INTO invocations (invocation_id, task_id, call_id, status, created_at, updated_at,
                     parent_invocation_id, workflow_id, workflow_type, workflow_depth, traceparent, tracestate, workflow_parent_id)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 VALUES ($1, $2, $3, COALESCE((SELECT status FROM status_records WHERE invocation_id = $1), $4),
+                         $5, $6, $7, $8, $9, $10, $11, $12, $13)
                  ON CONFLICT (invocation_id) DO UPDATE SET
-                    task_id = $2, call_id = $3, status = $4, updated_at = $6,
+                    task_id = $2, call_id = $3, status = EXCLUDED.status, updated_at = $6,
                     parent_invocation_id = $7, workflow_id = $8, workflow_type = $9, workflow_depth = $10,
                     traceparent = $11, tracestate = $12, workflow_parent_id = $13",
                 &[
@@ -145,112 +152,31 @@ impl StateBackendCore for PostgresStateBackend {
     }
 
     async fn get_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<InvocationDTO> {
-        let client = self.db.conn().await?;
-
-        let row = client
-            .query_opt(
-                "SELECT task_id, call_id, status, created_at, updated_at,
-                        parent_invocation_id, workflow_id, workflow_type, workflow_depth, traceparent, tracestate, workflow_parent_id
-                 FROM invocations WHERE invocation_id = $1",
-                &[&invocation_id.as_str()],
-            )
-            .await
-            .map_err(pg_err)?
+        let found = self
+            .get_invocations(std::slice::from_ref(invocation_id))
+            .await?;
+        found
+            .into_iter()
+            .next()
             .ok_or_else(|| RustvelloError::InvocationNotFound {
                 invocation_id: invocation_id.clone(),
-            })?;
+            })
+    }
 
-        let task_id_str: String = row.get(0);
-        let call_id_str: String = row.get(1);
-        let status_str: String = row.get(2);
-        let created_at: chrono::DateTime<Utc> = row.get(3);
-        let updated_at: chrono::DateTime<Utc> = row.get(4);
-        let parent_inv_id: Option<String> = row.get(5);
-        let wf_id: Option<String> = row.get(6);
-        let wf_type: Option<String> = row.get(7);
-        let wf_depth: Option<i32> = row.get(8);
-        let traceparent: Option<String> = row.get(9);
-        let tracestate: Option<String> = row.get(10);
-
-        let task_id: TaskId = task_id_str.parse().map_err(|e| {
-            RustvelloError::state_backend(format!("invalid task_id in database: {e}"))
-        })?;
-
-        let call_id: CallId = call_id_str.parse().map_err(|e| {
-            RustvelloError::state_backend(format!("invalid call_id in database: {e}"))
-        })?;
-
-        let parent_invocation_id = parent_inv_id.map(InvocationId::from_string);
-
-        let workflow = match (wf_id, wf_type) {
-            (Some(wf_id_str), Some(wf_type_str)) => {
-                let wf_task_id: TaskId = wf_type_str.parse().map_err(|e| {
-                    RustvelloError::state_backend(format!(
-                        "invalid workflow task_id in database: {e}"
-                    ))
-                })?;
-                Some(WorkflowIdentity {
-                    workflow_id: InvocationId::from_string(wf_id_str),
-                    workflow_type: wf_task_id,
-                    parent_id: row
-                        .get::<_, Option<String>>(11)
-                        .map(InvocationId::from_string),
-                    depth: u32::try_from(wf_depth.unwrap_or(0)).unwrap_or(0),
-                })
-            }
-            _ => None,
-        };
-
-        Ok(InvocationDTO {
-            invocation_id: invocation_id.clone(),
-            task_id,
-            call_id,
-            status: parse_status(&status_str)?,
-            created_at,
-            updated_at,
-            parent_invocation_id,
-            workflow,
-            trace_context: TraceContextCarrier {
-                traceparent,
-                tracestate,
-            },
-        })
+    async fn get_invocations(&self, ids: &[InvocationId]) -> RustvelloResult<Vec<InvocationDTO>> {
+        runs::invocations(&self.db, ids).await
     }
 
     async fn get_call(&self, call_id: &CallId) -> RustvelloResult<CallDTO> {
-        let client = self.db.conn().await?;
-        let call_id_str = call_id.to_string();
+        let found = self.get_calls(std::slice::from_ref(call_id)).await?;
+        found
+            .into_iter()
+            .next()
+            .ok_or_else(|| RustvelloError::state_backend(format!("call not found: {call_id}")))
+    }
 
-        let row = client
-            .query_opt(
-                "SELECT task_id, serialized_arguments FROM calls WHERE call_id = $1",
-                &[&call_id_str],
-            )
-            .await
-            .map_err(pg_err)?
-            .ok_or_else(|| {
-                RustvelloError::state_backend(format!("call not found: {}", call_id_str))
-            })?;
-
-        let task_id_str: String = row.get(0);
-        let args_json: String = row.get(1);
-
-        let task_id: TaskId = task_id_str.parse().map_err(|e| {
-            RustvelloError::state_backend(format!("invalid task_id in database: {e}"))
-        })?;
-
-        let args_map: std::collections::BTreeMap<String, Payload> =
-            serde_json::from_str(&args_json).map_err(|e| RustvelloError::Serialization {
-                message: e.to_string(),
-            })?;
-
-        let args = SerializedArguments(args_map);
-
-        Ok(CallDTO {
-            call_id: call_id.clone(),
-            task_id,
-            serialized_arguments: args,
-        })
+    async fn get_calls(&self, ids: &[CallId]) -> RustvelloResult<Vec<CallDTO>> {
+        runs::calls(&self.db, ids).await
     }
 
     async fn store_result(
@@ -345,20 +271,37 @@ impl StateBackendCore for PostgresStateBackend {
     }
 
     async fn get_error(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<TaskError>> {
-        let client = self.db.conn().await?;
-        let row = client
-            .query_opt(
-                "SELECT error_type, message, traceback FROM errors WHERE invocation_id = $1",
-                &[&invocation_id.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
+        let found = self.get_errors(std::slice::from_ref(invocation_id)).await?;
+        Ok(found.into_iter().next().map(|(_, error)| error))
+    }
 
-        Ok(row.map(|r| TaskError {
-            error_type: r.get(0),
-            message: r.get(1),
-            traceback: r.get(2),
-        }))
+    async fn get_errors(
+        &self,
+        ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, TaskError)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+        let client = self.db.conn().await?;
+        let rows = client
+            .query(
+                "SELECT invocation_id, error_type, message, traceback FROM errors
+                 WHERE invocation_id = ANY($1::text[])",
+                &[&ids],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let error = TaskError {
+                    error_type: row.get(1),
+                    message: row.get(2),
+                    traceback: row.get(3),
+                };
+                (InvocationId::from_string(row.get::<_, String>(0)), error)
+            })
+            .collect())
     }
 
     async fn add_history(&self, history: &InvocationHistory) -> RustvelloResult<()> {
@@ -387,43 +330,26 @@ impl StateBackendCore for PostgresStateBackend {
         Ok(())
     }
 
-    async fn get_history(
+    async fn list_history(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
-        let client = self.db.conn().await?;
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        history::list_of_run(&self.db, invocation_id, after, size, order).await
+    }
 
-        let rows = client
-            .query(
-                "SELECT status, runner_id, timestamp, message, history_timestamp FROM history
-                 WHERE invocation_id = $1 ORDER BY id",
-                &[&invocation_id.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
+    async fn get_histories(
+        &self,
+        ids: &[InvocationId],
+        most: PageSize,
+    ) -> RustvelloResult<Vec<(InvocationId, Vec<InvocationHistory>)>> {
+        history::list_of_runs(&self.db, ids, most).await
+    }
 
-        let mut histories = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let status_str: String = row.get(0);
-            let runner_id: Option<String> = row.get(1);
-            let timestamp: chrono::DateTime<Utc> = row.get(2);
-            let message: Option<String> = row.get(3);
-            let history_timestamp: Option<chrono::DateTime<Utc>> = row.get(4);
-
-            histories.push(InvocationHistory {
-                invocation_id: invocation_id.clone(),
-                status_record: InvocationStatusRecord {
-                    status: parse_status(&status_str)?,
-                    runner_id: runner_id.clone().map(RunnerId::from_string),
-                    timestamp,
-                },
-                message,
-                runner_id: runner_id.map(RunnerId::from_string),
-                registered_by_inv_id: None,
-                history_timestamp,
-            });
-        }
-        Ok(histories)
+    async fn ping(&self) -> RustvelloResult<()> {
+        self.db.ping().await
     }
 
     async fn set_retry_carry(
@@ -540,7 +466,6 @@ impl StateBackendCore for PostgresStateBackend {
                  DELETE FROM workflow_runs;
                  DELETE FROM workflow_data;
                  DELETE FROM app_infos;
-                 DELETE FROM workflow_sub_invocations;
                  DELETE FROM runner_contexts;",
             )
             .await
@@ -555,89 +480,63 @@ impl StateBackendCore for PostgresStateBackend {
 
 #[async_trait]
 impl StateBackendQuery for PostgresStateBackend {
-    async fn get_workflow_run_offset(
+    async fn list_related(
+        &self,
+        of: &RunsOf,
+        after: Option<&RunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationDTO, RunCursor>> {
+        runs::related(&self.db, of, after, size).await
+    }
+
+    async fn count_related(&self, of: &RunsOf, most: u64) -> RustvelloResult<Count> {
+        runs::count_related(&self.db, of, most).await
+    }
+
+    async fn workflow_types(
+        &self,
+        after: Option<&TaskId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TaskId, TaskId>> {
+        let after = after.map(ToString::to_string).unwrap_or_default();
+        let types = distinct("workflow_runs", "workflow_type", "", &after, size.and_one());
+        let types = types
+            .rows(&self.db)
+            .await?
+            .iter()
+            .map(|row| parse_task(row.get(0)))
+            .collect::<RustvelloResult<Vec<_>>>()?;
+        Ok(Page::of(types, size, TaskId::clone))
+    }
+
+    async fn list_workflow_runs(
         &self,
         workflow_type: &TaskId,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Option<usize>> {
-        let client = self.db.conn().await?;
-        let type_key = workflow_type.to_string();
-        let exists: bool = client.query_one("SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_type = $1 AND workflow_id = $2)", &[&type_key, &workflow_id.as_str()]).await.map_err(pg_err)?.get(0);
-        if !exists {
-            return Ok(None);
-        }
-        let count: i64 = client
-            .query_one(
-                "SELECT COUNT(*) FROM workflow_runs WHERE workflow_type = $1 AND workflow_id > $2",
-                &[&type_key, &workflow_id.as_str()],
-            )
-            .await
-            .map_err(pg_err)?
-            .get(0);
-        Ok(Some(count as usize))
-    }
-
-    async fn get_workflow_invocations_page(
-        &self,
-        workflow_id: &InvocationId,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<(Vec<InvocationId>, usize)> {
-        let client = self.db.conn().await?;
-        let total: i64 = client
-            .query_one(
-                "SELECT COUNT(*) FROM invocations WHERE workflow_id = $1",
-                &[&workflow_id.as_str()],
-            )
-            .await
-            .map_err(pg_err)?
-            .get(0);
-        let rows = client.query(
-            "SELECT invocation_id FROM invocations WHERE workflow_id = $1 ORDER BY invocation_id LIMIT $2 OFFSET $3",
-            &[&workflow_id.as_str(), &i64::try_from(limit).unwrap_or(i64::MAX), &i64::try_from(offset).unwrap_or(i64::MAX)],
-        ).await.map_err(pg_err)?;
-        Ok((
-            rows.iter()
-                .map(|row| InvocationId::from_string(row.get::<_, String>(0)))
-                .collect(),
-            usize::try_from(total).unwrap_or(usize::MAX),
-        ))
-    }
-
-    async fn get_workflow_invocations(
-        &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let client = self.db.conn().await?;
-        let rows = client
-            .query(
-                "SELECT invocation_id FROM invocations WHERE workflow_id = $1",
-                &[&workflow_id.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(rows
+        after: Option<&WorkflowRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<WorkflowRun, WorkflowRunCursor>> {
+        let rows = workflow_runs(workflow_type, after, size)
+            .rows(&self.db)
+            .await?
             .iter()
-            .map(|r| InvocationId::from_string(r.get::<_, String>(0)))
-            .collect())
+            .map(|row| {
+                Ok(WorkflowRun {
+                    workflow: read_workflow(row)?,
+                    started: row.get(4),
+                })
+            })
+            .collect::<RustvelloResult<Vec<_>>>()?;
+        Ok(Page::of(rows, size, WorkflowRun::cursor))
     }
 
-    async fn get_child_invocations(
+    async fn count_runs_of_type(
         &self,
-        parent_invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let client = self.db.conn().await?;
-        let rows = client
-            .query(
-                "SELECT invocation_id FROM invocations WHERE parent_invocation_id = $1",
-                &[&parent_invocation_id.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(rows
-            .iter()
-            .map(|r| InvocationId::from_string(r.get::<_, String>(0)))
-            .collect())
+        workflow_type: &TaskId,
+        most: u64,
+    ) -> RustvelloResult<Count> {
+        let mut query = Query::new("SELECT 1 FROM workflow_runs");
+        query.filter(OF_TYPE, [value(workflow_type.to_string())]);
+        query.count(&self.db, most).await
     }
 
     async fn store_workflow_run(&self, workflow: &WorkflowIdentity) -> RustvelloResult<()> {
@@ -662,109 +561,6 @@ impl StateBackendQuery for PostgresStateBackend {
             .await
             .map_err(pg_err)?;
         Ok(())
-    }
-
-    async fn get_all_workflow_types(&self) -> RustvelloResult<Vec<TaskId>> {
-        let client = self.db.conn().await?;
-        let rows = client
-            .query("SELECT DISTINCT workflow_type FROM workflow_runs", &[])
-            .await
-            .map_err(pg_err)?;
-        rows.iter()
-            .map(|r| {
-                let s: String = r.get(0);
-                s.parse::<TaskId>().map_err(|e| {
-                    RustvelloError::state_backend(format!("invalid task_id in database: {e}"))
-                })
-            })
-            .collect()
-    }
-
-    async fn get_workflow_runs(
-        &self,
-        workflow_type: &TaskId,
-    ) -> RustvelloResult<Vec<WorkflowIdentity>> {
-        let client = self.db.conn().await?;
-        let rows = client
-            .query(
-                "SELECT workflow_id, workflow_type, parent_workflow_id, depth
-                 FROM workflow_runs WHERE workflow_type = $1",
-                &[&workflow_type.to_string()],
-            )
-            .await
-            .map_err(pg_err)?;
-        rows.iter()
-            .map(|r| {
-                let wf_id: String = r.get(0);
-                let wf_type: String = r.get(1);
-                let parent_id: Option<String> = r.get(2);
-                let depth: i32 = r.get(3);
-                let task_id = wf_type.parse::<TaskId>().map_err(|e| {
-                    RustvelloError::state_backend(format!(
-                        "invalid workflow task_id in database: {e}"
-                    ))
-                })?;
-                Ok(WorkflowIdentity {
-                    workflow_id: InvocationId::from_string(wf_id),
-                    workflow_type: task_id,
-                    parent_id: parent_id.map(InvocationId::from_string),
-                    depth: u32::try_from(depth).unwrap_or(0),
-                })
-            })
-            .collect()
-    }
-
-    async fn count_workflow_runs(&self, workflow_type: &TaskId) -> RustvelloResult<usize> {
-        let client = self.db.conn().await?;
-        let row = client
-            .query_one(
-                "SELECT COUNT(*) FROM workflow_runs WHERE workflow_type = $1",
-                &[&workflow_type.to_string()],
-            )
-            .await
-            .map_err(pg_err)?;
-        let count: i64 = row.get(0);
-        Ok(usize::try_from(count).unwrap_or(usize::MAX))
-    }
-
-    async fn get_workflow_runs_paginated(
-        &self,
-        workflow_type: &TaskId,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<WorkflowIdentity>> {
-        let client = self.db.conn().await?;
-        let rows = client
-            .query(
-                "SELECT workflow_id, workflow_type, parent_workflow_id, depth
-                 FROM workflow_runs WHERE workflow_type = $1
-                 ORDER BY workflow_id DESC LIMIT $2 OFFSET $3",
-                &[
-                    &workflow_type.to_string(),
-                    &i64::try_from(limit).unwrap_or(i64::MAX),
-                    &i64::try_from(offset).unwrap_or(i64::MAX),
-                ],
-            )
-            .await
-            .map_err(pg_err)?;
-        rows.iter()
-            .map(|row| {
-                let workflow_id: String = row.get(0);
-                let workflow_type: String = row.get(1);
-                let parent_id: Option<String> = row.get(2);
-                let depth: i32 = row.get(3);
-                Ok(WorkflowIdentity {
-                    workflow_id: InvocationId::from_string(workflow_id),
-                    workflow_type: workflow_type.parse::<TaskId>().map_err(|error| {
-                        RustvelloError::state_backend(format!(
-                            "invalid workflow task_id in database: {error}"
-                        ))
-                    })?,
-                    parent_id: parent_id.map(InvocationId::from_string),
-                    depth: u32::try_from(depth).unwrap_or(0),
-                })
-            })
-            .collect()
     }
 
     async fn set_workflow_data(
@@ -873,284 +669,35 @@ impl StateBackendQuery for PostgresStateBackend {
             .map_err(pg_err)?;
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
-
-    async fn store_workflow_sub_invocation(
-        &self,
-        workflow_id: &InvocationId,
-        sub_inv_id: &InvocationId,
-    ) -> RustvelloResult<()> {
-        let client = self.db.conn().await?;
-        client
-            .execute(
-                "INSERT INTO workflow_sub_invocations (workflow_id, sub_invocation_id)
-                 VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                &[&workflow_id.as_str(), &sub_inv_id.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(())
-    }
-
-    async fn get_workflow_sub_invocations(
-        &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let client = self.db.conn().await?;
-        let rows = client
-            .query(
-                "SELECT sub_invocation_id FROM workflow_sub_invocations WHERE workflow_id = $1",
-                &[&workflow_id.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(rows
-            .iter()
-            .map(|r| InvocationId::from_string(r.get::<_, String>(0)))
-            .collect())
-    }
-
-    async fn get_all_workflow_runs(&self) -> RustvelloResult<Vec<WorkflowIdentity>> {
-        let client = self.db.conn().await?;
-        let rows = client
-            .query(
-                "SELECT workflow_id, workflow_type, parent_workflow_id, depth FROM workflow_runs",
-                &[],
-            )
-            .await
-            .map_err(pg_err)?;
-        rows.iter()
-            .map(|r| {
-                let task_id = r.get::<_, String>(1).parse::<TaskId>().map_err(|e| {
-                    RustvelloError::state_backend(format!(
-                        "invalid workflow task_id in database: {e}"
-                    ))
-                })?;
-                Ok(WorkflowIdentity {
-                    workflow_id: InvocationId::from_string(r.get::<_, String>(0)),
-                    workflow_type: task_id,
-                    parent_id: r.get::<_, Option<String>>(2).map(InvocationId::from_string),
-                    depth: u32::try_from(r.get::<_, i32>(3)).unwrap_or(0),
-                })
-            })
-            .collect()
-    }
 }
 
-#[async_trait]
-impl StateBackendRunner for PostgresStateBackend {
-    async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()> {
-        let client = self.db.conn().await?;
-        client
-            .execute(
-                "DELETE FROM runner_contexts WHERE runner_id = $1",
-                &[&runner_id],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(())
-    }
+/// The columns of [`read_workflow`] come first.
+pub(crate) fn workflow_runs(
+    of: &TaskId,
+    after: Option<&WorkflowRunCursor>,
+    size: PageSize,
+) -> Query {
+    let order = Order::NewestFirst;
+    let after = after.map(|after| (after.started, value(after.id.to_string())));
+    let mut query = Query::new(
+        "SELECT workflow_id, workflow_type, parent_workflow_id, depth, started_at
+         FROM workflow_runs",
+    );
+    query.filter(OF_TYPE, [value(of.to_string())]);
+    query.between(STARTED, order, [None, None], after);
+    query.page(STARTED, order, size);
+    query
+}
 
-    async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool> {
-        let client = self.db.conn().await?;
-        let row = client
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM history WHERE runner_id = $1)",
-                &[&runner_id],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(row.get(0))
-    }
-
-    async fn store_runner_context(&self, context: &StoredRunnerContext) -> RustvelloResult<()> {
-        let client = self.db.conn().await?;
-        client
-            .execute(
-                "INSERT INTO runner_contexts
-                 (runner_id, runner_cls, runner_language, executor_kind, pid, hostname, thread_id, started_at,
-                  parent_runner_id, parent_runner_cls)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                 ON CONFLICT (runner_id) DO UPDATE SET
-                    runner_cls = $2, runner_language = $3, executor_kind = $4, pid = $5, hostname = $6,
-                    thread_id = $7, started_at = $8, parent_runner_id = $9,
-                    parent_runner_cls = $10",
-                &[
-                    &context.runner_id,
-                    &context.runner_cls,
-                    &context.runner_language.as_str(),
-                    &context.executor_kind.as_str(),
-                    &i32::try_from(context.pid).unwrap_or(0),
-                    &context.hostname,
-                    &(context.thread_id as i64),
-                    &context.started_at,
-                    &context.parent_runner_id as &(dyn tokio_postgres::types::ToSql + Sync),
-                    &context.parent_runner_cls as &(dyn tokio_postgres::types::ToSql + Sync),
-                ],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(())
-    }
-
-    async fn get_runner_context(
-        &self,
-        runner_id: &str,
-    ) -> RustvelloResult<Option<StoredRunnerContext>> {
-        let client = self.db.conn().await?;
-        let runner_id_s = runner_id.to_string();
-        let row = client
-            .query_opt(
-                "SELECT runner_id, runner_cls, runner_language, executor_kind, pid, hostname, thread_id, started_at,
-                        parent_runner_id, parent_runner_cls
-                 FROM runner_contexts WHERE runner_id = $1",
-                &[&runner_id_s],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(row.map(|r| parse_pg_runner_row(&r)))
-    }
-
-    async fn get_runner_contexts_by_parent(
-        &self,
-        parent_runner_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
-        let client = self.db.conn().await?;
-        let parent_id_s = parent_runner_id.to_string();
-        let rows = client
-            .query(
-                "SELECT runner_id, runner_cls, runner_language, executor_kind, pid, hostname, thread_id, started_at,
-                        parent_runner_id, parent_runner_cls
-                 FROM runner_contexts WHERE parent_runner_id = $1",
-                &[&parent_id_s],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(rows.iter().map(parse_pg_runner_row).collect())
-    }
-
-    async fn get_invocation_ids_by_runner(
-        &self,
-        runner_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let client = self.db.conn().await?;
-        let runner_id_s = runner_id.to_string();
-        let rows = if limit > 0 {
-            client
-                .query(
-                    "SELECT DISTINCT invocation_id FROM history
-                     WHERE runner_id = $1 LIMIT $2 OFFSET $3",
-                    &[&runner_id_s, &(limit as i64), &(offset as i64)],
-                )
-                .await
-                .map_err(pg_err)?
-        } else {
-            client
-                .query(
-                    "SELECT DISTINCT invocation_id FROM history
-                     WHERE runner_id = $1 OFFSET $2",
-                    &[&runner_id_s, &(offset as i64)],
-                )
-                .await
-                .map_err(pg_err)?
-        };
-        Ok(rows
-            .iter()
-            .map(|r| InvocationId::from_string(r.get::<_, String>(0)))
-            .collect())
-    }
-
-    async fn count_invocations_by_runner(&self, runner_id: &str) -> RustvelloResult<usize> {
-        let client = self.db.conn().await?;
-        let runner_id_s = runner_id.to_string();
-        let row = client
-            .query_one(
-                "SELECT COUNT(DISTINCT invocation_id) FROM history WHERE runner_id = $1",
-                &[&runner_id_s],
-            )
-            .await
-            .map_err(pg_err)?;
-        let count: i64 = row.get(0);
-        Ok(count as usize)
-    }
-
-    async fn get_history_in_timerange(
-        &self,
-        start: chrono::DateTime<chrono::Utc>,
-        end: chrono::DateTime<chrono::Utc>,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
-        let client = self.db.conn().await?;
-        let rows = if limit > 0 {
-            client
-                .query(
-                    "SELECT invocation_id, status, runner_id, timestamp, message, history_timestamp
-                     FROM history
-                     WHERE COALESCE(history_timestamp, timestamp) >= $1
-                       AND COALESCE(history_timestamp, timestamp) <= $2
-                     ORDER BY COALESCE(history_timestamp, timestamp) ASC
-                     LIMIT $3 OFFSET $4",
-                    &[&start, &end, &(limit as i64), &(offset as i64)],
-                )
-                .await
-                .map_err(pg_err)?
-        } else {
-            client
-                .query(
-                    "SELECT invocation_id, status, runner_id, timestamp, message, history_timestamp
-                     FROM history
-                     WHERE COALESCE(history_timestamp, timestamp) >= $1
-                       AND COALESCE(history_timestamp, timestamp) <= $2
-                     ORDER BY COALESCE(history_timestamp, timestamp) ASC
-                     OFFSET $3",
-                    &[&start, &end, &(offset as i64)],
-                )
-                .await
-                .map_err(pg_err)?
-        };
-        rows.iter()
-            .map(|r| {
-                let inv_id: String = r.get(0);
-                let status_str: String = r.get(1);
-                let runner_id: Option<String> = r.get(2);
-                let timestamp: chrono::DateTime<Utc> = r.get(3);
-                let message: Option<String> = r.get(4);
-                let history_timestamp: Option<chrono::DateTime<Utc>> = r.get(5);
-                Ok(InvocationHistory {
-                    invocation_id: InvocationId::from_string(inv_id),
-                    status_record: InvocationStatusRecord {
-                        status: parse_status(&status_str)?,
-                        runner_id: runner_id.clone().map(RunnerId::from_string),
-                        timestamp,
-                    },
-                    message,
-                    runner_id: runner_id.map(RunnerId::from_string),
-                    registered_by_inv_id: None,
-                    history_timestamp,
-                })
-            })
-            .collect()
-    }
-
-    async fn get_matching_runner_contexts(
-        &self,
-        partial_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
-        let client = self.db.conn().await?;
-        let pattern = format!("%{partial_id}%");
-        let rows = client
-            .query(
-                "SELECT runner_id, runner_cls, runner_language, executor_kind, pid, hostname, thread_id, started_at,
-                        parent_runner_id, parent_runner_cls
-                 FROM runner_contexts WHERE runner_id LIKE $1",
-                &[&pattern],
-            )
-            .await
-            .map_err(pg_err)?;
-        Ok(rows.iter().map(parse_pg_runner_row).collect())
-    }
+fn read_workflow(row: &Row) -> RustvelloResult<WorkflowIdentity> {
+    Ok(WorkflowIdentity {
+        workflow_id: InvocationId::from_string(row.get::<_, String>(0)),
+        workflow_type: parse_task(row.get(1))?,
+        parent_id: row
+            .get::<_, Option<String>>(2)
+            .map(InvocationId::from_string),
+        depth: runs::read_depth(Some(row.get(3))),
+    })
 }
 
 async fn assert_owned(
@@ -1167,25 +714,4 @@ async fn assert_owned(
         ));
     }
     Ok(())
-}
-
-fn parse_pg_runner_row(row: &tokio_postgres::Row) -> StoredRunnerContext {
-    StoredRunnerContext {
-        runner_id: row.get(0),
-        runner_cls: row.get(1),
-        runner_language: row
-            .get::<_, String>(2)
-            .parse()
-            .unwrap_or(TaskLanguage::Rust),
-        executor_kind: row
-            .get::<_, String>(3)
-            .parse()
-            .unwrap_or(ExecutorKind::Tokio),
-        pid: u32::try_from(row.get::<_, i32>(4)).unwrap_or(0),
-        hostname: row.get(5),
-        thread_id: u64::try_from(row.get::<_, i64>(6)).unwrap_or(0),
-        started_at: row.get(7),
-        parent_runner_id: row.get(8),
-        parent_runner_cls: row.get(9),
-    }
 }

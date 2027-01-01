@@ -40,17 +40,13 @@ use rustvello_proto::status::InvocationStatus;
 
 use crate::broker::line_script;
 use crate::connection::{redis_err, RedisPool};
+use crate::lists::{micros, time};
 
 /// Lua helpers of the scripts that change a line or remove a queue entry, after
-/// the ones of the broker.
+/// the ones of the broker and of the lists.
 pub(crate) const LINE_LUA: &str = r#"
 -- rustvello_core::rate::RATE_WINDOWS
 local RATE_WINDOWS = 60
-
--- Lua itself writes only 14 digits of a number.
-local function whole(number)
-    return string.format('%.0f', number)
-end
 
 local function of_key(p, name, key)
     return p .. 'rate:' .. name .. ':' .. key
@@ -241,12 +237,21 @@ local function forget_entry(p, id)
     end
     return had
 end
+
+-- Whether a retry may start: not before its delay is over, and only with its present
+-- entry if the worker names one. One in the line of a rate limit was called.
+local function may_retry(p, id, number)
+    if read_run(p, id) then return true end
+    local entry = find_entry(p, id)
+    if number ~= '' and not (entry and entry_number(entry.member) == number) then return false end
+    return not (entry and entry.due and entry.due > server_now_ms())
+end
 "#;
 
 /// Body of `claim_rated`. KEYS: the status. ARGV: 1 prefix, 2 id, 3 the status
 /// and 4 the record in `rate:runs` as they were read, 5 key, 6 to 9 the limit,
 /// 10 length of a period, 11 queue, 12 priority, 13 whether it is a retry, then
-/// what a start writes: 14 status, 15 invocation, 16 history, 17 its time.
+/// what a start writes: 14 status, 15 invocation, 16 history, 17 its time, 18 worker.
 ///
 /// Answers `changed` (read again), `early` (a retry before its delay), `waiting`
 /// with the not-before time if it is called, or `started` with the time in line.
@@ -292,6 +297,7 @@ if ahead == 0 and due <= now then
         local kept = (RATE_WINDOWS + 1) * width
         redis.call('PEXPIRE', starts, whole(kept / 1000))
         if redis.call('HLEN', starts) > 2 * RATE_WINDOWS then
+            -- short: about two fields per period that is kept.
             for _, at in ipairs(redis.call('HKEYS', starts)) do
                 if tonumber(at) <= now - kept then redis.call('HDEL', starts, at) end
             end
@@ -300,10 +306,9 @@ if ahead == 0 and due <= now then
 
     if in_line then take_out(p, id, run) end
     if remove_entry(p, id) or waited_elsewhere then add_count(p, -1) end
-    redis.call('SET', KEYS[1], ARGV[14])
+    set_status(p, id, ARGV[14], ARGV[17])
     redis.call('SET', p .. 'state:inv:' .. id, ARGV[15])
-    redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[16])
-    redis.call('ZADD', p .. 'state:history_ts', ARGV[17], ARGV[16])
+    add_history(p, id, ARGV[16], ARGV[17], ARGV[18], 'Pending')
     call_next(p, key, now)
     if in_line then return {'started', whole(now - tonumber(run.since))} end
     return {'started', ''}
@@ -350,6 +355,7 @@ local now = server_now_us()
 local next_at = cut_next_at(p, key, policy, now)
 save_key(p, key, next_at, policy)
 local called, ahead = of_key(p, 'called', key), 0
+-- short: no more runs are called than the burst.
 local members = redis.call('ZREVRANGE', called, 0, -1, 'WITHSCORES')
 for n = 1, #members, 2 do
     local member, due = members[n], 0 - tonumber(members[n + 1])
@@ -417,6 +423,7 @@ for _, key in ipairs(keys) do
         local row = {key, stored[1] or '', stored[2], stored[3], stored[4],
             whole(redis.call('ZCARD', of_key(p, 'called', key))),
             whole(redis.call('ZCARD', of_key(p, 'waiting', key)))}
+        -- short: about two fields per period that is kept.
         for _, value in ipairs(redis.call('HGETALL', of_key(p, 'starts', key))) do
             table.insert(row, value)
         end
@@ -454,6 +461,7 @@ if not next_at then return end
 redis.call('HSET', row, 'next_at', whole(tonumber(next_at) - by))
 for _, name in ipairs({'called', 'waiting'}) do
     local set = of_key(p, name, key)
+    -- short: only tests move the time.
     for _, member in ipairs(redis.call('ZRANGE', set, 0, -1)) do
         local id = entry_id(member)
         local run = read_run(p, id)
@@ -511,14 +519,6 @@ pub(crate) fn joined_at(record: &str, key: &str) -> Option<DateTime<Utc>> {
     let mut fields = record.splitn(5, '\x1f');
     let since = fields.nth(3)?;
     (fields.next()? == key).then(|| since.parse().ok().map(time))?
-}
-
-pub(crate) fn time(us: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp_micros(us).unwrap_or(DateTime::<Utc>::MAX_UTC)
-}
-
-fn micros(duration: Duration) -> i64 {
-    i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
 }
 
 fn number<T: std::str::FromStr>(row: &[String], column: usize) -> RustvelloResult<T> {

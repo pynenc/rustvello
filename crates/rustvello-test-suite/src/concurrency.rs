@@ -15,6 +15,7 @@ use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
 use crate::helpers::test_task_id;
+use crate::whole::WholeControl;
 
 /// `try_acquire_concurrency_slot` returns true and indexes when under the limit.
 pub async fn test_try_acquire_slot_under_limit(orch: &dyn InvocationControlBackend) {
@@ -486,6 +487,51 @@ pub async fn test_remove_parked_invocation(orch: &dyn InvocationControlBackend) 
     assert!(orch.get_parked_keys(None).await.unwrap().is_empty());
 }
 
+/// The limit of a task was raised: the oldest parked runs of the key get the new one, and
+/// it counts when they wake.
+pub async fn test_raise_parked_limit(orch: &dyn InvocationControlBackend) {
+    let task_id = test_task_id("cc_raise");
+    let args = SerializedArguments::new();
+    let key = SerializedArguments::cc_key(Some(&args));
+    let mut runs = Vec::new();
+    for (offset_ms, limit) in [(0, 1), (1, 5), (2, 1), (3, 1)] {
+        let run = refused_run(orch, &task_id, &args).await;
+        orch.park_invocation(&parked(&run, &task_id, &args, limit, offset_ms))
+            .await
+            .unwrap();
+        runs.push(run);
+    }
+    // The new limit, among how many, how many get it, and the limits after it.
+    for (limit, most, raised, limits) in [
+        (3, 3, 2, [3, 5, 3, 1]),
+        (3, 3, 0, [3, 5, 3, 1]),
+        (2, 9, 1, [3, 5, 3, 2]),
+    ] {
+        let done = orch.raise_parked_limit(&task_id, &key, limit, most).await;
+        assert_eq!(done.unwrap(), raised, "{limit} among {most}");
+        let waiting = orch.get_parked_invocations(&task_id, &key).await.unwrap();
+        let found: Vec<u32> = waiting.iter().map(|run| run.limit).collect();
+        assert_eq!(found, limits, "{limit} among {most}");
+    }
+    let nobody = orch.raise_parked_limit(&task_id, "unknown", 9, 9).await;
+    assert_eq!(nobody.unwrap(), 0);
+
+    // A store may not tell, but it names no run that is not parked.
+    let mut asked = runs.clone();
+    asked.push(InvocationId::new());
+    let mut found = orch.parked_among(&asked).await.unwrap();
+    found.sort_by_key(|id| asked.iter().position(|run| run == id));
+    assert!(found.is_empty() || found == runs, "{found:?}");
+
+    // Three places now, where the first run alone had one.
+    for run in &runs[..3] {
+        let woken = orch.wake_next_parked(&task_id, &key).await.unwrap();
+        assert_eq!(woken.map(|woken| woken.invocation_id).as_ref(), Some(run));
+    }
+    let more = orch.wake_next_parked(&task_id, &key).await.unwrap();
+    assert!(more.is_none(), "{more:?}");
+}
+
 /// Argument-level control parks per key: a full key does not hold back a
 /// run parked under another key.
 pub async fn test_parked_keys_are_independent(orch: &dyn InvocationControlBackend) {
@@ -547,77 +593,7 @@ pub async fn test_parked_keys_are_independent(orch: &dyn InvocationControlBacken
 #[macro_export]
 macro_rules! concurrency_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        async fn suite_cc_try_acquire_under_limit() {
-            let orch = $setup;
-            $crate::concurrency::test_try_acquire_slot_under_limit(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_try_acquire_at_limit() {
-            let orch = $setup;
-            $crate::concurrency::test_try_acquire_slot_at_limit(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_own_slot_entry_does_not_block_reacquire() {
-            let orch = $setup;
-            $crate::concurrency::test_own_slot_entry_does_not_block_reacquire(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_try_acquire_after_release() {
-            let orch = $setup;
-            $crate::concurrency::test_try_acquire_after_release(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_unlimited_always_acquires() {
-            let orch = $setup;
-            $crate::concurrency::test_unlimited_cc_always_acquires(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_multi_pair_argument() {
-            let orch = $setup;
-            $crate::concurrency::test_multi_pair_argument_cc(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_sentinel_empty_args() {
-            let orch = $setup;
-            $crate::concurrency::test_sentinel_empty_args(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_atomic_sentinel_empty_args() {
-            let orch = $setup;
-            $crate::concurrency::test_atomic_sentinel_empty_args(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_park_and_wake_next_in_arrival_order() {
-            let orch = $setup;
-            $crate::concurrency::test_park_and_wake_next_in_arrival_order(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_wake_drops_runs_no_longer_waiting() {
-            let orch = $setup;
-            $crate::concurrency::test_wake_drops_runs_no_longer_waiting(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_remove_parked_invocation() {
-            let orch = $setup;
-            $crate::concurrency::test_remove_parked_invocation(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_cc_parked_keys_are_independent() {
-            let orch = $setup;
-            $crate::concurrency::test_parked_keys_are_independent(&orch).await;
-        }
+        $crate::__concurrency_tests!([]((), $setup));
     };
 }
 
@@ -625,88 +601,30 @@ macro_rules! concurrency_suite {
 #[macro_export]
 macro_rules! async_concurrency_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_try_acquire_under_limit() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_try_acquire_slot_under_limit(&orch).await;
-        }
+        $crate::__concurrency_tests!([ignore = "requires Docker"] $setup.await);
+    };
+}
 
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_try_acquire_at_limit() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_try_acquire_slot_at_limit(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_own_slot_entry_does_not_block_reacquire() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_own_slot_entry_does_not_block_reacquire(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_try_acquire_after_release() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_try_acquire_after_release(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_unlimited_always_acquires() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_unlimited_cc_always_acquires(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_multi_pair_argument() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_multi_pair_argument_cc(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_sentinel_empty_args() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_sentinel_empty_args(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_atomic_sentinel_empty_args() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_atomic_sentinel_empty_args(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_park_and_wake_next_in_arrival_order() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_park_and_wake_next_in_arrival_order(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_wake_drops_runs_no_longer_waiting() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_wake_drops_runs_no_longer_waiting(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_remove_parked_invocation() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_remove_parked_invocation(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_cc_parked_keys_are_independent() {
-            let (_c, orch) = $setup.await;
-            $crate::concurrency::test_parked_keys_are_independent(&orch).await;
-        }
+/// The tests of [`concurrency_suite!`] and [`async_concurrency_suite!`]; not for direct use.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __concurrency_tests {
+    ($attr:tt $setup:expr) => {
+        $crate::__suite_tests!($attr $setup, orch {
+            suite_cc_try_acquire_under_limit: $crate::concurrency::test_try_acquire_slot_under_limit(&orch),
+            suite_cc_try_acquire_at_limit: $crate::concurrency::test_try_acquire_slot_at_limit(&orch),
+            suite_cc_own_slot_entry_does_not_block_reacquire: $crate::concurrency::test_own_slot_entry_does_not_block_reacquire(&orch),
+            suite_cc_try_acquire_after_release: $crate::concurrency::test_try_acquire_after_release(&orch),
+            suite_cc_unlimited_always_acquires: $crate::concurrency::test_unlimited_cc_always_acquires(&orch),
+            suite_cc_multi_pair_argument: $crate::concurrency::test_multi_pair_argument_cc(&orch),
+            suite_cc_sentinel_empty_args: $crate::concurrency::test_sentinel_empty_args(&orch),
+            suite_cc_atomic_sentinel_empty_args: $crate::concurrency::test_atomic_sentinel_empty_args(&orch),
+            suite_cc_park_and_wake_next_in_arrival_order: $crate::concurrency::test_park_and_wake_next_in_arrival_order(&orch),
+            suite_cc_wake_drops_runs_no_longer_waiting: $crate::concurrency::test_wake_drops_runs_no_longer_waiting(&orch),
+            suite_cc_remove_parked_invocation: $crate::concurrency::test_remove_parked_invocation(&orch),
+            suite_cc_parked_keys_are_independent: $crate::concurrency::test_parked_keys_are_independent(&orch),
+            suite_cc_raise_parked_limit: $crate::concurrency::test_raise_parked_limit(&orch),
+            suite_cc_parked_pages: $crate::pages::test_parked_pages(&orch),
+        });
     };
 }

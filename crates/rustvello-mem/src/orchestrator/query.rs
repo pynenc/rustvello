@@ -1,15 +1,67 @@
 use std::collections::HashSet;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::orchestrator::OrchestratorQuery;
+use rustvello_core::page::{Count, Page, PageSize, RunCursor, RunFilter, RunRow};
 use rustvello_proto::call::SerializedArguments;
-use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
-use rustvello_proto::status::InvocationStatus;
+use rustvello_proto::identifiers::{InvocationId, TaskId};
+use rustvello_proto::status::{InvocationStatus, ALL_STATUSES};
 
-use super::MemOrchestrator;
+use super::{MemOrchestrator, OrchestratorState, NOT_STARTED};
+
+impl OrchestratorState {
+    /// The line of a list for one run, if it fits.
+    fn row(&self, place: &RunCursor, filter: &RunFilter) -> Option<RunRow> {
+        let run = self.invocations.get(place.id.as_str())?;
+        let record = self.status_records.get(place.id.as_str())?;
+        let fits = filter.task.as_ref().is_none_or(|task| *task == run.task_id)
+            && filter.call.as_ref().is_none_or(|call| *call == run.call_id)
+            && filter.takes(record.status);
+        fits.then(|| RunRow {
+            invocation_id: place.id.clone(),
+            task_id: run.task_id.clone(),
+            call_id: run.call_id.clone(),
+            status: record.status,
+            since: record.timestamp,
+            runner_id: record.runner_id.clone(),
+            submitted: place.submitted,
+        })
+    }
+
+    /// The runs of a task, or those of them that were indexed with these arguments.
+    fn candidates(
+        &self,
+        task_id: &TaskId,
+        cc_args: Option<&SerializedArguments>,
+    ) -> HashSet<&Arc<str>> {
+        let task_key = task_id.to_string();
+        let Some(args) = cc_args else {
+            // Task-level CC: all invocations for this task
+            return self
+                .task_invocations
+                .get(&task_key)
+                .map(|ids| ids.iter().collect())
+                .unwrap_or_default();
+        };
+        // Arg-level CC: per-pair index of digests (sentinel for empty args)
+        let mut pairs = args.cc_arg_pairs().into_iter().map(|(key, value)| {
+            let pair = (task_key.clone(), key, value);
+            self.cc_index.get(&pair)
+        });
+        let Some(Some(first)) = pairs.next() else {
+            return HashSet::new();
+        };
+        let mut found: HashSet<&Arc<str>> = first.iter().collect();
+        for ids in pairs {
+            found.retain(|id| ids.is_some_and(|ids| ids.contains(*id)));
+        }
+        found
+    }
+}
 
 impl MemOrchestrator {
     /// Runs somebody waits for with one of `statuses`, ordered by id, without
@@ -19,14 +71,7 @@ impl MemOrchestrator {
         let mut ids: Vec<&Arc<str>> = state
             .waiters
             .keys()
-            .filter(|id| {
-                !state.waiting_for.contains_key(*id)
-                    && !state.rates.has(id)
-                    && state
-                        .status_records
-                        .get(*id)
-                        .is_some_and(|record| statuses.contains(&record.status))
-            })
+            .filter(|id| state.is_waited_for(id, statuses))
             .collect();
         ids.sort_unstable();
         ids.into_iter()
@@ -38,132 +83,84 @@ impl MemOrchestrator {
 
 #[async_trait]
 impl OrchestratorQuery for MemOrchestrator {
-    async fn get_invocations_by_task(
+    async fn list_runs(
+        &self,
+        filter: &RunFilter,
+        after: Option<&RunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<RunRow, RunCursor>> {
+        let state = self.state.lock().await;
+        let end = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let rows = state
+            .by_submit
+            .range::<RunCursor, _>((Bound::<&RunCursor>::Unbounded, end))
+            .rev()
+            .filter_map(|place| state.row(place, filter))
+            .take(size.and_one())
+            .collect();
+        Ok(Page::of(rows, size, RunRow::cursor))
+    }
+
+    async fn count_runs(&self, filter: &RunFilter, most: u64) -> RustvelloResult<Count> {
+        let state = self.state.lock().await;
+        let enough = usize::try_from(most)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        let found = state
+            .by_submit
+            .iter()
+            .filter_map(|place| state.row(place, filter))
+            .take(enough)
+            .count();
+        Ok(Count::up_to(found as u64, most))
+    }
+
+    async fn count_by_status(
+        &self,
+        task: Option<&TaskId>,
+        most: u64,
+    ) -> RustvelloResult<Vec<(InvocationStatus, Count)>> {
+        let filter = RunFilter {
+            task: task.cloned(),
+            ..RunFilter::default()
+        };
+        let state = self.state.lock().await;
+        let mut found = vec![0; ALL_STATUSES.len()];
+        for row in state
+            .by_submit
+            .iter()
+            .filter_map(|at| state.row(at, &filter))
+        {
+            if let Some(at) = ALL_STATUSES.iter().position(|status| *status == row.status) {
+                found[at] += 1;
+            }
+        }
+        Ok(ALL_STATUSES
+            .iter()
+            .zip(found)
+            .filter(|(_, found)| *found > 0)
+            .map(|(status, found)| (*status, Count::up_to(found, most)))
+            .collect())
+    }
+
+    async fn find_existing(
         &self,
         task_id: &TaskId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
+        cc_args: Option<&SerializedArguments>,
+        statuses: &[InvocationStatus],
+    ) -> RustvelloResult<Option<InvocationId>> {
+        let filter = RunFilter::of_task(task_id.clone()).with_statuses(statuses);
         let state = self.state.lock().await;
-        Ok(state
-            .task_invocations
-            .get(&task_id.to_string())
-            .map(|ids| {
-                ids.iter()
-                    .map(|id| InvocationId::from_string(Arc::clone(id)))
-                    .collect()
-            })
-            .unwrap_or_default())
-    }
-
-    async fn get_invocations_by_call(
-        &self,
-        call_id: &CallId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let state = self.state.lock().await;
-        Ok(state
-            .call_invocations
-            .get(&call_id.to_string())
-            .map(|ids| {
-                ids.iter()
-                    .map(|id| InvocationId::from_string(Arc::clone(id)))
-                    .collect()
-            })
-            .unwrap_or_default())
-    }
-
-    async fn get_invocations_by_status(
-        &self,
-        status: InvocationStatus,
-        task_id: Option<&TaskId>,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let state = self.state.lock().await;
-        let ids: Vec<InvocationId> = state
-            .status_records
-            .iter()
-            .filter(|(_, record)| record.status == status)
-            .filter(|(inv_id, _)| {
-                if let Some(tid) = task_id {
-                    state
-                        .task_invocations
-                        .get(&tid.to_string())
-                        .is_some_and(|s| s.contains(*inv_id))
-                } else {
-                    true
-                }
-            })
-            .map(|(id, _)| InvocationId::from_string(Arc::clone(id)))
-            .collect();
-        Ok(ids)
-    }
-
-    async fn count_invocations(
-        &self,
-        task_id: Option<&TaskId>,
-        statuses: Option<&[InvocationStatus]>,
-    ) -> RustvelloResult<usize> {
-        let state = self.state.lock().await;
-        let count = state
-            .status_records
-            .iter()
-            .filter(|(inv_id, record)| {
-                if let Some(ss) = statuses {
-                    if !ss.contains(&record.status) {
-                        return false;
-                    }
-                }
-                if let Some(tid) = task_id {
-                    if !state
-                        .task_invocations
-                        .get(&tid.to_string())
-                        .is_some_and(|s| s.contains(*inv_id))
-                    {
-                        return false;
-                    }
-                }
-                true
-            })
-            .count();
-        Ok(count)
-    }
-
-    async fn get_invocation_ids_paginated(
-        &self,
-        task_id: Option<&TaskId>,
-        statuses: Option<&[InvocationStatus]>,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let state = self.state.lock().await;
-        let mut ids: Vec<&Arc<str>> = state
-            .status_records
-            .iter()
-            .filter(|(inv_id, record)| {
-                if let Some(ss) = statuses {
-                    if !ss.contains(&record.status) {
-                        return false;
-                    }
-                }
-                if let Some(tid) = task_id {
-                    if !state
-                        .task_invocations
-                        .get(&tid.to_string())
-                        .is_some_and(|s| s.contains(*inv_id))
-                    {
-                        return false;
-                    }
-                }
-                true
-            })
-            .map(|(id, _)| id)
-            .collect();
-        // Sort for deterministic pagination (HashMap iteration is non-deterministic)
-        ids.sort();
-        let ids: Vec<InvocationId> = ids
+        let first = state
+            .candidates(task_id, cc_args)
             .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|id| InvocationId::from_string(Arc::clone(id)))
-            .collect();
-        Ok(ids)
+            .filter_map(|id| {
+                let run = state.invocations.get(id)?;
+                let place = RunCursor::new(run.created_at, run.invocation_id.clone());
+                state.row(&place, &filter)
+            })
+            .min_by_key(RunRow::cursor);
+        Ok(first.map(|row| row.invocation_id))
     }
 
     async fn filter_by_status(
@@ -191,12 +188,7 @@ impl OrchestratorQuery for MemOrchestrator {
     }
 
     async fn get_waited_for(&self, limit: usize) -> RustvelloResult<Vec<InvocationId>> {
-        let statuses = [
-            InvocationStatus::Registered,
-            InvocationStatus::Rerouted,
-            InvocationStatus::Retry,
-        ];
-        Ok(self.waited_for(&statuses, limit).await)
+        Ok(self.waited_for(&NOT_STARTED, limit).await)
     }
 
     async fn get_invocation_statuses(
@@ -211,71 +203,5 @@ impl OrchestratorQuery for MemOrchestrator {
                 Some((id.clone(), record.status))
             })
             .collect())
-    }
-
-    async fn get_existing_invocations(
-        &self,
-        task_id: &TaskId,
-        cc_args: Option<&SerializedArguments>,
-        statuses: &[InvocationStatus],
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let state = self.state.lock().await;
-        let task_key = task_id.to_string();
-
-        // Determine candidate invocation IDs based on cc_args
-        let candidates: HashSet<&Arc<str>> = match cc_args {
-            Some(args) => {
-                // Arg-level CC: per-pair index of digests (sentinel for empty args)
-                let pairs: Vec<(String, String)> = args.cc_arg_pairs();
-                let mut iter = pairs.iter();
-                let Some((k, v)) = iter.next() else {
-                    return Ok(Vec::new());
-                };
-                let key = (task_key.clone(), k.clone(), v.clone());
-                let mut result: HashSet<&Arc<str>> = state
-                    .cc_index
-                    .get(&key)
-                    .map(|s| s.iter().collect())
-                    .unwrap_or_default();
-                for (k, v) in iter {
-                    let key = (task_key.clone(), k.clone(), v.clone());
-                    let next_set = state
-                        .cc_index
-                        .get(&key)
-                        .map(|s| s.iter().collect::<HashSet<_>>())
-                        .unwrap_or_default();
-                    result.retain(|id| next_set.contains(id));
-                    if result.is_empty() {
-                        break;
-                    }
-                }
-                result
-            }
-            None => {
-                // Task-level CC: all invocations for this task
-                state
-                    .task_invocations
-                    .get(&task_key)
-                    .map(|ids| ids.iter().collect())
-                    .unwrap_or_default()
-            }
-        };
-
-        // Filter by status (empty list means no filter — return all)
-        let result: Vec<InvocationId> = candidates
-            .into_iter()
-            .filter(|id| {
-                if statuses.is_empty() {
-                    return true;
-                }
-                state
-                    .status_records
-                    .get(*id)
-                    .is_some_and(|r| statuses.contains(&r.status))
-            })
-            .map(|id| InvocationId::from_string(Arc::clone(id)))
-            .collect();
-
-        Ok(result)
     }
 }

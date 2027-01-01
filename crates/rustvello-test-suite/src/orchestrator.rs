@@ -2,14 +2,17 @@
 //!
 //! Each function tests a specific behavior of the [`Orchestrator`] trait.
 
+use std::time::Duration;
+
 use rustvello_core::error::RustvelloError;
 use rustvello_core::orchestrator::{InvocationControlBackend, MAX_WAITING_BLOCK};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::TaskConfig;
-use rustvello_proto::identifiers::{InvocationId, TaskId};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::InvocationStatus;
 
 use crate::helpers::{generate_invocation_ids, test_task_id};
+use crate::whole::WholeControl;
 
 fn make_call(task_id: &TaskId) -> CallDTO {
     CallDTO::new(task_id.clone(), SerializedArguments::default())
@@ -31,83 +34,82 @@ pub async fn test_status_transitions(orch: &dyn InvocationControlBackend) {
     let call = make_call(&task_id);
     let inv_id = orch.register_invocation(&call).await.unwrap();
 
-    let runner_id = rustvello_proto::identifiers::RunnerId::new();
-    let rec = orch
-        .set_invocation_status(&inv_id, InvocationStatus::Pending, Some(&runner_id))
-        .await
-        .unwrap();
-    assert_eq!(rec.status, InvocationStatus::Pending);
-
-    let rec = orch
-        .set_invocation_status(&inv_id, InvocationStatus::Running, Some(&runner_id))
-        .await
-        .unwrap();
-    assert_eq!(rec.status, InvocationStatus::Running);
-
-    let rec = orch
-        .set_invocation_status(&inv_id, InvocationStatus::Success, Some(&runner_id))
-        .await
-        .unwrap();
-    assert_eq!(rec.status, InvocationStatus::Success);
+    let runner_id = RunnerId::new();
+    for status in [
+        InvocationStatus::Pending,
+        InvocationStatus::Running,
+        InvocationStatus::Success,
+    ] {
+        let record = orch
+            .set_invocation_status(&inv_id, status, Some(&runner_id))
+            .await
+            .unwrap();
+        assert_eq!(record.status, status);
+        let stored = orch.get_invocation_status(&inv_id).await.unwrap();
+        assert_eq!(stored.status, status);
+    }
 }
 
-/// Query invocations by task.
+/// Query invocations by task and by call.
 pub async fn test_get_invocations_by_task(orch: &dyn InvocationControlBackend) {
-    let task_a = test_task_id("task_a");
-    let task_b = test_task_id("task_b");
+    let ours = sorted(register(orch, "task_a", 2).await);
+    register(orch, "task_b", 1).await;
 
-    let call_a = make_call(&task_a);
-    let call_b = make_call(&task_b);
-
-    let inv_a = orch.register_invocation(&call_a).await.unwrap();
-    let _inv_b = orch.register_invocation(&call_b).await.unwrap();
-
-    let invs = orch.get_invocations_by_task(&task_a).await.unwrap();
-    assert!(invs.contains(&inv_a));
-    assert_eq!(invs.len(), 1);
+    let call = make_call(&test_task_id("task_a"));
+    let found = orch.get_invocations_by_task(&call.task_id).await.unwrap();
+    assert_eq!(sorted(found), ours);
+    let found = orch.get_invocations_by_call(&call.call_id).await.unwrap();
+    assert_eq!(sorted(found), ours);
 }
 
-/// Query invocations by status.
+/// Query invocations by status, of all tasks or of one.
 pub async fn test_get_invocations_by_status(orch: &dyn InvocationControlBackend) {
-    let task_id = test_task_id("test_task");
-    let call = make_call(&task_id);
-    let inv_id = orch.register_invocation(&call).await.unwrap();
+    let ours = register(orch, "task_a", 2).await;
+    let other = register(orch, "task_b", 1).await.remove(0);
+    let task = test_task_id("task_a");
+    let find = |status, task| async move {
+        let found = orch.get_invocations_by_status(status, task).await.unwrap();
+        sorted(found)
+    };
+    let registered = InvocationStatus::Registered;
+    let everyone = [ours.clone(), vec![other.clone()]].concat();
+    assert_eq!(find(registered, None).await, sorted(everyone));
+    assert_eq!(find(registered, Some(&task)).await, sorted(ours.clone()));
 
-    let registered = orch
-        .get_invocations_by_status(InvocationStatus::Registered, None)
+    orch.set_invocation_status(&ours[0], InvocationStatus::Pending, Some(&RunnerId::new()))
         .await
         .unwrap();
-    assert!(registered.contains(&inv_id));
 
-    let runner_id = rustvello_proto::identifiers::RunnerId::from_string("test-runner");
-    orch.set_invocation_status(&inv_id, InvocationStatus::Pending, Some(&runner_id))
-        .await
-        .unwrap();
-
-    let registered = orch
-        .get_invocations_by_status(InvocationStatus::Registered, None)
-        .await
-        .unwrap();
-    assert!(!registered.contains(&inv_id));
-
-    let pending = orch
-        .get_invocations_by_status(InvocationStatus::Pending, None)
-        .await
-        .unwrap();
-    assert!(pending.contains(&inv_id));
+    let left = vec![ours[1].clone(), other];
+    assert_eq!(find(registered, None).await, sorted(left));
+    assert_eq!(find(registered, Some(&task)).await, ours[1..]);
+    assert_eq!(find(InvocationStatus::Pending, None).await, ours[..1]);
 }
 
-/// Concurrency control check.
+/// Without a limit another run may always start, also beside an active one.
 pub async fn test_concurrency_control(orch: &dyn InvocationControlBackend) {
     let task_id = test_task_id("cc_task");
     let config = TaskConfig::default();
+    let arguments = SerializedArguments::new();
+    let may_run = |arguments| {
+        let (task_id, config) = (&task_id, &config);
+        async move {
+            orch.check_running_concurrency(task_id, config, arguments)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(may_run(None).await);
 
-    let result = orch
-        .check_running_concurrency(&task_id, &config, None)
+    let active = register(orch, "cc_task", 1).await.remove(0);
+    orch.set_invocation_status(&active, InvocationStatus::Pending, Some(&RunnerId::new()))
         .await
         .unwrap();
-    // With default config (no concurrency limit), should always authorize
-    assert!(result);
+    orch.index_for_concurrency_control(&active, &task_id, Some(&arguments))
+        .await
+        .unwrap();
+    assert!(may_run(None).await);
+    assert!(may_run(Some(&arguments)).await);
 }
 
 /// Count invocations with optional task/status filters.
@@ -139,7 +141,7 @@ pub async fn test_count_invocations(orch: &dyn InvocationControlBackend) {
     assert_eq!(count_reg, 3);
 
     // Move one to Pending, then count
-    let runner_id = rustvello_proto::identifiers::RunnerId::from_string("counter");
+    let runner_id = RunnerId::from_string("counter");
     orch.set_invocation_status(&inv_a2, InvocationStatus::Pending, Some(&runner_id))
         .await
         .unwrap();
@@ -148,32 +150,6 @@ pub async fn test_count_invocations(orch: &dyn InvocationControlBackend) {
         .await
         .unwrap();
     assert_eq!(count_reg_a, 1);
-}
-
-/// Paginate invocation ids.
-pub async fn test_get_invocation_ids_paginated(orch: &dyn InvocationControlBackend) {
-    let task_id = test_task_id("paged");
-    for _ in 0..5 {
-        let call = make_call(&task_id);
-        orch.register_invocation(&call).await.unwrap();
-    }
-
-    let page1 = orch
-        .get_invocation_ids_paginated(Some(&task_id), None, 2, 0)
-        .await
-        .unwrap();
-    assert_eq!(page1.len(), 2);
-
-    let page2 = orch
-        .get_invocation_ids_paginated(Some(&task_id), None, 2, 2)
-        .await
-        .unwrap();
-    assert_eq!(page2.len(), 2);
-
-    // No overlap
-    for id in &page1 {
-        assert!(!page2.contains(id));
-    }
 }
 
 /// Filter a set of ids by status.
@@ -187,7 +163,7 @@ pub async fn test_filter_by_status(orch: &dyn InvocationControlBackend) {
     let inv2 = orch.register_invocation(&c2).await.unwrap();
     let inv3 = orch.register_invocation(&c3).await.unwrap();
 
-    let runner_id = rustvello_proto::identifiers::RunnerId::from_string("filter-runner");
+    let runner_id = RunnerId::from_string("filter-runner");
     orch.set_invocation_status(&inv2, InvocationStatus::Pending, Some(&runner_id))
         .await
         .unwrap();
@@ -205,7 +181,7 @@ pub async fn test_filter_by_status(orch: &dyn InvocationControlBackend) {
 
 /// Active runner ids based on heartbeat timeout.
 pub async fn test_get_active_runner_ids(orch: &dyn InvocationControlBackend) {
-    let runner_id = rustvello_proto::identifiers::RunnerId::from_string("active-runner");
+    let runner_id = RunnerId::from_string("active-runner");
     orch.register_heartbeat(&runner_id, false).await.unwrap();
 
     let active = orch.get_active_runner_ids(60).await.unwrap();
@@ -233,7 +209,7 @@ pub async fn test_auto_purge(orch: &dyn InvocationControlBackend) {
     let task_id = test_task_id("auto_purge_task");
     let call = make_call(&task_id);
     let inv_id = orch.register_invocation(&call).await.unwrap();
-    let runner_id = rustvello_proto::identifiers::RunnerId::new();
+    let runner_id = RunnerId::new();
     for status in [
         InvocationStatus::Pending,
         InvocationStatus::Running,
@@ -257,17 +233,22 @@ pub async fn test_auto_purge(orch: &dyn InvocationControlBackend) {
 // Negative path tests
 // ===========================================================================
 
-/// Reject an invalid status transition (Registered → Running skips Pending).
+/// Reject an invalid status transition (Registered → Running skips Pending), with
+/// or without a runner.
 pub async fn test_invalid_status_transition(orch: &dyn InvocationControlBackend) {
     let task_id = test_task_id("test_task");
     let call = make_call(&task_id);
     let inv_id = orch.register_invocation(&call).await.unwrap();
 
-    let runner_id = rustvello_proto::identifiers::RunnerId::new();
-    let result = orch
-        .set_invocation_status(&inv_id, InvocationStatus::Running, Some(&runner_id))
-        .await;
-    assert!(result.is_err(), "Registered → Running should be rejected");
+    let runner_id = RunnerId::new();
+    for runner in [Some(&runner_id), None] {
+        let result = orch
+            .set_invocation_status(&inv_id, InvocationStatus::Running, runner)
+            .await;
+        assert!(result.is_err(), "Registered → Running should be rejected");
+    }
+    let stored = orch.get_invocation_status(&inv_id).await.unwrap();
+    assert_eq!(stored.status, InvocationStatus::Registered);
 }
 
 /// Reject transition from a terminal state (Success → Pending).
@@ -276,7 +257,7 @@ pub async fn test_terminal_state_no_transition(orch: &dyn InvocationControlBacke
     let call = make_call(&task_id);
     let inv_id = orch.register_invocation(&call).await.unwrap();
 
-    let runner_id = rustvello_proto::identifiers::RunnerId::new();
+    let runner_id = RunnerId::new();
     // Drive to Success
     orch.set_invocation_status(&inv_id, InvocationStatus::Pending, Some(&runner_id))
         .await
@@ -313,7 +294,7 @@ pub async fn test_cc_task_blocks_duplicate(orch: &dyn InvocationControlBackend) 
 
     let call = make_call(&task_id);
     let inv1 = orch.register_invocation(&call).await.unwrap();
-    let runner = rustvello_proto::identifiers::RunnerId::from_string("cc-runner");
+    let runner = RunnerId::from_string("cc-runner");
     orch.set_invocation_status(&inv1, InvocationStatus::Pending, Some(&runner))
         .await
         .unwrap();
@@ -335,6 +316,14 @@ pub async fn test_cc_task_blocks_duplicate(orch: &dyn InvocationControlBackend) 
         .await
         .unwrap();
     assert!(allowed, "Should be allowed after removing from index");
+
+    // `skip_if_running` asks without arguments, also for a task that has no limit and so
+    // no places: every run that a worker has counts.
+    let other = test_task_id("cc_task_other");
+    for (task, expected) in [(&task_id, false), (&other, true)] {
+        let allowed = orch.check_running_concurrency(task, &config, None).await;
+        assert_eq!(allowed.unwrap(), expected, "{task}");
+    }
 }
 
 /// CC type = Argument: same args blocked, different args allowed.
@@ -351,7 +340,7 @@ pub async fn test_cc_argument_same_args_blocked(orch: &dyn InvocationControlBack
 
     let call = CallDTO::new(task_id.clone(), args1.clone());
     let inv1 = orch.register_invocation(&call).await.unwrap();
-    let runner = rustvello_proto::identifiers::RunnerId::from_string("cc-arg-runner");
+    let runner = RunnerId::from_string("cc-arg-runner");
     orch.set_invocation_status(&inv1, InvocationStatus::Pending, Some(&runner))
         .await
         .unwrap();
@@ -384,7 +373,7 @@ pub async fn test_blocking_invocations_are_not_started(orch: &dyn InvocationCont
     let blocking = orch.get_blocking_invocations(8).await.unwrap();
     assert_eq!(blocking, std::slice::from_ref(&child));
 
-    let runner_id = rustvello_proto::identifiers::RunnerId::new();
+    let runner_id = RunnerId::new();
     for status in [
         InvocationStatus::Pending,
         InvocationStatus::Running,
@@ -403,8 +392,8 @@ pub async fn test_blocking_invocations_are_not_started(orch: &dyn InvocationCont
 pub async fn test_claim_not_started(orch: &dyn InvocationControlBackend) {
     let call = make_call(&test_task_id("claim_not_started"));
     let id = orch.register_invocation(&call).await.unwrap();
-    let first = rustvello_proto::identifiers::RunnerId::new();
-    let second = rustvello_proto::identifiers::RunnerId::new();
+    let first = RunnerId::new();
+    let second = RunnerId::new();
     let record = orch.claim_not_started(&id, &first).await.unwrap();
     assert_eq!(record.status, InvocationStatus::Pending);
     assert_eq!(record.runner_id.as_ref(), Some(&first));
@@ -461,7 +450,7 @@ pub async fn test_cc_key_arguments_subset(orch: &dyn InvocationControlBackend) {
 
     let call = CallDTO::new(task_id.clone(), full_args1.clone());
     let inv1 = orch.register_invocation(&call).await.unwrap();
-    let runner = rustvello_proto::identifiers::RunnerId::from_string("key-runner");
+    let runner = RunnerId::from_string("key-runner");
     orch.set_invocation_status(&inv1, InvocationStatus::Pending, Some(&runner))
         .await
         .unwrap();
@@ -489,8 +478,8 @@ pub async fn test_cc_key_arguments_subset(orch: &dyn InvocationControlBackend) {
 
 /// Record and retrieve atomic-service executions.
 pub async fn test_atomic_service_timeline(orch: &dyn InvocationControlBackend) {
-    let first_runner = rustvello_proto::identifiers::RunnerId::from_string("atomic-runner-1");
-    let second_runner = rustvello_proto::identifiers::RunnerId::from_string("atomic-runner-2");
+    let first_runner = RunnerId::from_string("atomic-runner-1");
+    let second_runner = RunnerId::from_string("atomic-runner-2");
     let now = chrono::Utc::now();
 
     orch.record_atomic_service_execution(
@@ -517,16 +506,19 @@ pub async fn test_atomic_service_timeline(orch: &dyn InvocationControlBackend) {
         .all(|execution| execution.duration_secs() > 0.0));
 }
 
-/// Stale pending invocations are detected after timeout.
+/// Stale pending invocations are detected after timeout, and not before.
 pub async fn test_stale_pending_detection(orch: &dyn InvocationControlBackend) {
     let task_id = test_task_id("stale_pending");
     let call = make_call(&task_id);
     let inv_id = orch.register_invocation(&call).await.unwrap();
 
-    let runner = rustvello_proto::identifiers::RunnerId::from_string("dead-runner");
+    let runner = RunnerId::from_string("dead-runner");
     orch.set_invocation_status(&inv_id, InvocationStatus::Pending, Some(&runner))
         .await
         .unwrap();
+
+    let stale = orch.get_stale_pending_invocations(300).await.unwrap();
+    assert!(stale.is_empty(), "fresh: {stale:?}");
 
     // Wait briefly then check with 0-second timeout (immediate stale)
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -543,7 +535,7 @@ pub async fn test_stale_running_detection(orch: &dyn InvocationControlBackend) {
     let call = make_call(&task_id);
     let inv_id = orch.register_invocation(&call).await.unwrap();
 
-    let runner = rustvello_proto::identifiers::RunnerId::from_string("dead-runner-2");
+    let runner = RunnerId::from_string("dead-runner-2");
     orch.set_invocation_status(&inv_id, InvocationStatus::Pending, Some(&runner))
         .await
         .unwrap();
@@ -568,7 +560,7 @@ pub async fn test_fresh_running_without_heartbeat_is_not_stale(
     let call = make_call(&task_id);
     let inv_id = orch.register_invocation(&call).await.unwrap();
 
-    let worker = rustvello_proto::identifiers::RunnerId::from_string("fresh-worker-no-heartbeat");
+    let worker = RunnerId::from_string("fresh-worker-no-heartbeat");
     orch.set_invocation_status(&inv_id, InvocationStatus::Pending, Some(&worker))
         .await
         .unwrap();
@@ -589,8 +581,8 @@ pub async fn test_ownership_violation(orch: &dyn InvocationControlBackend) {
     let call = make_call(&task_id);
     let inv_id = orch.register_invocation(&call).await.unwrap();
 
-    let runner_a = rustvello_proto::identifiers::RunnerId::new();
-    let runner_b = rustvello_proto::identifiers::RunnerId::new();
+    let runner_a = RunnerId::new();
+    let runner_b = RunnerId::new();
 
     // runner_a claims the invocation
     orch.set_invocation_status(&inv_id, InvocationStatus::Pending, Some(&runner_a))
@@ -607,153 +599,59 @@ pub async fn test_ownership_violation(orch: &dyn InvocationControlBackend) {
     );
 }
 
+/// Whoever waits for the end of a run hears of it, at whatever moment it comes, and never
+/// waits longer than asked.
+pub async fn test_wait_for_end(orch: &dyn InvocationControlBackend) {
+    const HOUR: Duration = Duration::from_secs(3600);
+    const DEADLINE: Duration = Duration::from_secs(60);
+
+    let call = make_call(&test_task_id("waited_for"));
+    let worker = RunnerId::from_string("worker");
+    let other = orch.register_invocation(&call).await.unwrap();
+    for pause in 0..3 {
+        let ids = [
+            other.clone(),
+            orch.register_invocation(&call).await.unwrap(),
+        ];
+        let run = &ids[1];
+        for status in [InvocationStatus::Pending, InvocationStatus::Running] {
+            orch.set_invocation_status(run, status, Some(&worker))
+                .await
+                .unwrap();
+        }
+        let end = async {
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            orch.set_invocation_status(run, InvocationStatus::Success, Some(&worker))
+                .await
+                .unwrap();
+        };
+        // The answer is a hint, so callers look at the run each time.
+        let wait = async {
+            while !orch
+                .get_invocation_status(run)
+                .await
+                .unwrap()
+                .status
+                .is_terminal()
+            {
+                orch.wait_for_end(&ids, HOUR).await.unwrap();
+            }
+        };
+        let both = async { tokio::join!(end, wait) };
+        let heard = tokio::time::timeout(DEADLINE, both).await;
+        assert!(heard.is_ok(), "the end after {pause} ms was missed");
+    }
+    let not_ended = [other];
+    let nobody = orch.wait_for_end(&not_ended, Duration::from_millis(10));
+    let waited = tokio::time::timeout(DEADLINE, nobody).await;
+    waited.expect("waits only as long as asked").unwrap();
+}
+
 /// Macro to generate all orchestrator suite tests.
 #[macro_export]
 macro_rules! orchestrator_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        async fn suite_orch_register_invocation() {
-            let orch = $setup;
-            $crate::orchestrator::test_register_invocation(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_status_transitions() {
-            let orch = $setup;
-            $crate::orchestrator::test_status_transitions(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_get_invocations_by_task() {
-            let orch = $setup;
-            $crate::orchestrator::test_get_invocations_by_task(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_get_invocations_by_status() {
-            let orch = $setup;
-            $crate::orchestrator::test_get_invocations_by_status(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_concurrency_control() {
-            let orch = $setup;
-            $crate::orchestrator::test_concurrency_control(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_count_invocations() {
-            let orch = $setup;
-            $crate::orchestrator::test_count_invocations(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_get_invocation_ids_paginated() {
-            let orch = $setup;
-            $crate::orchestrator::test_get_invocation_ids_paginated(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_filter_by_status() {
-            let orch = $setup;
-            $crate::orchestrator::test_filter_by_status(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_get_active_runner_ids() {
-            let orch = $setup;
-            $crate::orchestrator::test_get_active_runner_ids(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_purge() {
-            let orch = $setup;
-            $crate::orchestrator::test_purge(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_auto_purge() {
-            let orch = $setup;
-            $crate::orchestrator::test_auto_purge(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_invalid_status_transition() {
-            let orch = $setup;
-            $crate::orchestrator::test_invalid_status_transition(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_terminal_state_no_transition() {
-            let orch = $setup;
-            $crate::orchestrator::test_terminal_state_no_transition(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_get_missing_invocation() {
-            let orch = $setup;
-            $crate::orchestrator::test_get_missing_invocation(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_ownership_violation() {
-            let orch = $setup;
-            $crate::orchestrator::test_ownership_violation(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_cc_task_blocks_duplicate() {
-            let orch = $setup;
-            $crate::orchestrator::test_cc_task_blocks_duplicate(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_cc_argument_same_args_blocked() {
-            let orch = $setup;
-            $crate::orchestrator::test_cc_argument_same_args_blocked(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_blocking_invocations_are_not_started() {
-            let orch = $setup;
-            $crate::orchestrator::test_blocking_invocations_are_not_started(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_claim_not_started() {
-            let orch = $setup;
-            $crate::orchestrator::test_claim_not_started(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_cc_key_arguments_subset() {
-            let orch = $setup;
-            $crate::orchestrator::test_cc_key_arguments_subset(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_atomic_service_timeline() {
-            let orch = $setup;
-            $crate::orchestrator::test_atomic_service_timeline(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_stale_pending_detection() {
-            let orch = $setup;
-            $crate::orchestrator::test_stale_pending_detection(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_stale_running_detection() {
-            let orch = $setup;
-            $crate::orchestrator::test_stale_running_detection(&orch).await;
-        }
-
-        #[tokio::test]
-        async fn suite_orch_fresh_running_without_heartbeat_is_not_stale() {
-            let orch = $setup;
-            $crate::orchestrator::test_fresh_running_without_heartbeat_is_not_stale(&orch).await;
-        }
+        $crate::__orchestrator_tests!([]((), $setup));
     };
 }
 
@@ -764,173 +662,53 @@ macro_rules! orchestrator_suite {
 #[macro_export]
 macro_rules! async_orchestrator_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_register_invocation() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_register_invocation(&orch).await;
-        }
+        $crate::__orchestrator_tests!([ignore = "requires Docker"] $setup.await);
+    };
+}
 
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_status_transitions() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_status_transitions(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_get_invocations_by_task() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_get_invocations_by_task(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_get_invocations_by_status() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_get_invocations_by_status(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_concurrency_control() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_concurrency_control(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_count_invocations() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_count_invocations(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_get_invocation_ids_paginated() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_get_invocation_ids_paginated(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_filter_by_status() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_filter_by_status(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_get_active_runner_ids() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_get_active_runner_ids(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_purge() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_purge(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_auto_purge() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_auto_purge(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_invalid_status_transition() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_invalid_status_transition(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_terminal_state_no_transition() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_terminal_state_no_transition(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_get_missing_invocation() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_get_missing_invocation(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_ownership_violation() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_ownership_violation(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_cc_task_blocks_duplicate() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_cc_task_blocks_duplicate(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_cc_argument_same_args_blocked() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_cc_argument_same_args_blocked(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_blocking_invocations_are_not_started() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_blocking_invocations_are_not_started(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_claim_not_started() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_claim_not_started(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_cc_key_arguments_subset() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_cc_key_arguments_subset(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_atomic_service_timeline() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_atomic_service_timeline(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_stale_pending_detection() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_stale_pending_detection(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_stale_running_detection() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_stale_running_detection(&orch).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_orch_fresh_running_without_heartbeat_is_not_stale() {
-            let (_c, orch) = $setup.await;
-            $crate::orchestrator::test_fresh_running_without_heartbeat_is_not_stale(&orch).await;
-        }
+/// The tests of [`orchestrator_suite!`] and [`async_orchestrator_suite!`]; not for direct use.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __orchestrator_tests {
+    ($attr:tt $setup:expr) => {
+        $crate::__suite_tests!($attr $setup, orch {
+            suite_orch_register_invocation: $crate::orchestrator::test_register_invocation(&orch),
+            suite_orch_status_transitions: $crate::orchestrator::test_status_transitions(&orch),
+            suite_orch_get_invocations_by_task: $crate::orchestrator::test_get_invocations_by_task(&orch),
+            suite_orch_get_invocations_by_status: $crate::orchestrator::test_get_invocations_by_status(&orch),
+            suite_orch_concurrency_control: $crate::orchestrator::test_concurrency_control(&orch),
+            suite_orch_count_invocations: $crate::orchestrator::test_count_invocations(&orch),
+            suite_orch_filter_by_status: $crate::orchestrator::test_filter_by_status(&orch),
+            suite_orch_get_active_runner_ids: $crate::orchestrator::test_get_active_runner_ids(&orch),
+            suite_orch_purge: $crate::orchestrator::test_purge(&orch),
+            suite_orch_auto_purge: $crate::orchestrator::test_auto_purge(&orch),
+            suite_orch_invalid_status_transition: $crate::orchestrator::test_invalid_status_transition(&orch),
+            suite_orch_terminal_state_no_transition: $crate::orchestrator::test_terminal_state_no_transition(&orch),
+            suite_orch_get_missing_invocation: $crate::orchestrator::test_get_missing_invocation(&orch),
+            suite_orch_ownership_violation: $crate::orchestrator::test_ownership_violation(&orch),
+            suite_orch_cc_task_blocks_duplicate: $crate::orchestrator::test_cc_task_blocks_duplicate(&orch),
+            suite_orch_cc_argument_same_args_blocked: $crate::orchestrator::test_cc_argument_same_args_blocked(&orch),
+            suite_orch_blocking_invocations_are_not_started: $crate::orchestrator::test_blocking_invocations_are_not_started(&orch),
+            suite_orch_claim_not_started: $crate::orchestrator::test_claim_not_started(&orch),
+            suite_orch_cc_key_arguments_subset: $crate::orchestrator::test_cc_key_arguments_subset(&orch),
+            suite_orch_atomic_service_timeline: $crate::orchestrator::test_atomic_service_timeline(&orch),
+            suite_orch_stale_pending_detection: $crate::orchestrator::test_stale_pending_detection(&orch),
+            suite_orch_stale_running_detection: $crate::orchestrator::test_stale_running_detection(&orch),
+            suite_orch_fresh_running_without_heartbeat_is_not_stale: $crate::orchestrator::test_fresh_running_without_heartbeat_is_not_stale(&orch),
+            suite_orch_release_waiters: $crate::orchestrator::test_release_waiters(&orch),
+            suite_orch_wait_for_end: $crate::orchestrator::test_wait_for_end(&orch),
+            suite_orch_run_pages: $crate::pages::test_run_pages(&orch),
+            suite_orch_runs_change_between_pages: $crate::pages::test_runs_change_between_pages(&orch),
+            suite_orch_run_filters: $crate::pages::test_run_filters(&orch),
+            suite_orch_page_after_a_removed_run: $crate::pages::test_page_after_a_removed_run(&orch),
+            suite_orch_find_existing: $crate::pages::test_find_existing(&orch),
+            suite_orch_active_runner_pages: $crate::recovery::test_active_runner_pages(&orch),
+            suite_orch_take_turn: $crate::recovery::test_take_turn(&orch),
+            suite_orch_leave: $crate::recovery::test_leave(&orch),
+            suite_orch_forget_runners: $crate::recovery::test_forget_runners(&orch),
+            suite_orch_stale_run_pages: $crate::recovery::test_stale_run_pages(&orch),
+            suite_orch_stale_runs_of_quiet_workers: $crate::recovery::test_stale_runs_of_quiet_workers(&orch),
+        });
     };
 }
 
@@ -994,6 +772,22 @@ pub async fn test_clear_waiting(orch: &dyn InvocationControlBackend) {
     orch.clear_waiting(&InvocationId::new()).await.unwrap();
 }
 
+/// The end of a run releases all that wait for it, each once.
+pub async fn test_release_waiters(orch: &dyn InvocationControlBackend) {
+    let ids = register(orch, "release_waiters", 4).await;
+    let (first, second, done, other) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+    orch.set_waiting_for(first, done).await.unwrap();
+    orch.set_waiting_for(second, done).await.unwrap();
+    orch.set_waiting_for(second, other).await.unwrap();
+    let both = sorted(ids[..2].to_vec());
+    assert_eq!(sorted(orch.get_waiters(done).await.unwrap()), both);
+
+    assert_eq!(sorted(orch.release_waiters(done).await.unwrap()), both);
+    assert!(orch.get_waiters(done).await.unwrap().is_empty());
+    assert!(orch.release_waiters(done).await.unwrap().is_empty());
+    assert_eq!(orch.get_waiters(other).await.unwrap(), ids[1..2]);
+}
+
 /// Offered are the runs that a worker could take, also in their retry, but not
 /// those that wait themselves.
 pub async fn test_waited_for_can_be_taken(orch: &dyn InvocationControlBackend) {
@@ -1006,7 +800,7 @@ pub async fn test_waited_for_can_be_taken(orch: &dyn InvocationControlBackend) {
     orch.clear_waiting(middle).await.unwrap();
     assert_eq!(offered().await, std::slice::from_ref(middle));
 
-    let runner = rustvello_proto::identifiers::RunnerId::new();
+    let runner = RunnerId::new();
     for (status, available) in [
         (InvocationStatus::Pending, false),
         (InvocationStatus::Running, false),
@@ -1042,7 +836,7 @@ pub async fn test_waited_for_order(orch: &dyn InvocationControlBackend) {
 pub async fn test_get_invocation_statuses(orch: &dyn InvocationControlBackend) {
     assert!(orch.get_invocation_statuses(&[]).await.unwrap().is_empty());
     let known = register(orch, "many_statuses", 3).await;
-    let runner = rustvello_proto::identifiers::RunnerId::new();
+    let runner = RunnerId::new();
     orch.set_invocation_status(&known[1], InvocationStatus::Pending, Some(&runner))
         .await
         .unwrap();
@@ -1097,5 +891,6 @@ macro_rules! __waiting_tests {
         $crate::__suite_test!([$($attr)?] $setup, suite_waiting_can_be_taken, o => $crate::orchestrator::test_waited_for_can_be_taken(&o));
         $crate::__suite_test!([$($attr)?] $setup, suite_waiting_order, o => $crate::orchestrator::test_waited_for_order(&o));
         $crate::__suite_test!([$($attr)?] $setup, suite_waiting_many_statuses, o => $crate::orchestrator::test_get_invocation_statuses(&o));
+        $crate::__suite_test!([$($attr)?] $setup, suite_waiting_pages, o => $crate::pages::test_waiter_pages(&o));
     };
 }

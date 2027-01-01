@@ -91,27 +91,3 @@ impl TriggerRunRecord {
             .collect()
     }
 }
-
-/// Filters for monitoring event queries.
-#[derive(Debug, Clone, Default)]
-pub struct EventQuery {
-    pub event_code: Option<String>,
-    pub emitted_by_invocation_id: Option<InvocationId>,
-    pub start: Option<DateTime<Utc>>,
-    pub end: Option<DateTime<Utc>>,
-    pub matched: Option<bool>,
-    pub triggered: Option<bool>,
-    pub offset: Option<usize>,
-    pub limit: Option<usize>,
-}
-
-/// Filters for monitoring trigger-run queries.
-#[derive(Debug, Clone, Default)]
-pub struct TriggerRunQuery {
-    pub event_id: Option<String>,
-    pub source_invocation_id: Option<InvocationId>,
-    pub triggered_invocation_id: Option<InvocationId>,
-    pub start: Option<DateTime<Utc>>,
-    pub end: Option<DateTime<Utc>>,
-    pub limit: Option<usize>,
-}

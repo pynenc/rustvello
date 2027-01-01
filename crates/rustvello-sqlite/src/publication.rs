@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, Transaction};
 use rustvello_core::error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult};
-use rustvello_core::execution::IDENTITY_KEY;
+use rustvello_core::execution::{next_execution_identity, IDENTITY_KEY};
 use rustvello_core::orchestrator::{claim_refused, require_not_started, MAX_WAKES_PER_KEY};
 use rustvello_core::publication::{
     PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
@@ -16,13 +17,18 @@ use rustvello_core::publication::{
 use rustvello_core::rate::{RateRequest, RatedClaim};
 use rustvello_core::suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
+use rustvello_proto::invocation::{ExecutionAttemptIdentity, TraceContextCarrier};
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{status_record_transition, InvocationStatus, InvocationStatusRecord};
 
-use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err, Database};
+use crate::db::{ago, blocking, lock_err, parse_status, parse_timestamp, sql_err, Database};
 use crate::failpoints::boundary;
-use crate::orchestrator::{parking, rate};
+use crate::orchestrator::{parking, places, rate};
 use crate::state_backend::decode_payload;
+
+/// Parked keys that one transaction of [`SqlitePublication::wake_parked`] looks at:
+/// every other writer of the file waits for it.
+const KEYS_AT_ONCE: usize = 100;
 
 pub(crate) struct SqlitePublication {
     db: Arc<Database>,
@@ -69,11 +75,7 @@ fn publish(
 }
 
 /// Hide the invocation's queued entry until `delay` elapses (durable retry backoff).
-fn delay_delivery(
-    tx: &Transaction<'_>,
-    id: &str,
-    delay: std::time::Duration,
-) -> RustvelloResult<()> {
+fn delay_delivery(tx: &Transaction<'_>, id: &str, delay: Duration) -> RustvelloResult<()> {
     tx.execute(
         "INSERT INTO broker_reservations (queue_id, expires_at_ms)
          SELECT id, ?2 FROM broker_queue WHERE invocation_id = ?1
@@ -190,17 +192,18 @@ fn transition(
     Ok(record)
 }
 
-/// Wake parked runs of `task` whose key has a free place: reserve the place,
-/// record `Rerouted` and queue the run, inside the caller's transaction.
-fn wake_task(
+/// Wake parked runs of `task` with one of `keys` that has a free place: reserve the
+/// place, record `Rerouted` and queue the run, inside the caller's transaction.
+fn wake_keys(
     tx: &Transaction<'_>,
     task: &str,
+    keys: &[String],
     runner: &RunnerId,
 ) -> RustvelloResult<Vec<InvocationId>> {
     let mut woken = Vec::new();
-    for key in parking::keys_of_task(tx, task)? {
+    for key in keys {
         for _ in 0..MAX_WAKES_PER_KEY {
-            let Some(parked) = parking::reserve_next(tx, task, &key)? else {
+            let Some(parked) = parking::reserve_next(tx, task, key)? else {
                 break;
             };
             let old = current(tx, &parked.invocation_id)?;
@@ -285,7 +288,7 @@ fn submit_in(tx: &Transaction<'_>, s: &SubmissionPublication) -> RustvelloResult
     boundary("submit.call", id)?;
     if s.workflow_root {
         if let Some(w) = wf {
-            tx.execute("INSERT INTO workflow_runs (workflow_id,workflow_type,parent_workflow_id,depth) VALUES (?1,?2,?3,?4)", params![w.workflow_id.as_str(),w.workflow_type.to_string(),w.parent_id.as_ref().map(InvocationId::as_str),w.depth]).map_err(sql_err)?;
+            tx.execute("INSERT INTO workflow_runs (workflow_id,workflow_type,parent_workflow_id,depth,started_at) VALUES (?1,?2,?3,?4,?5)", params![w.workflow_id.as_str(),w.workflow_type.to_string(),w.parent_id.as_ref().map(InvocationId::as_str),w.depth,timestamp]).map_err(sql_err)?;
         }
     }
     boundary("submit.workflow", id)?;
@@ -304,12 +307,11 @@ fn submit_in(tx: &Transaction<'_>, s: &SubmissionPublication) -> RustvelloResult
         s.message().as_deref(),
     )?;
     boundary("submit.history", id)?;
-    if let Some(args) = &s.cc_arguments {
-        for (key, value) in args.cc_arg_pairs() {
-            tx.execute("INSERT INTO cc_arg_pairs (invocation_id,task_id,arg_key,arg_value) VALUES (?1,?2,?3,?4)", params![id,inv.task_id.to_string(),key,value]).map_err(sql_err)?;
-        }
-    }
     let task = inv.task_id.to_string();
+    if let Some(args) = &s.cc_arguments {
+        let pairs = args.cc_arg_pairs();
+        places::write(tx, &task, &pairs, id, Some(&timestamp))?;
+    }
     if let Some(rate) = &s.rate {
         validate_route(&rate.route)?;
         let since = now.timestamp_micros();
@@ -359,6 +361,88 @@ fn require_queued(
     Ok(())
 }
 
+fn is_queued(tx: &Transaction<'_>, entry: i64) -> RustvelloResult<bool> {
+    let queued = tx
+        .query_row(
+            "SELECT 1 FROM broker_queue WHERE id=?1",
+            [entry],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(queued.is_some())
+}
+
+/// Name the next attempt of a run that `Running` was written for, and store it.
+fn begin_in(
+    tx: &Transaction<'_>,
+    id: &InvocationId,
+    retries: u32,
+    incoming: &TraceContextCarrier,
+) -> RustvelloResult<ExecutionAttemptIdentity> {
+    // Stored like any workflow value: an inline payload in text form.
+    let previous = workflow_value(tx, id, IDENTITY_KEY)?
+        .map(|payload| {
+            let json = payload
+                .as_inline()
+                .ok_or_else(|| configuration("invalid persisted execution identity"))?;
+            serde_json::from_str(json).map_err(|e| configuration(&e.to_string()))
+        })
+        .transpose()?;
+    let identity = next_execution_identity(previous, retries, incoming)?;
+    let value = Payload::Inline(
+        serde_json::to_string(&identity).map_err(|e| configuration(&e.to_string()))?,
+    )
+    .encode_text();
+    tx.execute(
+        "INSERT OR REPLACE INTO workflow_data (workflow_id,data_key,data_value) VALUES (?1,?2,?3)",
+        params![id.as_str(), IDENTITY_KEY, value],
+    )
+    .map_err(sql_err)?;
+    Ok(identity)
+}
+
+/// The recovery status of a run that is still lost, or `None`: its worker came back, or
+/// somebody else was faster.
+fn recover_in(
+    tx: &Transaction<'_>,
+    id: &InvocationId,
+    runner: &RunnerId,
+    old: &InvocationStatusRecord,
+    (status, stale_after_seconds): (InvocationStatus, u64),
+) -> RustvelloResult<Option<InvocationStatusRecord>> {
+    let expected = match status {
+        InvocationStatus::PendingRecovery => InvocationStatus::Pending,
+        InvocationStatus::RunningRecovery => InvocationStatus::Running,
+        _ => return Err(configuration("invalid recovery status")),
+    };
+    if old.status != expected {
+        return Ok(None);
+    }
+    let heartbeat: Option<String> = if expected == InvocationStatus::Running {
+        tx.query_row(
+            "SELECT last_heartbeat FROM runner_heartbeats WHERE runner_id=?1",
+            [old.runner_id.as_ref().map(RunnerId::as_str)],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+    } else {
+        None
+    };
+    // A runner without a heartbeat yet (a worker that just started) counts from its
+    // RUNNING status time.
+    let last_seen = heartbeat
+        .as_deref()
+        .map(parse_timestamp)
+        .transpose()?
+        .unwrap_or(old.timestamp);
+    if last_seen >= ago(Duration::from_secs(stale_after_seconds)) {
+        return Ok(None);
+    }
+    transition(tx, id, runner, old, status, None).map(Some)
+}
+
 /// `claim_rated` inside the caller's transaction.
 fn claim_rated_in(
     tx: &Transaction<'_>,
@@ -402,7 +486,7 @@ fn claim_rated_in(
     rate::call_next(tx, &task, &request.key.key, request.policy, state, now)?;
     let waited = since.map(|since| {
         let waited = now.saturating_sub(since.timestamp_micros());
-        std::time::Duration::from_micros(u64::try_from(waited).unwrap_or(0))
+        Duration::from_micros(u64::try_from(waited).unwrap_or(0))
     });
     Ok(RatedClaim::started(record, waited))
 }
@@ -458,18 +542,25 @@ impl RuntimePublication for SqlitePublication {
         task_id: &TaskId,
         runner_id: &RunnerId,
     ) -> RustvelloResult<Vec<InvocationId>> {
-        let db = Arc::clone(&self.db);
-        let task = task_id.to_string();
-        let runner = runner_id.clone();
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
-                .map_err(sql_err)?;
-            let woken = wake_task(&tx, &task, &runner)?;
-            tx.commit().map_err(sql_err)?;
-            Ok(woken)
-        })
-        .await
+        let mut woken = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let (task, runner) = (task_id.to_string(), runner_id.clone());
+            let (of_these, last) = self
+                .db
+                .write(move |tx| {
+                    let keys = parking::keys_of_task(tx, &task, after.as_deref(), KEYS_AT_ONCE)?;
+                    let woken = wake_keys(tx, &task, &keys, &runner)?;
+                    let is_full = keys.len() == KEYS_AT_ONCE;
+                    Ok((woken, keys.into_iter().next_back().filter(|_| is_full)))
+                })
+                .await?;
+            woken.extend(of_these);
+            after = last;
+            if after.is_none() {
+                return Ok(woken);
+            }
+        }
     }
 
     fn suspends_in_transaction(&self) -> bool {
@@ -549,17 +640,42 @@ impl RuntimePublication for SqlitePublication {
             if status != InvocationStatus::Retry {
                 return Ok(());
             }
-            let queued = tx
-                .query_row(
-                    "SELECT 1 FROM broker_queue WHERE id=?1",
-                    [entry],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(sql_err)?;
-            require_queued(id, status, queued.is_some())
+            require_queued(id, status, is_queued(tx, entry)?)
         };
         self.claim(id, runner, still_queued).await.map(Some)
+    }
+
+    async fn claim_and_begin(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: i64,
+        retries: u32,
+        incoming: &TraceContextCarrier,
+    ) -> RustvelloResult<Option<(InvocationStatusRecord, ExecutionAttemptIdentity)>> {
+        let db = Arc::clone(&self.db);
+        let (id, runner, incoming) = (id.clone(), runner.clone(), incoming.clone());
+        blocking(move || {
+            let point = |stage: &str| boundary(&format!("claim_and_begin.{stage}"), id.as_str());
+            point("before_begin")?;
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let old = current(&tx, &id)?;
+            require_queued(&id, old.status, is_queued(&tx, entry)?)?;
+            // Nobody sees `Pending`: only its history entry is written.
+            let pending = next_record(&id, &runner, &old, InvocationStatus::Pending)?;
+            history(&tx, id.as_str(), &pending, &runner, None)?;
+            dequeue(&tx, id.as_str())?;
+            let running = transition(&tx, &id, &runner, &pending, InvocationStatus::Running, None)?;
+            point("status_history")?;
+            let identity = begin_in(&tx, &id, retries, &incoming)?;
+            point("before_commit")?;
+            tx.commit().map_err(sql_err)?;
+            point("after_commit")?;
+            Ok(Some((running, identity)))
+        })
+        .await
     }
 
     fn limits_rates(&self) -> bool {
@@ -595,41 +711,27 @@ impl RuntimePublication for SqlitePublication {
         id: &InvocationId,
         runner: &RunnerId,
         retries: u32,
-        incoming: &rustvello_proto::invocation::TraceContextCarrier,
-    ) -> RustvelloResult<rustvello_proto::invocation::ExecutionAttemptIdentity> {
+        incoming: &TraceContextCarrier,
+    ) -> RustvelloResult<ExecutionAttemptIdentity> {
         let db = Arc::clone(&self.db);
         let (id, runner, incoming) = (id.clone(), runner.clone(), incoming.clone());
         blocking(move || {
-            use rustvello_core::execution::next_execution_identity;
             let conn = db.conn.lock().map_err(lock_err)?;
-            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(sql_err)?;
+            let tx = Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
             let old = current(&tx, &id)?;
             if old.status != InvocationStatus::Running || old.runner_id.as_ref() != Some(&runner) {
-                return Err(configuration("execution identity requires current Running ownership"));
+                return Err(configuration(
+                    "execution identity requires current Running ownership",
+                ));
             }
-            let encoded: Option<String> = tx.query_row("SELECT data_value FROM workflow_data WHERE workflow_id=?1 AND data_key=?2", params![id.as_str(),IDENTITY_KEY], |r| r.get(0)).optional().map_err(sql_err)?;
-            // Stored like any workflow value: an inline payload in text form.
-            let previous = encoded
-                .map(|text| {
-                    let payload = rustvello_proto::payload::Payload::decode_text(&text)
-                        .map_err(|e| configuration(&e.to_string()))?;
-                    let json = payload
-                        .as_inline()
-                        .ok_or_else(|| configuration("invalid persisted execution identity"))?;
-                    serde_json::from_str(json).map_err(|e| configuration(&e.to_string()))
-                })
-                .transpose()?;
-            let identity = next_execution_identity(previous, retries, &incoming)?;
-            let value = rustvello_proto::payload::Payload::Inline(
-                serde_json::to_string(&identity).map_err(|e| configuration(&e.to_string()))?,
-            )
-            .encode_text();
-            tx.execute("INSERT OR REPLACE INTO workflow_data (workflow_id,data_key,data_value) VALUES (?1,?2,?3)", params![id.as_str(),IDENTITY_KEY,value]).map_err(sql_err)?;
+            let identity = begin_in(&tx, &id, retries, &incoming)?;
             boundary("execution.before_commit", id.as_str())?;
             tx.commit().map_err(sql_err)?;
             boundary("execution.after_commit", id.as_str())?;
             Ok(identity)
-        }).await
+        })
+        .await
     }
 
     async fn submit(&self, s: SubmissionPublication) -> RustvelloResult<bool> {
@@ -684,6 +786,7 @@ impl RuntimePublication for SqlitePublication {
             let status_operation;
             let operation = match &change {
                 PublicationChange::Recover { .. } => "recover",
+                PublicationChange::GiveUp { .. } => "give_up",
                 PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => "retry",
                 PublicationChange::Suspend(_) => "suspend",
                 PublicationChange::Reroute(_) => "reroute",
@@ -707,30 +810,24 @@ impl RuntimePublication for SqlitePublication {
                 parking::park(&tx, parked)?;
                 point("parked")?;
                 // A place freed between the refusal and this park wakes nobody else.
-                wake_task(&tx, &parked.task_id.to_string(), &runner)?;
+                let task = parked.task_id.to_string();
+                let keys = parking::keys_to_wake(&tx, &task, &parked.cc_args.cc_arg_pairs())?;
+                wake_keys(&tx, &task, &keys, &runner)?;
                 point("before_commit")?;
                 tx.commit().map_err(sql_err)?;
                 point("after_commit")?;
                 return Ok(Some(record));
             }
+            if let Some(recovery) = change.recovery() {
+                let Some(recovered) = recover_in(&tx, &id, &runner, &old, recovery)? else {
+                    return Ok(None);
+                };
+                old = recovered;
+                point("recovery_status")?;
+            }
             let route = match &change {
-                PublicationChange::Recover { status, stale_after_seconds, route } => {
-                    let expected = match status {
-                        InvocationStatus::PendingRecovery => InvocationStatus::Pending,
-                        InvocationStatus::RunningRecovery => InvocationStatus::Running,
-                        _ => return Err(configuration("invalid recovery status")),
-                    };
-                    if old.status != expected { return Ok(None); }
-                    let cutoff = Utc::now() - chrono::Duration::seconds((*stale_after_seconds).min(i64::MAX as u64) as i64);
-                    let heartbeat: Option<String> = tx.query_row("SELECT last_heartbeat FROM runner_heartbeats WHERE runner_id=?1", [old.runner_id.as_ref().map(RunnerId::as_str)], |r| r.get(0)).optional().map_err(sql_err)?;
-                    // A runner without a heartbeat yet (a worker that just started) counts from its RUNNING status time.
-                    let last_seen = if expected == InvocationStatus::Pending { Some(old.timestamp) } else { heartbeat.as_deref().map(parse_timestamp).transpose()?.or(Some(old.timestamp)) };
-                    if last_seen.is_some_and(|t| t >= cutoff) { return Ok(None); }
-                    old = transition(&tx, &id, &runner, &old, *status, None)?;
-                    point("recovery_status")?;
-                    Some(route)
-                }
-                PublicationChange::Retry { route, .. } | PublicationChange::Reroute(route)
+                PublicationChange::Recover { route, .. }
+                | PublicationChange::Retry { route, .. } | PublicationChange::Reroute(route)
                 | PublicationChange::DelayedRetry { route, .. }
                 | PublicationChange::Suspend(SuspendPublication { route, .. }) => Some(route),
                 _ => None,
@@ -740,7 +837,7 @@ impl RuntimePublication for SqlitePublication {
                 PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. }
                 | PublicationChange::Suspend(_) => InvocationStatus::Retry,
                 PublicationChange::Success(_) => InvocationStatus::Success,
-                PublicationChange::Failure(_) => InvocationStatus::Failed,
+                PublicationChange::Failure(_) | PublicationChange::GiveUp { .. } => InvocationStatus::Failed,
                 _ => InvocationStatus::Rerouted,
             };
             if matches!(change, PublicationChange::Success(_) | PublicationChange::Failure(_))
@@ -776,20 +873,20 @@ impl RuntimePublication for SqlitePublication {
                     tx.execute("INSERT OR REPLACE INTO results (invocation_id,result) VALUES (?1,?2)", params![id.as_str(),result.encode_text()]).map_err(sql_err)?;
                     point("payload")?;
                 }
-                PublicationChange::Failure(error) => {
+                PublicationChange::Failure(error) | PublicationChange::GiveUp { error, .. } => {
                     tx.execute("INSERT OR REPLACE INTO errors (invocation_id,error_type,message,traceback) VALUES (?1,?2,?3,?4)", params![id.as_str(),error.error_type,error.message,error.traceback]).map_err(sql_err)?;
                     point("payload")?;
                 }
                 _ => {}
             }
-            let mut released = false;
+            let mut freed: Vec<places::Pair> = Vec::new();
             if let Some(route) = route {
                 let task: String = tx.query_row("SELECT task_id FROM invocations WHERE invocation_id=?1", [id.as_str()], |r| r.get(0)).map_err(sql_err)?;
                 publish(&tx, id.as_str(), &task, route)?;
                 if let Some(delay) = delay {
                     delay_delivery(&tx, id.as_str(), delay)?;
                 }
-                released |= tx.execute("DELETE FROM cc_arg_pairs WHERE invocation_id=?1", [id.as_str()]).map_err(sql_err)? > 0;
+                freed.extend(places::release(&tx, id.as_str())?);
                 point("queue")?;
             }
             if was_parked {
@@ -797,18 +894,19 @@ impl RuntimePublication for SqlitePublication {
             }
             if status.is_terminal() {
                 tx.execute("DELETE FROM waiting_for WHERE waited_on_id=?1", [id.as_str()]).map_err(sql_err)?;
-                released |= tx.execute("DELETE FROM cc_arg_pairs WHERE invocation_id=?1", [id.as_str()]).map_err(sql_err)? > 0;
+                freed.extend(places::release(&tx, id.as_str())?);
                 if auto_purge {
                     tx.execute("INSERT OR REPLACE INTO auto_purge_schedule (invocation_id,scheduled_at) VALUES (?1,?2)", params![id.as_str(),record.timestamp.to_rfc3339()]).map_err(sql_err)?;
                 }
                 point("terminal_effects")?;
             }
-            if released {
+            if !freed.is_empty() {
                 // The freed place goes to the oldest parked run of the task,
                 // in this transaction: no window where it is lost.
                 point("wake")?;
                 let task: String = tx.query_row("SELECT task_id FROM invocations WHERE invocation_id=?1", [id.as_str()], |r| r.get(0)).map_err(sql_err)?;
-                wake_task(&tx, &task, &runner)?;
+                let keys = parking::keys_to_wake(&tx, &task, &freed)?;
+                wake_keys(&tx, &task, &keys, &runner)?;
             }
             point("before_commit")?;
             tx.commit().map_err(sql_err)?;

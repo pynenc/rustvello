@@ -21,6 +21,9 @@ use crate::orchestrator::InvocationControlBackend;
 use crate::state_backend::StateBackend;
 use crate::waiting::current_wait_handle;
 
+/// The first pause of [`InvocationHandle::wait`] between two looks.
+const FIRST_PAUSE: Duration = Duration::from_millis(50);
+
 /// Handle to a submitted invocation with typed result access.
 ///
 /// Mirrors pynenc's `BaseInvocation` hierarchy. Provides:
@@ -184,7 +187,9 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
         }
     }
 
-    /// Wait for the invocation to complete, polling at the given interval.
+    /// Wait for the invocation to complete. A store that can say when it ended is
+    /// asked at least each `poll_interval`; any other one more often at first, then at
+    /// that interval.
     ///
     /// Returns the typed result once the invocation reaches a terminal state.
     ///
@@ -192,9 +197,6 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
     /// that the invocation can run although the body keeps its slot. The wait ends
     /// with an error when the body's attempt is abandoned (timeout, cancellation).
     /// A body that waits for its own invocation gets an error at once.
-    ///
-    /// **Note:** Uses a fixed poll interval with no backoff. For long-running
-    /// tasks, prefer a longer interval (e.g., 500ms–2s) to reduce backend load.
     pub async fn wait(&self, poll_interval: Duration) -> RustvelloResult<R> {
         let waiter = get_invocation_context().map(|context| context.invocation_id);
         if waiter.as_ref() == Some(&self.invocation_id) {
@@ -217,11 +219,15 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
                 .set_waiting_for(waiter, &self.invocation_id)
                 .await?;
         }
+        let mut pause = FIRST_PAUSE.min(poll_interval);
         loop {
             match &waits {
                 Some(waits) => {
-                    // Whichever comes first: the next poll, or the end of the attempt.
-                    let _ = tokio::time::timeout(poll_interval, waits.stopped()).await;
+                    // Whichever comes first: the end of the run, or of the attempt.
+                    tokio::select! {
+                        () = waits.stopped() => {}
+                        () = self.may_have_ended(pause) => {}
+                    }
                     if waits.is_stopped() {
                         return Err(RustvelloError::runner_err(format!(
                             "stopped waiting for invocation {}: the attempt that waited was abandoned",
@@ -229,12 +235,25 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
                         )));
                     }
                 }
-                None => tokio::time::sleep(poll_interval).await,
+                None => self.may_have_ended(pause).await,
             }
             if self.is_done().await? {
                 return self.result().await;
             }
+            pause = pause.saturating_mul(2).min(poll_interval);
         }
+    }
+
+    /// Returns when the store says that the run may have ended, or after `at_most`.
+    async fn may_have_ended(&self, at_most: Duration) {
+        let begin = tokio::time::Instant::now();
+        if let Source::Stored(stored) = &self.source {
+            let ids = std::slice::from_ref(&self.invocation_id);
+            if stored.orchestrator.wait_for_end(ids, at_most).await.is_ok() {
+                return;
+            }
+        }
+        tokio::time::sleep_until(begin + at_most).await;
     }
 
     /// Wait for the invocation to complete with a timeout.

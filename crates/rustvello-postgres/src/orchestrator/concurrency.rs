@@ -2,22 +2,20 @@ use async_trait::async_trait;
 
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
+use rustvello_core::page::{Page, PageSize, SinceCursor};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::status::ConcurrencyControlType;
 
-use super::{parking, PostgresOrchestrator};
+use super::{parking, places, PostgresOrchestrator};
 use crate::db::pg_err;
 
 #[async_trait]
 impl OrchestratorConcurrency for PostgresOrchestrator {
-    /// **Note:** This check-and-decide pattern is inherently subject to
-    /// TOCTOU races in multi-node PostgreSQL deployments. Two concurrent
-    /// callers may both read the same count and both admit a new invocation,
-    /// briefly exceeding the concurrency limit. An advisory lock or
-    /// strict enforcement. Runners use `try_acquire_concurrency_slot`, which
-    /// serializes reservations with a transaction-scoped advisory lock.
+    /// A look without a lock: two callers at the same moment can both find a free place.
+    /// Workers use [`Self::try_acquire_concurrency_slot`], which takes one after the
+    /// other.
     async fn check_running_concurrency(
         &self,
         task_id: &TaskId,
@@ -27,63 +25,9 @@ impl OrchestratorConcurrency for PostgresOrchestrator {
         if task_config.concurrency_control == ConcurrencyControlType::Unlimited {
             return Ok(true);
         }
-
-        let client = self.db.conn().await?;
-        let task_key = task_id.to_string();
-
-        let count: i64 = match cc_args {
-            Some(args) => {
-                let pairs = args.cc_arg_pairs();
-                let n_pairs = pairs.len();
-                let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
-                    Vec::new();
-                let mut idx = 1;
-                let task_p = format!("${idx}");
-                params.push(Box::new(task_key));
-                idx += 1;
-                let pair_conds: Vec<String> = pairs
-                    .iter()
-                    .map(|(k, v)| {
-                        let kp = format!("${idx}");
-                        params.push(Box::new(k.clone()));
-                        idx += 1;
-                        let vp = format!("${idx}");
-                        params.push(Box::new(v.clone()));
-                        idx += 1;
-                        format!("(cp.arg_key = {kp} AND cp.arg_value = {vp})")
-                    })
-                    .collect();
-                let where_pairs = pair_conds.join(" OR ");
-                let sql = format!(
-                    "SELECT COUNT(*) FROM (
-                         SELECT cp.invocation_id FROM cc_arg_pairs cp
-                         JOIN invocations i ON cp.invocation_id = i.invocation_id
-                         WHERE cp.task_id = {task_p} AND ({where_pairs})
-                           AND i.status IN ('PENDING', 'RUNNING')
-                         GROUP BY cp.invocation_id
-                         HAVING COUNT(*) = {n_pairs}
-                     ) sub"
-                );
-                let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-                    params.iter().map(|p| &**p as _).collect();
-                let row = client.query_one(&sql, &param_refs).await.map_err(pg_err)?;
-                row.get(0)
-            }
-            None => {
-                let row = client
-                    .query_one(
-                        "SELECT COUNT(*) FROM invocations
-                         WHERE task_id = $1 AND status IN ('PENDING', 'RUNNING')",
-                        &[&task_key],
-                    )
-                    .await
-                    .map_err(pg_err)?;
-                row.get(0)
-            }
-        };
-
-        let limit = task_config.running_concurrency.unwrap_or(1) as i64;
-        Ok(count < limit)
+        let limit = task_config.running_concurrency.unwrap_or(1);
+        let pairs = cc_args.map_or_else(Vec::new, SerializedArguments::cc_arg_pairs);
+        Ok(!places::is_busy(&self.db, &task_id.to_string(), &pairs, limit).await?)
     }
 
     async fn index_for_concurrency_control(
@@ -95,24 +39,11 @@ impl OrchestratorConcurrency for PostgresOrchestrator {
         let Some(args) = cc_args else {
             return Ok(());
         };
-        let client = self.db.conn().await?;
-        let task_key = task_id.to_string();
-        let pairs = args.cc_arg_pairs();
-        let inv_str = invocation_id.as_str();
-
-        for (k, v) in &pairs {
-            client
-                .execute(
-                    "INSERT INTO cc_arg_pairs (invocation_id, task_id, arg_key, arg_value)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (invocation_id, arg_key, arg_value) DO NOTHING",
-                    &[&inv_str, &task_key, k, v],
-                )
-                .await
-                .map_err(pg_err)?;
-        }
-
-        Ok(())
+        let mut client = self.db.conn().await?;
+        let tx = client.transaction().await?;
+        let (task, id) = (task_id.to_string(), invocation_id.as_str());
+        places::reserve(&tx, &task, &args.cc_arg_pairs(), id, None).await?;
+        tx.commit().await
     }
 
     async fn remove_from_concurrency_index(
@@ -132,10 +63,7 @@ impl OrchestratorConcurrency for PostgresOrchestrator {
         Ok(())
     }
 
-    /// Atomic check-and-index via a single INSERT … SELECT … WHERE count < limit.
-    ///
-    /// For per-pair CC, indexes each arg pair atomically. Checks all pairs
-    /// collectively (GROUP BY/HAVING intersection) before allowing the insert.
+    /// Callers of the same task wait for each other.
     async fn try_acquire_concurrency_slot(
         &self,
         invocation_id: &InvocationId,
@@ -149,78 +77,15 @@ impl OrchestratorConcurrency for PostgresOrchestrator {
             return Ok(true);
         }
 
-        let empty_args = SerializedArguments::default();
-        let args = cc_args.unwrap_or(&empty_args);
-
+        let limit = task_config.running_concurrency.unwrap_or(1);
+        let pairs = cc_args.cloned().unwrap_or_default().cc_arg_pairs();
         let mut client = self.db.conn().await?;
-        let tx = client.transaction().await.map_err(pg_err)?;
-        let task_key = task_id.to_string();
-        let pairs = args.cc_arg_pairs();
-        let n_pairs = pairs.len();
-        let limit = task_config.running_concurrency.unwrap_or(1) as i64;
-
-        // Serialize reservations for a task. The pair-level predicate below
-        // still decides whether unrelated argument keys may proceed.
-        tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':admission:' || $1, 0))", &[&task_key])
-            .await
-            .map_err(pg_err)?;
-
-        // Build the per-pair count check
-        let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = Vec::new();
-        let mut idx = 1;
-        let task_p = format!("${idx}");
-        params.push(Box::new(task_key.clone()));
-        idx += 1;
-        let pair_conds: Vec<String> = pairs
-            .iter()
-            .map(|(k, v)| {
-                let kp = format!("${idx}");
-                params.push(Box::new(k.clone()));
-                idx += 1;
-                let vp = format!("${idx}");
-                params.push(Box::new(v.clone()));
-                idx += 1;
-                format!("(cp.arg_key = {kp} AND cp.arg_value = {vp})")
-            })
-            .collect();
-        let where_pairs = pair_conds.join(" OR ");
-        let limit_p = format!("${idx}");
-        params.push(Box::new(limit));
-        idx += 1;
-        let invocation_p = format!("${idx}");
-        params.push(Box::new(invocation_id.to_string()));
-        let check_sql = format!(
-            "SELECT (SELECT COUNT(*) FROM (
-                 SELECT cp.invocation_id FROM cc_arg_pairs cp
-                 WHERE cp.task_id = {task_p} AND cp.invocation_id <> {invocation_p} AND ({where_pairs})
-                 GROUP BY cp.invocation_id
-                 HAVING COUNT(*) = {n_pairs}
-             ) sub) < {limit_p}"
-        );
-        let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-            params.iter().map(|p| &**p as _).collect();
-        let row = tx
-            .query_one(&check_sql, &param_refs)
-            .await
-            .map_err(pg_err)?;
-        let allowed: bool = row.get(0);
-
-        if allowed {
-            let inv_str = invocation_id.as_str();
-            for (k, v) in &pairs {
-                tx.execute(
-                    "INSERT INTO cc_arg_pairs (invocation_id, task_id, arg_key, arg_value)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (invocation_id, arg_key, arg_value) DO NOTHING",
-                    &[&inv_str, &task_key, k, v],
-                )
-                .await
-                .map_err(pg_err)?;
-            }
-        }
-
-        tx.commit().await.map_err(pg_err)?;
-        Ok(allowed)
+        let tx = client.transaction().await?;
+        let (task, id) = (task_id.to_string(), invocation_id.as_str());
+        parking::lock_admission(&tx, &task).await?;
+        let is_free = places::reserve(&tx, &task, &pairs, id, Some(limit)).await?;
+        tx.commit().await?;
+        Ok(is_free)
     }
 
     async fn park_invocation(&self, parked: &ParkedInvocation) -> RustvelloResult<()> {
@@ -242,27 +107,44 @@ impl OrchestratorConcurrency for PostgresOrchestrator {
         Ok(woken)
     }
 
-    async fn get_parked_keys(
-        &self,
-        task_id: Option<&TaskId>,
-    ) -> RustvelloResult<Vec<(TaskId, String)>> {
-        let mut client = self.db.conn().await?;
-        let tx = client.transaction().await?;
-        let keys = parking::keys(&tx, task_id).await?;
-        tx.commit().await?;
-        Ok(keys)
+    async fn has_parked(&self, task_id: &TaskId) -> RustvelloResult<bool> {
+        parking::has_any(&self.db, &task_id.to_string()).await
     }
 
-    async fn get_parked_invocations(
+    async fn parked_keys(
+        &self,
+        task_id: Option<&TaskId>,
+        after: Option<&(TaskId, String)>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<(TaskId, String), (TaskId, String)>> {
+        let keys = parking::keys(&self.db, task_id, after, size.and_one()).await?;
+        Ok(Page::of(keys, size, Clone::clone))
+    }
+
+    async fn list_parked(
         &self,
         task_id: &TaskId,
         cc_key: &str,
-    ) -> RustvelloResult<Vec<ParkedInvocation>> {
+        after: Option<&SinceCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ParkedInvocation, SinceCursor>> {
+        let line = parking::line(&task_id.to_string(), cc_key, after, size);
+        let parked = parking::list(&self.db, line).await?;
+        Ok(Page::of(parked, size, ParkedInvocation::cursor))
+    }
+
+    async fn raise_parked_limit(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+        limit: u32,
+        most: usize,
+    ) -> RustvelloResult<usize> {
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
-        let parked = parking::list(&tx, &task_id.to_string(), cc_key).await?;
+        let raised = parking::raise_limit(&tx, &task_id.to_string(), cc_key, limit, most).await?;
         tx.commit().await?;
-        Ok(parked)
+        Ok(raised)
     }
 
     async fn remove_parked_invocation(

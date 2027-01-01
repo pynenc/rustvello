@@ -1,7 +1,9 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use rusqlite::OptionalExtension;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{require_not_started, OrchestratorStatus};
@@ -9,7 +11,8 @@ use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
-use crate::db::{blocking, lock_err, parse_status, parse_timestamp, sql_err};
+use crate::db::{blocking, id_list, lock_err, parse_status, parse_timestamp, sql_err};
+use crate::runs;
 
 use super::{rate, SqliteOrchestrator};
 
@@ -28,6 +31,10 @@ const CONTROL_RECORDS: &[(&str, &str)] = &[
     ("invocations", "invocation_id"),
     ("auto_purge_schedule", "invocation_id"),
 ];
+
+/// The pauses of [`OrchestratorStatus::wait_for_end`] between two looks.
+const FIRST_PAUSE: Duration = Duration::from_millis(50);
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
 impl SqliteOrchestrator {
     /// The checked status change; `not_started` as in `claim_not_started`.
@@ -63,7 +70,9 @@ impl SqliteOrchestrator {
                     [invocation_id.as_str()],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
-                .map_err(|_| RustvelloError::InvocationNotFound {
+                .optional()
+                .map_err(sql_err)?
+                .ok_or_else(|| RustvelloError::InvocationNotFound {
                     invocation_id: invocation_id.clone(),
                 })?;
             let current_status = parse_status(&current_status_str)?;
@@ -235,14 +244,7 @@ impl OrchestratorStatus for SqliteOrchestrator {
         let invocation_id = invocation_id.clone();
         blocking(move || {
             let conn = db.conn.lock().map_err(lock_err)?;
-            let count: u32 = conn
-                .query_row(
-                    "SELECT retry_count FROM retries WHERE invocation_id = ?1",
-                    [invocation_id.as_str()],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
-            Ok(count)
+            runs::retries(&conn, invocation_id.as_str())
         })
         .await
     }
@@ -287,7 +289,9 @@ impl OrchestratorStatus for SqliteOrchestrator {
                     [invocation_id.as_str()],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
-                .map_err(|_| RustvelloError::InvocationNotFound {
+                .optional()
+                .map_err(sql_err)?
+                .ok_or_else(|| RustvelloError::InvocationNotFound {
                     invocation_id: invocation_id.clone(),
                 })?;
 
@@ -325,6 +329,31 @@ impl OrchestratorStatus for SqliteOrchestrator {
         .await
     }
 
+    /// SQLite tells nobody of a change, so this looks again and again. The pause grows
+    /// with the time that has gone by, so an end is seen late by a tenth of the wait.
+    async fn wait_for_end(&self, ids: &[InvocationId], at_most: Duration) -> RustvelloResult<()> {
+        let ids: Arc<str> = id_list(ids)?.into();
+        let started = Instant::now();
+        let mut pause = FIRST_PAUSE;
+        loop {
+            let asked = Arc::clone(&ids);
+            let ended = self.db.read(move |conn| runs::any_ended(conn, &asked));
+            if ended.await? {
+                return Ok(());
+            }
+            let left = at_most.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            tokio::time::sleep(pause.min(left)).await;
+            pause = (started.elapsed() / 10).clamp(FIRST_PAUSE, LONGEST_PAUSE);
+        }
+    }
+
+    async fn ping(&self) -> RustvelloResult<()> {
+        self.db.ping().await
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let db = Arc::clone(&self.db);
         blocking(move || {
@@ -340,6 +369,7 @@ impl OrchestratorStatus for SqliteOrchestrator {
                  DELETE FROM status_records;
                  DELETE FROM retries;
                  DELETE FROM runner_heartbeats;
+                 DELETE FROM atomic_service_timeline;
                  DELETE FROM auto_purge_schedule;
                  DELETE FROM broker_queue WHERE rate_key IS NOT NULL;
                  DELETE FROM rate_limits;
