@@ -84,13 +84,16 @@ impl Hand {
         self.all.lock().runs.remove(run);
     }
 
-    /// The connection ends. What it was given and nobody has taken.
+    /// The connection ends. What it was given and nobody has taken, while that is not
+    /// offered to others anyway.
     pub(crate) fn ends(&self) -> Vec<(Option<Arc<str>>, GiveBack)> {
         // Before the look: no run may come after it.
         self.gone.cancel();
         let mut all = self.all.lock();
         let left = all.runs.extract_if(|_, given| given.to == self.no);
-        left.map(|(_, given)| (given.app, given.back)).collect()
+        left.filter(|(_, given)| given.at.elapsed() < LEASE)
+            .map(|(_, given)| (given.app, given.back))
+            .collect()
     }
 }
 
@@ -136,5 +139,11 @@ mod tests {
         }
         assert!(hand.gives(None, back(FEW)));
         assert_eq!(all.lock().runs.len(), 11);
+
+        for given in all.lock().runs.values_mut().skip(4) {
+            given.at = old;
+        }
+        assert_eq!(hand.ends().len(), 4);
+        assert_eq!(all.lock().runs.len(), 0);
     }
 }

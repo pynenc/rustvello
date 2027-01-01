@@ -356,7 +356,7 @@ impl std::io::Write for Hashed {
     }
 }
 
-fn mark_of<C: Call>(app: Option<&str>, call: &C) -> u128 {
+pub(crate) fn mark_of<C: Call>(app: Option<&str>, call: &C) -> u128 {
     let mut hashed = Hashed(Xxh3::new());
     hashed.0.update(C::NAME.as_bytes());
     hashed.0.update(&[0]);

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use rustvello_celler_log::disk::Disk;
 use rustvello_celler_log::folder::Kind as FileKind;
 use rustvello_celler_log::sim::SimDisk;
 use rustvello_celler_log::table::{Table, TableWriter};
@@ -43,13 +44,13 @@ use super::seal::{
 use super::write::LISTS;
 use super::ColdView;
 use crate::body::{sum, Files, There};
-use crate::call::{Job, Reply};
+use crate::call::{mark_of, Call as _, Job, Reply};
 use crate::calls::broker::CellerBroker;
 use crate::calls::cold;
 use crate::calls::publication::CellerPublication;
 use crate::calls::removed::is_removed;
 use crate::calls::runs::CellerStateBackend;
-use crate::calls::store::DropApp;
+use crate::calls::store::{begin_alone, DropApp};
 use crate::engine::Engine;
 use crate::id::{time, Id, Sym};
 use crate::keeper::clock::machine_clocks;
@@ -1775,25 +1776,22 @@ fn how_far(_: &HowFar, tx: &mut Tx<'_>) -> RustvelloResult<(u32, u32)> {
     Ok(newest.map_or((0, 0), |file| (file.sealed, file.runs)))
 }
 
-/// A flush can take less time than a slice of the store's own work. The next slice must
-/// not go first then, or nobody gets an answer until all of it is done.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn callers_get_answers_between_the_slices_of_long_work() {
-    const RUNS: u32 = 2_000;
+/// Many runs that have ended. They begin to leave memory a second later, when nobody
+/// writes any more.
+async fn with_finished(runs: u32, disk: Arc<dyn Disk>) -> (Arc<FolderStore>, Link) {
     let settings = StoreSettings {
-        cold_runs: RUNS as usize,
-        // Nobody writes any more when the first ones are old enough.
+        cold_runs: runs as usize,
         cold_seconds: 1,
         nightly_hour: None,
         refuge: false,
         ..StoreSettings::default()
     };
-    let (disk, folder) = (SimDisk::new(5).boot(), Path::new("/store"));
-    let store = FolderStore::open_on(disk, folder, settings, machine_clocks()).unwrap();
+    let store = FolderStore::open_on(disk, Path::new("/store"), settings, machine_clocks());
+    let store = store.unwrap();
     let door: Arc<dyn Door> = Arc::<FolderStore>::clone(&store);
     let link = Link::here(door, "app");
     let mut callers = JoinSet::new();
-    for first in (0..u64::from(RUNS)).step_by(20) {
+    for first in (0..u64::from(runs)).step_by(20) {
         let link = link.clone();
         callers.spawn(async move {
             let backend = CellerStateBackend::new(link.clone());
@@ -1803,7 +1801,14 @@ async fn callers_get_answers_between_the_slices_of_long_work() {
         });
     }
     callers.join_all().await;
+    (store, link)
+}
 
+/// A flush can take less time than a slice of the store's own work. The next slice must
+/// not go first then, or nobody gets an answer until all of it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callers_get_answers_between_the_slices_of_long_work() {
+    let (store, link) = with_finished(2_000, SimDisk::new(5).boot()).await;
     // They only ask, so no frame ends, and work has to begin all the same.
     let mut callers = JoinSet::new();
     for _ in 0..16 {
@@ -1824,5 +1829,41 @@ async fn callers_get_answers_between_the_slices_of_long_work() {
     let seen: BTreeSet<u32> = callers.join_all().await.into_iter().flatten().collect();
     // A slice is 1,000 rows, and a run has four or more.
     assert!(seen.len() > 4, "answers only at {seen:?}");
+    store.close().unwrap();
+}
+
+crate::call! {
+    Write Accuse {} -> () = accuse
+}
+crate::call! {
+    Write Suspected {} -> () = suspected
+}
+
+/// As if the process had stopped while it was at `Suspected`.
+fn accuse(_: &Accuse, tx: &mut Tx<'_>) -> RustvelloResult<()> {
+    let (app, call) = (Some("app"), Suspected {});
+    begin_alone(tx, mark_of(app, &call), Suspected::NAME, app)
+}
+
+fn suspected(_: &Suspected, _: &mut Tx<'_>) -> RustvelloResult<()> {
+    Ok(())
+}
+
+/// Nobody is served until it has run, so it must not wait for the store's own work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_has_to_run_alone_goes_before_the_slices_of_long_work() {
+    let disk = SimDisk::new(6);
+    let (store, link) = with_finished(2_000, disk.boot()).await;
+    link.call(Accuse {}).await.unwrap();
+    // Each slice needs a flush, and there are eight or more.
+    disk.set_slow(Duration::from_millis(50));
+    let begin = Instant::now();
+    while link.call(HowFar {}).await.unwrap().1 == 0 {
+        assert!(begin.elapsed() < Duration::from_secs(30), "nothing moves");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    link.call(Suspected {}).await.unwrap();
+    let (left, all) = link.call(HowFar {}).await.unwrap();
+    assert!(left < all, "it ran after all {all} had moved");
     store.close().unwrap();
 }

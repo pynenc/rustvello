@@ -2,14 +2,17 @@
 //! begun in one step.
 
 use rustvello_core::state_backend::StateBackendCore;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::body::Body;
-use crate::call::Local;
+use crate::call::{to_wire, Local};
 use crate::calls::broker::{DeliverNext, GiveBack};
-use crate::calls::publication::{Claim, ClaimAndBegin};
+use crate::calls::entries;
+use crate::calls::publication::{Change, Claim, ClaimAndBegin, Private};
 use crate::calls::runs::CellerStateBackend;
 use crate::id::Id;
+use crate::net::handed::Hand;
 use crate::rows::work::Wait;
 use crate::rows::{Call, FlowData, Run};
 
@@ -309,4 +312,47 @@ async fn the_oldest_run_counts_from_when_a_worker_could_take_it() {
     // The worker of the first one never came back.
     shop.store.pass(40);
     assert_eq!(oldest().await, 75);
+}
+
+/// The connection of a worker gives back at its end what it was given and nobody took. A run
+/// that its limit refused is not among it: of these there can be 100,000.
+#[tokio::test]
+async fn a_run_that_its_limit_refuses_leaves_the_hand_of_its_connection() {
+    let shop = shop();
+    let hand = Hand::new(&Arc::default(), 1, CancellationToken::new());
+    let send = async |name: &str, call: Vec<u8>| {
+        let entry = entries().find(|entry| entry.name == name).unwrap();
+        let hand = Some(hand.clone());
+        let (job, answer) = entry
+            .start(Some("app".into()), None, None, hand, &call)
+            .unwrap();
+        shop.store.submit(job);
+        assert!(answer.await.unwrap().is_ok(), "{name}");
+    };
+    let parked = ParkedInvocation::new(run_id(2), task("pay"), None, 1, "main", 0.0);
+    let refusals = [
+        Some(PublicationChange::Status(
+            InvocationStatus::ConcurrencyControlledFinal,
+        )),
+        None,
+        Some(PublicationChange::Park(parked)),
+    ];
+    for (n, refusal) in refusals.into_iter().enumerate() {
+        let run = shop.submit(submission(n, "pay")).await;
+        let next = DeliverNext {
+            language: TaskLanguage::Rust,
+            queues: vec!["main".to_owned()],
+        };
+        send("DeliverNext", to_wire(&next).unwrap()).await;
+        let Some(change) = refusal else { continue };
+        let change = Change {
+            run,
+            runner: worker(0),
+            change: Private(change),
+            auto_purge: false,
+        };
+        send("Change", to_wire(&change).unwrap()).await;
+    }
+    let left: Vec<_> = hand.ends().into_iter().map(|(_, back)| back.run).collect();
+    assert_eq!(left, [run_id(1)]);
 }

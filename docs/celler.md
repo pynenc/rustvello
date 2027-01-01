@@ -488,7 +488,8 @@ rustvello celler start --from /data/new --note "back to Thursday" --config keepe
 - **When a budget is used up, new submits are refused** with "store full". Work that is
   queued goes on, and its results are taken.
 - **One keeper decides.** More keepers make the store safer, not faster. When the writer
-  changes, all work pauses for some seconds.
+  dies or is cut off, all work pauses until the others are sure of it: 8 to 9 seconds with the
+  usual settings. One that is told to stop hands over before it goes.
 - **Several machines are experimental.** Keepers there need a referee in Kubernetes, in a bucket or
   among themselves (`peers:`), and none of these has seen much real use.
 - **Ids of removed runs stay refused for a while.** A run that was removed (retention, or a

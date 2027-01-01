@@ -472,7 +472,7 @@ async fn a_task_without_a_limit_is_left_alone() {
             .unwrap();
         let candidate = app
             .orchestrator
-            .claim_next(&app.config, &app.task_catalog, TaskLanguage::Rust)
+            .claim_next(&app.config, &app.task_catalog, TaskLanguage::Rust, || false)
             .await
             .unwrap()
             .unwrap();

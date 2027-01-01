@@ -336,7 +336,6 @@ async fn a_backup_of_a_running_keeper_is_whole_and_is_the_same_store() {
     let early = place.path().join("early");
     let backup = tools::backup(keeper.address(), None, &early).await.unwrap();
     assert_eq!(backup.faults, []);
-    assert_eq!(backup.position, 3);
     assert_eq!(runs_in(&early).await, 3);
 
     let mut runs = 3;

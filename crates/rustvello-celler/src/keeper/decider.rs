@@ -408,6 +408,14 @@ impl AtWork {
     }
 }
 
+/// How long only calls are taken after a slice of the store's own work that `took` so
+/// long, µs: as long, or a quarter of it while memory fills up. A slice in which the
+/// machine slept is no reason to do nothing else for hours.
+fn turn_of_the_calls(took: Option<u64>, is_behind: bool) -> u64 {
+    let share = if is_behind { 4 } else { 1 };
+    took.map_or(GATHER, |took| took.min(steps::LONG) / share)
+}
+
 /// A call that stopped the process: it runs in a frame of its own, after one
 /// that names it.
 struct Alone {
@@ -629,8 +637,11 @@ impl Decider {
             let waited = now.saturating_sub(self.opened_at) >= GATHER;
             if self.queue.is_empty() || full || waited || self.alone.is_some() {
                 self.close();
-                // Between two frames is the time for a slice of the long work.
-                self.chore(now);
+                // Between two frames is the time for a slice of the long work, unless a
+                // call waits for a frame of its own: nobody gets an answer until it ran.
+                if self.alone.is_none() {
+                    self.chore(now);
+                }
                 return true;
             }
         }
@@ -719,8 +730,8 @@ impl Decider {
 
     /// A slice of the store's own long work, only between two frames. It and the calls that
     /// wait take turns, or one of them could wait until the other has nothing left to do: a
-    /// slice can take longer than a flush, and calls that only ask never end a frame. The
-    /// calls get as much time as the slice took, or a quarter of it while memory fills up.
+    /// slice can take longer than a flush, and calls that only ask never end a frame.
+    /// See [`turn_of_the_calls`].
     fn chore(&mut self, now: u64) -> bool {
         let is_their_turn = now < self.calls_until && !self.queue.is_empty();
         if is_their_turn || self.engine.changed() || self.mode == Mode::Stopped {
@@ -728,13 +739,8 @@ impl Decider {
         }
         let did = Chores::step(self, now);
         let end = self.now();
-        let took = end.saturating_sub(now);
-        self.calls_until = end
-            + match did {
-                false => GATHER,
-                true if self.chores.is_behind(&self.settings) => took / 4,
-                true => took,
-            };
+        let took = did.then(|| end.saturating_sub(now));
+        self.calls_until = end + turn_of_the_calls(took, self.chores.is_behind(&self.settings));
         did
     }
 
@@ -1339,4 +1345,19 @@ fn store_full(line: &Line) -> RustvelloError {
 /// Whether the folder can go on after this error, once there is room or a file handle.
 pub(crate) fn is_no_room(error: &LogError) -> bool {
     error.is_for_now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_calls_get_their_turn_and_the_store_gets_its_own_back() {
+        const HOUR: u64 = 3_600_000_000;
+        assert_eq!(turn_of_the_calls(None, false), GATHER);
+        assert_eq!(turn_of_the_calls(Some(3_000), false), 3_000);
+        assert_eq!(turn_of_the_calls(Some(3_000), true), 750);
+        // The machine slept in the middle of a slice.
+        assert!(turn_of_the_calls(Some(HOUR), false) <= 100_000);
+    }
 }

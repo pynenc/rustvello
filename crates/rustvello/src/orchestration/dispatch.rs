@@ -115,19 +115,21 @@ impl WaitedLook {
 }
 
 impl Orchestrator {
-    /// [`Self::look_for_run`] past all runs whose limit is reached. It ends, because each of
-    /// them leaves its queue.
+    /// [`Self::look_for_run`] past all runs whose limit is reached, until `has_to_stop`. It
+    /// ends, because each of them leaves its queue, but there can be thousands.
     pub(crate) async fn claim_next(
         &self,
         config: &AppConfig,
         task_catalog: &TaskCatalog,
         runner_language: TaskLanguage,
+        has_to_stop: impl Fn() -> bool,
     ) -> RustvelloResult<Option<Candidate>> {
         loop {
             let look = self.look_for_run(config, task_catalog, runner_language);
             match look.await? {
                 Look::Run(candidate) => return Ok(Some(candidate)),
                 Look::Nothing => return Ok(None),
+                Look::OnlyRefused if has_to_stop() => return Ok(None),
                 Look::OnlyRefused => {}
             }
         }

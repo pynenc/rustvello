@@ -192,7 +192,7 @@ impl Fixture {
 
     async fn claim_next(&self) -> Option<Candidate> {
         self.orchestrator
-            .claim_next(&self.config, &self.catalog, TaskLanguage::Rust)
+            .claim_next(&self.config, &self.catalog, TaskLanguage::Rust, || false)
             .await
             .unwrap()
     }
@@ -354,6 +354,26 @@ async fn the_runs_before_a_step_are_found_through_steps_that_do_not_exist() {
         .unwrap();
     let before = f.orchestrator.runs_before(&waited).await.unwrap();
     assert_eq!(before, waited);
+}
+
+/// There can be thousands of them, and each costs a call.
+#[tokio::test]
+async fn a_runner_that_has_to_stop_does_not_go_past_all_runs_at_their_limit_first() {
+    for f in all_brokers() {
+        f.submit(&limited()).await;
+        let first = f.claim_next().await.unwrap();
+        f.orchestrator.take(&first, &f.runner).await.unwrap();
+        for _ in 0..20 {
+            f.submit(&limited()).await;
+        }
+        for (has_to_stop, left) in [(true, 12), (false, 0)] {
+            let claimed =
+                f.orchestrator
+                    .claim_next(&f.config, &f.catalog, TaskLanguage::Rust, || has_to_stop);
+            assert!(claimed.await.unwrap().is_none());
+            assert_eq!(f.broker.count_invocations(None).await.unwrap(), left);
+        }
+    }
 }
 
 #[tokio::test]

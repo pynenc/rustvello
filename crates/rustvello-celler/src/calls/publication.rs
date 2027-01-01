@@ -60,7 +60,7 @@ pub(crate) const CALLS: &[Listed] = &[
 /// A part of a call that holds a user's data: never printed.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct Private<T>(T);
+pub(crate) struct Private<T>(pub(super) T);
 
 impl<T> fmt::Debug for Private<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -630,6 +630,8 @@ call! {
 }
 
 fn change(call: &Change, tx: &mut Tx<'_>) -> RustvelloResult<Option<InvocationStatusRecord>> {
+    // A run that its limit refuses was never claimed.
+    tx.takes(&call.run);
     let id = Id::from(&call.run);
     let runner = Id::from(&call.runner);
     let mut old = status_of(tx, &id)?;
