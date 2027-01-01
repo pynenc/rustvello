@@ -86,7 +86,9 @@ fn story(store: &MemoryStore, from: i64, to: i64, now: i64) -> Page {
             from,
             to,
             max_events,
+            max_samples: 0,
         },
+        now,
     );
     page.unwrap().told_at(time(now), to)
 }
@@ -193,6 +195,15 @@ async fn thinned_samples_keep_the_worst_flush() {
     let link = Link::here(Arc::<MemoryStore>::clone(&store), "shop");
     let mut query = StoryQuery::new(time(start - HOUR), time(now));
     query.max_samples = 20;
+    // On a slow disk each question waits for a flush.
+    let first = ReadStory {
+        from: micros(query.from),
+        to: micros(query.to),
+        max_events: 1,
+        max_samples: 20,
+    };
+    let first = link.store_call(first).await.unwrap().unwrap();
+    assert!(!first.samples.is_empty() && first.rest.is_none());
     let answer = read(&link, &query).await.unwrap().unwrap();
     let samples = &answer.keepers[0].samples;
     assert!((10..=20).contains(&samples.len()), "{}", samples.len());
@@ -205,6 +216,32 @@ async fn thinned_samples_keep_the_worst_flush() {
         4_000
     );
     assert!(samples.is_sorted_by_key(|sample| sample.at));
+}
+
+/// A long time comes with more than one answer, and each sample counts once.
+#[tokio::test]
+async fn samples_that_do_not_come_with_the_diary_come_after_it() {
+    let store = Arc::new(MemoryStore::new());
+    let now = Utc::now().timestamp_millis() * 1_000;
+    let count = BLOCKS_WITH_IT as i64 + 20;
+    let start = now - count * BLOCK;
+    let by = Card {
+        life: start,
+        ..card("a:7717")
+    };
+    let mut told = vec![span(start, StoryRole::Writer, Footing::Disk)];
+    told.extend((0..count).map(|n| Told::Sample(sample(start + n * BLOCK, 2_000))));
+    for part in told.chunks(BATCH) {
+        tell(&store, now, &batch(by.clone(), now, part.to_vec()));
+    }
+    let link = Link::here(Arc::<MemoryStore>::clone(&store), "shop");
+    let mut query = StoryQuery::new(time(start), time(now));
+    query.max_samples = 50;
+    let answer = read(&link, &query).await.unwrap().unwrap();
+    let samples = answer.keepers[0].samples.iter();
+    let one = sample(0, 0).flushes;
+    let flushes = samples.map(|sample| sample.flushes).sum::<u64>();
+    assert_eq!(flushes, one * count as u64);
 }
 
 /// The writer can be away when somebody looks: the diary knows what each keeper said last.

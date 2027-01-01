@@ -80,12 +80,15 @@ impl Crowded {
     }
 
     async fn until(&self, right: usize) {
-        let mut clients = self.clients.subscribe();
-        let there = clients.wait_for(|all| *all == right);
-        let there = tokio::time::timeout(Duration::from_secs(5), there).await;
-        let is_so = matches!(there, Ok(Ok(_)));
-        drop(there);
+        let is_so = self.comes_to(|all| all == right).await;
         assert!(is_so, "{} clients, not {right}", *self.clients.borrow());
+    }
+
+    async fn comes_to(&self, right: impl Fn(usize) -> bool) -> bool {
+        let mut clients = self.clients.subscribe();
+        let there = clients.wait_for(|all| right(*all));
+        let there = tokio::time::timeout(Duration::from_secs(5), there).await;
+        matches!(there, Ok(Ok(_)))
     }
 }
 
@@ -103,28 +106,34 @@ async fn three_hundred_clients_that_come_at_once_all_get_in() {
     assert!(allowed > 300, "this process may have {allowed} connections");
     let crowded = Arc::new(with_room(1_000).await);
     let mut comes = JoinSet::new();
-    for n in 0..300 {
+    for n in 0..300_usize {
         if n % 100 == 0 {
             // macOS keeps 128 that nobody has let in yet, and drops the rest.
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            crowded.comes_to(|all| all + 20 >= n).await;
         }
         let crowded = Arc::clone(&crowded);
         comes.spawn(async move {
             // Each has one try.
-            let conn = crowded.conn(Who::Client).await.ok()?;
+            let conn = crowded.conn(Who::Client).await;
+            let conn = conn.map_err(|why| why.error().to_string())?;
             let question = |no| Ask::WaitForWork {
                 no,
                 seen: 0,
                 at_most_ms: 0,
             };
-            let mut question = conn.ask(question, Bytes::new()).await.ok()?;
-            let answer = question.next().await;
-            matches!(answer, Some((Tell::Work { .. }, _))).then_some(conn)
+            let asked = conn.ask(question, Bytes::new()).await;
+            let answer = asked.map_err(|why| why.to_string())?.next().await;
+            match answer {
+                Some((Tell::Work { .. }, _)) => Ok(conn),
+                other => Err(format!("{other:?}")),
+            }
         });
     }
-    let all: Vec<_> = comes.join_all().await.into_iter().flatten().collect();
+    let come: Vec<Result<_, String>> = comes.join_all().await;
+    let why = come.iter().find_map(|one| one.as_ref().err().cloned());
+    let all: Vec<_> = come.into_iter().flatten().collect();
     // A machine that stands still for a moment makes a few of them slow.
-    assert!(all.len() >= 280, "only {} got in", all.len());
+    assert!(all.len() >= 280, "only {} got in: {why:?}", all.len());
     crowded.until(all.len()).await;
 }
 

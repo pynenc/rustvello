@@ -60,6 +60,8 @@ const IN_BLOCK: usize = 64;
 const EVENTS_READ: usize = 2_000;
 const SPANS_READ: usize = 1_000;
 const BLOCKS_READ: usize = 1_000;
+/// Blocks that come with the diary itself: the last hours of three keepers.
+const BLOCKS_WITH_IT: usize = 300;
 const SAMPLES_READ: usize = 2_000;
 /// Letters of a name, a text and one fact; facts of one event.
 const NAME: usize = 120;
@@ -383,38 +385,48 @@ pub(crate) struct Track {
     track: KeeperTrack,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Page {
     at: DateTime<Utc>,
     keepers: Vec<Track>,
     events: Vec<StoryEvent>,
     cut: bool,
+    /// The first of its samples, and how to ask for the others.
+    samples: Vec<(u64, i64, KeeperSample)>,
+    rest: Option<ReadSamples>,
 }
 
 crate::call! {
-    /// The diary without its samples; `None`: no keeper ever told anything.
-    Read ReadStory { from: i64, to: i64, max_events: usize } -> Option<Page> = read_story
+    /// The diary, with its samples when they are few: on a slow disk each question waits
+    /// for a flush. `None`: no keeper ever told anything.
+    Read ReadStory {
+        from: i64,
+        to: i64,
+        max_events: usize,
+        max_samples: usize,
+    } -> Option<Page> = read_story
 }
 
 fn read_story(call: &ReadStory, tx: &mut Tx<'_>) -> RustvelloResult<Reply<Option<Page>>> {
-    let page = gather(tx.app(), call);
+    let page = gather(tx.app(), call, tx.now());
     let to = call.to;
     Ok(Reply::later(move |_| {
         Ok(page.map(|page| page.told_at(Utc::now(), to)))
     }))
 }
 
-fn gather(app: &App, call: &ReadStory) -> Option<Page> {
+fn gather(app: &App, call: &ReadStory, now: i64) -> Option<Page> {
     if app.len::<Keeper>() == 0 {
         return None;
     }
     let to = call.to.max(call.from);
     // In the order of their names.
     let keepers = app.index().story.keepers.values();
-    let keepers = keepers
+    let keepers: Vec<Track> = keepers
         .filter_map(|no| app.see::<Keeper>(no))
         .filter_map(|keeper| track(app, keeper, call.from, to))
         .collect();
+    let (samples, rest) = first_samples(app, call, now, &keepers);
     let most = call.max_events.min(EVENTS_READ);
     let mut events: Vec<StoryEvent> = app
         .range::<Event>((call.from, 0, 0)..=(to, u64::MAX, u32::MAX))
@@ -430,7 +442,37 @@ fn gather(app: &App, call: &ReadStory) -> Option<Page> {
         keepers,
         events,
         cut,
+        samples,
+        rest,
     })
+}
+
+fn first_samples(
+    app: &App,
+    call: &ReadStory,
+    now: i64,
+    keepers: &[Track],
+) -> (Vec<(u64, i64, KeeperSample)>, Option<ReadSamples>) {
+    let most = call.max_samples.min(SAMPLES_READ);
+    // The parts are cut from the time that can have samples, not from all that
+    // was asked for: a week of a store that is an hour old is not one dot.
+    let Some(since) = keepers.iter().map(|keeper| keeper.since).min() else {
+        return (Vec::new(), None);
+    };
+    let from = call.from.max(since).max(now.saturating_sub(KEPT + HOUR));
+    let to = call.to.min(now);
+    if most == 0 || from > to {
+        return (Vec::new(), None);
+    }
+    let mut ask = ReadSamples {
+        from,
+        to,
+        width: (to - from) / i64::try_from(most).unwrap_or(i64::MAX) + 1,
+        after: None,
+    };
+    let (samples, after) = samples_of(app, &ask, BLOCKS_WITH_IT);
+    ask.after = after;
+    (samples, after.map(|_| ask))
 }
 
 fn event_of(app: &App, row: Event) -> StoryEvent {
@@ -551,6 +593,10 @@ crate::call! {
 }
 
 fn read_samples(call: &ReadSamples, tx: &mut Tx<'_>) -> RustvelloResult<Samples> {
+    Ok(samples_of(tx.app(), call, BLOCKS_READ))
+}
+
+fn samples_of(app: &App, call: &ReadSamples, most: usize) -> Samples {
     let first = call.from.div_euclid(BLOCK).saturating_mul(BLOCK);
     let start = call
         .after
@@ -558,11 +604,10 @@ fn read_samples(call: &ReadSamples, tx: &mut Tx<'_>) -> RustvelloResult<Samples>
     let mut thinned = Thinned::new();
     let mut last = None;
     let mut read = 0;
-    for block in tx
-        .app()
+    for block in app
         .range::<Block>((start, Bound::Unbounded))
         .take_while(|block| block.from <= call.to)
-        .take(BLOCKS_READ)
+        .take(most)
     {
         read += 1;
         last = Some((block.from, block.keeper));
@@ -579,12 +624,12 @@ fn read_samples(call: &ReadSamples, tx: &mut Tx<'_>) -> RustvelloResult<Samples>
         }
     }
     let samples = thinned.into_iter();
-    Ok((
+    (
         samples
             .map(|((keeper, part), sample)| (keeper, part, sample))
             .collect(),
-        last.filter(|_| read == BLOCKS_READ),
-    ))
+        last.filter(|_| read == most),
+    )
 }
 
 fn sample_of(block: &Block, row: &Sample, at: i64) -> KeeperSample {
@@ -658,43 +703,27 @@ pub(crate) fn one_for_both(before: &KeeperSample, after: &KeeperSample) -> Keepe
 /// The diary for a query. `None`: this store has none, because no keeper process
 /// ever held it.
 pub(crate) async fn read(link: &Link, query: &StoryQuery) -> RustvelloResult<Option<StoreStory>> {
-    let (from, to) = (micros(query.from), micros(query.to));
     let call = ReadStory {
-        from,
-        to,
+        from: micros(query.from),
+        to: micros(query.to),
         max_events: query.max_events,
+        max_samples: query.max_samples,
     };
     let Some(page) = link.store_call(call).await? else {
         return Ok(None);
     };
-    // The parts are cut from the time that can have samples, not from all that
-    // was asked for: a week of a store that is an hour old is not one dot.
-    let since = page.keepers.iter().map(|keeper| keeper.since).min();
-    let at = micros(page.at);
-    let from = since.map_or(from, |since| from.max(since));
-    let from = from.max(at.saturating_sub(KEPT + HOUR));
-    let to = to.min(at);
-    let most = query.max_samples.min(SAMPLES_READ);
     let mut thinned = Thinned::new();
-    if most > 0 && from <= to && since.is_some() {
-        let width = (to - from) / i64::try_from(most).unwrap_or(i64::MAX) + 1;
-        let mut after = None;
-        loop {
-            let call = ReadSamples {
-                from,
-                to,
-                width,
-                after,
-            };
-            let (samples, more_after) = link.store_call(call).await?;
-            for (keeper, part, sample) in samples {
-                add(&mut thinned, (keeper, part), sample);
-            }
-            after = more_after;
-            if after.is_none() {
-                break;
-            }
+    let mut keep = |samples: Vec<(u64, i64, KeeperSample)>| {
+        for (keeper, part, sample) in samples {
+            add(&mut thinned, (keeper, part), sample);
         }
+    };
+    keep(page.samples);
+    let mut rest = page.rest;
+    while let Some(call) = rest {
+        let (samples, after) = link.store_call(call.clone()).await?;
+        keep(samples);
+        rest = after.map(|_| ReadSamples { after, ..call });
     }
     let keepers = page.keepers.into_iter().map(|keeper| {
         let mut track = keeper.track;
