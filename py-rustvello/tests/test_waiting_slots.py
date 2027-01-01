@@ -17,9 +17,11 @@ import rustvello.app as app_module
 from rustvello import App, AppConfig, TaskTimeoutError
 from rustvello.worker import PROTOCOL_VERSION, WaitLines, execute_request
 
+from ._wait import CountingEngine, wait_until
+
 SLOTS = 2
-PARENTS = 8  # more than the slots, or nothing could jam
-LIMIT_SECONDS = 20.0
+PARENTS = 4  # more than the slots, or nothing could jam
+LIMIT_SECONDS = 60.0
 
 WAYS = [
     "by_result",
@@ -34,14 +36,14 @@ WAYS = [
 ]
 
 
-@pytest.fixture(
-    scope="module", params=[("memory", "threads"), ("sqlite", "threads"), ("sqlite", "processes")], ids="-".join
-)
+@pytest.fixture(scope="module", params=["threads", "processes"])
 def pool(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Any]:
-    """The tasks of ``_pool_app`` with a worker of two slots."""
-    backend, workers = request.param
+    """The tasks of ``_pool_app`` with a worker of two slots.
+
+    One store is enough here: the Rust tests in ``waiting_slots.rs`` run the lending on both the
+    memory and the SQLite store.
+    """
     with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("RUSTVELLO_TEST_POOL_BACKEND", backend)
         patch.setenv("RUSTVELLO_TEST_POOL_DB", str(tmp_path_factory.mktemp("waiting") / "pool.db"))
         patch.syspath_prepend(str(Path(__file__).parent))
         # The app reads the environment when it is imported, here and in other test files.
@@ -49,7 +51,7 @@ def pool(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactor
         module: Any = importlib.import_module("_pool_app")
         module.app.config.broker_queues = ["default", "cpu"]
         module.app.config.runner_queues = ["cpu"]
-        size = {"num_processes": SLOTS} if workers == "processes" else {"num_workers": SLOTS}
+        size = {"num_processes": SLOTS} if request.param == "processes" else {"num_workers": SLOTS}
         module.app.run(block=False, idle_sleep_ms=10, **size)
         try:
             yield module
@@ -103,11 +105,9 @@ def test_a_cancelled_parent_stops_waiting() -> None:
     app.run(num_workers=1, block=False, idle_sleep_ms=10)
     try:
         invocation = parent()
-        assert waiting.wait(10)
+        assert waiting.wait(60)
         assert invocation.cancel()
-        deadline = time.monotonic() + 10
-        while not stopped and time.monotonic() < deadline:
-            time.sleep(0.01)
+        wait_until("the end of the wait", lambda: stopped)
         assert stopped == ["InvocationCancelledError"]
     finally:
         app.stop()
@@ -128,7 +128,7 @@ def test_no_slot_is_lent_when_it_is_turned_off() -> None:
     app.run(num_workers=1, block=False, idle_sleep_ms=10)
     try:
         with pytest.raises(RuntimeError, match="TimeoutError"):
-            parent().result(timeout=10)
+            parent().result(timeout=60)
     finally:
         app.stop()
 
@@ -141,18 +141,6 @@ def test_max_lent_slots_comes_from_every_source(monkeypatch: pytest.MonkeyPatch)
     assert config.max_lent_slots == 5
     config.max_lent_slots = None
     assert config.max_lent_slots is None
-
-
-class CountingEngine:
-    """Passes every call on to the engine and counts it by name."""
-
-    def __init__(self, engine: Any) -> None:
-        self._engine = engine
-        self.calls: dict[str, int] = {}
-
-    def __getattr__(self, name: str) -> Any:
-        self.calls[name] = self.calls.get(name, 0) + 1
-        return getattr(self._engine, name)
 
 
 def test_wait_results_asks_for_all_statuses_at_once() -> None:

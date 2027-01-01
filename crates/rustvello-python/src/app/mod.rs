@@ -1,5 +1,6 @@
 mod composites;
 mod joins;
+mod shared;
 
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
@@ -22,6 +23,8 @@ use crate::status::PyInvocationStatus;
 use crate::utils::parse_task_id;
 use crate::workflow::{PyStepSlot, PyWorkflowRoot};
 
+use shared::SharedApp;
+
 /// The main Rustvello application exposed to Python.
 ///
 /// Provides task registration, submission and result retrieval.
@@ -32,7 +35,7 @@ use crate::workflow::{PyStepSlot, PyWorkflowRoot};
 /// across all objects, preventing divergent runtime-fence issues.
 #[pyclass(name = "Rustvello")]
 pub struct PyRustvello {
-    pub(crate) inner: Arc<tokio::sync::Mutex<RustvelloApp>>,
+    pub(crate) inner: SharedApp,
     telemetry: Option<TelemetryEmitter>,
 }
 
@@ -45,25 +48,21 @@ impl PyRustvello {
         // rather than on the first async call.
         shared_runtime()?;
         let app_config = config.map_or_else(python_app_config, |c| c.inner);
-        let app = RustvelloApp::new(app_config);
         Ok(Self {
-            inner: Arc::new(tokio::sync::Mutex::new(app)),
+            inner: SharedApp::new(RustvelloApp::new(app_config)),
             telemetry: None,
         })
     }
 
-    /// Enable bounded OTLP/HTTP-Protobuf lifecycle export for submissions.
     /// Switch synchronous in-process execution on or off at runtime (tests flip this).
-    fn set_dev_mode_force_sync(&self, py: Python<'_>, enabled: bool) -> PyResult<()> {
-        let app = Arc::clone(&self.inner);
+    fn set_dev_mode_force_sync(&self, py: Python<'_>, enabled: bool) {
         py.detach(|| {
-            shared_runtime()?.block_on(async {
-                app.lock().await.config.dev_mode_force_sync = enabled;
-            });
-            Ok(())
-        })
+            self.inner
+                .change(|app| app.config.dev_mode_force_sync = enabled);
+        });
     }
 
+    /// Enable bounded OTLP/HTTP-Protobuf lifecycle export for submissions.
     fn enable_otlp(&mut self, py: Python<'_>, endpoint: &str, bearer_token: &str) -> PyResult<()> {
         if self.telemetry.is_some() {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -71,16 +70,11 @@ impl PyRustvello {
             ));
         }
         let emitter = crate::telemetry::emitter(endpoint, bearer_token)?;
-        let app = Arc::clone(&self.inner);
         let shared = Arc::new(emitter.clone());
         py.detach(|| {
-            shared_runtime()?.block_on(async {
-                app.lock()
-                    .await
-                    .add_shared_event_emitter(crate::telemetry::LEVEL, shared);
-                Ok::<(), PyErr>(())
-            })
-        })?;
+            self.inner
+                .change(|app| app.add_shared_event_emitter(crate::telemetry::LEVEL, shared));
+        });
         self.telemetry = Some(emitter);
         Ok(())
     }
@@ -149,30 +143,22 @@ impl PyRustvello {
             })
         });
 
-        // Release the GIL while waiting on the async lock so other Python
-        // threads are not blocked during startup task registration.
         py.detach(|| {
-            shared_runtime()?.block_on(async {
-                let mut app = self.inner.lock().await;
+            self.inner.change(|app| {
                 if replace {
                     app.unregister_task(&task_id);
                 }
                 app.register_task(task_id, task_config, task_fn)
-                    .map_err(to_py_err)
             })
         })
+        .map_err(to_py_err)
     }
 
     /// Remove a registered Python task; returns whether it existed.
     fn unregister_task(&self, py: Python<'_>, module: &str, name: &str) -> PyResult<bool> {
         let task_id = TaskId::try_for_language(TaskLanguage::Python, module, name)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        py.detach(|| {
-            shared_runtime()?.block_on(async {
-                let mut app = self.inner.lock().await;
-                Ok(app.unregister_task(&task_id))
-            })
-        })
+        Ok(py.detach(|| self.inner.change(|app| app.unregister_task(&task_id))))
     }
 
     /// Register a task implemented by another language runtime.
@@ -194,12 +180,10 @@ impl PyRustvello {
         let task_config = config.map(|c| c.inner).unwrap_or_default();
 
         py.detach(|| {
-            shared_runtime()?.block_on(async {
-                let mut app = self.inner.lock().await;
-                app.register_foreign_task(task_id, task_config)
-                    .map_err(to_py_err)
-            })
+            self.inner
+                .change(|app| app.register_foreign_task(task_id, task_config))
         })
+        .map_err(to_py_err)
     }
 
     /// Register a task known by name only, so this process can submit it
@@ -221,47 +205,36 @@ impl PyRustvello {
         let task_id = parse_task_id(language, module, name)?;
         let task_config = config.map(|c| c.inner).unwrap_or_default();
         py.detach(|| {
-            shared_runtime()?.block_on(async {
-                let mut app = self.inner.lock().await;
+            self.inner.change(|app| {
                 if replace {
                     app.unregister_task(&task_id);
                 }
                 app.register_foreign_task(task_id, task_config)
-                    .map_err(to_py_err)
             })
         })
+        .map_err(to_py_err)
     }
 
     /// Whether a task (any language) is registered in this process, as a
     /// function or as a proxy.
-    fn has_task(&self, py: Python<'_>, language: &str, module: &str, name: &str) -> PyResult<bool> {
+    fn has_task(&self, language: &str, module: &str, name: &str) -> PyResult<bool> {
         let task_id = parse_task_id(language, module, name)?;
-        py.detach(|| {
-            shared_runtime()?.block_on(async {
-                let app = self.inner.lock().await;
-                Ok(app.task_registry().get_dyn(&task_id).is_some())
-            })
-        })
+        Ok(self.inner.get().get_task(&task_id).is_some())
     }
 
     /// The options of a registered task with the environment overrides of this
     /// process applied, or `None` when the task is not registered here.
     fn task_config(
         &self,
-        py: Python<'_>,
         language: &str,
         module: &str,
         name: &str,
     ) -> PyResult<Option<PyTaskConfig>> {
         let task_id = parse_task_id(language, module, name)?;
-        py.detach(|| {
-            shared_runtime()?.block_on(async {
-                let app = self.inner.lock().await;
-                Ok(app.get_task(&task_id).map(|task| PyTaskConfig {
-                    inner: app.resolve_task_config(&task_id, task.config()),
-                }))
-            })
-        })
+        let app = self.inner.get();
+        Ok(app.get_task(&task_id).map(|task| PyTaskConfig {
+            inner: app.resolve_task_config(&task_id, task.config()),
+        }))
     }
 
     /// Submit a task for asynchronous execution.
@@ -281,18 +254,14 @@ impl PyRustvello {
         // Each value is already JSON text; the app stores large ones.
         let args = SerializedArguments::from_inline(kwargs.unwrap_or_default());
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let inv_id = py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.submit_with_trace_context(
-                        &task_id,
-                        args,
-                        trace_carrier(traceparent, tracestate),
-                    )
-                    .await
-                })
+                .block_on(app.submit_with_trace_context(
+                    &task_id,
+                    args,
+                    trace_carrier(traceparent, tracestate),
+                ))
                 .map_err(to_py_err)
         })?;
 
@@ -318,12 +287,11 @@ impl PyRustvello {
         // Each value is already JSON text; the app stores large ones.
         let args = SerializedArguments::from_inline(kwargs.unwrap_or_default());
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let requested_id = invocation_id.map(|id| id.inner.clone());
         let inv_id = py.detach(|| {
             shared_runtime()?
                 .block_on(async {
-                    let app = app.lock().await;
                     if let Some(id) = requested_id {
                         return app
                             .submit_with_id(
@@ -365,20 +333,16 @@ impl PyRustvello {
         let _running = crate::running::adopt(py);
         let task_id = parse_task_id(language, module, name)?;
         let slot = slot.take()?;
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let inner = py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.submit_step_with_trace_context(
-                        &root.inner,
-                        slot,
-                        &task_id,
-                        SerializedArguments::from_inline(kwargs),
-                        trace_carrier(traceparent, tracestate),
-                    )
-                    .await
-                })
+                .block_on(app.submit_step_with_trace_context(
+                    &root.inner,
+                    slot,
+                    &task_id,
+                    SerializedArguments::from_inline(kwargs),
+                    trace_carrier(traceparent, tracestate),
+                ))
                 .map_err(to_py_err)
         })?;
         Ok(PyInvocationId { inner })
@@ -403,18 +367,14 @@ impl PyRustvello {
             .into_iter()
             .map(SerializedArguments::from_inline)
             .collect();
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let ids = py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.submit_many_with_trace_context(
-                        &task_id,
-                        args,
-                        trace_carrier(traceparent, tracestate),
-                    )
-                    .await
-                })
+                .block_on(app.submit_many_with_trace_context(
+                    &task_id,
+                    args,
+                    trace_carrier(traceparent, tracestate),
+                ))
                 .map_err(to_py_err)
         })?;
         Ok(ids
@@ -430,31 +390,23 @@ impl PyRustvello {
         waiter: &PyInvocationId,
         waited_on: &PyInvocationId,
     ) -> PyResult<()> {
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let waiter_id = waiter.inner.clone();
         let waited_on_id = waited_on.inner.clone();
         py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.set_waiting_for(&waiter_id, &waited_on_id).await
-                })
+                .block_on(app.set_waiting_for(&waiter_id, &waited_on_id))
                 .map_err(to_py_err)
         })
     }
 
     /// Raise `ConfigurationError` unless a submission, and the end of an attempt, are
     /// saved as a whole or not at all, also when a process is killed in between.
-    fn require_crash_consistent_publication(&self, py: Python<'_>) -> PyResult<()> {
-        let app = Arc::clone(&self.inner);
-        py.detach(|| {
-            shared_runtime()?.block_on(async {
-                app.lock()
-                    .await
-                    .require_crash_consistent_publication()
-                    .map_err(to_py_err)
-            })
-        })
+    fn require_crash_consistent_publication(&self) -> PyResult<()> {
+        self.inner
+            .get()
+            .require_crash_consistent_publication()
+            .map_err(to_py_err)
     }
 
     /// The rate limits in use as a JSON list of `RateLimitView`, the longest lines
@@ -473,13 +425,10 @@ impl PyRustvello {
             limit,
             offset,
         };
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let page = py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.rate_limits(&query).await
-                })
+                .block_on(app.rate_limits(&query))
                 .map_err(to_py_err)
         })?;
         serde_json::to_string(&page.rate_limits).map_err(|error| {
@@ -511,13 +460,10 @@ impl PyRustvello {
         // Each value is already JSON text; the app stores large ones.
         let args = SerializedArguments::from_inline(kwargs.unwrap_or_default());
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let result = py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.submit_sync(&task_id, args).await
-                })
+                .block_on(app.submit_sync(&task_id, args))
                 .map_err(to_py_err)
         })?;
 
@@ -533,14 +479,11 @@ impl PyRustvello {
     /// discarded, but side effects it already performed are not undone.
     fn cancel(&self, py: Python<'_>, invocation_id: &PyInvocationId) -> PyResult<bool> {
         let _running = crate::running::adopt(py);
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let inv_id = invocation_id.inner.clone();
         py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.cancel(&inv_id).await
-                })
+                .block_on(app.cancel(&inv_id))
                 .map(rustvello::orchestration::CancelOutcome::was_cancelled)
                 .map_err(to_py_err)
         })
@@ -558,14 +501,11 @@ impl PyRustvello {
         value_json: String,
     ) -> PyResult<bool> {
         let _running = crate::running::adopt(py);
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let workflow_id = workflow_id.inner.clone();
         py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.send_signal_json(&workflow_id, name, value_json).await
-                })
+                .block_on(app.send_signal_json(&workflow_id, name, value_json))
                 .map(|outcome| outcome == SignalOutcome::Accepted)
                 .map_err(to_py_err)
         })
@@ -577,14 +517,11 @@ impl PyRustvello {
         py: Python<'_>,
         invocation_id: &PyInvocationId,
     ) -> PyResult<PyInvocationStatus> {
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let inv_id = invocation_id.inner.clone();
         let status = py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.get_status(&inv_id).await
-                })
+                .block_on(app.get_status(&inv_id))
                 .map_err(to_py_err)
         })?;
 
@@ -597,12 +534,11 @@ impl PyRustvello {
         py: Python<'_>,
         invocation_id: &PyInvocationId,
     ) -> PyResult<Option<String>> {
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let inv_id = invocation_id.inner.clone();
         py.detach(|| {
             shared_runtime()?
                 .block_on(async {
-                    let app = app.lock().await;
                     match app.state_backend().get_result(&inv_id).await? {
                         Some(payload) => app.payloads().open(&payload).await.map(Some),
                         None => Ok(None),
@@ -617,7 +553,7 @@ impl PyRustvello {
     /// This allows the composite hot-path operations to read/write the same
     /// state as the individual backend adapters, enabling zero-copy native mode.
     ///
-    /// Accepts **any** backend variant (mem, sqlite, postgres, redis, mongo).
+    /// Accepts **any** backend variant (mem, sqlite, postgres, redis, mongo, celler).
     /// The backends are extracted via PyO3 downcasting and their inner `Arc`s
     /// are shared with the new `RustvelloApp`.
     ///
@@ -658,7 +594,7 @@ impl PyRustvello {
         let app = RustvelloApp::with_backends_and_triggers(app_config, br, orch, sb, payloads, tm);
         app.check_backends().map_err(crate::error::to_py_err)?;
         Ok(Self {
-            inner: Arc::new(tokio::sync::Mutex::new(app)),
+            inner: SharedApp::new(app),
             telemetry: None,
         })
     }

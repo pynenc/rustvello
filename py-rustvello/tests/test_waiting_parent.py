@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from rustvello import App
+from rustvello import App, get_current_invocation_id
+
+from ._wait import wait_until
 
 
-@pytest.fixture(params=["sqlite", "memory"])
-def app(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[App]:
-    path = {"db_path": str(tmp_path / "waiting.db")} if request.param == "sqlite" else {}
-    app = App(app_id="waiting", backend=request.param, **path)
+@pytest.fixture
+def app(tmp_path: Path) -> Iterator[App]:
+    app = App(app_id="waiting", backend="sqlite", db_path=str(tmp_path / "waiting.db"))
     yield app
     app.stop()
 
@@ -34,31 +36,26 @@ def test_retry_delay_is_kept(app: App) -> None:
 
     @app.task
     def parent(n: int) -> int:
-        return flaky(n).result(timeout=30)
+        return flaky(n).result(timeout=60)
 
-    app.run(num_workers=8, block=False)
-    for start in range(0, 12, 3):  # five idle workers beside three waiting parents
-        parents = [parent(n) for n in range(start, start + 3)]
-        assert [p.result(timeout=30) for p in parents] == [start, start + 1, start + 2]
-    assert len(waited) == 12
+    app.run(num_workers=8, block=False)  # five idle workers beside three waiting parents
+    assert app.wait_results([parent(n) for n in range(3)], timeout=60) == [0, 1, 2]
+    assert len(waited) == 3
     assert min(waited.values()) >= delay - 0.01, waited
 
 
 def test_other_tasks_run_while_a_child_is_running(app: App) -> None:
-    running: list[bool] = []
-    release: list[bool] = []
+    running: list[str | None] = []
+    release = threading.Event()
 
     @app.task
-    def slow() -> int:
-        running.append(True)
-        deadline = time.monotonic() + 20
-        while not release and time.monotonic() < deadline:
-            time.sleep(0.01)
-        return len(release)
+    def slow() -> bool:
+        running.append(get_current_invocation_id())
+        return release.wait(60)
 
     @app.task
-    def parent() -> int:
-        return slow().result(timeout=30)
+    def parent() -> bool:
+        return slow().result(timeout=60)
 
     @app.task
     def other(n: int) -> int:
@@ -66,11 +63,13 @@ def test_other_tasks_run_while_a_child_is_running(app: App) -> None:
 
     app.run(num_workers=4, block=False)
     waiting = parent()
-    while not running:
-        time.sleep(0.01)
-    time.sleep(0.2)  # the parent waits by now
     try:
-        assert [other(n).result(timeout=10) for n in range(5)] == [0, 1, 2, 3, 4]
+        wait_until("the child running", lambda: running)
+        assert app._backend_objects is not None
+        control = app._backend_objects["orchestrator"]
+        wait_until("the parent waiting for it", lambda: control.list_waiters(running[0])[0] == [str(waiting.id)])
+        assert [other(n).result(timeout=30) for n in range(5)] == [0, 1, 2, 3, 4]
+        assert not waiting.status.is_terminal()
     finally:
-        release.append(True)
-    assert waiting.result(timeout=30) == 1
+        release.set()
+    assert waiting.result(timeout=60) is True

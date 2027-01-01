@@ -165,7 +165,7 @@ def test_sqlite_workflow_execution_records_run_and_root_ops(tmp_path) -> None:
     assert parent_id is None
 
     state_backend = app._backend_objects["state_backend"]
-    runs = [json.loads(raw) for raw in state_backend.get_workflow_runs(root._module, root._name)]
-    assert any(run["workflow_id"] == str(invocation.id) for run in runs)
-    members = state_backend.get_workflow_invocations(str(invocation.id))
-    assert str(invocation.id) in members
+    runs, _ = state_backend.list_workflow_runs(root._module, root._name)
+    assert [json.loads(run)["workflow_id"] for run in runs] == [str(invocation.id)]
+    members, _ = state_backend.list_workflow_invocations(str(invocation.id))
+    assert [json.loads(member)["invocation_id"] for member in members] == [str(invocation.id)]

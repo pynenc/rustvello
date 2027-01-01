@@ -1,7 +1,7 @@
 """Idempotency helpers and the at-least-once contract (docs/idempotency.md).
 
 The process-kill variant (a worker killed after its side effects) is the Rust test
-``crates/rustvello/tests/idempotency_kill.rs``.
+``crates/rustvello/tests/kills/idempotency_kill.rs``.
 """
 
 import pytest

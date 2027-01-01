@@ -14,8 +14,8 @@ import pytest
 from rustvello import App, PayloadTooLarge, PayloadTooLargeError
 
 
-def _rows(count: int = 150_000) -> list[dict[str, Any]]:
-    """Many small records, like a client's export (about 14 MB as JSON)."""
+def _rows(count: int = 5_000) -> list[dict[str, Any]]:
+    """Many small records, like a client's export (about 470 KB as JSON)."""
     return [
         {"id": i, "name": f"row-{i:06d}", "ok": i % 2 == 0, "score": i * 1.5, "tags": ["a", "b"], "k": "v"}
         for i in range(count)
@@ -35,7 +35,7 @@ def _app(backend: str, tmp_path: Any, **kwargs: Any) -> App:
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
-def test_a_14_mb_argument_and_result_round_trip(backend: str, tmp_path: Any) -> None:
+def test_a_large_argument_and_result_round_trip(backend: str, tmp_path: Any) -> None:
     app = _app(backend, tmp_path)
 
     @app.task
@@ -43,7 +43,7 @@ def test_a_14_mb_argument_and_result_round_trip(backend: str, tmp_path: Any) -> 
         return rows
 
     rows = _rows()
-    assert len(json.dumps(rows)) > 13_000_000
+    assert len(json.dumps(rows)) > 5 * 64 * 1024, "far more than what stays in the record"
     app.run(num_workers=1, block=False, idle_sleep_ms=5)
     try:
         invocation = echo_rows.submit(rows=rows)

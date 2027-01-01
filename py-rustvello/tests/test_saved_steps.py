@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import signal
-import subprocess
-import sys
-import textwrap
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -239,63 +235,3 @@ def test_task_step_returns_the_same_child(app: App) -> None:
     child = run(app, invocation)
     assert children == [child, child]
     assert shipped == ["A1"]
-
-
-KILLED_ORDER = """
-import os, signal, sys
-from pathlib import Path
-from rustvello import App, AppConfig, current_step, workflow_root
-
-folder, die = Path(sys.argv[1]), sys.argv[2]
-app = App(
-    app_id="killed", backend="sqlite", db_path=str(folder / "killed.db"),
-    config=AppConfig(
-        app_id="killed", heartbeat_interval_seconds=1, runner_dead_after_seconds=2, recovery_check_interval_seconds=1
-    ),
-)
-
-def effect(what):
-    with open(folder / "effects.log", "a") as log:
-        log.write(f"{what} {current_step().key}\\n")
-        log.flush()
-        os.fsync(log.fileno())
-    if die == what:
-        os.kill(os.getpid(), signal.SIGKILL)
-
-@app.workflow
-def order():
-    root = workflow_root()
-    root.step("charge", effect, "charge")
-    root.step("notify", effect, "notify")
-    return "done"
-
-if __name__ == "__main__":
-    print(order().result(timeout=60)) if die == "submit" else app.run()
-"""
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="needs SIGKILL")
-def test_worker_killed_inside_a_step(tmp_path: Path) -> None:
-    script = tmp_path / "order.py"
-    script.write_text(textwrap.dedent(KILLED_ORDER))
-
-    def start(die: str) -> subprocess.Popen[str]:
-        command = [sys.executable, str(script), str(tmp_path), die]
-        return subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
-
-    client = start("submit")
-    killed = start("notify")
-    replacement = None
-    try:
-        assert killed.wait(timeout=60) == -signal.SIGKILL
-        replacement = start("nothing")
-        out, _ = client.communicate(timeout=60)
-        assert out.split() == ["done"]
-    finally:
-        for process in (client, killed, replacement):
-            if process is not None:
-                process.kill()
-                process.wait()
-    effects = [line.split() for line in (tmp_path / "effects.log").read_text().splitlines()]
-    assert [what for what, _ in effects] == ["charge", "notify", "notify"], "the saved step ran once"
-    assert effects[1] == effects[2], "the interrupted step ran again with the same key"

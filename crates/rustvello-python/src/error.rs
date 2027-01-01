@@ -540,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn broker_maps_to_broker_error() {
+    fn a_lost_connection_maps_to_state_backend_error() {
         Python::attach(|py| {
             use rustvello_core::error::InfraErrorKind;
             let err = to_py_err(CoreError::Infrastructure {

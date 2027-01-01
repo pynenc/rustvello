@@ -22,8 +22,9 @@ redis = ["dep:rustvello-redis"]
 mongodb = ["dep:rustvello-mongo"]
 mongodb3 = ["dep:rustvello-mongo3"]
 rabbitmq = ["dep:rustvello-rabbitmq"]
+celler = ["dep:rustvello-celler"]
 monitoring = ["dep:rustvello-monitoring"]
-all-backends = ["sqlite", "postgres-tls", "redis", "mongodb", "mongodb3", "rabbitmq"]
+all-backends = ["sqlite", "postgres-tls", "redis", "mongodb", "mongodb3", "rabbitmq", "celler"]
 
 [dependencies]
 rustvello = { workspace = true }
@@ -41,12 +42,16 @@ rustvello-redis = { workspace = true, optional = true }
 rustvello-mongo = { workspace = true, optional = true }
 rustvello-mongo3 = { workspace = true, optional = true }
 rustvello-rabbitmq = { workspace = true, optional = true }
+rustvello-celler = { workspace = true, optional = true }
 
 pyo3 = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 uuid = { workspace = true }
 chrono = { workspace = true }
+
+[build-dependencies]
+pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }

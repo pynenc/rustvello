@@ -2,7 +2,8 @@
 
 Distributed task queue and workflow runtime with a Rust core. Define tasks in
 Python, submit them from any process, and run them on workers that share a
-backend (memory, SQLite, PostgreSQL, Redis, MongoDB or RabbitMQ). Retries with
+backend (memory, SQLite, PostgreSQL, Redis, MongoDB or RabbitMQ; Celler, a store
+without a server, is optional and new). Retries with
 stored delays, timeouts, concurrency limits, queues and priorities, cron and
 event triggers, `then` and `when_all`, workflow roots with deterministic
 replay, worker recovery and a monitoring dashboard come built in.

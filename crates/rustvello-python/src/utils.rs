@@ -145,6 +145,17 @@ impl Drop for RunnerPythonCall {
     }
 }
 
+/// Call `callback()` from a thread of the runtime. An exception that it raises is
+/// reported as unraisable.
+pub(crate) fn call_python(callback: &Py<PyAny>) {
+    let _calling = RunnerPythonCall::enter();
+    Python::attach(|py| {
+        if let Err(error) = callback.call0(py) {
+            error.write_unraisable(py, None);
+        }
+    });
+}
+
 /// Wait, without holding the GIL, until no runner thread is inside Python.
 ///
 /// Returns `False` if `timeout_seconds` passed first. `App.stop()` and an exit
@@ -175,14 +186,7 @@ pub fn on_attempt_abandoned(callback: Py<PyAny>) -> bool {
     let Some(signal) = current_attempt_signal() else {
         return false;
     };
-    signal.on_abandon(move || {
-        let _calling = RunnerPythonCall::enter();
-        Python::attach(|py| {
-            if let Err(error) = callback.call0(py) {
-                error.write_unraisable(py, None);
-            }
-        });
-    });
+    signal.on_abandon(move || call_python(&callback));
     true
 }
 

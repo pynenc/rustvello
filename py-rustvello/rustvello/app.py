@@ -60,14 +60,16 @@ import inspect
 import json
 import math
 import os
+import random
 import sys
 import threading
 import time
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from functools import partial
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar
 
 from rustvello.backends import create_backends as _create_backends
 from rustvello.mock import _NOT_GIVEN, FinishedRun, TaskMock
@@ -403,7 +405,7 @@ class _OpenWait(Protocol):
         """Wait only for these runs from now on."""
 
     def check(self) -> None:
-        """Called at every poll; raises when the worker gave up this attempt."""
+        """Called often; raises when the worker gave up this attempt."""
 
     def end(self) -> None: ...
 
@@ -415,59 +417,163 @@ _report_wait: contextvars.ContextVar[Callable[[list[str]], _OpenWait] | None] = 
 )
 
 
-def _poll_rounds(
-    app: App,
-    poll: Callable[[], tuple[bool, Any]],
-    waited_for: Callable[[], list[str]],
-) -> Generator[None, None, Any]:
-    """Call ``poll()`` until it is done and return its value; yields before each further round.
+_CHECK_SECONDS = 0.1
+"""How long a wait may keep Python from seeing Ctrl-C, or that the worker gave up the attempt."""
 
-    Every wait for other runs goes through here. Inside a task body, the worker is
-    told about the runs of ``waited_for()``, and lends them a slot while this lasts. Drive it with :func:`_wait` or :func:`_wait_async`.
+_FIRST_PAUSE_SECONDS = 0.05
+
+# Not the shared one: a task that seeds ``random`` gets the same numbers whether it waits or not.
+_random = random.Random()
+
+
+class _Pause(NamedTuple):
+    """What to do until the next look at the statuses."""
+
+    runs: list[str]
+    """An end of one of these ends the pause; the store knows them all."""
+    at_least: float
+    at_most: float
+    check: Callable[[], None] | None
+    """To call every ``_CHECK_SECONDS``."""
+
+
+# Yields pauses and calls to the store; each call is answered with what it returned.
+_Looks = Generator[_Pause | Callable[[], Any], Any, list[Any]]
+
+
+def _look_until_ended(
+    app: App,
+    invocations: Sequence[Invocation],
+    timeout: float,
+    longest_pause: float,
+    late: Callable[[list[InvocationStatus]], str],
+) -> _Looks:
+    """Look at the runs until all have ended, and return their results; yields a pause before each further look.
+
+    Every wait for other runs goes through here. Inside a task body, the worker is told what the
+    body waits for, and lends these runs a slot while this lasts. ``late`` says what is wrong at the
+    timeout. Drive it with :func:`_wait` or :func:`_wait_async`.
+
+    It never calls the store itself: a store may take seconds to answer, and only the driver
+    knows whether its thread may block. So it yields the call and is sent the answer.
     """
-    done, value = poll()
-    if done:
-        return value
-    runs = waited_for()
-    wait: _OpenWait | None = app._engine.begin_wait(runs)
-    if wait is None and (report := _report_wait.get()) is not None:
-        wait = report(runs)
+    results: list[Any] = [None if run._finished is None else run._finished.outcome() for run in invocations]
+    still = {index: run for index, run in enumerate(invocations) if run._finished is None}
+    seen: dict[int, InvocationStatus] = {}
+    unstarted: set[int] = set()  # steps of then(): the store has no status of them yet
+    began = time.monotonic()
+    waiting: list[str] = []
+    wait: _OpenWait | None = None
     try:
-        while True:
-            yield
+        while still:
+            statuses = yield partial(app._engine.get_statuses, [str(run.id) for run in still.values()])
+            for index, run in list(still.items()):
+                status = statuses.get(str(run.id))
+                if status is not None:
+                    unstarted.discard(index)
+                elif index in unstarted:
+                    continue  # not asked again one by one
+                else:
+                    status = yield partial(app._engine.get_status, run.id)  # raises when nobody knows this id
+                    unstarted.add(index)
+                seen[index] = status
+                if status.is_terminal():
+                    results[index] = yield partial(run._outcome, status)
+                    del still[index]
+            if not still:
+                break
+            waited = time.monotonic() - began
+            if waited >= timeout:
+                raise TimeoutError(late([seen[index] for index in still]))
+
+            first, before = not waiting, len(waiting)
+            waiting = [str(run.id) for run in still.values()]
+            if first:
+                wait = yield partial(app._engine.begin_wait, waiting)
+                if wait is None and (report := _report_wait.get()) is not None:
+                    wait = report(waiting)
+            elif wait is not None and len(waiting) < before:
+                wait.narrow(waiting)
+
+            pause = longest_pause
+            if not unstarted.isdisjoint(still):
+                # The store cannot tell of these, so look often, but less often the longer it takes.
+                pause = min(pause, max(_FIRST_PAUSE_SECONDS, waited / 10))
+            yield _Pause(
+                runs=[str(run.id) for index, run in still.items() if index not in unstarted],
+                # Many short runs that end one by one share a look, and so do wrong hints.
+                at_least=0.0 if first else _FIRST_PAUSE_SECONDS,
+                at_most=min(pause * _random.uniform(0.75, 1.0), max(0.0, began + timeout - time.monotonic())),
+                check=None if wait is None else wait.check,
+            )
             if wait is not None:
                 wait.check()
-            done, value = poll()
-            if done:
-                return value
-            if wait is not None and len(still := waited_for()) < len(runs):
-                runs = still
-                wait.narrow(runs)
+        return results
     finally:
         if wait is not None:
             wait.end()
 
 
-def _wait(rounds: Generator[None, None, Any], poll_interval: float) -> Any:
+def _wait(app: App, looks: _Looks) -> list[Any]:
+    answer: Any = None
     try:
         while True:
-            next(rounds)
-            time.sleep(poll_interval)
+            pause = looks.send(answer)
+            if not isinstance(pause, _Pause):  # a call to the store
+                answer = pause()
+                continue
+            answer = None
+            until = time.monotonic() + pause.at_most
+            end = app._engine.wait_for_end(pause.runs, pause.at_least, pause.at_most)
+            try:
+                while (left := until - time.monotonic()) > 0 and not end.wait(min(left, _CHECK_SECONDS)):
+                    if pause.check is not None:
+                        pause.check()
+            finally:
+                end.stop()
     except StopIteration as done:
-        return done.value
+        results: list[Any] = done.value
+        return results
     finally:
-        rounds.close()  # ends the wait now, not when the traceback is dropped
+        looks.close()  # ends the wait now, not when the traceback is dropped
 
 
-async def _wait_async(rounds: Generator[None, None, Any], poll_interval: float) -> Any:
+async def _wait_async(app: App, looks: _Looks) -> list[Any]:
+    """:func:`_wait` for an event loop: no thread is held during a pause, the loop is told of the end.
+
+    Each call to the store runs in a thread of the loop's default executor, because it blocks.
+    ``to_thread`` takes the context variables along, and with them the running invocation.
+    """
+    loop = asyncio.get_running_loop()
+    answer: Any = None
     try:
         while True:
-            next(rounds)
-            await asyncio.sleep(poll_interval)
+            pause = looks.send(answer)
+            if not isinstance(pause, _Pause):  # a call to the store
+                answer = await asyncio.to_thread(pause)
+                continue
+            answer = None
+            until = loop.time() + pause.at_most
+            news = asyncio.Event()
+            end = app._engine.wait_for_end(pause.runs, pause.at_least, pause.at_most, partial(_tell, loop, news))
+            try:
+                while not news.is_set() and (left := until - loop.time()) > 0:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(news.wait(), left if pause.check is None else min(left, _CHECK_SECONDS))
+                    if pause.check is not None:
+                        pause.check()
+            finally:
+                end.stop()
     except StopIteration as done:
-        return done.value
+        results: list[Any] = done.value
+        return results
     finally:
-        rounds.close()
+        looks.close()
+
+
+def _tell(loop: asyncio.AbstractEventLoop, news: asyncio.Event) -> None:
+    with suppress(RuntimeError):  # the loop was closed: nobody waits
+        loop.call_soon_threadsafe(news.set)
 
 
 class Invocation:
@@ -544,12 +650,15 @@ class Invocation:
             return False  # dev mode: already executed inline
         return self._app.send_signal(self._invocation_id, name, value)
 
-    def result(self, timeout: float = 60.0, poll_interval: float = 0.05) -> Any:
+    def result(self, timeout: float = 60.0, poll_interval: float = 1.0) -> Any:
         """Block until the result is available or *timeout* seconds have elapsed.
 
         Returns the deserialized result (parsed from JSON). Inside a task, the
         worker lends an extra slot to the run waited for, so it can start although
         this task keeps its own slot; see ``AppConfig.max_lent_slots``.
+
+        The store says when the run has ended. *poll_interval* is the longest time
+        between two looks at its status, in seconds, for when no word comes.
 
         Raises:
             RuntimeError: if the invocation reached a FAILED terminal state
@@ -560,32 +669,21 @@ class Invocation:
             CycleDetectedError: if a task waits for its own result.
             TimeoutError: if the timeout is reached before a terminal state.
         """
-        # Fast path: sync mode — result already computed
-        if self._finished is not None:
-            return self._finished.outcome()
-        return _wait(self._rounds(timeout), poll_interval)
+        return _wait(self._app, self._looks(timeout, poll_interval))[0]
 
-    async def result_async(self, timeout: float = 60.0, poll_interval: float = 0.05) -> Any:
+    async def result_async(self, timeout: float = 60.0, poll_interval: float = 1.0) -> Any:
         """Await the result without blocking the event loop (for ``async def`` tasks).
 
-        Same contract as :meth:`result`; polls with ``asyncio.sleep``.
+        Same contract as :meth:`result`. The short looks at the store run in the loop's
+        default executor; between them no thread waits.
         """
-        if self._finished is not None:
-            return self._finished.outcome()
-        return await _wait_async(self._rounds(timeout), poll_interval)
+        return (await _wait_async(self._app, self._looks(timeout, poll_interval)))[0]
 
-    def _rounds(self, timeout: float) -> Generator[None, None, Any]:
-        deadline = time.monotonic() + timeout
+    def _looks(self, timeout: float, longest_pause: float) -> _Looks:
+        def late(statuses: list[InvocationStatus]) -> str:
+            return f"Invocation {self._invocation_id} still {statuses[0]} after {timeout}s"
 
-        def poll() -> tuple[bool, Any]:
-            status = self.status
-            if status.is_terminal():
-                return True, self._outcome(status)
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Invocation {self._invocation_id} still {status} after {timeout}s")
-            return False, None
-
-        return _poll_rounds(self._app, poll, lambda: [str(self._invocation_id)])
+        return _look_until_ended(self._app, [self], timeout, longest_pause, late)
 
     def _outcome(self, status: InvocationStatus) -> Any:
         """The result of this run, which ended with ``status``; raises when it failed or was cancelled."""
@@ -777,9 +875,9 @@ class App:
             ``RUSTVELLO__DEV_MODE_FORCE_SYNC=true`` switches a whole test suite to
             inline execution without touching any code.
         backend: Backend type — ``"memory"`` (default), ``"sqlite"``,
-            ``"redis"``, ``"postgres"``, ``"mongo"`` or ``"mongo3"``.
+            ``"redis"``, ``"postgres"``, ``"mongo"``, ``"mongo3"`` or ``"celler"``.
             ``broker="rabbitmq"`` puts the queue in RabbitMQ and works with
-            ``"mongo"``, ``"mongo3"`` and ``"memory"`` only.
+            ``"mongo"``, ``"mongo3"``, ``"celler"`` and ``"memory"`` only.
         db_path: SQLite database file path (for ``backend="sqlite"``).
         redis_url: Redis connection URL (for ``backend="redis"``).
         postgres_url: PostgreSQL connection string (for ``backend="postgres"``).
@@ -795,6 +893,16 @@ class App:
         mongo_db_verbatim: Use ``mongo_db`` as the database name with no
             ``_<app_id>`` suffix. Every process of the app must then pass the
             same name.
+        celler_url: Where the Celler store is (``backend="celler"``, new and not yet
+            used in production): a folder that one process holds at a time;
+            ``"auto:<folder>"`` for all processes of this machine, where the first one
+            starts a process for the store (a keeper); keepers that you run, as
+            ``"celler://host:port[,host:port]"``; or ``"memory:"``.
+        celler_secret: Secret of the keepers, when they have one. It can also stand
+            in the URL, before an ``@``.
+        celler_settings: Settings of a store in this process, for example
+            ``{"memory_bytes": 512 * 1024 * 1024}``, or of the connection to keepers,
+            for example ``{"deadline_ms": 60_000}``; see the Celler documentation page.
         otlp_endpoint: OTLP/HTTP endpoint for lifecycle telemetry.
         otlp_bearer_token: Bearer token paired with ``otlp_endpoint``.
         payload_inline_threshold: Arguments and results of this many bytes
@@ -841,6 +949,9 @@ class App:
         mongo_username: str | None = None,
         mongo_password: str | None = None,
         mongo_auth_source: str | None = None,
+        celler_url: str = "./rustvello.celler",
+        celler_secret: str | None = None,
+        celler_settings: dict[str, Any] | None = None,
         broker: str | None = None,
         rabbitmq_url: str = "amqp://guest:guest@127.0.0.1:5672",
         rabbitmq_prefix: str | None = None,
@@ -855,6 +966,7 @@ class App:
         self._app_id = app_id
         self._backend_name = backend.lower()
         self._broker_name = broker.lower() if broker else None
+        self._celler_url = celler_url
         self._import_path = import_path
         self._tasks: dict[str, TaskHandle] = {}
         self._foreign_tasks: dict[str, ForeignTaskHandle] = {}
@@ -902,6 +1014,9 @@ class App:
             mongo_url=mongo_url,
             mongo_db=mongo_db,
             mongo_db_verbatim=mongo_db_verbatim,
+            celler_url=celler_url,
+            celler_secret=celler_secret,
+            celler_settings=celler_settings,
             broker=self._broker_name,
             rabbitmq_url=rabbitmq_url,
             rabbitmq_prefix=rabbitmq_prefix or app_id,
@@ -929,7 +1044,6 @@ class App:
         concurrency: str = "unlimited",
         key_arguments: list[str] | None = None,
         blocking: bool = False,
-        parallel_batch_size: int = 100,
         queue: str = "default",
         priority: float = 0.0,
         retry_for: tuple[type[BaseException], ...] = (),
@@ -976,7 +1090,6 @@ class App:
                 ``rate_limit_by="keys"``.
             blocking: If ``True``, the task will block a runner slot while
                 waiting for sub-task results.
-            parallel_batch_size: How many invocations to retrieve per batch.
             queue: Broker queue shared by initial submission, recovery and retries.
             priority: Larger values are claimed first within a queue.
             retry_for: Exception classes that trigger a retry. An exception matches
@@ -1040,7 +1153,6 @@ class App:
             "concurrency": concurrency,
             "key_arguments": key_arguments or [],
             "blocking": blocking,
-            "parallel_batch_size": parallel_batch_size,
             "is_workflow_task": _is_workflow_task,
             "queue": queue,
             "priority": priority,
@@ -1119,7 +1231,6 @@ class App:
         running_concurrency: int | None = None,
         concurrency: str = "unlimited",
         key_arguments: list[str] | None = None,
-        parallel_batch_size: int = 100,
         queue: str = "default",
         priority: float = 0.0,
         retry_for: tuple[type[BaseException], ...] = (),
@@ -1152,7 +1263,6 @@ class App:
             concurrency=concurrency,
             key_arguments=key_arguments,
             blocking=True,
-            parallel_batch_size=parallel_batch_size,
             queue=queue,
             priority=priority,
             retry_for=retry_for,
@@ -1225,7 +1335,9 @@ class App:
             num_workers: How many tasks run at once (in-process threads). Tasks that
                 wait for other runs come on top: the worker lends each of them one
                 extra slot, up to ``AppConfig.max_lent_slots``.
-            idle_sleep_ms: Sleep interval when no work is available (ms).
+            idle_sleep_ms: How long a worker without work waits before it asks the queue
+                again (ms), once for all its idle slots; only for a queue that cannot
+                tell of new work.
             evaluate_triggers: Whether this runner should evaluate trigger conditions.
             block: If ``True`` (default), blocks until :meth:`stop` is
                 called. If ``False``, starts the runner in a background thread.
@@ -1333,6 +1445,14 @@ class App:
         if num_processes is not None:
             if num_processes < 1:
                 raise ValueError("num_processes must be at least 1")
+            if self._backend_name == "celler" and not self._celler_url.startswith(("auto:", "celler://", "memory:")):
+                raise ValueError(
+                    "worker processes cannot open the Celler folder that this process holds. "
+                    f"Use threads (num_workers), or celler_url='auto:{self._celler_url.removeprefix('file:')}', "
+                    "or start a keeper with "
+                    f"'rustvello celler serve --folder {self._celler_url.removeprefix('file:')}' "
+                    "and use its address, celler_url='celler://host:port'"
+                )
             num_workers = num_processes
             builder.with_process_pool(
                 self._worker_command(import_path),
@@ -1366,7 +1486,6 @@ class App:
                 running_concurrency=extra.get("running_concurrency"),
                 max_retries=extra.get("max_retries", 0),
                 retry_for_errors=extra.get("retry_for_errors", []),
-                parallel_batch_size=extra.get("parallel_batch_size", 100),
                 is_workflow_task=extra.get("is_workflow_task", False),
                 queue=extra.get("queue", "default"),
                 priority=extra.get("priority", 0.0),
@@ -1458,7 +1577,8 @@ class App:
     def purge(self) -> None:
         """Delete every queued invocation, control record, stored state and trigger."""
         assert self._backend_objects is not None
-        for name in ("broker", "orchestrator", "state_backend", "trigger", "client_data_store"):
+        # Triggers first: what they have pending would become new runs in a store already purged.
+        for name in ("trigger", "broker", "orchestrator", "state_backend", "client_data_store"):
             component = self._backend_objects.get(name)
             if component is not None and hasattr(component, "purge"):
                 component.purge()
@@ -1648,39 +1768,21 @@ class App:
         return CurrentInvocation(invocation_id, task_key, num_retries, arguments, carry)
 
     def wait_results(
-        self, invocations: Sequence["Invocation"], timeout: float = 60.0, poll_interval: float = 0.05
+        self, invocations: Sequence["Invocation"], timeout: float = 60.0, poll_interval: float = 1.0
     ) -> list[Any]:
         """Block until every invocation is terminal; results in the same order.
 
         Raises RuntimeError on the first failed invocation and TimeoutError when the
-        deadline passes. Each poll reads the status of all open invocations together,
-        with one statement per 500 of them.
+        deadline passes. Each look reads the status of all open invocations together,
+        with one statement per 500 of them. The store says when one has ended;
+        *poll_interval* is the longest time between two looks, in seconds, for when
+        no word comes.
         """
-        results: list[Any] = [None if inv._finished is None else inv._finished.outcome() for inv in invocations]
-        pending = {index: inv for index, inv in enumerate(invocations) if inv._finished is None}
-        unstarted: set[int] = set()
-        deadline = time.monotonic() + timeout
 
-        def waited_for() -> list[str]:
-            return [str(invocation.id) for invocation in pending.values()]
+        def late(statuses: list[InvocationStatus]) -> str:
+            return f"{len(statuses)} invocation(s) still pending after {timeout}s"
 
-        def poll() -> tuple[bool, list[Any]]:
-            statuses = self._engine.get_statuses(waited_for()) if pending else {}
-            for index, invocation in list(pending.items()):
-                status = statuses.get(str(invocation.id))
-                if status is None:
-                    if index in unstarted:
-                        continue
-                    status = invocation.status  # raises when nobody knows this id
-                    unstarted.add(index)  # a step of then(): not asked again one by one
-                if status.is_terminal():
-                    results[index] = invocation._outcome(status)
-                    del pending[index]
-            if pending and time.monotonic() >= deadline:
-                raise TimeoutError(f"{len(pending)} invocation(s) still pending after {timeout}s")
-            return not pending, results
-
-        return list(_wait(_poll_rounds(self, poll, waited_for), poll_interval))
+        return _wait(self, _look_until_ended(self, invocations, timeout, poll_interval, late))
 
     def when_all(self, runs: Iterable[Invocation], *, on_failure: str = "fail") -> WhenAll:
         """Several submitted runs whose results go to one task: ``app.when_all(runs).then(add_up)``.
@@ -1746,7 +1848,7 @@ class App:
         extension, so no source checkout is needed.
 
         Args:
-            read_only: Refuse purge, rerun and cancel and hide their buttons, so
+            read_only: Refuse purge and rerun and hide their buttons, so
                 the monitor can be exposed to more people. Also enabled by
                 ``RUSTVELLO_MONITORING_READ_ONLY=1``.
             check_backends: Probe every backend before serving and raise
@@ -1921,9 +2023,9 @@ class _TriggerBuilder:
                 for a 5-field expression (as the Rust ``TriggerBuilder::on_cron``),
                 so a minute slot fires once, and to 0 for a 6-field expression.
             skip_if_running: Skip a firing (publish nothing; the trigger run is
-                recorded as skipped) while the task's concurrency limit refuses a
-                new run with the trigger's arguments. A task without a limit counts
-                as limited to one pending or running run.
+                recorded as skipped) while the last run is not over: it runs, or
+                still waits in its queue. A task with a concurrency limit may have
+                as many open runs as the limit allows.
         """
         if min_interval_seconds is None:
             min_interval_seconds = 50 if len(expression.split()) == 5 else 0

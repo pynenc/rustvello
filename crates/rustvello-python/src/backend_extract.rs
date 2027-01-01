@@ -43,6 +43,10 @@ pub fn extract_orchestrator(obj: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Invocati
     if let Ok(r) = obj.extract::<PyRef<'_, crate::mongo3::PyMongo3Orchestrator>>() {
         return Ok(Arc::clone(&r.inner) as Arc<dyn InvocationControlBackend>);
     }
+    #[cfg(feature = "celler")]
+    if let Ok(r) = obj.extract::<PyRef<'_, crate::celler::PyCellerOrchestrator>>() {
+        return Ok(Arc::clone(&r.inner) as Arc<dyn InvocationControlBackend>);
+    }
     Err(pyo3::exceptions::PyTypeError::new_err(
         "unsupported orchestrator backend type",
     ))
@@ -72,6 +76,10 @@ pub fn extract_state_backend(obj: &Bound<'_, PyAny>) -> PyResult<Arc<dyn StateBa
     if let Ok(r) = obj.extract::<PyRef<'_, crate::mongo3::PyMongo3StateBackend>>() {
         return Ok(Arc::clone(&r.inner) as Arc<dyn StateBackend>);
     }
+    #[cfg(feature = "celler")]
+    if let Ok(r) = obj.extract::<PyRef<'_, crate::celler::PyCellerStateBackend>>() {
+        return Ok(Arc::clone(&r.inner) as Arc<dyn StateBackend>);
+    }
     Err(pyo3::exceptions::PyTypeError::new_err(
         "unsupported state backend type",
     ))
@@ -99,6 +107,10 @@ pub fn extract_broker(obj: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Broker>> {
     }
     #[cfg(feature = "mongodb3")]
     if let Ok(r) = obj.extract::<PyRef<'_, crate::mongo3::PyMongo3Broker>>() {
+        return Ok(Arc::clone(&r.inner) as Arc<dyn Broker>);
+    }
+    #[cfg(feature = "celler")]
+    if let Ok(r) = obj.extract::<PyRef<'_, crate::celler::PyCellerBroker>>() {
         return Ok(Arc::clone(&r.inner) as Arc<dyn Broker>);
     }
     #[cfg(feature = "rabbitmq")]
@@ -134,6 +146,10 @@ pub fn extract_trigger_manager(obj: &Bound<'_, PyAny>) -> PyResult<TriggerManage
     if let Ok(r) = obj.extract::<PyRef<'_, crate::mongo3::PyMongo3TriggerStore>>() {
         return Ok(r.manager.clone());
     }
+    #[cfg(feature = "celler")]
+    if let Ok(r) = obj.extract::<PyRef<'_, crate::celler::PyCellerTriggerStore>>() {
+        return Ok(r.manager.clone());
+    }
     Err(pyo3::exceptions::PyTypeError::new_err(
         "unsupported trigger store backend type",
     ))
@@ -164,6 +180,10 @@ pub fn extract_payloads(state_backend: &Bound<'_, PyAny>) -> PyResult<Arc<Payloa
     }
     #[cfg(feature = "mongodb3")]
     if let Ok(r) = state_backend.extract::<PyRef<'_, crate::mongo3::PyMongo3StateBackend>>() {
+        return Ok(Arc::clone(&r.payloads));
+    }
+    #[cfg(feature = "celler")]
+    if let Ok(r) = state_backend.extract::<PyRef<'_, crate::celler::PyCellerStateBackend>>() {
         return Ok(Arc::clone(&r.payloads));
     }
     Err(pyo3::exceptions::PyTypeError::new_err(

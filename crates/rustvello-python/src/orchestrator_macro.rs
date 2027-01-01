@@ -4,7 +4,8 @@
 /// implementing `OrchestratorStatus + OrchestratorConcurrency + OrchestratorBlocking + OrchestratorQuery + OrchestratorRecovery`.
 ///
 /// Each backend keeps its own `#[new]` constructor in a separate
-/// `#[pymethods]` block. This macro generates the remaining 30 methods.
+/// `#[pymethods]` block. This macro generates the other methods. Lists come in
+/// pages, see [`crate::pages`].
 macro_rules! impl_py_orchestrator {
     ($py_type:ty) => {
         #[pyo3::pymethods]
@@ -69,30 +70,48 @@ macro_rules! impl_py_orchestrator {
                     .map_err(crate::error::to_py_err)
             }
 
-            fn release_waiters(
-                &self, py: pyo3::Python<'_>,
-                completed: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
-                use rustvello_core::orchestrator::OrchestratorBlocking;
-                let id = crate::utils::parse_invocation_id(completed)?;
-                let orch = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.release_waiters(&id)))
-                    .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
-            }
-
-            fn get_waiters(
+            /// Whether any run waits for this one.
+            fn has_waiters(
                 &self, py: pyo3::Python<'_>,
                 waited_on: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
+            ) -> pyo3::PyResult<bool> {
                 use rustvello_core::orchestrator::OrchestratorBlocking;
                 let id = crate::utils::parse_invocation_id(waited_on)?;
                 let orch = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.get_waiters(&id)))
+                py.detach(|| rt.block_on(orch.has_waiters(&id)))
+                    .map_err(crate::error::to_py_err)
+            }
+
+            /// One page of the runs that wait for this one, by id.
+            #[pyo3(signature = (waited_on, limit=100, after=None))]
+            fn list_waiters(
+                &self, py: pyo3::Python<'_>,
+                waited_on: &str,
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
+                use rustvello_core::orchestrator::OrchestratorBlocking;
+                let id = crate::utils::parse_invocation_id(waited_on)?;
+                let after = after.map(crate::utils::parse_invocation_id).transpose()?;
+                let orch = std::sync::Arc::clone(&self.inner);
+                let rt = crate::runtime::shared_runtime()?;
+                let page = py.detach(|| rt.block_on(orch.list_waiters(&id, after.as_ref(), limit.into())))
                     .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
+                crate::pages::page(page, |id| Ok(id.to_string()))
+            }
+
+            /// Nobody waits for this run any more.
+            fn clear_waiters(
+                &self, py: pyo3::Python<'_>,
+                completed: &str,
+            ) -> pyo3::PyResult<()> {
+                use rustvello_core::orchestrator::OrchestratorBlocking;
+                let id = crate::utils::parse_invocation_id(completed)?;
+                let orch = std::sync::Arc::clone(&self.inner);
+                let rt = crate::runtime::shared_runtime()?;
+                py.detach(|| rt.block_on(orch.clear_waiters(&id)))
+                    .map_err(crate::error::to_py_err)
             }
 
             // ─── OrchestratorStatus: Registration ─────────────────────
@@ -307,146 +326,64 @@ macro_rules! impl_py_orchestrator {
 
             // ─── OrchestratorQuery ──────────────────────────────────
 
-            #[pyo3(signature = (status, task_module=None, task_name=None))]
-            fn get_invocations_by_status(
-                &self, py: pyo3::Python<'_>,
-                status: &str,
-                task_module: Option<&str>,
-                task_name: Option<&str>,
-            ) -> pyo3::PyResult<Vec<String>> {
-                use rustvello_core::orchestrator::OrchestratorQuery;
-                let s = crate::orchestrator::parse_status(status)?;
-                let task_id = match (task_module, task_name) {
-                    (Some(m), Some(n)) => Some(
-                        rustvello_proto::identifiers::TaskId::try_for_language(rustvello_proto::identifiers::TaskLanguage::Python, m, n).map_err(
-                            |e| pyo3::exceptions::PyValueError::new_err(e.to_string()),
-                        )?,
-                    ),
-                    (None, None) => None,
-                    _ => {
-                        return Err(pyo3::exceptions::PyValueError::new_err(
-                            "Both task_module and task_name must be provided together, or neither",
-                        ));
-                    }
-                };
-                let orch = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.get_invocations_by_status(s, task_id.as_ref())))
-                    .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
-            }
-
-            fn get_invocations_by_task(
-                &self, py: pyo3::Python<'_>,
-                task_module: &str,
-                task_name: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
-                use rustvello_core::orchestrator::OrchestratorQuery;
-                let task_id = rustvello_proto::identifiers::TaskId::try_for_language(rustvello_proto::identifiers::TaskLanguage::Python,
-                    task_module, task_name,
-                )
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-                let orch = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.get_invocations_by_task(&task_id)))
-                    .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
-            }
-
-            fn get_invocations_by_call(
-                &self, py: pyo3::Python<'_>,
-                call_id: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
-                use rustvello_core::orchestrator::OrchestratorQuery;
-                let cid = call_id
-                    .parse::<rustvello_proto::identifiers::CallId>()
-                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-                let orch = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.get_invocations_by_call(&cid)))
-                    .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
-            }
-
-            #[pyo3(signature = (task_module=None, task_name=None, statuses=None))]
-            fn count_invocations(
-                &self, py: pyo3::Python<'_>,
+            /// One page of the runs that fit, the last submitted first. Times are
+            /// seconds since 1970.
+            #[pyo3(signature = (task_module=None, task_name=None, statuses=None, call_id=None, limit=100, after=None))]
+            #[allow(clippy::too_many_arguments)]
+            fn list_runs<'py>(
+                &self,
+                py: pyo3::Python<'py>,
                 task_module: Option<&str>,
                 task_name: Option<&str>,
                 statuses: Option<Vec<String>>,
-            ) -> pyo3::PyResult<usize> {
-                use rustvello_core::orchestrator::OrchestratorQuery;
-                let task_id = match (task_module, task_name) {
-                    (Some(m), Some(n)) => Some(
-                        rustvello_proto::identifiers::TaskId::try_for_language(rustvello_proto::identifiers::TaskLanguage::Python, m, n).map_err(
-                            |e| pyo3::exceptions::PyValueError::new_err(e.to_string()),
-                        )?,
-                    ),
-                    (None, None) => None,
-                    _ => {
-                        return Err(pyo3::exceptions::PyValueError::new_err(
-                            "Both task_module and task_name must be provided together, or neither",
-                        ));
-                    }
-                };
-                let parsed_statuses: Option<Vec<rustvello_proto::status::InvocationStatus>> =
-                    statuses
-                        .map(|ss| {
-                            ss.iter()
-                                .map(|s| crate::orchestrator::parse_status(s))
-                                .collect::<pyo3::PyResult<_>>()
-                        })
-                        .transpose()?;
-                let orch = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| rt.block_on(orch.count_invocations(
-                        task_id.as_ref(),
-                        parsed_statuses.as_deref(),
-                    )))
-                    .map_err(crate::error::to_py_err)
-            }
-
-            #[pyo3(signature = (task_module=None, task_name=None, statuses=None, limit=100, offset=0))]
-            fn get_invocation_ids_paginated(
-                &self, py: pyo3::Python<'_>,
-                task_module: Option<&str>,
-                task_name: Option<&str>,
-                statuses: Option<Vec<String>>,
+                call_id: Option<&str>,
                 limit: usize,
-                offset: usize,
-            ) -> pyo3::PyResult<Vec<String>> {
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<pyo3::Bound<'py, pyo3::types::PyDict>>> {
                 use rustvello_core::orchestrator::OrchestratorQuery;
-                let task_id = match (task_module, task_name) {
-                    (Some(m), Some(n)) => Some(
-                        rustvello_proto::identifiers::TaskId::try_for_language(rustvello_proto::identifiers::TaskLanguage::Python, m, n).map_err(
-                            |e| pyo3::exceptions::PyValueError::new_err(e.to_string()),
-                        )?,
-                    ),
-                    (None, None) => None,
-                    _ => {
-                        return Err(pyo3::exceptions::PyValueError::new_err(
-                            "Both task_module and task_name must be provided together, or neither",
-                        ));
-                    }
-                };
-                let parsed_statuses: Option<Vec<rustvello_proto::status::InvocationStatus>> =
-                    statuses
-                        .map(|ss| {
-                            ss.iter()
-                                .map(|s| crate::orchestrator::parse_status(s))
-                                .collect::<pyo3::PyResult<_>>()
-                        })
-                        .transpose()?;
+                let filter = crate::pages::run_filter(
+                    task_module, task_name, statuses.as_deref(), call_id,
+                )?;
+                let after = crate::pages::place::<rustvello_core::page::RunCursor>(after)?;
                 let orch = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.get_invocation_ids_paginated(
-                        task_id.as_ref(),
-                        parsed_statuses.as_deref(),
-                        limit,
-                        offset,
-                    )))
+                let page = py.detach(|| rt.block_on(orch.list_runs(&filter, after.as_ref(), limit.into())))
                     .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
+                crate::pages::page(page, |run| {
+                    let line = pyo3::types::PyDict::new(py);
+                    line.set_item("invocation_id", run.invocation_id.as_str())?;
+                    line.set_item("task_id", run.task_id.to_string())?;
+                    line.set_item("call_id", run.call_id.to_string())?;
+                    line.set_item("status", run.status.to_string())?;
+                    line.set_item("since", crate::pages::epoch(run.since))?;
+                    line.set_item(
+                        "runner_id",
+                        run.runner_id.as_ref().map(rustvello_proto::identifiers::RunnerId::as_str),
+                    )?;
+                    line.set_item("submitted", crate::pages::epoch(run.submitted))?;
+                    Ok(line)
+                })
+            }
+
+            /// How many runs fit, and whether that is exact: a count stops at `most`.
+            #[pyo3(signature = (task_module=None, task_name=None, statuses=None, call_id=None, most=10_000))]
+            fn count_runs(
+                &self, py: pyo3::Python<'_>,
+                task_module: Option<&str>,
+                task_name: Option<&str>,
+                statuses: Option<Vec<String>>,
+                call_id: Option<&str>,
+                most: u64,
+            ) -> pyo3::PyResult<(u64, bool)> {
+                use rustvello_core::orchestrator::OrchestratorQuery;
+                let filter = crate::pages::run_filter(
+                    task_module, task_name, statuses.as_deref(), call_id,
+                )?;
+                let orch = std::sync::Arc::clone(&self.inner);
+                let rt = crate::runtime::shared_runtime()?;
+                py.detach(|| rt.block_on(orch.count_runs(&filter, most)))
+                    .map(crate::pages::count)
+                    .map_err(crate::error::to_py_err)
             }
 
             fn filter_by_status(
@@ -484,24 +421,19 @@ macro_rules! impl_py_orchestrator {
                 Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
             }
 
+            /// The run submitted first among those of this task that are in one of these
+            /// statuses and, with `cc_args`, have these arguments.
             #[pyo3(signature = (task_module, task_name, statuses, cc_args=None))]
-            fn get_existing_invocations(
+            fn find_existing(
                 &self, py: pyo3::Python<'_>,
                 task_module: &str,
                 task_name: &str,
                 statuses: Vec<String>,
                 cc_args: Option<std::collections::BTreeMap<String, String>>,
-            ) -> pyo3::PyResult<Vec<String>> {
+            ) -> pyo3::PyResult<Option<String>> {
                 use rustvello_core::orchestrator::OrchestratorQuery;
-                let task_id = rustvello_proto::identifiers::TaskId::try_for_language(rustvello_proto::identifiers::TaskLanguage::Python,
-                    task_module, task_name,
-                )
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-                let parsed_statuses: Vec<rustvello_proto::status::InvocationStatus> =
-                    statuses
-                        .iter()
-                        .map(|s| crate::orchestrator::parse_status(s))
-                        .collect::<pyo3::PyResult<_>>()?;
+                let task_id = crate::utils::parse_task_id("python", task_module, task_name)?;
+                let statuses = crate::pages::statuses(&statuses)?;
                 let args = cc_args.map(|m| {
                     let mut sa = rustvello_proto::call::SerializedArguments::new();
                     for (k, v) in m {
@@ -511,13 +443,13 @@ macro_rules! impl_py_orchestrator {
                 });
                 let orch = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.get_existing_invocations(
+                let found = py.detach(|| rt.block_on(orch.find_existing(
                         &task_id,
                         args.as_ref(),
-                        &parsed_statuses,
+                        &statuses,
                     )))
                     .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
+                Ok(found.map(|id| id.to_string()))
             }
 
             // ─── OrchestratorRecovery ───────────────────────────────
@@ -536,79 +468,65 @@ macro_rules! impl_py_orchestrator {
                     .map_err(crate::error::to_py_err)
             }
 
-            fn get_stale_pending_invocations(
+            /// One page of the runs that need a recovery, those longest in `status` first:
+            /// `RUNNING` ones whose runner gave no sign of life for `older_seconds`, or
+            /// `PENDING` and recovering ones that are in it for longer.
+            #[pyo3(signature = (status, older_seconds, limit=100, after=None))]
+            fn stale_runs(
                 &self, py: pyo3::Python<'_>,
-                max_pending_seconds: u64,
-            ) -> pyo3::PyResult<Vec<String>> {
+                status: &str,
+                older_seconds: f64,
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::orchestrator::OrchestratorRecovery;
+                let status = crate::orchestrator::parse_status(status)?;
+                let older = crate::pages::seconds(older_seconds)?;
+                let after = crate::pages::place::<rustvello_core::page::SinceCursor>(after)?;
                 let orch = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.get_stale_pending_invocations(max_pending_seconds)))
+                let page = py.detach(|| rt.block_on(orch.stale_runs(status, older, after.as_ref(), limit.into())))
                     .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
+                crate::pages::page(page, |run| Ok(run.invocation_id.to_string()))
             }
 
-            fn get_stale_running_invocations(
-                &self, py: pyo3::Python<'_>,
-                runner_dead_after_seconds: u64,
-            ) -> pyo3::PyResult<Vec<String>> {
-                use rustvello_core::orchestrator::OrchestratorRecovery;
-                let orch = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.get_stale_running_invocations(runner_dead_after_seconds)))
-                    .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
-            }
-
-            fn get_active_runner_ids(
-                &self, py: pyo3::Python<'_>,
-                timeout_seconds: u64,
-            ) -> pyo3::PyResult<Vec<String>> {
-                use rustvello_core::orchestrator::OrchestratorRecovery;
-                let orch = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                let ids = py.detach(|| rt.block_on(orch.get_active_runner_ids(timeout_seconds)))
-                    .map_err(crate::error::to_py_err)?;
-                Ok(ids.into_iter().map(|id| id.as_str().to_string()).collect())
-            }
-
-            #[pyo3(signature = (timeout_seconds, can_run_atomic_service=None))]
-            fn get_active_runners<'py>(
+            /// One page of the runners with a sign of life in the last
+            /// `seen_within_seconds`, by id.
+            #[pyo3(signature = (seen_within_seconds, can_run_atomic_service=None, limit=100, after=None))]
+            fn list_active_runners<'py>(
                 &self,
                 py: pyo3::Python<'py>,
-                timeout_seconds: u64,
+                seen_within_seconds: f64,
                 can_run_atomic_service: Option<bool>,
-            ) -> pyo3::PyResult<Vec<pyo3::Bound<'py, pyo3::types::PyDict>>> {
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<pyo3::Bound<'py, pyo3::types::PyDict>>> {
                 use rustvello_core::orchestrator::OrchestratorRecovery;
+                let filter = rustvello_core::page::ActiveRunnerFilter {
+                    seen_within: crate::pages::seconds(seen_within_seconds)?,
+                    can_run_atomic_service,
+                };
+                let after = after.map(rustvello_proto::identifiers::RunnerId::from);
                 let orch = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let runners = py.detach(|| rt.block_on(orch.get_active_runners(
-                        timeout_seconds,
-                        can_run_atomic_service,
-                    )))
+                let page = py.detach(|| rt.block_on(orch.list_active_runners(&filter, after.as_ref(), limit.into())))
                     .map_err(crate::error::to_py_err)?;
-                runners
-                    .into_iter()
-                    .map(|r| {
-                        let dict = pyo3::types::PyDict::new(py);
-                        dict.set_item("runner_id", &*r.runner_id.as_str())?;
-                        dict.set_item("creation_time", r.creation_time.to_rfc3339())?;
-                        dict.set_item("last_heartbeat", r.last_heartbeat.to_rfc3339())?;
-                        dict.set_item(
-                            "can_run_atomic_service",
-                            r.can_run_atomic_service,
-                        )?;
-                        dict.set_item(
-                            "last_service_start",
-                            r.last_service_start.map(|dt| dt.to_rfc3339()),
-                        )?;
-                        dict.set_item(
-                            "last_service_end",
-                            r.last_service_end.map(|dt| dt.to_rfc3339()),
-                        )?;
-                        Ok(dict)
-                    })
-                    .collect()
+                crate::pages::page(page, |runner| {
+                    let line = pyo3::types::PyDict::new(py);
+                    line.set_item("runner_id", runner.runner_id.as_str())?;
+                    line.set_item("creation_time", runner.creation_time.to_rfc3339())?;
+                    line.set_item("last_heartbeat", runner.last_heartbeat.to_rfc3339())?;
+                    line.set_item("can_run_atomic_service", runner.can_run_atomic_service)?;
+                    line.set_item(
+                        "last_service_start",
+                        runner.last_service_start.map(|at| at.to_rfc3339()),
+                    )?;
+                    line.set_item(
+                        "last_service_end",
+                        runner.last_service_end.map(|at| at.to_rfc3339()),
+                    )?;
+                    Ok(line)
+                })
             }
 
             fn record_atomic_service_execution(
@@ -640,25 +558,30 @@ macro_rules! impl_py_orchestrator {
                     .map_err(crate::error::to_py_err)
             }
 
-            fn get_atomic_service_timeline<'py>(
+            /// One page of the turns of the atomic service, of all runners or of one, the
+            /// last one first.
+            #[pyo3(signature = (runner_id=None, limit=100, after=None))]
+            fn service_turns<'py>(
                 &self,
                 py: pyo3::Python<'py>,
-            ) -> pyo3::PyResult<Vec<pyo3::Bound<'py, pyo3::types::PyDict>>> {
+                runner_id: Option<&str>,
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<pyo3::Bound<'py, pyo3::types::PyDict>>> {
                 use rustvello_core::orchestrator::OrchestratorRecovery;
+                let runner = runner_id.map(rustvello_proto::identifiers::RunnerId::from);
+                let after = crate::pages::place::<rustvello_core::page::TurnCursor>(after)?;
                 let orch = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let timeline = py.detach(|| rt.block_on(orch.get_atomic_service_timeline()))
+                let page = py.detach(|| rt.block_on(orch.service_turns(runner.as_ref(), after.as_ref(), limit.into())))
                     .map_err(crate::error::to_py_err)?;
-                timeline
-                    .into_iter()
-                    .map(|exec| {
-                        let dict = pyo3::types::PyDict::new(py);
-                        dict.set_item("runner_id", exec.runner_id)?;
-                        dict.set_item("start_time", exec.start.timestamp_millis() as f64 / 1000.0)?;
-                        dict.set_item("end_time", exec.end.timestamp_millis() as f64 / 1000.0)?;
-                        Ok(dict)
-                    })
-                    .collect()
+                crate::pages::page(page, |turn| {
+                    let line = pyo3::types::PyDict::new(py);
+                    line.set_item("runner_id", turn.runner_id.as_str())?;
+                    line.set_item("start_time", crate::pages::epoch(turn.start))?;
+                    line.set_item("end_time", crate::pages::epoch(turn.end))?;
+                    Ok(line)
+                })
             }
         }
     };

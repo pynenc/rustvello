@@ -128,7 +128,7 @@ def test_real_python_context_survives_fail_once_retry_on_distinct_workers(
         assert tracestate == "example=python"
     state_backend = app._backend_objects["state_backend"]
     stored = json.loads(state_backend.get_invocation(str(invocation.id)))
-    history = json.loads(state_backend.get_history(str(invocation.id)))
+    history = [json.loads(entry) for entry in state_backend.list_history(str(invocation.id))[0]]
     running_workers = [item["runner_id"] for item in history if item["status_record"]["status"] == "Running"]
     assert stored["trace_context"] == {
         "traceparent": TRACEPARENT,

@@ -87,7 +87,7 @@ def test_durable_replay_restores_original_w3c_context_and_rejects_drift(tmp_path
     state = app._backend_objects["state_backend"]
     stored = json.loads(state.get_invocation(str(request_id)))
     assert stored["trace_context"] == carrier
-    assert len(json.loads(state.get_history(str(request_id)))) == 1
+    assert len(state.list_history(str(request_id))[0]) == 1
 
 
 def test_python_retry_preserves_named_queue_and_priority(tmp_path):

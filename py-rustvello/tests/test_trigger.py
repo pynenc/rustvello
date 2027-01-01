@@ -43,23 +43,28 @@ class TestRustMemTriggerStore:
     def test_report_status_change(self):
         store = RustMemTriggerStore()
 
-        # Register a status condition
+        # Without a language the condition would be about a Rust task.
         condition = {
             "Status": {
-                "task_id": {"module": "mod", "name": "func"},
+                "task_id": {"language": "python", "module": "mod", "name": "func"},
                 "statuses": ["Success"],
             }
         }
-        store.register_condition(json.dumps(condition))
+        condition_id = store.register_condition(json.dumps(condition))
 
-        # Report a status change
-        valid = store.report_status_change(
-            "550e8400-e29b-41d4-a716-446655440001",
-            "mod",
-            "func",
-            "SUCCESS",
-        )
-        assert isinstance(valid, list)
+        def report(task_name, status):
+            return store.report_status_change("550e8400-e29b-41d4-a716-446655440001", "mod", task_name, status)
+
+        assert report("func", "FAILED") == [], "another status"
+        assert report("other", "SUCCESS") == [], "another task"
+        assert store.satisfied_conditions() == ([], None)
+
+        valid = report("func", "SUCCESS")
+        assert len(valid) == 1
+        assert store.satisfied_conditions() == ([condition_id], None)
+        met, after = store.valid_conditions(condition_id)
+        assert [json.loads(line)["valid_condition_id"] for line in met] == valid
+        assert after is None
 
     def test_evaluate_cron_conditions_empty(self):
         store = RustMemTriggerStore()

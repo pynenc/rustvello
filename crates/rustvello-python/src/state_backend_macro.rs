@@ -308,20 +308,28 @@ macro_rules! impl_py_state_backend {
                     .map_err(crate::error::to_py_err)
             }
 
-            fn get_history(
+            /// One page of what happened to a run, as JSON texts in the order of writing.
+            #[pyo3(signature = (invocation_id, limit=100, after=None, newest_first=false))]
+            fn list_history(
                 &self,
                 py: pyo3::Python<'_>,
                 invocation_id: &str,
-            ) -> pyo3::PyResult<String> {
+                limit: usize,
+                after: Option<&str>,
+                newest_first: bool,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::state_backend::StateBackendCore;
                 let id = crate::utils::parse_invocation_id(invocation_id)?;
+                let after = crate::pages::place::<rustvello_core::page::HistoryCursor>(after)?;
+                let order = crate::pages::order(newest_first);
                 let backend = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let history = py
-                    .detach(|| rt.block_on(backend.get_history(&id)))
+                let page = py
+                    .detach(|| {
+                        rt.block_on(backend.list_history(&id, after.as_ref(), limit.into(), order))
+                    })
                     .map_err(crate::error::to_py_err)?;
-                serde_json::to_string(&history)
-                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+                crate::pages::page(page, |entry| crate::pages::json(serde_json::to_string(entry)))
             }
 
             // ── Invocation retrieval ───────────────────────────
@@ -364,19 +372,29 @@ macro_rules! impl_py_state_backend {
 
             // ── StateBackendQuery ──────────────────────────────
 
-            fn get_child_invocations(
+            /// One page of the runs that this one submitted itself, the last one first, each
+            /// the JSON text that `get_invocation` gives.
+            #[pyo3(signature = (parent_invocation_id, limit=100, after=None))]
+            fn list_child_invocations(
                 &self,
                 py: pyo3::Python<'_>,
                 parent_invocation_id: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::state_backend::StateBackendQuery;
-                let id = crate::utils::parse_invocation_id(parent_invocation_id)?;
+                let of = rustvello_core::page::RunsOf::Parent(
+                    crate::utils::parse_invocation_id(parent_invocation_id)?,
+                );
+                let after = crate::pages::place::<rustvello_core::page::RunCursor>(after)?;
                 let backend = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let children = py
-                    .detach(|| rt.block_on(backend.get_child_invocations(&id)))
+                let page = py
+                    .detach(|| {
+                        rt.block_on(backend.list_related(&of, after.as_ref(), limit.into()))
+                    })
                     .map_err(crate::error::to_py_err)?;
-                Ok(children.iter().map(|c| c.to_string()).collect())
+                crate::pages::page(page, |run| crate::pages::json(serde_json::to_string(run)))
             }
 
             fn store_workflow_run(
@@ -394,37 +412,49 @@ macro_rules! impl_py_state_backend {
                     .map_err(crate::error::to_py_err)
             }
 
-            fn get_all_workflow_types(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<Vec<String>> {
+            /// One page of the workflow types, by id.
+            #[pyo3(signature = (limit=100, after=None))]
+            fn workflow_types(
+                &self,
+                py: pyo3::Python<'_>,
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::state_backend::StateBackendQuery;
+                let after = crate::pages::place::<rustvello_proto::identifiers::TaskId>(after)?;
                 let backend = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let types = py
-                    .detach(|| rt.block_on(backend.get_all_workflow_types()))
+                let page = py
+                    .detach(|| {
+                        rt.block_on(backend.workflow_types(after.as_ref(), limit.into()))
+                    })
                     .map_err(crate::error::to_py_err)?;
-                Ok(types.iter().map(|t| t.to_string()).collect())
+                crate::pages::page(page, |task| Ok(task.to_string()))
             }
 
-            fn get_workflow_runs(
+            /// One page of the runs of a workflow type, the last started first, as JSON texts of
+            /// their identity.
+            #[pyo3(signature = (task_module, task_name, limit=100, after=None))]
+            fn list_workflow_runs(
                 &self,
                 py: pyo3::Python<'_>,
                 task_module: &str,
                 task_name: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::state_backend::StateBackendQuery;
-                use rustvello_proto::identifiers::TaskId;
-                let task_id = TaskId::try_for_language(rustvello_proto::identifiers::TaskLanguage::Python, task_module, task_name)
-                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+                let task_id = crate::utils::parse_task_id("python", task_module, task_name)?;
+                let after =
+                    crate::pages::place::<rustvello_core::page::WorkflowRunCursor>(after)?;
                 let backend = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let runs = py
-                    .detach(|| rt.block_on(backend.get_workflow_runs(&task_id)))
-                    .map_err(crate::error::to_py_err)?;
-                runs.iter()
-                    .map(|r| {
-                        serde_json::to_string(r)
-                            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+                let page = py
+                    .detach(|| {
+                        rt.block_on(backend.list_workflow_runs(&task_id, after.as_ref(), limit.into()))
                     })
-                    .collect()
+                    .map_err(crate::error::to_py_err)?;
+                crate::pages::page(page, |run| crate::pages::json(serde_json::to_string(&run.workflow)))
             }
 
             fn set_workflow_data(
@@ -470,19 +500,29 @@ macro_rules! impl_py_state_backend {
                 .map_err(crate::error::to_py_err)
             }
 
-            fn get_workflow_invocations(
+            /// One page of the members of a workflow, the last submitted first, each the JSON
+            /// text that `get_invocation` gives.
+            #[pyo3(signature = (workflow_id, limit=100, after=None))]
+            fn list_workflow_invocations(
                 &self,
                 py: pyo3::Python<'_>,
                 workflow_id: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::state_backend::StateBackendQuery;
-                let id = crate::utils::parse_invocation_id(workflow_id)?;
+                let of = rustvello_core::page::RunsOf::Workflow(
+                    crate::utils::parse_invocation_id(workflow_id)?,
+                );
+                let after = crate::pages::place::<rustvello_core::page::RunCursor>(after)?;
                 let backend = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let invocations = py
-                    .detach(|| rt.block_on(backend.get_workflow_invocations(&id)))
+                let page = py
+                    .detach(|| {
+                        rt.block_on(backend.list_related(&of, after.as_ref(), limit.into()))
+                    })
                     .map_err(crate::error::to_py_err)?;
-                Ok(invocations.iter().map(|i| i.to_string()).collect())
+                crate::pages::page(page, |run| crate::pages::json(serde_json::to_string(run)))
             }
 
             fn store_app_info(
@@ -519,53 +559,6 @@ macro_rules! impl_py_state_backend {
                 let rt = crate::runtime::shared_runtime()?;
                 py.detach(|| rt.block_on(backend.get_all_app_infos()))
                     .map_err(crate::error::to_py_err)
-            }
-
-            fn store_workflow_sub_invocation(
-                &self,
-                py: pyo3::Python<'_>,
-                workflow_id: &str,
-                sub_invocation_id: &str,
-            ) -> pyo3::PyResult<()> {
-                use rustvello_core::state_backend::StateBackendQuery;
-                let wf_id = crate::utils::parse_invocation_id(workflow_id)?;
-                let sub_id = crate::utils::parse_invocation_id(sub_invocation_id)?;
-                let backend = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| {
-                    rt.block_on(backend.store_workflow_sub_invocation(&wf_id, &sub_id))
-                })
-                .map_err(crate::error::to_py_err)
-            }
-
-            fn get_workflow_sub_invocations(
-                &self,
-                py: pyo3::Python<'_>,
-                workflow_id: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
-                use rustvello_core::state_backend::StateBackendQuery;
-                let wf_id = crate::utils::parse_invocation_id(workflow_id)?;
-                let backend = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                let ids = py
-                    .detach(|| rt.block_on(backend.get_workflow_sub_invocations(&wf_id)))
-                    .map_err(crate::error::to_py_err)?;
-                Ok(ids.iter().map(|id| id.to_string()).collect())
-            }
-
-            fn get_all_workflow_runs(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<Vec<String>> {
-                use rustvello_core::state_backend::StateBackendQuery;
-                let backend = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                let runs = py
-                    .detach(|| rt.block_on(backend.get_all_workflow_runs()))
-                    .map_err(crate::error::to_py_err)?;
-                runs.iter()
-                    .map(|r| {
-                        serde_json::to_string(r)
-                            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
-                    })
-                    .collect()
             }
 
             // ── StateBackendRunner ─────────────────────────────
@@ -639,111 +632,104 @@ macro_rules! impl_py_state_backend {
                 }
             }
 
-            fn get_runner_contexts_by_parent(
+            /// One page of the stored runners, by id, as JSON texts: those inside `parent`,
+            /// those whose id starts with `id_prefix`, or all.
+            #[pyo3(signature = (parent=None, id_prefix=None, limit=100, after=None))]
+            fn list_runner_contexts(
                 &self,
                 py: pyo3::Python<'_>,
-                parent_runner_id: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
+                parent: Option<String>,
+                id_prefix: Option<String>,
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::state_backend::StateBackendRunner;
+                let filter = rustvello_core::page::RunnerFilter { parent, id_prefix };
+                let after = after.map(rustvello_proto::identifiers::RunnerId::from);
                 let backend = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let contexts = py
+                let page = py
                     .detach(|| {
-                        rt.block_on(backend.get_runner_contexts_by_parent(parent_runner_id))
+                        rt.block_on(backend.list_runner_contexts(
+                            &filter,
+                            after.as_ref(),
+                            limit.into(),
+                        ))
                     })
                     .map_err(crate::error::to_py_err)?;
-                contexts
-                    .iter()
-                    .map(|c| {
-                        serde_json::to_string(c)
-                            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
-                    })
-                    .collect()
+                crate::pages::page(page, |runner| {
+                    crate::pages::json(serde_json::to_string(runner))
+                })
             }
 
-            #[pyo3(signature = (runner_id, limit=0, offset=0))]
-            fn get_invocation_ids_by_runner(
+            /// One page of the attempts that a runner began, the last one first, as JSON texts
+            /// of the history entries.
+            #[pyo3(signature = (runner_id, limit=100, after=None))]
+            fn list_attempts(
                 &self,
                 py: pyo3::Python<'_>,
                 runner_id: &str,
                 limit: usize,
-                offset: usize,
-            ) -> pyo3::PyResult<Vec<String>> {
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::state_backend::StateBackendRunner;
+                let after = crate::pages::place::<rustvello_core::page::HistoryCursor>(after)?;
                 let backend = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let ids = py
+                let page = py
                     .detach(|| {
-                        rt.block_on(backend.get_invocation_ids_by_runner(runner_id, limit, offset))
+                        rt.block_on(backend.list_attempts(runner_id, after.as_ref(), limit.into()))
                     })
                     .map_err(crate::error::to_py_err)?;
-                Ok(ids.iter().map(|id| id.to_string()).collect())
+                crate::pages::page(page, |entry| crate::pages::json(serde_json::to_string(entry)))
             }
 
-            fn count_invocations_by_runner(
+            /// How many attempts a runner began, and whether that is exact: a count stops
+            /// at `most`.
+            #[pyo3(signature = (runner_id, most=10_000))]
+            fn count_attempts(
                 &self,
                 py: pyo3::Python<'_>,
                 runner_id: &str,
-            ) -> pyo3::PyResult<usize> {
+                most: u64,
+            ) -> pyo3::PyResult<(u64, bool)> {
                 use rustvello_core::state_backend::StateBackendRunner;
                 let backend = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                py.detach(|| rt.block_on(backend.count_invocations_by_runner(runner_id)))
+                py.detach(|| rt.block_on(backend.count_attempts(runner_id, most)))
+                    .map(crate::pages::count)
                     .map_err(crate::error::to_py_err)
             }
 
-            #[pyo3(signature = (start_ts, end_ts, limit=100, offset=0))]
-            fn get_history_in_timerange(
+            /// One page of what happened to all runs between two times, in seconds since
+            /// 1970, both included, as JSON texts.
+            #[pyo3(signature = (start_ts, end_ts, limit=100, after=None, newest_first=false))]
+            fn history_page(
                 &self,
                 py: pyo3::Python<'_>,
                 start_ts: f64,
                 end_ts: f64,
                 limit: usize,
-                offset: usize,
-            ) -> pyo3::PyResult<String> {
+                after: Option<&str>,
+                newest_first: bool,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::state_backend::StateBackendRunner;
-                let start = chrono::DateTime::<chrono::Utc>::from_timestamp(
-                    start_ts as i64,
-                    ((start_ts % 1.0) * 1e9) as u32,
-                )
-                .ok_or_else(|| {
-                    pyo3::exceptions::PyValueError::new_err("invalid start timestamp")
-                })?;
-                let end = chrono::DateTime::<chrono::Utc>::from_timestamp(
-                    end_ts as i64,
-                    ((end_ts % 1.0) * 1e9) as u32,
-                )
-                .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("invalid end timestamp"))?;
+                let range = rustvello_core::page::TimeRange::new(
+                    crate::pages::moment(start_ts)?,
+                    crate::pages::moment(end_ts)?,
+                );
+                let after = crate::pages::place::<rustvello_core::page::HistoryCursor>(after)?;
+                let order = crate::pages::order(newest_first);
                 let backend = std::sync::Arc::clone(&self.inner);
                 let rt = crate::runtime::shared_runtime()?;
-                let history = py
+                let page = py
                     .detach(|| {
-                        rt.block_on(backend.get_history_in_timerange(start, end, limit, offset))
+                        rt.block_on(backend.history_page(range, after.as_ref(), limit.into(), order))
                     })
                     .map_err(crate::error::to_py_err)?;
-                serde_json::to_string(&history)
-                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+                crate::pages::page(page, |entry| crate::pages::json(serde_json::to_string(entry)))
             }
 
-            fn get_matching_runner_contexts(
-                &self,
-                py: pyo3::Python<'_>,
-                partial_id: &str,
-            ) -> pyo3::PyResult<Vec<String>> {
-                use rustvello_core::state_backend::StateBackendRunner;
-                let backend = std::sync::Arc::clone(&self.inner);
-                let rt = crate::runtime::shared_runtime()?;
-                let contexts = py
-                    .detach(|| rt.block_on(backend.get_matching_runner_contexts(partial_id)))
-                    .map_err(crate::error::to_py_err)?;
-                contexts
-                    .iter()
-                    .map(|c| {
-                        serde_json::to_string(c)
-                            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
-                    })
-                    .collect()
-            }
         }
     };
 }

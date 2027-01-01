@@ -335,29 +335,18 @@ pub struct PyAppConfig {
 
 #[pymethods]
 impl PyAppConfig {
-    /// Configure the native recovery/trigger scheduler, in minutes.
-    #[pyo3(signature = (*, interval_minutes, check_interval_minutes, spread_margin_minutes=0.0))]
+    /// How often a runner asks for its turn at the atomic services, in minutes.
+    #[pyo3(signature = (*, check_interval_minutes))]
     fn with_atomic_services(
         mut slf: PyRefMut<'_, Self>,
-        interval_minutes: f64,
         check_interval_minutes: f64,
-        spread_margin_minutes: f64,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        if !interval_minutes.is_finite()
-            || !check_interval_minutes.is_finite()
-            || !spread_margin_minutes.is_finite()
-            || interval_minutes <= 0.0
-            || check_interval_minutes <= 0.0
-            || spread_margin_minutes < 0.0
-            || spread_margin_minutes >= interval_minutes
-        {
+        if !check_interval_minutes.is_finite() || check_interval_minutes <= 0.0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "atomic service intervals must be positive and finite, with 0 <= margin < interval",
+                "check_interval_minutes must be positive and finite",
             ));
         }
-        slf.inner.atomic_service_interval_minutes = interval_minutes;
         slf.inner.atomic_service_check_interval_minutes = check_interval_minutes;
-        slf.inner.atomic_service_spread_margin_minutes = spread_margin_minutes;
         Ok(slf)
     }
 
@@ -369,9 +358,6 @@ impl PyAppConfig {
         heartbeat_interval_seconds = None,
         runner_dead_after_seconds = None,
         recovery_check_interval_seconds = None,
-        scheduler_interval_seconds = None,
-        enable_scheduler = None,
-        blocking_control = None,
         broker_queues = None,
         runner_queues = None,
         queue_selection_strategy = None,
@@ -386,9 +372,6 @@ impl PyAppConfig {
         heartbeat_interval_seconds: Option<u64>,
         runner_dead_after_seconds: Option<u64>,
         recovery_check_interval_seconds: Option<u64>,
-        scheduler_interval_seconds: Option<u64>,
-        enable_scheduler: Option<bool>,
-        blocking_control: Option<bool>,
         broker_queues: Option<Vec<String>>,
         runner_queues: Option<Vec<String>>,
         queue_selection_strategy: Option<&str>,
@@ -410,15 +393,6 @@ impl PyAppConfig {
         }
         if let Some(v) = recovery_check_interval_seconds {
             inner.recovery_check_interval_seconds = v;
-        }
-        if let Some(v) = scheduler_interval_seconds {
-            inner.scheduler_interval_seconds = v;
-        }
-        if let Some(v) = enable_scheduler {
-            inner.enable_scheduler = v;
-        }
-        if let Some(v) = blocking_control {
-            inner.blocking_control = v;
         }
         if let Some(queues) = broker_queues {
             for queue in &queues {
@@ -634,21 +608,6 @@ impl PyAppConfig {
     }
 
     #[getter]
-    fn scheduler_interval_seconds(&self) -> u64 {
-        self.inner.scheduler_interval_seconds
-    }
-
-    #[getter]
-    fn enable_scheduler(&self) -> bool {
-        self.inner.enable_scheduler
-    }
-
-    #[getter]
-    fn blocking_control(&self) -> bool {
-        self.inner.blocking_control
-    }
-
-    #[getter]
     fn broker_queues(&self) -> Vec<String> {
         self.inner.broker_queues.clone()
     }
@@ -773,9 +732,6 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
-            None,
         )
         .unwrap();
         assert_eq!(cfg.app_id(), "rustvello");
@@ -784,16 +740,13 @@ mod tests {
         assert_eq!(cfg.heartbeat_interval_seconds(), 30);
         assert_eq!(cfg.runner_dead_after_seconds(), 300);
         assert_eq!(cfg.recovery_check_interval_seconds(), 60);
-        assert_eq!(cfg.scheduler_interval_seconds(), 60);
-        assert!(cfg.enable_scheduler());
-        assert!(cfg.blocking_control());
         assert_eq!(cfg.max_lent_slots(), None);
     }
 
     #[test]
     fn app_config_custom() {
         let cfg = PyAppConfig::new(
-            "my_app", true, None, None, None, None, None, None, None, None, None, None, None, None,
+            "my_app", true, None, None, None, None, None, None, None, None, None,
         )
         .unwrap();
         assert_eq!(cfg.app_id(), "my_app");
@@ -809,9 +762,6 @@ mod tests {
             Some(15),
             Some(120),
             Some(30),
-            Some(120),
-            Some(false),
-            Some(false),
             Some(vec!["default".to_owned(), "critical".to_owned()]),
             Some(vec!["critical".to_owned()]),
             Some("ordered"),
@@ -823,9 +773,6 @@ mod tests {
         assert_eq!(cfg.heartbeat_interval_seconds(), 15);
         assert_eq!(cfg.runner_dead_after_seconds(), 120);
         assert_eq!(cfg.recovery_check_interval_seconds(), 30);
-        assert_eq!(cfg.scheduler_interval_seconds(), 120);
-        assert!(!cfg.enable_scheduler());
-        assert!(!cfg.blocking_control());
         assert_eq!(cfg.broker_queues(), vec!["default", "critical"]);
         assert_eq!(cfg.runner_queues(), vec!["critical"]);
         assert_eq!(cfg.queue_selection_strategy(), "ordered");
@@ -836,8 +783,7 @@ mod tests {
     #[test]
     fn app_config_repr() {
         let cfg = PyAppConfig::new(
-            "test_app", false, None, None, None, None, None, None, None, None, None, None, None,
-            None,
+            "test_app", false, None, None, None, None, None, None, None, None, None,
         )
         .unwrap();
         let repr = cfg.__repr__();

@@ -43,15 +43,12 @@ class TestRustMemOrchestrator:
         with pytest.raises(InvocationNotFoundError):
             orch.get_invocation_status("not-a-uuid")
 
-    def test_get_invocations_by_status_empty(self):
-        orch = RustMemOrchestrator()
-        result = orch.get_invocations_by_status("REGISTERED")
-        assert result == []
+    def test_no_runs(self):
+        assert RustMemOrchestrator().list_runs(statuses=["REGISTERED"]) == ([], None)
 
-    def test_get_invocations_by_status_requires_both_task_parts(self):
-        orch = RustMemOrchestrator()
-        with pytest.raises(ValueError, match="Both task_module and task_name"):
-            orch.get_invocations_by_status("REGISTERED", task_module="mod")
+    def test_a_task_needs_both_its_parts(self):
+        with pytest.raises(ValueError, match="task_module and task_name must be given together"):
+            RustMemOrchestrator().list_runs(task_module="mod")
 
     def test_waiting_for_id_validation(self):
         """InvocationId accepts any non-empty string — no UUID format required.
@@ -72,14 +69,11 @@ class TestRustMemOrchestrator:
 class TestRustMemOrchestratorIntegration:
     """Integration tests using the Rustvello app to register invocations."""
 
-    def test_full_lifecycle_via_app(self):
-        """Use Rustvello app to register a task + submit, then check orchestrator status."""
+    def test_a_submitted_run_is_registered(self):
+        """Submit with the Rustvello app, which has no runner, and read the status back."""
         from rustvello import Rustvello
 
         app = Rustvello()
         app.register_task("test_mod", "greet", lambda args: "hello")
         inv_id = app.submit("test_mod", "greet")
-        status = app.get_status(inv_id)
-        # After submit, status should be one of the early lifecycle states
-        status_str = str(status)
-        assert status_str in ("REGISTERED", "PENDING", "RUNNING", "SUCCESS")
+        assert str(app.get_status(inv_id)) == "REGISTERED"

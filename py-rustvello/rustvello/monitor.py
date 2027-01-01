@@ -28,7 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--read-only",
         action="store_true",
-        help="refuse purge, rerun and cancel (also RUSTVELLO_MONITORING_READ_ONLY=1)",
+        help="refuse purge and rerun (also RUSTVELLO_MONITORING_READ_ONLY=1)",
     )
     parser.add_argument(
         "--no-check", action="store_true", help="serve even when a backend refuses the monitor's credentials"

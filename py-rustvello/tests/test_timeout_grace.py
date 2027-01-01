@@ -9,6 +9,7 @@ import importlib
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -16,8 +17,13 @@ import pytest
 
 import rustvello
 from rustvello import App, TaskTimeoutError
+from rustvello.rustvello import on_attempt_timeout
 
 sys.path.insert(0, str(Path(__file__).parent))
+
+GRACE = 30.0
+# Well before the end of the grace: the exception ended the body, not the runner that gave up.
+AT_THE_DEADLINE = GRACE / 2
 
 
 def _run_one(app: App) -> float:
@@ -41,7 +47,7 @@ def test_thread_body_in_a_python_loop_gets_the_exception_and_runs_finally() -> N
     app = App(app_id="grace_thread_finally")
     events: list[str] = []
 
-    @app.task(timeout=0.1, timeout_grace=2.0)
+    @app.task(timeout=0.1, timeout_grace=GRACE)
     def spins() -> str:
         try:
             while True:
@@ -51,7 +57,7 @@ def test_thread_body_in_a_python_loop_gets_the_exception_and_runs_finally() -> N
 
     invocation = spins()
     elapsed = _run_one(app)
-    assert elapsed < 1.5, f"the body did not stop at its deadline ({elapsed:.2f}s)"
+    assert elapsed < AT_THE_DEADLINE, f"the body did not stop at its deadline ({elapsed:.2f}s)"
     assert events == ["finally"]
     with pytest.raises(RuntimeError, match="TaskTimeoutError"):
         invocation.result(timeout=1)
@@ -60,7 +66,7 @@ def test_thread_body_in_a_python_loop_gets_the_exception_and_runs_finally() -> N
 def test_thread_body_that_catches_the_exception_and_returns_succeeds() -> None:
     app = App(app_id="grace_thread_returns")
 
-    @app.task(timeout=0.1, timeout_grace=2.0)
+    @app.task(timeout=0.1, timeout_grace=GRACE)
     def spins() -> str:
         try:
             while True:
@@ -69,7 +75,7 @@ def test_thread_body_that_catches_the_exception_and_returns_succeeds() -> None:
             return "cleaned up"
 
     invocation = spins()
-    assert _run_one(app) < 1.5
+    assert _run_one(app) < AT_THE_DEADLINE
     assert invocation.result(timeout=1) == "cleaned up"
     assert str(invocation.status) == "SUCCESS"
 
@@ -77,7 +83,7 @@ def test_thread_body_that_catches_the_exception_and_returns_succeeds() -> None:
 def test_thread_body_that_raises_another_error_fails_with_it() -> None:
     app = App(app_id="grace_thread_other_error")
 
-    @app.task(timeout=0.1, timeout_grace=2.0, max_retries=2, retry_for=(KeyError,))
+    @app.task(timeout=0.1, timeout_grace=GRACE, max_retries=2, retry_for=(KeyError,))
     def spins() -> str:
         try:
             while True:
@@ -91,21 +97,29 @@ def test_thread_body_that_raises_another_error_fails_with_it() -> None:
         invocation.result(timeout=1)
 
 
-def test_thread_body_that_finishes_before_the_deadline_is_untouched() -> None:
-    app = App(app_id="grace_thread_fast")
+def test_a_deadline_right_after_the_thread_body_returned_changes_nothing() -> None:
+    """The exception is for the body only: the same thread still writes the result as JSON."""
+    app = App(app_id="grace_thread_returned")
+    passed = threading.Event()
 
-    @app.task(timeout=5.0, timeout_grace=0.1)
-    def quick() -> int:
-        total = 0
-        for value in range(1000):
-            total += value
-        return total
+    class Slow(dict):
+        def items(self):  # what ``json`` calls, after the body returned
+            assert passed.wait(60), "the deadline never came"
+            end = time.monotonic() + 0.05
+            while time.monotonic() < end:  # an exception on its way to this thread lands here
+                pass
+            return super().items()
+
+    @app.task(timeout=1.0, timeout_grace=GRACE)
+    def quick() -> dict[str, int]:
+        assert on_attempt_timeout(passed.set)
+        return Slow(total=sum(range(1000)))
 
     invocation = quick()
     _run_one(app)
-    assert invocation.result(timeout=1) == sum(range(1000))
-    time.sleep(0.1)  # nothing pending may surface in this thread afterwards
-    assert sum(range(10)) == 45
+    assert passed.is_set()
+    assert invocation.result(timeout=1) == {"total": sum(range(1000))}
+    assert str(invocation.status) == "SUCCESS"
 
 
 # --- Coroutines ----------------------------------------------------------------
@@ -115,16 +129,16 @@ def test_async_body_runs_finally_and_fails_with_task_timeout_error() -> None:
     app = App(app_id="grace_async_finally")
     events: list[str] = []
 
-    @app.task(timeout=0.1, timeout_grace=2.0)
+    @app.task(timeout=0.1, timeout_grace=GRACE)
     async def naps() -> str:
         try:
-            await asyncio.sleep(30)
+            await asyncio.sleep(60)
         finally:
             events.append("finally")
         return "never"
 
     invocation = naps()
-    assert _run_one(app) < 1.5
+    assert _run_one(app) < AT_THE_DEADLINE
     assert events == ["finally"]
     with pytest.raises(RuntimeError, match="TaskTimeoutError"):
         invocation.result(timeout=1)
@@ -133,16 +147,16 @@ def test_async_body_runs_finally_and_fails_with_task_timeout_error() -> None:
 def test_async_body_that_catches_the_cancellation_and_returns_succeeds() -> None:
     app = App(app_id="grace_async_returns")
 
-    @app.task(timeout=0.1, timeout_grace=2.0)
+    @app.task(timeout=0.1, timeout_grace=GRACE)
     async def naps() -> str:
         try:
-            await asyncio.sleep(30)
+            await asyncio.sleep(60)
         except asyncio.CancelledError:
             return "cleaned up"
         return "never"
 
     invocation = naps()
-    assert _run_one(app) < 1.5
+    assert _run_one(app) < AT_THE_DEADLINE
     assert invocation.result(timeout=1) == "cleaned up"
 
 
@@ -169,7 +183,7 @@ def _warm(module) -> None:
     module.ping().result(timeout=60)
 
 
-def _wait_file(path: Path, timeout: float = 10.0) -> str:
+def _wait_file(path: Path, timeout: float = 60.0) -> str:
     deadline = time.monotonic() + timeout
     while not path.exists():
         assert time.monotonic() < deadline, f"{path.name} was never written"
@@ -183,9 +197,9 @@ def test_process_body_in_sleep_gets_the_exception_near_the_deadline(pool) -> Non
     _warm(module)
     invocation = module.sleeps_then_cleans_up("sleep_cleanup")
     with pytest.raises(RuntimeError, match="TaskTimeoutError"):
-        invocation.result(timeout=30)
+        invocation.result(timeout=60)
     seconds_in_body = float(_wait_file(root / "sleep_cleanup"))
-    assert 0.25 <= seconds_in_body < 1.3, f"interrupted after {seconds_in_body:.2f}s, deadline 0.3s"
+    assert 0.25 <= seconds_in_body < AT_THE_DEADLINE, f"interrupted after {seconds_in_body:.2f}s, deadline 0.3s"
 
 
 @needs_sigalrm
@@ -193,7 +207,7 @@ def test_process_body_that_catches_the_exception_and_returns_succeeds(pool) -> N
     module, _ = pool
     _warm(module)
     invocation = module.catches_and_returns()
-    assert invocation.result(timeout=30) == "cleaned up"
+    assert invocation.result(timeout=60) == "cleaned up"
 
 
 @needs_sigalrm
@@ -203,8 +217,8 @@ def test_process_body_that_ignores_the_exception_is_killed_after_the_grace(pool)
     started = time.monotonic()
     invocation = module.ignores_the_timeout("ignored")
     with pytest.raises(RuntimeError, match="grace period"):
-        invocation.result(timeout=30)
-    assert time.monotonic() - started < 10, "the worker process was not killed after the grace"
+        invocation.result(timeout=60)
+    assert time.monotonic() - started < 30, "the worker process was not killed after the grace"
     assert _wait_file(root / "ignored") == "caught"
     # the killed worker is replaced
     assert module.ping().result(timeout=60) != os.getpid()
@@ -216,5 +230,5 @@ def test_process_async_body_runs_finally(pool) -> None:
     _warm(module)
     invocation = module.async_sleeps("async_finally")
     with pytest.raises(RuntimeError, match="TaskTimeoutError"):
-        invocation.result(timeout=30)
+        invocation.result(timeout=60)
     assert _wait_file(root / "async_finally") == "finally"

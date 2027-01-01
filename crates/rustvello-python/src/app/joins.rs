@@ -2,7 +2,6 @@
 
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use rustvello::app::JoinStepSpec;
 use rustvello_proto::call::SerializedArguments;
@@ -45,13 +44,10 @@ impl PyRustvello {
             spec.arg_name = Some(arg_name);
             specs.push(spec);
         }
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let last = py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.create_join(runs, specs, as_list, policy).await
-                })
+                .block_on(app.create_join(runs, specs, as_list, policy))
                 .map_err(to_py_err)
         })?;
         Ok(PyInvocationId { inner: last })
@@ -60,13 +56,10 @@ impl PyRustvello {
     /// Complete open joins whose members are all final; returns how many
     /// it finished. Workers do this in every recovery pass.
     fn sweep_joins(&self, py: Python<'_>) -> PyResult<u32> {
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.sweep_joins().await
-                })
+                .block_on(app.sweep_joins())
                 .map_err(to_py_err)
         })
     }
