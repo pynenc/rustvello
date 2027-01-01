@@ -2439,14 +2439,55 @@ mod tests {
         }
     }
 
-    /// Many more seeds: `CELLER_SEEDS` of them, from `CELLER_SEED` on.
+    /// Kinds of trouble, alone and together: rare faults stayed hidden for long because
+    /// each kind had been played alone.
+    fn mixes() -> Vec<Plan> {
+        let plan = Plan::default;
+        let times = || Plan {
+            times: true,
+            ..Plan::default()
+        };
+        vec![
+            plan(),
+            times(),
+            Plan {
+                muddled: true,
+                forgetful: true,
+                ..plan()
+            },
+            Plan {
+                lasting: true,
+                ..plan()
+            },
+            Plan {
+                stormy: true,
+                ..times()
+            },
+            Plan {
+                muddled: true,
+                forgetful: true,
+                ..times()
+            },
+            Plan {
+                lasting: true,
+                ..times()
+            },
+            Plan {
+                crowd: true,
+                ..times()
+            },
+        ]
+    }
+
+    /// Many more seeds: `CELLER_SEEDS` of them, from `CELLER_SEED` on, for each of
+    /// [`mixes`], or only for the one that variables such as `CELLER_TIMES` name.
     #[test]
     #[ignore = "runs as long as you like"]
     fn long_run() {
         let count = std::env::var("CELLER_SEEDS");
         let count = count.map_or(20_000, |text| text.parse().expect("a number"));
         let is = |name: &str| std::env::var_os(name).is_some();
-        let plan = Plan {
+        let named = Plan {
             stormy: is("CELLER_STORMY"),
             muddled: is("CELLER_MUDDLED"),
             forgetful: is("CELLER_FORGETFUL"),
@@ -2455,9 +2496,20 @@ mod tests {
             crowd: is("CELLER_CROWD"),
             ..Plan::default()
         };
-        let (counts, failed) = run_some(&seeds::only_new(count), &plan, 3);
-        assert!(failed.is_empty(), "{}\n{counts:?}", failed.join("\n\n"));
-        println!("{counts:?}");
+        let plans = if is("CELLER_PLAIN") || format!("{named:?}").contains("true") {
+            vec![named]
+        } else {
+            mixes()
+        };
+        for plan in plans {
+            let (counts, failed) = run_some(&seeds::only_new(count), &plan, 3);
+            assert!(
+                failed.is_empty(),
+                "{plan:?}\n{}\n{counts:?}",
+                failed.join("\n\n")
+            );
+            println!("{plan:?}\n{counts:?}");
+        }
     }
 
     // Each rule is switched off once: the checker has to see it.
