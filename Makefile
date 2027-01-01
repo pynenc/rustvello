@@ -111,13 +111,14 @@ store-chaos: ## Play random troubles on three Celler keepers and check that noth
 store-storm: ## Add, kill, stop and freeze Celler workers and keepers in big steps and check that nothing is lost; WORKERS=300, ROUNDS=3, SEED=.. to play one again
 	@CELLER_STORM_WORKERS="$(or $(WORKERS),300)" CELLER_STORM_ROUNDS="$(or $(ROUNDS),3)" CELLER_SEED="$(SEED)" cargo test --profile long -p rustvello --features celler-fault-injection --test celler_kill storm_long -- --ignored --nocapture
 
-# For recipes that start servers in Docker: `ready docker exec <server> <command>` waits until it
-# works. A server that ended says why, so none is started with `--rm`.
+# For recipes that start servers in Docker: `ready <server> <command>` waits until the command works
+# in it. A server that ended says why, so none is started with `--rm`. RabbitMQ is asked as its own
+# user: root can write the cookie before the server does, which then cannot read it.
 READY = ready() { \
 		tries=0; \
-		until "$$@" >/dev/null 2>&1; do \
+		until docker exec $${as:+-u $$as} "$$@" >/dev/null 2>&1; do \
 			tries=$$((tries + 1)); \
-			test $$tries -lt 60 || { echo "not ready: $$*" >&2; docker logs --tail 20 "$$3" >&2; exit 1; }; \
+			test $$tries -lt 60 || { echo "not ready: $$*" >&2; docker logs --tail 20 "$$1" >&2; exit 1; }; \
 			sleep 1; \
 		done; \
 	}
@@ -129,7 +130,7 @@ test-fault-postgres: ## Run the PostgreSQL suites and process kills on the isola
 	if test -z "$$RUSTVELLO_POSTGRES_DSN"; then \
 		postgres=$$(docker run -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=postgres postgres:17 -c max_connections=500); \
 		trap 'docker rm -fv $$postgres >/dev/null || true' EXIT; trap 'exit 130' INT TERM; \
-		ready docker exec $$postgres pg_isready -h 127.0.0.1 -U postgres; \
+		ready $$postgres pg_isready -h 127.0.0.1 -U postgres; \
 		address=$$(docker port $$postgres 5432); \
 		export RUSTVELLO_POSTGRES_DSN="host=127.0.0.1 port=$${address##*:} user=postgres password=postgres dbname=postgres"; \
 	fi; \
@@ -156,10 +157,10 @@ test-fault-mongo: ## Run the MongoDB suites (replica set, standalone and 3.6) an
 	standalone=$$($(MONGO_TEST_RUN)); ids="$$ids $$standalone"; \
 	mongo36=$$(docker run -d -p 127.0.0.1::27017 --tmpfs /data/db mongo:3.6 --wiredTigerCacheSizeGB 0.5 --wiredTigerEngineConfigString "file_manager=(close_idle_time=15,close_scan_interval=5,close_handle_minimum=100)"); ids="$$ids $$mongo36"; \
 	rabbitmq=$$(docker run -d -p 127.0.0.1::5672 rabbitmq:3.13.7-alpine); ids="$$ids $$rabbitmq"; \
-	ready docker exec $$replica_set mongosh --quiet --eval 'try { rs.initiate({_id: "rs", members: [{_id: 0, host: "localhost:27017"}]}) } catch (e) {}; quit(db.hello().isWritablePrimary ? 0 : 1)'; \
-	ready docker exec $$standalone mongosh --quiet --eval 'db.hello()'; \
-	ready docker exec $$mongo36 mongo --quiet --eval 'db.isMaster()'; \
-	ready docker exec $$rabbitmq rabbitmq-diagnostics -q check_port_connectivity; \
+	ready $$replica_set mongosh --quiet --eval 'try { rs.initiate({_id: "rs", members: [{_id: 0, host: "localhost:27017"}]}) } catch (e) {}; quit(db.hello().isWritablePrimary ? 0 : 1)'; \
+	ready $$standalone mongosh --quiet --eval 'db.hello()'; \
+	ready $$mongo36 mongo --quiet --eval 'db.isMaster()'; \
+	as=rabbitmq ready $$rabbitmq rabbitmq-diagnostics -q check_port_connectivity; \
 	export RUSTVELLO_MONGODB_URI="mongodb://$$(docker port $$replica_set 27017)/?directConnection=true"; \
 	export RUSTVELLO_MONGODB_STANDALONE_URI="mongodb://$$(docker port $$standalone 27017)/?directConnection=true"; \
 	export RUSTVELLO_MONGODB3_URI="mongodb://$$(docker port $$mongo36 27017)/"; \
@@ -182,8 +183,8 @@ test-fault-redis: ## Run the Redis suites (on Redis 5) and process kills (needs 
 	trap 'docker rm -fv $$ids >/dev/null || true' EXIT; trap 'exit 130' INT TERM; \
 	oldest=$$(docker run -d -p 127.0.0.1::6379 redis:5.0); ids="$$oldest"; \
 	redis=$$(docker run -d -p 127.0.0.1::6379 redis:7.4.1-alpine); ids="$$ids $$redis"; \
-	ready docker exec $$oldest redis-cli ping; \
-	ready docker exec $$redis redis-cli ping; \
+	ready $$oldest redis-cli ping; \
+	ready $$redis redis-cli ping; \
 	echo "🚀 Testing Rust: Redis suites"; \
 	RUSTVELLO_REDIS_URI="redis://$$(docker port $$oldest 6379)/" \
 		$(SERVER_TESTS) -p rustvello-redis --test suite --test suspension -- --ignored --test-threads=4; \
@@ -200,7 +201,7 @@ test-fault-rabbitmq: ## Run the RabbitMQ suite on RabbitMQ 3.8; its process kill
 	@set -e; $(READY); \
 	rabbitmq=$$(docker run -d -p 127.0.0.1::5672 $(RABBITMQ_OLDEST)); \
 	trap 'docker rm -fv $$rabbitmq >/dev/null || true' EXIT; trap 'exit 130' INT TERM; \
-	ready docker exec $$rabbitmq rabbitmq-diagnostics -q check_port_connectivity; \
+	as=rabbitmq ready $$rabbitmq rabbitmq-diagnostics -q check_port_connectivity; \
 	echo "🚀 Testing Rust: RabbitMQ suite"; \
 	RUSTVELLO_RABBITMQ_URI="amqp://guest:guest@$$(docker port $$rabbitmq 5672)/%2f" \
 		$(SERVER_TESTS) -p rustvello-rabbitmq --test suite -- --ignored --test-threads=4

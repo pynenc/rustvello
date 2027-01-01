@@ -15,7 +15,7 @@ ready() { # what, command...
 }
 ready mongo docker exec "$name-mongo" mongosh --quiet --eval \
   'try { rs.status() } catch { rs.initiate({_id: "rs0", members: [{_id: 0, host: "localhost:27017"}]}) }; if (!db.hello().isWritablePrimary) quit(1)'
-ready rabbitmq docker exec "$name-rabbitmq" rabbitmq-diagnostics -q check_port_connectivity
+ready rabbitmq docker exec -u rabbitmq "$name-rabbitmq" rabbitmq-diagnostics -q check_port_connectivity
 # Over TCP: the server that only prepares the database listens on its socket alone.
 ready postgres docker exec "$name-postgres" pg_isready -h 127.0.0.1 -U postgres
 ready redis docker exec "$name-redis" redis-cli ping
