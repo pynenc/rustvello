@@ -21,5 +21,11 @@ proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.7", features = ["full"] }
 
+# For tests/compile_fail. A path without a version: rustvello depends on this crate,
+# so cargo must leave it out when it publishes.
+[dev-dependencies]
+rustvello = { path = "../rustvello", default-features = false, features = ["mem"] }
+trybuild = { workspace = true }
+
 [lints]
 workspace = true

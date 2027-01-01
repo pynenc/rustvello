@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustvello_core::broker::DeliveredRun;
 use rustvello_core::context::{
     AttemptSignal, InvocationContext, RunnerContext, ATTEMPT_SIGNAL, RUNNER_CTX,
 };
@@ -26,15 +27,17 @@ use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::InvocationStatus;
+use tokio::sync::watch;
 use tracing::Instrument;
 
 use crate::orchestration::workflow_events::is_workflow_root;
-use crate::orchestration::{Candidate, Orchestrator as InvocationOrchestrator};
+use crate::orchestration::{Candidate, Claim, Orchestrator as InvocationOrchestrator};
 use crate::runner::attempt::{supervise, AttemptLimits, Interruption};
 use crate::runner::control_plane::{lock_workers, WorkerStates};
 use crate::runner::executor::TaskExecutor;
 use crate::runner::lending::{Lender, LentSlot, WaitingBody};
 use crate::runner::retry_policy;
+use crate::runner::stopping::{Phase, Stopping};
 use crate::task_catalog::TaskCatalog;
 
 /// Extract a human-readable message from a panic payload.
@@ -66,6 +69,7 @@ pub(crate) struct ExecutionDeps {
     pub worker_states: Option<WorkerStates>,
     /// Lends slots to bodies that wait. `None`: they keep only the one they have.
     pub lender: Option<Arc<Lender>>,
+    pub stopping: Stopping,
 }
 
 /// Ends the waits of an attempt whose future is dropped half-way, so that a body on
@@ -105,19 +109,24 @@ pub(crate) async fn execute_invocation_common(
     let span = crate::logging::invocation_span(&candidate.invocation_id);
     async {
         let mut slot = None;
+        let phase = watch::channel(Phase::Begins).0;
         // The orchestrator describes the observing worker in workflow events
         // from the current runner context: make it this worker's.
         let outcome = RUNNER_CTX
             .scope(
                 worker_ctx.clone(),
-                execute_invocation_scoped(
-                    deps,
-                    candidate,
-                    runner_label,
-                    worker_ctx,
-                    executor,
-                    outer,
-                    &mut slot,
+                deps.stopping.limit(
+                    &phase,
+                    execute_invocation_scoped(
+                        deps,
+                        candidate,
+                        runner_label,
+                        worker_ctx,
+                        executor,
+                        outer,
+                        &mut slot,
+                        &phase,
+                    ),
                 ),
             )
             .await;
@@ -139,6 +148,7 @@ pub(crate) async fn execute_invocation_common(
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // called once
 async fn execute_invocation_scoped(
     deps: &Arc<ExecutionDeps>,
     candidate: &Candidate,
@@ -147,18 +157,21 @@ async fn execute_invocation_scoped(
     executor: &dyn TaskExecutor,
     outer: Option<&Arc<WaitingBody>>,
     slot: &mut Option<LentSlot>,
+    phase: &watch::Sender<Phase>,
 ) -> RustvelloResult<()> {
     let worker_runner_id = &worker_ctx.runner_id;
     // --- 1. Claim ownership ---
     let invocation_id = &candidate.invocation_id;
-    match deps.lifecycle.take(candidate, worker_runner_id).await {
-        Ok(claim) => {
+    let begun = match deps.lifecycle.claim(candidate, worker_runner_id).await {
+        Ok(Claim::Begun(attempt)) => Some(attempt),
+        Ok(Claim::Taken(claim)) => {
             report_rate_limit(deps, candidate, worker_ctx, &claim);
             if matches!(claim, RatedClaim::Waiting { .. }) {
                 tracing::debug!("over its rate limit; it waits for its turn");
                 // Nothing to release: it keeps its concurrency place.
                 return Ok(());
             }
+            None
         }
         Err(RustvelloError::InvalidStatusTransition {
             from_status,
@@ -192,16 +205,43 @@ async fn execute_invocation_scoped(
                 .await;
             return Err(e);
         }
-    }
+    };
 
     // --- 2. Transition to Running ---
-    deps.lifecycle
-        .set_invocation_status(invocation_id, InvocationStatus::Running, worker_runner_id)
-        .await?;
+    let delivered = candidate.run.as_deref();
+    if begun.is_none() {
+        let running = InvocationStatus::Running;
+        match delivered {
+            Some(run) => {
+                let arguments = run.call.serialized_arguments.0.clone();
+                deps.lifecycle
+                    .set_invocation_status_with_context(
+                        invocation_id,
+                        running,
+                        worker_runner_id,
+                        &run.invocation.task_id,
+                        arguments,
+                    )
+                    .await?;
+            }
+            None => {
+                deps.lifecycle
+                    .set_invocation_status(invocation_id, running, worker_runner_id)
+                    .await?;
+            }
+        }
+    }
 
     // --- 3. Load invocation data ---
-    let inv_dto = deps.state_backend.get_invocation(invocation_id).await?;
-    let call_dto = deps.state_backend.get_call(&inv_dto.call_id).await?;
+    let loaded;
+    let run = match delivered {
+        Some(run) => run,
+        None => {
+            loaded = load_run(deps, invocation_id).await?;
+            &loaded
+        }
+    };
+    let (inv_dto, call_dto) = (&run.invocation, &run.call);
 
     tracing::Span::current().record("task_id", tracing::field::display(&inv_dto.task_id));
 
@@ -256,19 +296,20 @@ async fn execute_invocation_scoped(
     );
 
     // --- 4. Build invocation context ---
-    // The counter, not the history: a workflow that slept has `Retry` entries
-    // that used up no retry.
-    let num_retries = deps.lifecycle.retries_made(invocation_id).await?;
-
-    let begun = deps
-        .lifecycle
-        .begin_execution(
-            invocation_id,
-            worker_runner_id,
-            num_retries,
-            &inv_dto.trace_context,
-        )
-        .await;
+    let num_retries = run.retries;
+    let begun = match begun {
+        Some(attempt) => Ok(attempt),
+        None => {
+            deps.lifecycle
+                .begin_execution(
+                    invocation_id,
+                    worker_runner_id,
+                    num_retries,
+                    &inv_dto.trace_context,
+                )
+                .await
+        }
+    };
     let identity = match begun {
         Ok(identity) => identity,
         Err(error) => {
@@ -407,6 +448,7 @@ async fn execute_invocation_scoped(
     let attempt_signal = AttemptSignal::with_deadline(limits.deadline_from_now());
     let waits = attempt_signal.waits().clone();
     let stop_waits = StopWaitsOnDrop(Some(waits.clone()));
+    phase.send_replace(Phase::Runs);
     let attempt = supervise(
         ATTEMPT_SIGNAL.scope(
             attempt_signal.clone(),
@@ -433,6 +475,7 @@ async fn execute_invocation_scoped(
             }
         }
     };
+    phase.send_replace(Phase::Saves);
     if let Some(slot) = slot {
         slot.body_ended();
     }
@@ -731,6 +774,23 @@ async fn execute_invocation_scoped(
     }
 
     Ok(())
+}
+
+/// What a worker needs of a run that its queue did not hand out with it.
+async fn load_run(
+    deps: &ExecutionDeps,
+    invocation_id: &InvocationId,
+) -> RustvelloResult<DeliveredRun> {
+    let invocation = deps.state_backend.get_invocation(invocation_id).await?;
+    let call = deps.state_backend.get_call(&invocation.call_id).await?;
+    // The counter, not the history: a workflow that slept has `Retry` entries
+    // that used up no retry.
+    let retries = deps.lifecycle.retries_made(invocation_id).await?;
+    Ok(DeliveredRun {
+        invocation,
+        call,
+        retries,
+    })
 }
 
 /// Report a run that its rate limit held back, or that starts after it was.

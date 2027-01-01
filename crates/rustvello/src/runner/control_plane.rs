@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rustvello_core::broker::Broker;
+use rustvello_core::broker::{Broker, WorkWants};
 use rustvello_core::observability::WorkerState;
 use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::page::{ActiveRunnerFilter, PageSize};
 use rustvello_core::payload::PayloadManager;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::task::TaskRegistry;
@@ -14,12 +16,18 @@ use rustvello_proto::identifiers::{ExecutorKind, InvocationId, RunnerId, TaskLan
 
 use rustvello_core::error::RustvelloResult;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::executor::AbortOnDrop;
 use super::failure_log::FailureLog;
-use crate::orchestration::{Candidate, Orchestrator};
+use super::stopping::Stopping;
+use super::timers::shift;
+use crate::orchestration::{served_queues, Candidate, Orchestrator, PurgePass};
 use crate::task_catalog::TaskCatalog;
+
+/// How long a worker rests whose store wakes it when there is work.
+const WOKEN_WAIT: Duration = Duration::from_secs(10);
 
 /// The workers of a runner that may own work, lent ones included. The runner sends
 /// a heartbeat for every one of them.
@@ -72,7 +80,10 @@ pub(crate) struct RunnerControlPlane {
     /// One for the whole runner: its copies share what they remember between
     /// claims.
     lifecycle: Orchestrator,
-    shutdown_tx: Arc<watch::Sender<bool>>,
+    /// When it was told to stop.
+    shutdown_tx: Arc<watch::Sender<Option<Instant>>>,
+    /// See [`super::PersistentTokioRunner::with_test_beat`].
+    test_beat: Option<Duration>,
 }
 
 impl RunnerControlPlane {
@@ -110,7 +121,7 @@ impl RunnerControlPlane {
         task_catalog: Arc<TaskCatalog>,
         trigger_manager: Option<TriggerManager>,
     ) -> Self {
-        let (shutdown_tx, _) = watch::channel(false);
+        let (shutdown_tx, _) = watch::channel(None);
         let lifecycle = Orchestrator::for_runner(
             Arc::clone(&orchestrator),
             Arc::clone(&state_backend),
@@ -131,7 +142,29 @@ impl RunnerControlPlane {
             trigger_manager: trigger_manager.map(Arc::new),
             lifecycle,
             shutdown_tx: Arc::new(shutdown_tx),
+            test_beat: None,
         }
+    }
+
+    pub(crate) fn set_test_beat(&mut self, beat: Duration) {
+        self.test_beat = Some(beat);
+    }
+
+    pub(crate) fn heartbeat_interval(&self) -> Duration {
+        self.test_beat.unwrap_or_else(|| {
+            // Never faster than once a second, also with 0.
+            Duration::from_secs(self.config.heartbeat_interval_seconds.max(1))
+        })
+    }
+
+    pub(crate) fn recovery_interval(&self) -> Duration {
+        self.test_beat
+            .unwrap_or_else(|| Duration::from_secs(self.config.recovery_check_interval_seconds))
+    }
+
+    /// No part of the maintenance comes more often than this.
+    pub(crate) fn maintenance_pause(&self) -> Duration {
+        self.test_beat.unwrap_or(Duration::from_secs(1))
     }
 
     /// Use the payload layer of the backends. Without it the runner handles only
@@ -154,18 +187,27 @@ impl RunnerControlPlane {
     }
 
     pub(crate) fn request_shutdown(&self) {
-        self.shutdown_tx.send_replace(true);
+        // The first word counts: the time to stop begins there.
+        self.shutdown_tx
+            .send_modify(|told| *told = told.or_else(|| Some(Instant::now())));
     }
 
     pub(crate) fn is_shutdown(&self) -> bool {
-        *self.shutdown_tx.borrow()
+        self.shutdown_tx.borrow().is_some()
     }
 
     pub(crate) async fn wait_for_shutdown(&self) {
         let mut receiver = self.shutdown_tx.subscribe();
-        if !*receiver.borrow() {
-            let _ = receiver.changed().await;
-        }
+        let _ = receiver.wait_for(Option::is_some).await;
+    }
+
+    pub(crate) fn stopping(&self) -> Stopping {
+        Stopping::new(self.shutdown_tx.subscribe())
+    }
+
+    /// See [`Stopping::unless_stopped`].
+    pub(crate) async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        self.stopping().unless_stopped(work).await
     }
 
     pub(crate) fn cancellation_token(&self) -> CancellationToken {
@@ -173,9 +215,7 @@ impl RunnerControlPlane {
         let cancelled = token.clone();
         let mut receiver = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
-            if !*receiver.borrow() {
-                let _ = receiver.changed().await;
-            }
+            let _ = receiver.wait_for(Option::is_some).await;
             cancelled.cancel();
         });
         token
@@ -183,6 +223,23 @@ impl RunnerControlPlane {
 
     pub(crate) async fn claim_next(&self) -> RustvelloResult<Option<Candidate>> {
         super::dispatcher::claim_next(self).await
+    }
+
+    /// Rest after a look that found nothing: until the store tells of work, or for
+    /// `pause` when it cannot tell. `false` once `cancel` is cancelled.
+    pub(crate) async fn wait_for_work(&self, pause: Duration, cancel: &CancellationToken) -> bool {
+        let at_most = if self.broker.tells_of_work() {
+            WOKEN_WAIT
+        } else {
+            pause
+        };
+        let wants = WorkWants {
+            language: self.runner_language,
+            queues: served_queues(&self.config),
+        };
+        tokio::time::timeout(at_most, self.broker.wait_for_work(&wants, cancel))
+            .await
+            .unwrap_or_else(|_| !cancel.is_cancelled())
     }
 
     /// Check at start-up that every backend accepts this runner's reads and
@@ -201,11 +258,13 @@ impl RunnerControlPlane {
         runner_ctx: &rustvello_core::state_backend::StoredRunnerContext,
     ) -> RustvelloResult<()> {
         // Before anything is written.
-        self.config.check_heartbeat().map_err(|error| {
-            rustvello_core::error::RustvelloError::Configuration {
-                message: error.to_string(),
-            }
-        })?;
+        if self.test_beat.is_none() {
+            self.config.check_heartbeat().map_err(|error| {
+                rustvello_core::error::RustvelloError::Configuration {
+                    message: error.to_string(),
+                }
+            })?;
+        }
         if let Some((task_id, _)) = self.task_catalog.rate_limits(&self.config)?.first() {
             self.lifecycle.require_rate_limits(task_id)?;
         }
@@ -253,18 +312,17 @@ impl RunnerControlPlane {
             .register_heartbeat(runner_id, true)
             .await
             .map_err(|e| refused("orchestrator", orchestrator, "the heartbeat write", &e))?;
+        let alive = ActiveRunnerFilter {
+            seen_within: Duration::from_secs(self.config.runner_dead_after_seconds),
+            can_run_atomic_service: None,
+        };
         self.orchestrator
-            .get_active_runner_ids(self.config.runner_dead_after_seconds)
+            .list_active_runners(&alive, None, PageSize::new(1))
             .await
             .map_err(|e| refused("orchestrator", orchestrator, "the active runners read", &e))?;
         let broker = self.broker.backend_name();
-        let queues = if self.config.runner_queues.is_empty() {
-            self.config.broker_queues.clone()
-        } else {
-            self.config.runner_queues.clone()
-        };
         self.broker
-            .count_invocations_in_queues(&queues, None)
+            .count_invocations_in_queues(served_queues(&self.config), None)
             .await
             .map_err(|e| refused("broker", broker, "the queue depth read", &e))?;
         // Retry backoff is stored in the backend, never slept through in a
@@ -297,31 +355,61 @@ impl RunnerControlPlane {
     }
 
     /// Send the heartbeats of the runner and of all its `workers` until the guard is
-    /// dropped. They have their own task: if full workers, a slow recovery or a long
+    /// dropped: one call for the runner and one for all the workers, however many they
+    /// are. They have their own task: if full workers, a slow recovery or a long
     /// drain after a shutdown held them up, another runner would take the running
     /// work for lost.
     pub(crate) fn keep_alive(&self, runner_id: &RunnerId, workers: &WorkerStates) -> AbortOnDrop {
-        let every = Duration::from_secs(self.config.heartbeat_interval_seconds.max(1));
+        let every = self.heartbeat_interval();
         let control_plane = self.clone();
         let runner_id = runner_id.clone();
         let workers = Arc::clone(workers);
         let heartbeats = tokio::spawn(async move {
             let failures = FailureLog::new("runner heartbeat");
+            let mut pause = shift(&runner_id, every);
             loop {
-                tokio::time::sleep(every).await;
+                tokio::time::sleep(pause).await;
+                pause = every;
                 // A runner that drains does no maintenance any more.
                 let maintains = !control_plane.is_shutdown();
                 failures.record(&control_plane.heartbeat(&runner_id, maintains).await);
                 let ids: Vec<RunnerId> = lock_workers(&workers).keys().cloned().collect();
-                for id in ids {
-                    // It may have retired in the meantime.
-                    if lock_workers(&workers).contains_key(&id) {
-                        failures.record(&control_plane.heartbeat(&id, false).await);
-                    }
-                }
+                failures.record(&control_plane.heartbeat_of_workers(&ids).await);
             }
         });
         AbortOnDrop(heartbeats.abort_handle())
+    }
+
+    /// One heartbeat for all these workers of the runner, in one call.
+    pub(crate) async fn heartbeat_of_workers(&self, ids: &[RunnerId]) -> RustvelloResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.orchestrator.register_heartbeats(ids, false).await
+    }
+
+    /// Say goodbye for these workers of a runner that is told to stop. Without it the
+    /// others would count them as alive until their time is over.
+    ///
+    /// Returns whether the store answered in time.
+    pub(crate) async fn leave(&self, ids: &[RunnerId]) -> bool {
+        let left = self.unless_stopped(self.orchestrator.leave(ids)).await;
+        if let Some(Err(error)) = &left {
+            tracing::warn!(%error, "the store did not hear that this runner stops; it counts as alive for a while");
+        }
+        left.is_some()
+    }
+
+    /// Let another process have the turns of this runner while it drains. It is still
+    /// alive, so its next heartbeat follows at once.
+    pub(crate) async fn give_up_turns(&self, runner_id: &RunnerId) {
+        if !self.leave(std::slice::from_ref(runner_id)).await {
+            return;
+        }
+        let alive = self.unless_stopped(self.heartbeat(runner_id, false)).await;
+        if let Some(Err(error)) = alive {
+            tracing::debug!(%error, "heartbeat of a draining runner failed; it comes again");
+        }
     }
 
     /// Recover stale invocations. A recovery that fails a workflow's root
@@ -342,9 +430,22 @@ impl RunnerControlPlane {
         recovered
     }
 
+    /// Take up joins that nobody completed and parked runs that nobody woke. Errors
+    /// are logged: the next round tries again.
+    pub(crate) async fn sweep_joins_and_parked(
+        &self,
+        runner_id: &RunnerId,
+        emitter: &Arc<dyn rustvello_core::observability::EventEmitter>,
+    ) {
+        self.lifecycle()
+            .with_workflow_emitter(Arc::clone(emitter))
+            .sweep_joins_and_parked(&self.config, &self.task_catalog, runner_id)
+            .await;
+    }
+
     /// Remove finished invocations past the retention; see
     /// `auto_final_invocation_purge_hours`.
-    pub(crate) async fn run_auto_purge(&self) -> RustvelloResult<usize> {
+    pub(crate) async fn run_auto_purge(&self) -> RustvelloResult<PurgePass> {
         self.lifecycle().run_auto_purge().await
     }
 

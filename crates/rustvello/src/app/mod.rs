@@ -53,12 +53,14 @@ inventory::collect!(TaskEntry);
 /// Owns all subsystems (broker, orchestrator, state backend, task registry)
 /// and coordinates task registration, invocation, and execution.
 ///
-/// Mirrors pynenc's `Pynenc` class.
+/// Mirrors pynenc's `Pynenc` class. A clone has the same stores, and settings and
+/// tasks of its own.
+#[derive(Clone)]
 pub struct RustvelloApp {
     pub config: AppConfig,
     task_catalog: TaskCatalog,
     pub(crate) orchestrator: Orchestrator,
-    test_mode: test_mode::TestMode,
+    test_mode: Arc<test_mode::TestMode>,
 }
 
 impl std::fmt::Debug for RustvelloApp {
@@ -74,11 +76,12 @@ impl RustvelloApp {
     /// Create a new app with the given config and default in-memory backends.
     #[cfg(feature = "mem")]
     pub fn new(config: AppConfig) -> Self {
-        let broker: Arc<dyn Broker> = Arc::new(rustvello_mem::broker::MemBroker::new());
-        let invocation_control: Arc<dyn InvocationControlBackend> =
-            Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new());
-        let state_backend: Arc<dyn StateBackend> =
-            Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
+        let control = rustvello_mem::orchestrator::MemOrchestrator::new();
+        let runs = rustvello_mem::state_backend::MemStateBackend::new();
+        let broker: Arc<dyn Broker> =
+            Arc::new(rustvello_mem::broker::MemBroker::beside(&control, &runs));
+        let invocation_control: Arc<dyn InvocationControlBackend> = Arc::new(control);
+        let state_backend: Arc<dyn StateBackend> = Arc::new(runs);
         let payloads = Arc::new(PayloadManager::new(
             Arc::new(rustvello_mem::payload_store::MemPayloadStore::new()),
             rustvello_proto::config::PayloadConfig::default(),
@@ -95,7 +98,7 @@ impl RustvelloApp {
             config,
             task_catalog: TaskCatalog::new(),
             orchestrator,
-            test_mode: test_mode::TestMode::default(),
+            test_mode: Arc::default(),
         }
     }
 
@@ -138,7 +141,7 @@ impl RustvelloApp {
             config,
             task_catalog: TaskCatalog::new(),
             orchestrator,
-            test_mode: test_mode::TestMode::default(),
+            test_mode: Arc::default(),
         }
     }
 

@@ -1,60 +1,40 @@
-//! Claims for runs that somebody waits for, places lost in a crash, and a queue
-//! beside a publication.
+//! Claims for runs that somebody waits for, and a queue beside a publication.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use rustvello_core::broker::Broker;
 use rustvello_core::context::{AttemptSignal, InvocationContext, ATTEMPT_SIGNAL, INVOCATION_CTX};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::invocation::InvocationHandle;
-use rustvello_core::orchestrator::{
-    ActiveRunnerInfo, AtomicServiceExecution, InvocationControlBackend, OrchestratorBlocking,
-    OrchestratorConcurrency, OrchestratorQuery, OrchestratorRecovery, OrchestratorStatus,
-    ParkedInvocation, PLACE_GRACE,
-};
+use rustvello_core::orchestrator::{InvocationControlBackend, PLACE_GRACE};
 use rustvello_core::payload::PayloadManager;
 use rustvello_core::publication::{
     PublicationChange, PublicationDomain, RuntimePublication, SubmissionPublication,
 };
-use rustvello_core::state_backend::{StateBackend, StateBackendCore, StateBackendJoin};
+use rustvello_core::state_backend::StateBackend;
 use rustvello_mem::broker::MemBroker;
 use rustvello_mem::orchestrator::MemOrchestrator;
 use rustvello_mem::payload_store::MemPayloadStore;
 use rustvello_mem::state_backend::MemStateBackend;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::{AppConfig, OnConcurrencyLimit, PayloadConfig, TaskConfig};
-use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId, TaskLanguage};
-use rustvello_proto::invocation::{
-    ExecutionAttemptIdentity, InvocationDTO, InvocationHistory, TraceContextCarrier,
-};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
+use rustvello_proto::invocation::{ExecutionAttemptIdentity, InvocationDTO, TraceContextCarrier};
 use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinState, JoinStep};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
+use rustvello_test_suite::whole::WholeControl;
 
-use super::maintenance::RecoveryOutcome;
+use super::test_store::{forward, Calls, TestControl};
 use super::{Candidate, Orchestrator};
 use crate::task_catalog::TaskCatalog;
 
-/// Implement a port by handing the listed methods on to `self.mem`.
-macro_rules! forward {
-    ($port:ident for $target:ident {
-        $($name:ident($($arg:ident: [$($ty:tt)*]),*) -> [$($ret:tt)*];)*
-    } { $($own:tt)* }) => {
-        #[async_trait]
-        impl $port for $target {
-            $(async fn $name(&self, $($arg: $($ty)*),*) -> RustvelloResult<$($ret)*> {
-                self.mem.$name($($arg),*).await
-            })*
-            $($own)*
-        }
-    };
-}
-
 /// A broker that cannot pick one entry, like RabbitMQ.
+#[derive(Default)]
 struct PlainBroker {
     mem: MemBroker,
+    calls: Calls,
 }
 
 forward!(Broker for PlainBroker {
@@ -71,117 +51,31 @@ forward!(Broker for PlainBroker {
     purge(task_id: [Option<&TaskId>]) -> [()];
 } {});
 
-/// The memory backend with a publication, and with places that a crash left behind.
-#[derive(Default)]
-struct TestControl {
-    mem: MemOrchestrator,
-    publication: Option<Arc<dyn RuntimePublication>>,
-    lost_places: Mutex<Vec<(InvocationId, TaskId)>>,
-    /// Ends the next recovery just before the one that is watched does.
-    rival: Mutex<Option<RunnerId>>,
+pub(super) struct Fixture {
+    pub(super) orchestrator: Orchestrator,
+    pub(super) control: Arc<dyn InvocationControlBackend>,
+    pub(super) state: Arc<dyn StateBackend>,
+    pub(super) broker: Arc<dyn Broker>,
+    pub(super) config: AppConfig,
+    pub(super) catalog: TaskCatalog,
+    pub(super) runner: RunnerId,
 }
 
-forward!(OrchestratorStatus for TestControl {
-    register_invocation(call: [&CallDTO]) -> [InvocationId];
-    register_invocation_with_id(id: [&InvocationId], call: [&CallDTO], runner: [Option<&RunnerId>]) -> [InvocationStatusRecord];
-    increment_invocation_retries(id: [&InvocationId]) -> [u32];
-    get_invocation_retries(id: [&InvocationId]) -> [u32];
-    remove_invocation(id: [&InvocationId]) -> [()];
-    get_invocation_status(id: [&InvocationId]) -> [InvocationStatusRecord];
-    purge() -> [()];
-    schedule_auto_purge(id: [&InvocationId]) -> [()];
-    due_for_purge(older_than: [DateTime<Utc>], limit: [usize]) -> [Vec<InvocationId>];
-} {
-    fn runtime_publication(&self) -> Option<Arc<dyn RuntimePublication>> {
-        self.publication.clone()
-    }
-
-    async fn set_invocation_status(
-        &self,
-        id: &InvocationId,
-        status: InvocationStatus,
-        runner: Option<&RunnerId>,
-    ) -> RustvelloResult<InvocationStatusRecord> {
-        if matches!(status, InvocationStatus::Rerouted | InvocationStatus::Failed) {
-            let rival = self.rival.lock().unwrap().take();
-            if let Some(rival) = rival {
-                self.mem
-                    .set_invocation_status(id, status, Some(&rival))
-                    .await?;
-            }
-        }
-        self.mem.set_invocation_status(id, status, runner).await
-    }
-});
-
-forward!(OrchestratorConcurrency for TestControl {
-    check_running_concurrency(task_id: [&TaskId], config: [&TaskConfig], args: [Option<&SerializedArguments>]) -> [bool];
-    index_for_concurrency_control(id: [&InvocationId], task_id: [&TaskId], args: [Option<&SerializedArguments>]) -> [()];
-    remove_from_concurrency_index(id: [&InvocationId]) -> [()];
-    try_acquire_concurrency_slot(id: [&InvocationId], task_id: [&TaskId], config: [&TaskConfig], args: [Option<&SerializedArguments>]) -> [bool];
-    park_invocation(parked: [&ParkedInvocation]) -> [()];
-    wake_next_parked(task_id: [&TaskId], key: [&str]) -> [Option<ParkedInvocation>];
-    get_parked_keys(task_id: [Option<&TaskId>]) -> [Vec<(TaskId, String)>];
-    get_parked_invocations(task_id: [&TaskId], key: [&str]) -> [Vec<ParkedInvocation>];
-    remove_parked_invocation(id: [&InvocationId]) -> [bool];
-} {
-    async fn release_stale_places(
-        &self,
-        held_for: Duration,
-        _limit: usize,
-    ) -> RustvelloResult<Vec<TaskId>> {
-        assert_eq!(held_for, PLACE_GRACE);
-        let lost = std::mem::take(&mut *self.lost_places.lock().unwrap());
-        let mut tasks = Vec::new();
-        for (id, task_id) in lost {
-            self.mem.remove_from_concurrency_index(&id).await?;
-            tasks.push(task_id);
-        }
-        Ok(tasks)
-    }
-});
-
-forward!(OrchestratorBlocking for TestControl {
-    set_waiting_for(waiter: [&InvocationId], waited_on: [&InvocationId]) -> [()];
-    get_waiters(waited_on: [&InvocationId]) -> [Vec<InvocationId>];
-    release_waiters(completed: [&InvocationId]) -> [Vec<InvocationId>];
-} {});
-
-forward!(OrchestratorQuery for TestControl {
-    get_invocations_by_task(task_id: [&TaskId]) -> [Vec<InvocationId>];
-    get_invocations_by_call(call_id: [&CallId]) -> [Vec<InvocationId>];
-    get_invocations_by_status(status: [InvocationStatus], task_id: [Option<&TaskId>]) -> [Vec<InvocationId>];
-    count_invocations(task_id: [Option<&TaskId>], statuses: [Option<&[InvocationStatus]>]) -> [usize];
-    get_invocation_ids_paginated(task_id: [Option<&TaskId>], statuses: [Option<&[InvocationStatus]>], limit: [usize], offset: [usize]) -> [Vec<InvocationId>];
-    get_blocking_invocations(max_num: [usize]) -> [Vec<InvocationId>];
-    get_existing_invocations(task_id: [&TaskId], args: [Option<&SerializedArguments>], statuses: [&[InvocationStatus]]) -> [Vec<InvocationId>];
-} {});
-
-forward!(OrchestratorRecovery for TestControl {
-    register_heartbeat(runner: [&RunnerId], atomic: [bool]) -> [()];
-    get_stale_pending_invocations(seconds: [u64]) -> [Vec<InvocationId>];
-    get_stale_running_invocations(seconds: [u64]) -> [Vec<InvocationId>];
-    get_active_runner_ids(seconds: [u64]) -> [Vec<RunnerId>];
-    get_active_runners(seconds: [u64], atomic: [Option<bool>]) -> [Vec<ActiveRunnerInfo>];
-    record_atomic_service_execution(runner: [&RunnerId], start: [DateTime<Utc>], end: [DateTime<Utc>]) -> [()];
-    get_atomic_service_timeline() -> [Vec<AtomicServiceExecution>];
-} {});
-
-struct Fixture {
-    orchestrator: Orchestrator,
+pub(super) fn fixture(
     control: Arc<dyn InvocationControlBackend>,
-    state: Arc<MemStateBackend>,
     broker: Arc<dyn Broker>,
-    config: AppConfig,
-    catalog: TaskCatalog,
-    runner: RunnerId,
+) -> Fixture {
+    fixture_over(control, Arc::new(MemStateBackend::new()), broker)
 }
 
-fn fixture(control: Arc<dyn InvocationControlBackend>, broker: Arc<dyn Broker>) -> Fixture {
-    let state = Arc::new(MemStateBackend::new());
+pub(super) fn fixture_over(
+    control: Arc<dyn InvocationControlBackend>,
+    state: Arc<dyn StateBackend>,
+    broker: Arc<dyn Broker>,
+) -> Fixture {
     let orchestrator = Orchestrator::new(
         Arc::clone(&control),
-        Arc::clone(&state) as Arc<dyn StateBackend>,
+        Arc::clone(&state),
         Arc::clone(&broker),
         payloads(),
         None,
@@ -213,14 +107,19 @@ fn fixture(control: Arc<dyn InvocationControlBackend>, broker: Arc<dyn Broker>) 
     }
 }
 
-/// One with a broker that delivers waited-for runs, one where they are taken by id.
-fn both_brokers() -> [Fixture; 2] {
-    let plain = PlainBroker {
-        mem: MemBroker::new(),
-    };
+/// One whose broker picks the next run itself, one whose broker delivers waited-for
+/// runs, and one where these are taken by id.
+fn all_brokers() -> [Fixture; 3] {
+    let control = MemOrchestrator::new();
+    let state = MemStateBackend::new();
+    let picks = MemBroker::beside(&control, &state);
     [
+        fixture_over(Arc::new(control), Arc::new(state), Arc::new(picks)),
         fixture(Arc::new(MemOrchestrator::new()), Arc::new(MemBroker::new())),
-        fixture(Arc::new(MemOrchestrator::new()), Arc::new(plain)),
+        fixture(
+            Arc::new(MemOrchestrator::new()),
+            Arc::new(PlainBroker::default()),
+        ),
     ]
 }
 
@@ -231,7 +130,7 @@ fn payloads() -> Arc<PayloadManager> {
     ))
 }
 
-fn plain() -> TaskId {
+pub(super) fn plain() -> TaskId {
     TaskId::new("tests", "plain")
 }
 
@@ -239,7 +138,7 @@ fn on_gpu() -> TaskId {
     TaskId::new("tests", "on_gpu")
 }
 
-fn limited() -> TaskId {
+pub(super) fn limited() -> TaskId {
     TaskId::new("tests", "limited")
 }
 
@@ -247,7 +146,7 @@ fn python() -> TaskId {
     TaskId::for_language(TaskLanguage::Python, "tests", "foreign")
 }
 
-fn one_at_a_time() -> TaskConfig {
+pub(super) fn one_at_a_time() -> TaskConfig {
     let mut config = TaskConfig::default();
     config.concurrency_control = ConcurrencyControlType::Task;
     config.running_concurrency = Some(1);
@@ -257,7 +156,7 @@ fn one_at_a_time() -> TaskConfig {
 
 impl Fixture {
     /// A run stored and queued as a submission does.
-    async fn submit(&self, task_id: &TaskId) -> InvocationId {
+    pub(super) async fn submit(&self, task_id: &TaskId) -> InvocationId {
         let id = InvocationId::new();
         let call = CallDTO::new(task_id.clone(), SerializedArguments::new());
         self.control
@@ -311,11 +210,11 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn status(&self, id: &InvocationId) -> InvocationStatus {
+    pub(super) async fn status(&self, id: &InvocationId) -> InvocationStatus {
         self.control.get_invocation_status(id).await.unwrap().status
     }
 
-    async fn set_status(&self, id: &InvocationId, statuses: &[InvocationStatus]) {
+    pub(super) async fn set_status(&self, id: &InvocationId, statuses: &[InvocationStatus]) {
         for status in statuses {
             self.control
                 .set_invocation_status(id, *status, Some(&self.runner))
@@ -331,7 +230,7 @@ fn id_of(candidate: Option<Candidate>) -> Option<InvocationId> {
 
 #[tokio::test]
 async fn a_waited_for_run_is_found_among_many_of_another_language() {
-    for f in both_brokers() {
+    for f in all_brokers() {
         let new_work = f.submit(&plain()).await;
         for _ in 0..100 {
             f.submit_waited_for(&python()).await;
@@ -346,9 +245,22 @@ async fn a_waited_for_run_is_found_among_many_of_another_language() {
     }
 }
 
+/// The store lists no more of them than asked for.
+#[tokio::test]
+async fn waited_for_runs_come_in_batches_of_the_asked_size() {
+    let [f, ..] = all_brokers();
+    for _ in 0..5 {
+        f.submit_waited_for(&plain()).await;
+    }
+    for (asked, given) in [(3, 3), (10, 5)] {
+        let runs = f.control.get_blocking_invocations(asked).await.unwrap();
+        assert_eq!(runs.len(), given);
+    }
+}
+
 #[tokio::test]
 async fn a_waited_for_run_of_another_queue_is_not_taken() {
-    for mut f in both_brokers() {
+    for mut f in all_brokers() {
         let child = f.submit_waited_for(&on_gpu()).await;
         let own = [child.clone()];
         assert!(f.claim_next().await.is_none());
@@ -361,7 +273,7 @@ async fn a_waited_for_run_of_another_queue_is_not_taken() {
 
 #[tokio::test]
 async fn a_lent_slot_takes_own_runs_first_and_never_new_work() {
-    for f in both_brokers() {
+    for f in all_brokers() {
         f.submit(&plain()).await;
         let of_others = f.submit_waited_for(&plain()).await;
         let child = f.submit(&plain()).await;
@@ -383,7 +295,7 @@ async fn a_lent_slot_takes_own_runs_first_and_never_new_work() {
 /// Its delay is known only to its queue entry, which is not there yet.
 #[tokio::test]
 async fn an_own_run_in_retry_is_not_taken_without_its_entry() {
-    for f in both_brokers() {
+    for f in all_brokers() {
         let child = f.submit(&plain()).await;
         let first = f.claim_next().await.unwrap();
         f.orchestrator.take(&first, &f.runner).await.unwrap();
@@ -400,7 +312,7 @@ async fn an_own_run_in_retry_is_not_taken_without_its_entry() {
 /// steps that do not exist yet.
 #[tokio::test]
 async fn the_runs_before_a_step_are_found_through_steps_that_do_not_exist() {
-    let [f, _] = both_brokers();
+    let [f, ..] = all_brokers();
     let runs = [
         f.submit(&plain()).await,
         f.submit(&plain()).await,
@@ -446,7 +358,7 @@ async fn the_runs_before_a_step_are_found_through_steps_that_do_not_exist() {
 
 #[tokio::test]
 async fn a_claim_slower_than_the_grace_confirms_its_place() {
-    let [f, _] = both_brokers();
+    let [f, ..] = all_brokers();
     let slow = f.submit(&limited()).await;
     let mut claimed = f.claim_next().await.unwrap();
     assert_eq!(claimed.invocation_id, slow);
@@ -488,132 +400,8 @@ async fn a_claim_slower_than_the_grace_confirms_its_place() {
 }
 
 #[tokio::test]
-async fn maintenance_gives_a_lost_place_to_a_parked_run() {
-    // Not in the catalog of this worker, so that only the returned task wakes it.
-    let unknown = TaskId::new("elsewhere", "limited");
-    let control = Arc::new(TestControl::default());
-    let f = fixture(
-        Arc::clone(&control) as Arc<dyn InvocationControlBackend>,
-        Arc::new(MemBroker::new()),
-    );
-    let args = SerializedArguments::new();
-    let ended = f.submit(&unknown).await;
-    f.set_status(
-        &ended,
-        &[
-            InvocationStatus::Pending,
-            InvocationStatus::Running,
-            InvocationStatus::Success,
-        ],
-    )
-    .await;
-    // A place that outlived its run.
-    assert!(f
-        .control
-        .try_acquire_concurrency_slot(&ended, &unknown, &one_at_a_time(), Some(&args))
-        .await
-        .unwrap());
-    let parked = f.submit(&unknown).await;
-    f.set_status(&parked, &[InvocationStatus::ConcurrencyControlled])
-        .await;
-    f.control
-        .park_invocation(&ParkedInvocation::new(
-            parked.clone(),
-            unknown.clone(),
-            Some(&args),
-            1,
-            "default".to_owned(),
-            0.0,
-        ))
-        .await
-        .unwrap();
-    let maintain = || {
-        f.orchestrator
-            .recover_stale_invocations(&f.config, &f.catalog, &f.runner)
-    };
-
-    maintain().await.unwrap();
-    assert_eq!(
-        f.status(&parked).await,
-        InvocationStatus::ConcurrencyControlled
-    );
-
-    control.lost_places.lock().unwrap().push((ended, unknown));
-    maintain().await.unwrap();
-    assert_eq!(f.status(&parked).await, InvocationStatus::Rerouted);
-}
-
-#[tokio::test]
-async fn recovery_forgets_what_the_dead_attempt_waited_for() {
-    let control = Arc::new(MemOrchestrator::new());
-    let f = fixture(
-        Arc::clone(&control) as Arc<dyn InvocationControlBackend>,
-        Arc::new(MemBroker::new()),
-    );
-    let parent = f.submit(&plain()).await;
-    let child = f.submit(&plain()).await;
-    f.set_status(
-        &parent,
-        &[InvocationStatus::Pending, InvocationStatus::Running],
-    )
-    .await;
-    f.control.set_waiting_for(&parent, &child).await.unwrap();
-    control
-        .backdate_status_for_testing(&parent, chrono::Duration::hours(1))
-        .await;
-
-    let recovered = f
-        .orchestrator
-        .recover_stale_invocations(&f.config, &f.catalog, &RunnerId::new())
-        .await
-        .unwrap();
-    assert_eq!(recovered, 1);
-    assert_eq!(f.status(&parent).await, InvocationStatus::Rerouted);
-    assert!(f.control.get_waiters(&child).await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_run_taken_back_twice_at_the_same_moment_is_no_error() {
-    // Three recoveries is the default limit, so the second run fails.
-    for (recoveries, end) in [
-        (0, InvocationStatus::Rerouted),
-        (3, InvocationStatus::Failed),
-    ] {
-        let control = Arc::new(TestControl::default());
-        let f = fixture(
-            Arc::clone(&control) as Arc<dyn InvocationControlBackend>,
-            Arc::new(MemBroker::new()),
-        );
-        let id = f.submit(&plain()).await;
-        f.set_status(&id, &[InvocationStatus::Pending, InvocationStatus::Running])
-            .await;
-        let recovery = InvocationStatus::RunningRecovery;
-        for _ in 0..recoveries {
-            let record = InvocationStatusRecord::new(recovery, None);
-            f.state
-                .add_history(&InvocationHistory::new(id.clone(), record, None))
-                .await
-                .unwrap();
-        }
-        *control.rival.lock().unwrap() = Some(RunnerId::new());
-
-        let outcome = f
-            .orchestrator
-            .recover_one(&f.config, &f.catalog, &f.runner, &id, recovery)
-            .await
-            .unwrap();
-        assert_eq!(outcome, RecoveryOutcome::Skipped);
-        assert_eq!(f.status(&id).await, end);
-        assert!(
-            control.rival.lock().unwrap().is_none(),
-            "the rival came first"
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_worker_that_lost_its_run_begins_no_attempt() {
-    let [f, _] = both_brokers();
+    let [f, ..] = all_brokers();
     let trace = TraceContextCarrier::default();
     let id = f.submit(&plain()).await;
     f.set_status(&id, &[InvocationStatus::Pending, InvocationStatus::Running])
@@ -743,14 +531,14 @@ fn handle(f: &Fixture, id: &InvocationId) -> InvocationHandle<serde_json::Value>
     InvocationHandle::new(
         id.clone(),
         Arc::clone(&f.control),
-        Arc::clone(&f.state) as Arc<dyn StateBackend>,
+        Arc::clone(&f.state),
         payloads(),
     )
 }
 
 #[tokio::test]
 async fn a_wait_is_announced_and_stops_with_its_attempt() {
-    let [f, _] = both_brokers();
+    let [f, ..] = all_brokers();
     let parent = f.submit(&plain()).await;
     let child = f.submit(&plain()).await;
     let signal = AttemptSignal::default();
@@ -774,7 +562,7 @@ async fn a_wait_is_announced_and_stops_with_its_attempt() {
 
 #[tokio::test]
 async fn waiting_for_oneself_fails_and_for_a_finished_run_is_no_wait() {
-    let [f, _] = both_brokers();
+    let [f, ..] = all_brokers();
     let id = f.submit(&plain()).await;
     let done = f.submit(&plain()).await;
     f.set_status(

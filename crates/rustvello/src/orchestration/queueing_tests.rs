@@ -1,12 +1,12 @@
 //! What maintenance does with the notes of runs about to be queued.
 //!
-//! The kill test of real processes is `tests/lost_run_kill.rs`.
+//! The kill test of real processes is `tests/kills/lost_run_kill.rs`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustvello_core::broker::Broker;
-use rustvello_core::orchestrator::{OrchestratorQuery, OrchestratorStatus};
+use rustvello_core::orchestrator::OrchestratorStatus;
 use rustvello_core::payload::PayloadManager;
 use rustvello_core::queue_intent::{QueueIntent, QueueIntents};
 use rustvello_mem::broker::MemBroker;
@@ -17,6 +17,7 @@ use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::{AppConfig, PayloadConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::InvocationStatus;
+use rustvello_test_suite::whole::WholeControl;
 
 use super::Orchestrator;
 

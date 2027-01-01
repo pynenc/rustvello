@@ -3,27 +3,28 @@
 use chrono::{DateTime, Duration, Utc};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::failpoints;
-use rustvello_core::orchestrator::ActiveRunnerInfo;
+use rustvello_core::page::{Order, PageSize, RunFilter};
 use rustvello_core::rate::RateRequest;
 use rustvello_core::trigger::{
     ReportNote, TriggerManager, CONSUMED_KEPT_SECONDS, REPORT_GRACE_SECONDS,
 };
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::AppConfig;
-use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
+use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
-use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
+use rustvello_proto::status::{
+    ConcurrencyControlType, InvocationStatus, InvocationStatusRecord, ALL_STATUSES,
+};
 use rustvello_proto::trigger::{ConditionContext, TriggerRunRecord};
 
 use crate::task_catalog::TaskCatalog;
+use crate::task_config::concurrency_arguments;
 
+use super::turns::{atomic_service_round, Service};
 use super::{queue_note, Orchestrator};
 
-/// Pending trigger runs published per iteration; the rest wait for the next one.
-const PENDING_TRIGGER_RUN_BATCH: usize = 1000;
-
 /// `skipped_reason` of a trigger run skipped by `skip_if_running`.
-pub(crate) const SKIPPED_TASK_RUNNING: &str = "skip_if_running: task still running";
+pub(super) const SKIPPED_TASK_RUNNING: &str = "skip_if_running: task still running";
 
 /// Notes of reports read at once, and how many times per pass; the rest wait.
 const REPORT_NOTES_PER_PAGE: usize = 200;
@@ -107,7 +108,7 @@ impl Orchestrator {
     }
 
     /// A note left behind does no harm: the sweep finds out what became of it.
-    async fn forget_report(&self, note: &ReportNote) {
+    pub(super) async fn forget_report(&self, note: &ReportNote) {
         if let Some(tm) = &self.backends.trigger_manager {
             if let Err(error) = tm.store().clear_report(&note.note_id).await {
                 tracing::warn!(note_id = %note.note_id, %error, "trigger report note not removed");
@@ -136,20 +137,29 @@ impl Orchestrator {
         let mut kept = 0;
         let mut failed = 0;
         let mut finished = false;
+        // The notes come the oldest first.
+        let mut oldest_left = None;
+        let mut last_read = None;
         for _ in 0..REPORT_PAGES_PER_PASS {
             let notes = tm
                 .store()
                 .open_reports(noted_before, kept + failed, REPORT_NOTES_PER_PAGE)
                 .await?;
             finished = notes.len() < REPORT_NOTES_PER_PAGE;
-            for note in notes {
-                match self.settle_note(tm, &note).await {
+            last_read = notes.last().map(|note| note.noted_at).or(last_read);
+            let outcomes = self
+                .at_once
+                .each(&notes, |note| self.settle_note(tm, note))
+                .await;
+            for (note, outcome) in notes.iter().zip(outcomes) {
+                match outcome {
                     Ok(NoteOutcome::Reported) => reported += 1,
                     Ok(NoteOutcome::Dropped) => {}
                     Ok(NoteOutcome::Kept) => kept += 1,
                     Err(error) => {
                         tracing::warn!(note_id = %note.note_id, %error, "trigger report failed; retried next pass");
                         failed += 1;
+                        oldest_left.get_or_insert(note.noted_at);
                     }
                 }
             }
@@ -157,12 +167,16 @@ impl Orchestrator {
                 break;
             }
         }
-        // Not while an old note is left: it may repeat a condition used long ago.
-        if finished && failed == 0 {
-            tm.store()
-                .forget_consumed_conditions(Utc::now() - Duration::seconds(CONSUMED_KEPT_SECONDS))
-                .await?;
+        if !finished {
+            oldest_left = oldest_left.or(last_read);
         }
+        // A note that is left may still repeat a condition that was used after it.
+        let mut used_before = Utc::now() - Duration::seconds(CONSUMED_KEPT_SECONDS);
+        if let Some(noted_at) = oldest_left {
+            used_before =
+                used_before.min(noted_at - Duration::seconds(REPORT_CLOCK_MARGIN_SECONDS));
+        }
+        tm.store().forget_consumed_conditions(used_before).await?;
         if reported > 0 {
             tracing::info!("triggers: {reported} status change(s) of dead processes reported");
         }
@@ -202,8 +216,9 @@ impl Orchestrator {
             changes = self
                 .backends
                 .state_backend
-                .get_history(&note.invocation_id)
+                .list_history(&note.invocation_id, None, PageSize::MAX, Order::NewestFirst)
                 .await?
+                .items
                 .iter()
                 .filter(|entry| {
                     let record = &entry.status_record;
@@ -243,32 +258,13 @@ impl Orchestrator {
             .await
     }
 
-    pub(crate) async fn run_atomic_services(
-        &self,
-        app_config: &AppConfig,
-        task_catalog: &TaskCatalog,
-        runner_id: &RunnerId,
-        service_interval_minutes: f64,
-        spread_margin_minutes: f64,
-        runner_timeout_seconds: f64,
-    ) -> RustvelloResult<Option<Vec<InvocationId>>> {
-        self.check_atomic_services(
-            runner_id,
-            service_interval_minutes,
-            spread_margin_minutes,
-            runner_timeout_seconds,
-            app_config,
-            task_catalog,
-        )
-        .await
-    }
-
     /// Execute one trigger evaluation loop iteration.
     ///
     /// 1. Claim every firing into the trigger outbox (claim, run record and
     ///    condition clear commit together on transactional stores).
-    /// 2. Publish every pending run, including runs a crashed process claimed
-    ///    but never published, under the run-derived invocation id.
+    /// 2. Publish the pending runs, including runs a crashed process claimed
+    ///    but never published, under the run-derived invocation id. Of very many, a
+    ///    part: see `outbox.rs`.
     /// 3. Attach the invocation to its run, which removes it from the outbox.
     ///
     /// A crash between any two steps is repaired by the next iteration, and
@@ -285,95 +281,33 @@ impl Orchestrator {
         app_config: &AppConfig,
         task_catalog: &TaskCatalog,
     ) -> RustvelloResult<Vec<InvocationId>> {
-        let routes = task_catalog.all_routing(app_config);
-        let tm = match self.backends.trigger_manager {
-            Some(ref tm) => tm,
-            None => return Ok(Vec::new()),
+        let Some(tm) = &self.backends.trigger_manager else {
+            return Ok(Vec::new());
         };
         // Fail closed on a mixed deployment before claiming anything.
-        let publication = self.publication()?;
+        self.publication()?;
 
         let _ = tm.evaluate_cron_conditions().await?;
         for execution in tm.evaluate_trigger_runs().await? {
             failpoints::boundary("trigger.claimed", execution.run_id.as_str()).await?;
         }
-
-        let mut created_ids = Vec::new();
-        for run in tm.pending_trigger_runs(PENDING_TRIGGER_RUN_BATCH).await? {
-            let Some(invocation_id) = run.planned_invocation_id.clone() else {
-                continue;
-            };
-            let Some((queue_name, priority)) = routes.get(&run.task_id) else {
-                // Another runner that registers the task publishes it.
-                tracing::debug!(
-                    trigger_run_id = %run.trigger_run_id,
-                    task_id = %run.task_id,
-                    "trigger run stays pending: task is not registered on this runner"
-                );
-                continue;
-            };
-            if self
-                .trigger_run_is_skipped(&run, &invocation_id, app_config, task_catalog)
-                .await?
-            {
-                tracing::info!(
-                    trigger_run_id = %run.trigger_run_id,
-                    task_id = %run.task_id,
-                    "trigger run skipped: the task is still running (skip_if_running)"
-                );
-                tm.skip_trigger_run(&run.trigger_run_id, SKIPPED_TASK_RUNNING)
-                    .await?;
-                continue;
-            }
-            let route = rustvello_core::publication::PublicationRoute {
-                queue: queue_name.clone(),
-                priority: *priority,
-            };
-            let rate = self.catalog_rate_request(
-                app_config,
-                task_catalog,
-                &run.task_id,
-                &json_value_to_serialized_args(&run.arguments),
-            )?;
-            self.publish_trigger_run(
-                &run,
-                &invocation_id,
-                runner_id,
-                route,
-                rate,
-                publication.as_ref(),
-            )
-            .await?;
-            failpoints::boundary("trigger.published", invocation_id.as_str()).await?;
-            tm.complete_trigger_run(&run.trigger_run_id, &invocation_id)
-                .await?;
-            failpoints::boundary("trigger.completed", invocation_id.as_str()).await?;
-            created_ids.push(invocation_id);
-        }
-
-        Ok(created_ids)
+        self.submit_claimed_runs(runner_id, app_config, task_catalog)
+            .await
     }
 
-    /// Whether a pending trigger run must publish nothing: its trigger has
-    /// `skip_if_running`, its invocation was not published by an earlier
-    /// attempt, and the task's concurrency check refuses the run's arguments.
-    /// A task without a concurrency limit counts as limited to one run.
-    async fn trigger_run_is_skipped(
+    /// Whether a pending run of a trigger with `skip_if_running` must publish nothing: its
+    /// invocation was not published by an earlier attempt, and as many runs as the limit of
+    /// the task allows are not over. A task without a limit counts as limited to one.
+    ///
+    /// Also those that wait in a queue count, because nobody knows when they start: while
+    /// all workers are busy, each firing would add one more.
+    pub(super) async fn trigger_run_is_skipped(
         &self,
         run: &TriggerRunRecord,
         invocation_id: &InvocationId,
         app_config: &AppConfig,
         task_catalog: &TaskCatalog,
     ) -> RustvelloResult<bool> {
-        let Some(tm) = &self.backends.trigger_manager else {
-            return Ok(false);
-        };
-        let Some(trigger) = tm.store().get_trigger(&run.trigger_id).await? else {
-            return Ok(false);
-        };
-        if !trigger.skip_if_running {
-            return Ok(false);
-        }
         match self
             .backends
             .invocation_control
@@ -388,26 +322,40 @@ impl Orchestrator {
         let Some(task) = task_catalog.get(&run.task_id) else {
             return Ok(false);
         };
-        let mut config = task_catalog.resolve_config(app_config, &run.task_id, task.config());
-        if config.concurrency_control == ConcurrencyControlType::Unlimited {
-            config.concurrency_control = ConcurrencyControlType::Task;
-            config.running_concurrency = Some(1);
-        }
+        let control = &self.backends.invocation_control;
+        let config = task_catalog.resolve_config(app_config, &run.task_id, task.config());
         let arguments = json_value_to_serialized_args(&run.arguments);
-        let cc_args = crate::task_config::concurrency_arguments(
-            config.concurrency_control,
-            &config.key_arguments,
-            &arguments,
-        );
-        Ok(!self
-            .backends
-            .invocation_control
-            .check_running_concurrency(&run.task_id, &config, cc_args.as_ref())
-            .await?)
+        let mode = config.concurrency_control;
+        let limit = match mode {
+            ConcurrencyControlType::Unlimited => 1,
+            _ => u64::from(config.running_concurrency.unwrap_or(1)),
+        };
+        let filter = match mode {
+            ConcurrencyControlType::Unlimited | ConcurrencyControlType::Task => {
+                RunFilter::of_task(run.task_id.clone())
+            }
+            _ => RunFilter::of_call(CallId::new(
+                run.task_id.clone(),
+                arguments.compute_args_id(),
+            )),
+        };
+        let open = ALL_STATUSES.iter().copied();
+        let open: Vec<_> = open.filter(|status| !status.is_terminal()).collect();
+        let filter = filter.with_statuses(&open);
+        if control.count_runs(&filter, limit).await?.number() >= limit {
+            return Ok(true);
+        }
+        // Another call may have the same key.
+        let key = match mode {
+            ConcurrencyControlType::Unlimited | ConcurrencyControlType::Task => return Ok(false),
+            mode => concurrency_arguments(mode, &config.key_arguments, &arguments),
+        };
+        let has_room = control.check_running_concurrency(&run.task_id, &config, key.as_ref());
+        Ok(!has_room.await?)
     }
 
     /// Publish one claimed trigger run; a no-op when an earlier attempt did.
-    async fn publish_trigger_run(
+    pub(super) async fn publish_trigger_run(
         &self,
         run: &TriggerRunRecord,
         invocation_id: &InvocationId,
@@ -486,14 +434,8 @@ impl Orchestrator {
             .upsert_invocation(&inv_dto, &call_dto)
             .await?;
         failpoints::boundary("trigger.fallback.stored", invocation_id.as_str()).await?;
-        let registered_history = self
-            .backends
-            .state_backend
-            .get_history(invocation_id)
-            .await?
-            .iter()
-            .any(|h| h.status_record.status == InvocationStatus::Registered);
-        if !registered_history {
+        // A process that died here before may have written it.
+        if !self.has_history(invocation_id).await? {
             let record = self
                 .backends
                 .invocation_control
@@ -511,94 +453,38 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Execute one atomic service check: coordination, trigger loop, recording.
+    /// One round of the atomic service for a runner with a loop of its own: the
+    /// triggers, a look after the store, and a record of both. `None`: another process
+    /// has the turn.
     pub async fn check_atomic_services(
         &self,
         runner_id: &RunnerId,
-        service_interval_minutes: f64,
-        spread_margin_minutes: f64,
-        runner_timeout_seconds: f64,
         app_config: &AppConfig,
         task_catalog: &TaskCatalog,
     ) -> RustvelloResult<Option<Vec<InvocationId>>> {
-        self.backends
-            .invocation_control
-            .register_heartbeat(runner_id, true)
-            .await?;
-
-        let active_runners = self
-            .backends
-            .invocation_control
-            .get_active_runners(runner_timeout_seconds as u64, Some(true))
-            .await?;
-
-        let now = Utc::now().timestamp() as f64
-            + Utc::now().timestamp_subsec_nanos() as f64 / 1_000_000_000.0;
-
-        if !can_run_atomic_service(
-            runner_id,
-            &active_runners,
-            now,
-            service_interval_minutes,
-            spread_margin_minutes,
-        ) {
-            return Ok(None);
-        }
-
-        let start = Utc::now();
-        let created_ids = self
-            .trigger_loop_iteration(runner_id, app_config, task_catalog)
-            .await?;
-        let end = Utc::now();
-
-        self.backends
-            .invocation_control
-            .record_atomic_service_execution(runner_id, start, end)
-            .await?;
-
-        Ok(Some(created_ids))
+        let control = &self.backends.invocation_control;
+        control.register_heartbeat(runner_id, true).await?;
+        let round = async {
+            let start = Utc::now();
+            let created_ids = self
+                .trigger_loop_iteration(runner_id, app_config, task_catalog)
+                .await;
+            // Also after an error of the triggers: a full store may be its reason.
+            self.care_for_store(runner_id).await;
+            let created_ids = created_ids?;
+            control
+                .record_atomic_service_execution(runner_id, start, Utc::now())
+                .await?;
+            Ok::<_, RustvelloError>(created_ids)
+        };
+        let every = atomic_service_round(app_config);
+        self.in_turn(Service::Triggers, task_catalog, runner_id, every, round)
+            .await
+            .transpose()
     }
 }
 
-fn can_run_atomic_service(
-    runner_id: &RunnerId,
-    active_runners: &[ActiveRunnerInfo],
-    current_time: f64,
-    service_interval_minutes: f64,
-    spread_margin_minutes: f64,
-) -> bool {
-    if active_runners.is_empty() {
-        return false;
-    }
-
-    let total_runners = active_runners.len();
-    if total_runners == 1 {
-        return true;
-    }
-
-    let runner_position = active_runners
-        .iter()
-        .position(|r| r.runner_id == *runner_id);
-    let runner_position = match runner_position {
-        Some(pos) => pos,
-        None => return false,
-    };
-
-    let service_interval = service_interval_minutes * 60.0;
-    let spread_margin = spread_margin_minutes * 60.0;
-    let time_slot_size = service_interval / total_runners as f64;
-
-    let start_time = runner_position as f64 * time_slot_size;
-    let mut end_time = start_time + time_slot_size - spread_margin;
-    if end_time <= start_time {
-        end_time = start_time + (time_slot_size / 2.0);
-    }
-
-    let time_in_cycle = current_time % service_interval;
-    start_time <= time_in_cycle && time_in_cycle < end_time
-}
-
-fn json_value_to_serialized_args(value: &serde_json::Value) -> SerializedArguments {
+pub(super) fn json_value_to_serialized_args(value: &serde_json::Value) -> SerializedArguments {
     let mut args = SerializedArguments::new();
     if let serde_json::Value::Object(map) = value {
         for (k, v) in map {
@@ -607,4 +493,163 @@ fn json_value_to_serialized_args(value: &serde_json::Value) -> SerializedArgumen
         }
     }
     args
+}
+
+#[cfg(all(test, feature = "mem"))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use rustvello_core::broker::DEFAULT_QUEUE;
+    use rustvello_core::page::{
+        EventCursor, EventFilter, Page, TriggerRunCursor, TriggerRunFilter,
+    };
+    use rustvello_core::publication::PublicationRoute;
+    use rustvello_core::trigger::TriggerStore;
+    use rustvello_mem::broker::MemBroker;
+    use rustvello_mem::orchestrator::MemOrchestrator;
+    use rustvello_mem::state_backend::MemStateBackend;
+    use rustvello_mem::trigger::MemTriggerStore;
+    use rustvello_proto::trigger::{
+        ConditionId, EventRecord, TriggerCondition, TriggerDefinitionDTO, TriggerDefinitionId,
+        TriggerLogic, TriggerRunId, ValidCondition,
+    };
+    use rustvello_test_suite::whole::{WholeControl, WholeState};
+
+    use super::super::test_store::{forward, stores, Calls};
+    use super::*;
+
+    /// The memory store, and how far it was told to forget the used conditions.
+    #[derive(Default)]
+    struct TestTriggers {
+        mem: MemTriggerStore,
+        calls: Calls,
+        forgotten: Mutex<Vec<DateTime<Utc>>>,
+    }
+
+    forward!(TriggerStore for TestTriggers {
+        register_condition(condition: [&TriggerCondition]) -> [ConditionId];
+        get_condition(id: [&ConditionId]) -> [Option<TriggerCondition>];
+        get_conditions_for_task(task_id: [&TaskId]) -> [Vec<(ConditionId, TriggerCondition)>];
+        get_cron_conditions() -> [Vec<(ConditionId, TriggerCondition)>];
+        get_event_conditions(event_code: [&str]) -> [Vec<(ConditionId, TriggerCondition)>];
+        register_trigger(trigger: [&TriggerDefinitionDTO]) -> [()];
+        get_trigger(id: [&TriggerDefinitionId]) -> [Option<TriggerDefinitionDTO>];
+        get_triggers_for_condition(id: [&ConditionId]) -> [Vec<TriggerDefinitionDTO>];
+        remove_triggers_for_task(task_id: [&TaskId]) -> [u32];
+        record_valid_condition(valid: [&ValidCondition]) -> [()];
+        satisfied_conditions(after: [Option<&ConditionId>], size: [PageSize]) -> [Page<ConditionId, ConditionId>];
+        valid_conditions(condition: [&ConditionId], after: [Option<&str>], size: [PageSize]) -> [Page<ValidCondition, String>];
+        clear_valid_conditions(ids: [&[String]]) -> [()];
+        note_report(note: [&ReportNote]) -> [()];
+        clear_report(note_id: [&str]) -> [()];
+        open_reports(noted_before: [DateTime<Utc>], skip: [usize], limit: [usize]) -> [Vec<ReportNote>];
+        get_last_cron_execution(id: [&ConditionId]) -> [Option<DateTime<Utc>>];
+        store_cron_execution(id: [&ConditionId], time: [DateTime<Utc>], expected_last: [Option<DateTime<Utc>>]) -> [bool];
+        claim_trigger_run(run_id: [&TriggerRunId]) -> [bool];
+        store_event(event: [&EventRecord]) -> [()];
+        get_event(event_id: [&str]) -> [Option<EventRecord>];
+        list_events(filter: [&EventFilter], after: [Option<&EventCursor>], size: [PageSize]) -> [Page<EventRecord, EventCursor>];
+        store_trigger_run(run: [&TriggerRunRecord]) -> [()];
+        get_trigger_run(run_id: [&TriggerRunId]) -> [Option<TriggerRunRecord>];
+        list_trigger_runs(filter: [&TriggerRunFilter], after: [Option<&TriggerRunCursor>], size: [PageSize]) -> [Page<TriggerRunRecord, TriggerRunCursor>];
+        forget_events(before: [DateTime<Utc>], limit: [usize]) -> [usize];
+        pending_trigger_runs(after: [Option<&TriggerRunCursor>], size: [PageSize]) -> [Page<TriggerRunRecord, TriggerRunCursor>];
+        purge() -> [()];
+    } {
+        async fn forget_consumed_conditions(
+            &self,
+            consumed_before: DateTime<Utc>,
+        ) -> RustvelloResult<u64> {
+            self.forgotten.lock().unwrap().push(consumed_before);
+            self.mem.forget_consumed_conditions(consumed_before).await
+        }
+    });
+
+    /// Fails if a note that can never be settled keeps all used conditions for ever, or if
+    /// those go that it may still repeat.
+    #[tokio::test]
+    async fn a_note_that_always_fails_holds_back_only_what_it_may_repeat() {
+        let stores = stores(false);
+        let triggers = Arc::new(TestTriggers::default());
+        let orchestrator = Orchestrator::for_runner(
+            Arc::clone(&stores.control) as _,
+            Arc::clone(&stores.state) as _,
+            Arc::clone(&stores.broker) as _,
+            Some(TriggerManager::new(Arc::clone(&triggers) as _)),
+            None,
+            0.0,
+        );
+        let now = Utc::now();
+        // Noted so long ago, and the age of the conditions that are forgotten then.
+        for (noted, kept) in [
+            (Duration::days(30), Duration::days(30) + Duration::hours(1)),
+            (Duration::hours(2), Duration::days(7)),
+        ] {
+            let id = InvocationId::new();
+            let unreadable = &stores.control.unreadable;
+            unreadable.lock().unwrap().insert(id.clone());
+            let note = ReportNote {
+                note_id: id.to_string(),
+                invocation_id: id,
+                runner_id: RunnerId::new(),
+                status: InvocationStatus::Success,
+                reports: Vec::new(),
+                noted_at: now - noted,
+            };
+            triggers.mem.note_report(&note).await.unwrap();
+            orchestrator.sweep_trigger_reports().await.unwrap();
+            let before = triggers.forgotten.lock().unwrap().pop().unwrap();
+            let age = now - before;
+            assert!((age - kept).num_seconds().abs() < 60, "{age} for {noted}");
+            triggers.mem.clear_report(&note.note_id).await.unwrap();
+        }
+    }
+
+    /// A process that dies half-way leaves the run to the next one, which does all the
+    /// writes again.
+    #[tokio::test]
+    async fn a_run_published_twice_is_registered_once_in_its_history() {
+        let control = Arc::new(MemOrchestrator::new());
+        let state = Arc::new(MemStateBackend::new());
+        let broker = Arc::new(MemBroker::new());
+        let orchestrator = Orchestrator::for_runner(
+            Arc::clone(&control) as _,
+            Arc::clone(&state) as _,
+            broker,
+            None,
+            None,
+            0.0,
+        );
+        let id = InvocationId::new();
+        let run = TriggerRunRecord {
+            trigger_run_id: TriggerRunId::from("run"),
+            trigger_id: TriggerDefinitionId::from("trigger"),
+            task_id: TaskId::new("tests", "task"),
+            logic: TriggerLogic::Or,
+            arguments: serde_json::json!({ "x": 1 }),
+            participants: Vec::new(),
+            claimed_at: Utc::now(),
+            executed_at: None,
+            planned_invocation_id: Some(id.clone()),
+            triggered_invocation_id: None,
+            atomic_service_run_id: None,
+            atomic_service_runner_id: None,
+            skipped_reason: None,
+        };
+        for _ in 0..2 {
+            let route = PublicationRoute {
+                queue: DEFAULT_QUEUE.to_owned(),
+                priority: 0.0,
+            };
+            orchestrator
+                .publish_trigger_run(&run, &id, &RunnerId::new(), route, None, None)
+                .await
+                .unwrap();
+        }
+        let history = state.get_history(&id).await.unwrap();
+        let statuses: Vec<_> = history.iter().map(|h| h.status_record.status).collect();
+        assert_eq!(statuses, [InvocationStatus::Registered]);
+        assert_eq!(control.count_invocations(None, None).await.unwrap(), 1);
+    }
 }

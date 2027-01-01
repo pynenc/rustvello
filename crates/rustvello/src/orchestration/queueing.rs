@@ -135,15 +135,19 @@ impl Orchestrator {
                 .await?
                 .into_iter()
                 .collect();
-            for intent in page {
-                let id = &intent.invocation_id;
-                match self
-                    .queue_again(&store, &intent, statuses.get(id).copied())
-                    .await
-                {
+            let again = self
+                .at_once
+                .each(&page, |intent| {
+                    let status = statuses.get(&intent.invocation_id).copied();
+                    self.queue_again(&store, intent, status)
+                })
+                .await;
+            for (intent, again) in page.iter().zip(again) {
+                match again {
                     Ok(true) => queued += 1,
                     Ok(false) => {}
                     Err(error) => {
+                        let id = &intent.invocation_id;
                         tracing::warn!(invocation_id = %id, %error, "noted run not queued; the next pass repeats it");
                     }
                 }

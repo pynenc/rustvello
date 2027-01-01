@@ -5,18 +5,23 @@
 //! so a wrong queue, a delay and a lease count for them as for any other run. A
 //! broker that cannot pick one entry has them taken by their id, and only while no
 //! worker has started them.
+//!
+//! A store that has its queue at hand picks the next run itself, waited for or not, and
+//! hands out the run with it
+//! ([`Broker::next_delivery`](rustvello_core::broker::Broker::next_delivery)): one call
+//! in place of six.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use rustvello_core::broker::{Delivery, MAX_WAITED_IDS};
+use rustvello_core::broker::{DeliveredRun, Delivery, MAX_WAITED_IDS};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::failpoints;
 use rustvello_core::orchestrator::{claim_refused, require_not_started, PLACE_GRACE};
 use rustvello_core::rate::RateRequest;
-use rustvello_proto::call::SerializedArguments;
+use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::config::{AppConfig, QueueSelectionStrategy, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
 use rustvello_proto::invocation::InvocationDTO;
@@ -46,6 +51,8 @@ pub(crate) struct Candidate {
     pub skips_queue: bool,
     /// The queue entry it was delivered as, on backends that tell.
     pub entry: Option<i64>,
+    /// The run itself, if its queue handed it out too.
+    pub run: Option<Box<DeliveredRun>>,
     /// It may only be taken while no worker has started it. Set for one that
     /// skips its queue, and for a queue entry seen before its first start:
     /// neither may start a retry, which has an entry of its own.
@@ -109,33 +116,45 @@ impl Orchestrator {
         task_catalog: &TaskCatalog,
         runner_language: TaskLanguage,
     ) -> RustvelloResult<Option<Candidate>> {
-        if let Some(candidate) = self
-            .claim_waited_by_any(config, task_catalog, runner_language)
-            .await?
-        {
-            return Ok(Some(candidate));
-        }
-
-        for _ in 0..MAX_CC_RETRIES {
-            let mut delivery = None;
-            for queue_name in queue_names_for_retrieval(config) {
-                delivery = self
-                    .backends
-                    .broker
-                    .deliver_for_language_from_queue(runner_language, &queue_name)
-                    .await?;
-                if delivery.is_some() {
-                    break;
-                }
+        if !self.backends.broker.picks_next() {
+            let waited = self
+                .claim_waited_by_any(config, task_catalog, runner_language)
+                .await?;
+            if waited.is_some() {
+                return Ok(waited);
             }
-            let Some(delivery) = delivery else {
+        }
+        for _ in 0..MAX_CC_RETRIES {
+            let Some(delivery) = self.next_delivery(config, runner_language).await? else {
                 return Ok(None);
             };
             if let Some(candidate) = self.admit_delivery(config, task_catalog, delivery).await? {
                 return Ok(Some(candidate));
             }
         }
+        Ok(None)
+    }
 
+    /// The next entry of the queues: in one call if the broker picks it, else one
+    /// queue after the other.
+    async fn next_delivery(
+        &self,
+        config: &AppConfig,
+        runner_language: TaskLanguage,
+    ) -> RustvelloResult<Option<Delivery>> {
+        let broker = &self.backends.broker;
+        let queues = queue_names_for_retrieval(config);
+        if broker.picks_next() {
+            return broker.next_delivery(runner_language, &queues).await;
+        }
+        for queue in &queues {
+            let delivery = broker
+                .deliver_for_language_from_queue(runner_language, queue)
+                .await?;
+            if delivery.is_some() {
+                return Ok(delivery);
+            }
+        }
         Ok(None)
     }
 
@@ -301,7 +320,7 @@ impl Orchestrator {
                 }
             }
             if let Admission::Admitted(admitted) = self
-                .admit_invocation(config, task_catalog, &invocation)
+                .admit_invocation(config, task_catalog, &invocation, None)
                 .await?
             {
                 tracing::debug!(%invocation_id, "prioritizing invocation with waiters");
@@ -309,6 +328,7 @@ impl Orchestrator {
                     invocation_id,
                     skips_queue: true,
                     entry: None,
+                    run: None,
                     not_started: true,
                     place: admitted.place,
                     rate: admitted.rate,
@@ -326,16 +346,30 @@ impl Orchestrator {
         task_catalog: &TaskCatalog,
         delivery: Delivery,
     ) -> RustvelloResult<Option<Candidate>> {
-        let (invocation_id, entry) = (delivery.invocation_id, delivery.entry);
+        let Delivery {
+            invocation_id,
+            entry,
+            run,
+            ..
+        } = delivery;
         failpoints::boundary("take.delivered", invocation_id.as_str()).await?;
         // In a transaction the claim itself refuses, by the entry, a retry that is
         // not due.
         let by_entry = entry.is_some() && self.publication()?.is_some();
         let not_started = !by_entry && self.is_not_started(&invocation_id).await?;
-        let Admission::Admitted(admitted) = self
-            .admit_candidate(config, task_catalog, &invocation_id)
-            .await?
-        else {
+        let admission = match run.as_deref() {
+            Some(DeliveredRun {
+                invocation, call, ..
+            }) => {
+                self.admit_invocation(config, task_catalog, invocation, Some(call))
+                    .await?
+            }
+            None => {
+                self.admit_candidate(config, task_catalog, &invocation_id)
+                    .await?
+            }
+        };
+        let Admission::Admitted(admitted) = admission else {
             failpoints::boundary("take.refused", invocation_id.as_str()).await?;
             self.settle(&invocation_id, entry).await;
             return Ok(None);
@@ -344,6 +378,7 @@ impl Orchestrator {
             invocation_id,
             skips_queue: false,
             entry,
+            run,
             not_started,
             place: admitted.place,
             rate: admitted.rate,
@@ -377,18 +412,20 @@ impl Orchestrator {
             .await
         {
             Ok(invocation) => {
-                self.admit_invocation(app_config, task_catalog, &invocation)
+                self.admit_invocation(app_config, task_catalog, &invocation, None)
                     .await
             }
             Err(_) => Ok(Admission::Admitted(Admitted::default())),
         }
     }
 
+    /// `call` is read when it is not given and the limits need it.
     async fn admit_invocation(
         &self,
         app_config: &AppConfig,
         task_catalog: &TaskCatalog,
         invocation: &InvocationDTO,
+        call: Option<&CallDTO>,
     ) -> RustvelloResult<Admission> {
         let invocation_id = &invocation.invocation_id;
         let task = match task_catalog.get(&invocation.task_id) {
@@ -414,7 +451,11 @@ impl Orchestrator {
             }
         }
 
-        let arguments = if needs_place || rate::needs_arguments(&config) {
+        let arguments = if !needs_place && !rate::needs_arguments(&config) {
+            SerializedArguments::new()
+        } else if let Some(call) = call {
+            call.serialized_arguments.clone()
+        } else {
             match self
                 .backends
                 .state_backend
@@ -425,8 +466,6 @@ impl Orchestrator {
                 Err(error) if config.rate_limit.is_some() => return Err(error),
                 Err(_) => return Ok(Admission::Admitted(Admitted::default())),
             }
-        } else {
-            SerializedArguments::new()
         };
         let rate = self
             .rate_request(&invocation.task_id, &config, app_config.into(), &arguments)?
@@ -486,7 +525,7 @@ impl Orchestrator {
         let Some(place) = candidate
             .place
             .as_deref()
-            .filter(|place| place.asked_at.elapsed() >= PLACE_GRACE)
+            .filter(|place| place.asked_at.elapsed() >= failpoints::grace(PLACE_GRACE))
         else {
             return Ok(());
         };
@@ -522,7 +561,7 @@ impl Orchestrator {
 }
 
 /// The queues this worker takes work from.
-fn served_queues(config: &AppConfig) -> &[String] {
+pub(crate) fn served_queues(config: &AppConfig) -> &[String] {
     if config.runner_queues.is_empty() {
         &config.broker_queues
     } else {

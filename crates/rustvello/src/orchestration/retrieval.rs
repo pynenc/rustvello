@@ -217,6 +217,7 @@ impl Orchestrator {
                 invocation_id: inv_id.clone(),
                 skips_queue: false,
                 entry: None,
+                run: None,
                 not_started,
                 place: None,
                 rate,

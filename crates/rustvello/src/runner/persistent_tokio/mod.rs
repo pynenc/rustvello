@@ -22,10 +22,15 @@ use tracing::Instrument;
 
 use super::control_plane::{RunnerControlPlane, WorkerStates};
 use super::executor::{SubprocessExecutor, SubprocessSpec, TaskExecutor, TokioExecutor};
+use super::lookout::Lookout;
 use crate::task_catalog::TaskCatalog;
 
 mod execution;
+mod gauges;
 mod worker;
+
+#[cfg(all(test, feature = "mem"))]
+mod cost_tests;
 
 /// A persistent worker pool runner using tokio tasks.
 ///
@@ -65,6 +70,7 @@ pub struct PersistentTokioRunner {
     /// Per-worker state: maps worker RunnerId → WorkerState.
     pub(crate) worker_states: WorkerStates,
     lent_slots: Arc<AtomicUsize>,
+    lookout: Arc<Lookout>,
     pub(crate) idle_sleep_ms: u64,
     pub(crate) num_workers: usize,
 }
@@ -80,6 +86,7 @@ impl Clone for PersistentTokioRunner {
             emitter: Arc::clone(&self.emitter),
             worker_states: Arc::clone(&self.worker_states),
             lent_slots: Arc::clone(&self.lent_slots),
+            lookout: Arc::clone(&self.lookout),
             idle_sleep_ms: self.idle_sleep_ms,
             num_workers: self.num_workers,
         }
@@ -178,7 +185,8 @@ impl PersistentTokioRunner {
             emitter: Arc::new(NoopEmitter),
             worker_states: WorkerStates::default(),
             lent_slots: Arc::default(),
-            idle_sleep_ms: 100,
+            lookout: Arc::default(),
+            idle_sleep_ms: 50,
             num_workers,
         }
     }
@@ -206,6 +214,16 @@ impl PersistentTokioRunner {
 
     pub fn with_idle_sleep(mut self, ms: u64) -> Self {
         self.idle_sleep_ms = ms;
+        self
+    }
+
+    /// For tests of dead workers, whose times are whole seconds otherwise: send the
+    /// heartbeats, and look for lost runs, every `beat`. The runner then also starts
+    /// with a `runner_dead_after_seconds` shorter than two heartbeats of the
+    /// configuration; the test has to keep `beat` well below it.
+    #[doc(hidden)]
+    pub fn with_test_beat(mut self, beat: std::time::Duration) -> Self {
+        self.control_plane.set_test_beat(beat);
         self
     }
 

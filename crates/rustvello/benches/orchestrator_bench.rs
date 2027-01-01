@@ -1,9 +1,10 @@
 use criterion::{criterion_group, criterion_main, Criterion};
-use rustvello_core::orchestrator::{OrchestratorQuery, OrchestratorStatus};
+use rustvello_core::orchestrator::OrchestratorStatus;
 use rustvello_mem::orchestrator::MemOrchestrator;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{RunnerId, TaskId};
 use rustvello_proto::status::InvocationStatus;
+use rustvello_test_suite::whole::WholeControl;
 
 fn make_call(task_module: &str, task_name: &str) -> CallDTO {
     let task_id = TaskId::new(task_module, task_name);

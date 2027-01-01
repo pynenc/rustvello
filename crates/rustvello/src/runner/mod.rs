@@ -19,12 +19,15 @@ mod control_plane;
 mod dispatcher;
 mod executor;
 pub(crate) mod executor_common;
-mod failure_log;
+pub(crate) mod failure_log;
 mod lending;
+mod lookout;
 mod persistent_tokio;
 #[cfg(feature = "rayon")]
 mod rayon_runner;
 pub(crate) mod retry_policy;
+mod stopping;
+mod timers;
 
 pub use bounded::ShutdownOutcome;
 pub use executor::SubprocessSpec;

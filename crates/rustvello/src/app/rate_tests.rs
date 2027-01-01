@@ -23,6 +23,7 @@ use rustvello_proto::config::{AppConfig, PayloadConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
 use rustvello_proto::rate::RateLimitBy;
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
+use rustvello_test_suite::whole::WholeState;
 
 use super::RustvelloApp;
 use crate::orchestration::Candidate;

@@ -22,6 +22,28 @@ use crate::task_catalog::TaskCatalog;
 
 use super::Orchestrator;
 
+/// A block of calls ends before its arguments are together larger than this: a store
+/// takes a block in one message, and no message may be of any size (64 MiB for Celler).
+const MAX_BLOCK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How many of the first `sizes` go into one block: at most [`MAX_SUBMIT_BLOCK`] calls
+/// and [`MAX_BLOCK_BYTES`], and never none.
+fn block_len(sizes: impl Iterator<Item = u64>) -> usize {
+    let mut bytes = 0u64;
+    let fitting = sizes.take(MAX_SUBMIT_BLOCK).take_while(|size| {
+        bytes = bytes.saturating_add(*size);
+        bytes <= MAX_BLOCK_BYTES
+    });
+    fitting.count().max(1)
+}
+
+fn arguments_size(call: &CallDTO) -> u64 {
+    let arguments = call.serialized_arguments.0.iter();
+    arguments
+        .map(|(name, value)| name.len() as u64 + value.size())
+        .sum()
+}
+
 /// What one submission writes, and who submits it.
 struct PreparedSubmission {
     records: SubmissionPublication,
@@ -137,9 +159,8 @@ impl Orchestrator {
         Ok(invocation_id)
     }
 
-    /// Submit many calls, in order. Each block of up to
-    /// [`MAX_SUBMIT_BLOCK`] calls is one transaction where the backend
-    /// supports it; other backends submit one call after another.
+    /// Submit many calls, in order. Each block (see [`block_len`]) is one transaction
+    /// where the backend supports it; other backends submit one call after another.
     pub(crate) async fn submit_many(
         &self,
         app_config: &AppConfig,
@@ -149,9 +170,10 @@ impl Orchestrator {
     ) -> RustvelloResult<Vec<InvocationId>> {
         let total = calls.len();
         let mut submitted = Vec::with_capacity(total);
-        let mut calls = calls.into_iter().peekable();
-        while calls.peek().is_some() {
-            let block: Vec<CallDTO> = calls.by_ref().take(MAX_SUBMIT_BLOCK).collect();
+        let mut calls = calls.into_iter();
+        while !calls.as_slice().is_empty() {
+            let len = block_len(calls.as_slice().iter().map(arguments_size));
+            let block: Vec<CallDTO> = calls.by_ref().take(len).collect();
             let ids = self
                 .submit_block(
                     app_config,
@@ -493,5 +515,41 @@ impl Orchestrator {
             .await?;
         self.stored_runner_cache.lock().await.insert(runner_id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sizes of the blocks that calls of these `sizes` are cut into.
+    fn blocks(mut sizes: &[u64]) -> Vec<usize> {
+        let mut blocks = Vec::new();
+        while !sizes.is_empty() {
+            let len = block_len(sizes.iter().copied());
+            blocks.push(len);
+            sizes = &sizes[len..];
+        }
+        blocks
+    }
+
+    #[test]
+    fn a_block_ends_at_its_number_of_calls_and_at_its_bytes() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(blocks(&[10; 1_201]), [500, 500, 201]);
+        // 16 MiB fit exactly; one byte more does not.
+        assert_eq!(blocks(&[MIB; 40]), [16, 16, 8]);
+        assert_eq!(blocks(&[8 * MIB, 8 * MIB + 1, 1]), [1, 2]);
+        // A call larger than a whole block goes alone and stops nothing.
+        assert_eq!(blocks(&[1, 90 * MIB, 1, 1]), [1, 1, 2]);
+        assert_eq!(blocks(&[u64::MAX, u64::MAX]), [1, 1]);
+    }
+
+    #[test]
+    fn names_and_values_of_arguments_count() {
+        let arguments = [("ab".to_owned(), "123".to_owned())];
+        let arguments = rustvello_proto::call::SerializedArguments::from_inline(arguments);
+        let call = CallDTO::new(TaskId::new("tests", "size"), arguments);
+        assert_eq!(arguments_size(&call), 5);
     }
 }

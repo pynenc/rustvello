@@ -131,8 +131,9 @@ impl RustvelloBuilder {
     /// Use a RabbitMQ broker with the given AMQP URI and queue prefix.
     ///
     /// Only sets the queue. The statuses, results and triggers go to MongoDB
-    /// (`.mongodb()` or `.mongo3()`), or stay in memory. The other databases keep
-    /// the queue and the status in one transaction, so they need their own queue.
+    /// (`.mongodb()` or `.mongo3()`) or Celler (`.celler()`), or stay in memory.
+    /// The other databases keep the queue and the status in one transaction, so
+    /// they need their own queue.
     ///
     /// The connection is established during [`build()`](Self::build), not here.
     ///
@@ -257,6 +258,81 @@ impl RustvelloBuilder {
             uri: uri.to_string(),
             db_name: db_name.to_string(),
             app_id: app_id.to_string(),
+        });
+        self
+    }
+
+    /// Use Celler, the store of Rustvello itself, for all parts. It is new and
+    /// not yet used in production.
+    ///
+    /// `url` says where the store is:
+    ///
+    /// - `memory:` in the memory of this process, gone when it ends;
+    /// - `file:<folder>`, or a path: in a folder. One process holds it at a time;
+    /// - `auto:<folder>`: in a folder, for all processes of this machine. The first
+    ///   one starts a keeper process, which ends when nobody uses it any more. See
+    ///   `rustvello::celler::auto` for the program that it needs;
+    /// - `auto:<folder>?join=host:port,host:port,..`: the same for several machines
+    ///   (experimental);
+    /// - `celler://[secret@]host:port[,host:port]`: in keeper processes
+    ///   (`rustvello celler serve`), which any number of processes can use.
+    ///
+    /// The store is opened during [`build()`](Self::build), not here.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use rustvello::prelude::*;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let app = Rustvello::builder()
+    ///     .celler("./tasks.celler", "my_app")
+    ///     .build().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "celler")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "celler")))]
+    pub fn celler(self, url: &str, app_id: &str) -> Self {
+        self.celler_with_options(url, app_id, rustvello_celler::OpenOptions::default())
+    }
+
+    /// Celler with its budgets, times and the secret of its keepers.
+    #[cfg(feature = "celler")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "celler")))]
+    pub fn celler_with_options(
+        mut self,
+        url: &str,
+        app_id: &str,
+        options: rustvello_celler::OpenOptions,
+    ) -> Self {
+        let config = super::CellerConfig {
+            url: url.to_string(),
+            app_id: app_id.to_string(),
+            options,
+        };
+        self.backend_preset = Some(super::BackendPreset::Celler(Box::new(config)));
+        self
+    }
+
+    /// Use Celler for the queue only, next to `.mongodb()`, `.mongo3()` or the
+    /// memory backends. The other databases keep the queue and the status in one
+    /// transaction, so they need their own queue.
+    ///
+    /// The other way round, with the queue elsewhere and the rest in Celler, is
+    /// `.celler(..)` with `.rabbitmq(..)` or with any `.broker(..)`.
+    #[cfg(feature = "celler")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "celler")))]
+    pub fn celler_broker(
+        mut self,
+        url: &str,
+        app_id: &str,
+        options: rustvello_celler::OpenOptions,
+    ) -> Self {
+        self.celler_broker_config = Some(super::CellerConfig {
+            url: url.to_string(),
+            app_id: app_id.to_string(),
+            options,
         });
         self
     }
