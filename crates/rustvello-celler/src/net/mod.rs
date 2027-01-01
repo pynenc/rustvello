@@ -17,6 +17,7 @@ mod chance;
 mod client;
 pub(crate) mod conn;
 pub(crate) mod errors;
+pub(crate) mod handed;
 mod room;
 pub(crate) mod secret;
 pub(crate) mod server;

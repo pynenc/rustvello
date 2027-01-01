@@ -443,8 +443,9 @@ result.
 | Only one keeper is left               | -                                                                            | Submits wait until a second one has a copy (`ONE COPY`); the client asks again by itself |
 | The referee cannot be read            | -                                                                            | Work goes on; a keeper that is lost meanwhile stops it                                   |
 
-A worker that dies with a run in its hands before it began it: the run is offered again after 60
-seconds. When only the connection broke before the run arrived, it is offered again at once.
+A worker that dies with a run in its hands before it began it: the keeper sees that the connection
+ended and offers the run again at once. When a whole machine or its network goes away without a
+word, that takes 6 seconds, and 60 when the writer is lost in the same moment.
 
 A task can run twice, as on every backend: make its effects [idempotent](idempotency.md).
 What the tests prove, and what is only best effort so far, is in the

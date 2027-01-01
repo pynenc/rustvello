@@ -107,7 +107,7 @@ impl Bench {
     fn look(&self, near: bool) -> oneshot::Receiver<RustvelloResult<Reply<Vec<u8>>>> {
         let call = to_wire(&Look { key: 1 }).unwrap();
         let (job, answer) = Entry::of::<Look>()
-            .start(Some("app".into()), None, None, &call)
+            .start(Some("app".into()), None, None, None, &call)
             .unwrap();
         self.send(job, near);
         answer
@@ -207,7 +207,7 @@ async fn calls_that_nobody_waits_for_are_not_decided_but_a_change_is_made() {
     // Its caller hears that it never ran, and asks again.
     let call = to_wire(&keep(3)).unwrap();
     let (late, answer) = Entry::of::<Keep>()
-        .start(app, None, Some(Duration::ZERO), &call)
+        .start(app, None, Some(Duration::ZERO), None, &call)
         .unwrap();
     bench.send(late, false);
 

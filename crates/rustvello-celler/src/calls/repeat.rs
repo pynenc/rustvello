@@ -199,6 +199,7 @@ mod tests {
                 Some(Arc::from("app")),
                 Some(request),
                 None,
+                None,
                 &to_wire(call).unwrap(),
             )
             .unwrap();

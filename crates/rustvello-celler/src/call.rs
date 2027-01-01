@@ -16,6 +16,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::body::Files;
 use crate::calls::broker::GiveBack;
+use crate::net::handed::Hand;
 use crate::state::{App, State};
 use crate::tx::Tx;
 
@@ -281,15 +282,18 @@ struct Answer<A> {
     to: oneshot::Sender<Answered<A>>,
     /// See [`Tx::if_unheard`].
     unheard: Option<GiveBack>,
+    /// Of the connection that it goes to.
+    hand: Option<Hand>,
 }
 
 impl<A> Answer<A> {
-    fn new() -> (Self, oneshot::Receiver<Answered<A>>) {
+    fn new(hand: Option<Hand>) -> (Self, oneshot::Receiver<Answered<A>>) {
         let (to, answer) = oneshot::channel();
         let new = Self {
             reply: None,
             to,
             unheard: None,
+            hand,
         };
         (new, answer)
     }
@@ -298,6 +302,9 @@ impl<A> Answer<A> {
     fn decided(&mut self, reply: Answered<A>, tx: &mut Tx<'_>) -> bool {
         let good = reply.is_ok();
         self.unheard = tx.take_unheard().filter(|_| good);
+        if let (Some(run), Some(hand)) = (tx.take_taken(), &self.hand) {
+            hand.forgets(&run);
+        }
         self.reply = Some(reply);
         good
     }
@@ -318,11 +325,21 @@ impl<A> Answer<A> {
                 message: format!("{name} was never decided"),
             })
         });
-        if self.to.send(reply).is_ok() {
+        let (Some(back), hand) = (self.unheard, self.hand) else {
+            // Whether somebody hears it or not.
+            let _ = self.to.send(reply);
+            return None;
+        };
+        let is_open = hand
+            .as_ref()
+            .is_none_or(|hand| hand.gives(app.clone(), back.clone()));
+        if is_open && self.to.send(reply).is_ok() {
             return None;
         }
-        let (back, _) = Local::new(app, self.unheard?);
-        Some(back)
+        if let Some(hand) = hand {
+            hand.forgets(&back.run);
+        }
+        Some(Local::new(app, back).0)
     }
 }
 
@@ -366,7 +383,7 @@ impl<C: Call> Local<C> {
         app: Option<Arc<str>>,
         call: C,
     ) -> (Box<Self>, oneshot::Receiver<Answered<C::Answer>>) {
-        let (answer, to) = Answer::new();
+        let (answer, to) = Answer::new(None);
         (Box::new(Self { app, call, answer }), to)
     }
 }
@@ -536,8 +553,13 @@ pub struct Entry {
     start: StartFn,
 }
 
-type StartFn =
-    fn(Option<Arc<str>>, Option<RequestId>, Option<Duration>, &[u8]) -> RustvelloResult<Started>;
+type StartFn = fn(
+    Option<Arc<str>>,
+    Option<RequestId>,
+    Option<Duration>,
+    Option<Hand>,
+    &[u8],
+) -> RustvelloResult<Started>;
 
 pub type Started = (Box<dyn Job>, oneshot::Receiver<Answered<Vec<u8>>>);
 
@@ -550,15 +572,16 @@ impl Entry {
         }
     }
 
-    /// `left`: the time after which the caller gives up.
-    pub fn start(
+    /// `left`: the time after which the caller gives up. `hand`: of its connection.
+    pub(crate) fn start(
         &self,
         app: Option<Arc<str>>,
         request: Option<RequestId>,
         left: Option<Duration>,
+        hand: Option<Hand>,
         call: &[u8],
     ) -> RustvelloResult<Started> {
-        (self.start)(app, request, left, call)
+        (self.start)(app, request, left, hand, call)
     }
 }
 
@@ -566,10 +589,11 @@ fn start<C: Call>(
     app: Option<Arc<str>>,
     request: Option<RequestId>,
     left: Option<Duration>,
+    hand: Option<Hand>,
     call: &[u8],
 ) -> RustvelloResult<Started> {
     let call: C = from_wire(call)?;
-    let (answer, to) = Answer::new();
+    let (answer, to) = Answer::new(hand);
     let job = Wire {
         app,
         call,

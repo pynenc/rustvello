@@ -400,11 +400,12 @@ fn wake_parked(call: &WakeParked, tx: &mut Tx<'_>) -> RustvelloResult<Woken> {
 /// Whether a worker may take the run. With a delivery, a retry only while its
 /// entry is still queued: a later retry has its own entry and its own delay.
 fn check_claim(
-    tx: &Tx<'_>,
+    tx: &mut Tx<'_>,
     run: &InvocationId,
     old: &Stat,
     delivery: Option<i64>,
 ) -> RustvelloResult<()> {
+    tx.takes(run);
     let status = old.status.status();
     let Some(delivery) = delivery else {
         return require_not_started(run, status);

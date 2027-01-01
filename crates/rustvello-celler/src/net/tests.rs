@@ -1,6 +1,7 @@
 //! A keeper, a client, and a bad connection between them.
 
 mod crowd;
+mod handed;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;

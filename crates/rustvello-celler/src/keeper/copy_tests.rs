@@ -10,7 +10,7 @@ use bytes::Bytes;
 use rustvello_celler_log::folder::Kind as FileKind;
 use rustvello_celler_log::sim::SimDisk;
 use rustvello_celler_log::{seeds, Folder, Options};
-use rustvello_core::error::RustvelloResult;
+use rustvello_core::error::{RustvelloError, RustvelloResult};
 
 use super::copy::{copy_store, get_files, look_at_folder, CopyProgress, Direct};
 use super::decider::Back;
@@ -167,20 +167,25 @@ async fn a_copy_that_says_it_is_whole_is_whole_after_a_power_cut() {
     }
 }
 
-/// Fails if a copy begins anew when its connection breaks, or does not say why it broke.
+/// Fails if a copy begins anew when its connection breaks, also when the other keeper does
+/// not answer for a moment after that, or if it does not say why it broke.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_goes_on_with_another_connection_and_the_files_that_it_lacks() {
     // More than are on their way at the same time: some have come when it breaks.
     const MANY: usize = 50;
     let (group, _, files) = keeper_with(MANY).await;
     // The folder, the snapshot and the log are three questions.
-    for (breaks, tries) in [(3 + 40, 2), (3, 1)] {
+    for (breaks, tries) in [(3 + 40, 4), (3, 1)] {
         let disk = SimDisk::new(0);
         let progress = Arc::<CopyProgress>::default();
         let connects = AtomicU64::new(0);
         let from = async || {
+            let before = connects.fetch_add(1, Ordering::Relaxed);
+            if (1..=2).contains(&before) {
+                return Err(RustvelloError::connection_err("it starts again"));
+            }
             let conn = connect(&group).await;
-            if connects.fetch_add(1, Ordering::Relaxed) == 0 {
+            if before == 0 {
                 conn.break_after(breaks);
             }
             Ok(conn)
@@ -190,6 +195,9 @@ async fn a_copy_goes_on_with_another_connection_and_the_files_that_it_lacks() {
         if breaks > 3 {
             copied.unwrap();
             assert_eq!(count(&after_a_power_cut(&disk), &files), MANY);
+            let told = progress.to_string();
+            let all = format!("{0} of {0} files", MANY + 1);
+            assert!(told.starts_with(&all), "{told}");
         } else {
             // It brought no file: then a new try is the work of who asked for the copy.
             let error = copied.unwrap_err().to_string();

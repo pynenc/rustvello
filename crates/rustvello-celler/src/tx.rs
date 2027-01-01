@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, Utc};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_proto::identifiers::TaskId;
+use rustvello_proto::identifiers::{InvocationId, TaskId};
 
 use crate::body::{sum, Body, Files, There, HERE};
 use crate::calls::broker::GiveBack;
@@ -305,6 +305,8 @@ pub struct Tx<'a> {
     seen: Cell<u64>,
     /// See [`Self::if_unheard`].
     unheard: Option<GiveBack>,
+    /// See [`Self::takes`].
+    taken: Option<InvocationId>,
 }
 
 impl<'a> Tx<'a> {
@@ -339,6 +341,7 @@ impl<'a> Tx<'a> {
             changing: false,
             seen: Cell::new(0),
             unheard: None,
+            taken: None,
         }
     }
 
@@ -755,6 +758,15 @@ impl<'a> Tx<'a> {
 
     pub(crate) fn take_unheard(&mut self) -> Option<GiveBack> {
         self.unheard.take()
+    }
+
+    /// A worker that was given this run has taken it or left it: its connection may end.
+    pub(crate) fn takes(&mut self, run: &InvocationId) {
+        self.taken = Some(run.clone());
+    }
+
+    pub(crate) fn take_taken(&mut self) -> Option<InvocationId> {
+        self.taken.take()
     }
 
     /// See the field.

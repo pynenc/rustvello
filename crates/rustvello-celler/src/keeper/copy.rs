@@ -27,6 +27,10 @@ const AT_ONCE: usize = 32;
 /// Frames that a new folder takes between two syncs: so many, or so many bytes.
 const FRAMES: usize = 1_024;
 const FRAME_BYTES: usize = 16 << 20;
+/// How long a copy that has already got files waits for the other keeper, which may start
+/// again. It keeps its files for longer than that.
+const COMES_BACK: Duration = Duration::from_secs(30);
+const ASK_AGAIN: Duration = Duration::from_millis(200);
 
 /// How far a whole copy has come. It can take long: this tells a slow one from
 /// one that hangs.
@@ -47,8 +51,10 @@ impl CopyProgress {
         self.files.load(Ordering::Relaxed)
     }
 
-    fn has_file(&self) {
-        self.files.fetch_add(1, Ordering::Relaxed);
+    /// Only files that the own folder has now, or that nobody needs any more.
+    fn has_files(&self, files: usize) {
+        let files = u64::try_from(files).unwrap_or(u64::MAX);
+        self.files.fetch_add(files, Ordering::Relaxed);
     }
 
     fn has_bytes(&self, bytes: usize) {
@@ -109,7 +115,7 @@ async fn get_file(
 ) -> RustvelloResult<Option<Naming>> {
     let kind = FileKind::from(info.kind);
     let Some(mut file) = begin_file(back, files, kind, &info.name).await? else {
-        progress.has_file();
+        progress.has_files(1);
         return Ok(None);
     };
     let question = |no| Ask::GetFile {
@@ -122,7 +128,7 @@ async fn get_file(
         let (last, piece) = match question.next().await.ok_or_else(|| lost(conn))? {
             (Tell::Piece { last, .. }, piece) => (last, piece),
             (Tell::NoFile { .. }, _) => {
-                progress.has_file();
+                progress.has_files(1);
                 return Ok(None);
             }
             (tell, body) => return Err(refusal(tell, &body)),
@@ -147,7 +153,6 @@ async fn get_file(
             info.name
         )));
     }
-    progress.has_file();
     Ok(Some(Naming {
         file,
         kind,
@@ -190,15 +195,24 @@ async fn get_files_of(
         let Some(first) = fetches.join_next().await else {
             return Ok(());
         };
-        let mut fetched = Vec::new();
+        let (mut fetched, mut failed) = (Vec::new(), None);
         for done in iter::once(first).chain(iter::from_fn(|| fetches.try_join_next())) {
             let done = done.map_err(|error| RustvelloError::Internal {
                 message: format!("a file was not fetched: {error}"),
-            })?;
-            fetched.extend(done?);
+            });
+            match done.flatten() {
+                Ok(file) => fetched.extend(file),
+                Err(error) => failed = Some(error),
+            }
         }
+        // Also when another one failed: the next try need not bring these again.
         if !fetched.is_empty() {
+            let count = fetched.len();
             end_files(back, files, fetched).await?;
+            progress.has_files(count);
+        }
+        if let Some(error) = failed {
+            return Err(error);
         }
     }
 }
@@ -220,7 +234,8 @@ impl Back for Direct {
 /// snapshot the folder stays empty: the log comes later.
 ///
 /// The files are nearly all of it. When the connection breaks, the copy goes on with
-/// another one and the files that it lacks, as long as each one brings some.
+/// another one and the files that it lacks, as long as each one brings some. The other
+/// keeper has [`COMES_BACK`] to answer again.
 pub(crate) async fn copy_store(
     connect: impl AsyncFn() -> RustvelloResult<Arc<Conn>>,
     folder: Folder,
@@ -245,8 +260,10 @@ pub(crate) async fn copy_store(
     progress.begins(wanted.len() + usize::from(snapshot.is_some()));
     let mut accepted = 0;
     if let Some((file, note)) = snapshot {
-        let fetched = get_file(conn, &back, &files, &file, progress).await?;
-        end_files(&back, &files, fetched.into_iter().collect()).await?;
+        if let Some(fetched) = get_file(conn, &back, &files, &file, progress).await? {
+            end_files(&back, &files, vec![fetched]).await?;
+            progress.has_files(1);
+        }
         // What the other one has removed since then, no row there needs any more.
         let from = later(note.texts, info.before);
         folder_answer(on_folder(&*back, move |folder| folder.start_after(from)).await)?;
@@ -278,12 +295,11 @@ pub(crate) async fn copy_store(
         }
         tracing::info!(%error, %progress, "the copy goes on with the files that it lacks");
         before = progress.files();
-        let conn = &connect().await?;
-        let now = look_at_folder(conn).await?;
+        let (conn, now) = &look_again(&connect).await?;
         if now.store != info.store {
             return Err(error);
         }
-        fetched = get_files_of(conn, &back, &files, others(&now), progress).await;
+        fetched = get_files_of(conn, &back, &files, others(now), progress).await;
     }
     let facts = Facts {
         store: info.store,
@@ -293,6 +309,26 @@ pub(crate) async fn copy_store(
         grounds: Vec::new(),
     };
     folder_answer(on_folder(&*back, move |folder| folder.set_facts(facts)).await)
+}
+
+/// Another connection, and what the other keeper has now. It may need a moment.
+async fn look_again(
+    connect: impl AsyncFn() -> RustvelloResult<Arc<Conn>>,
+) -> RustvelloResult<(Arc<Conn>, FolderInfo)> {
+    let begin = Instant::now();
+    loop {
+        let look = async {
+            let conn = connect().await?;
+            let info = look_at_folder(&conn).await?;
+            Ok((conn, info))
+        };
+        match look.await {
+            Err(error) if is_lost(&error) && begin.elapsed() < COMES_BACK => {
+                tokio::time::sleep(ASK_AGAIN).await;
+            }
+            looked => return looked,
+        }
+    }
 }
 
 /// The later one of two ends of the same log.

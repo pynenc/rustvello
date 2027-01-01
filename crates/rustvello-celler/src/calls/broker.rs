@@ -51,7 +51,7 @@ pub(crate) const CALLS: &[crate::call::Entry] = &[
 ];
 
 /// Store time a worker has to take a run that was delivered to it.
-const LEASE: Duration = Duration::from_secs(60);
+pub(crate) const LEASE: Duration = Duration::from_secs(60);
 
 /// Most rows one call or one frame touches where there can be many (rule 27).
 pub(crate) const SLICE: usize = 1_000;
@@ -260,9 +260,13 @@ fn hand_out(tx: &mut Tx<'_>, entry: Entry) -> RustvelloResult<Delivery> {
         shown: Shown::Leased(tx.store_now().saturating_add(micros(grace(LEASE)))),
         ..entry
     };
-    let delivery = Delivery::new(entry.run.run(), Some(entry.delivery()));
+    let (run, number) = (entry.run.run(), entry.delivery());
+    tx.if_unheard(GiveBack {
+        run: run.clone(),
+        delivery: number,
+    });
     tx.put(entry)?;
-    Ok(delivery)
+    Ok(Delivery::new(run, Some(number)))
 }
 
 // ---------------------------------------------------------------------------
@@ -423,12 +427,6 @@ fn deliver_next(call: &DeliverNext, tx: &mut Tx<'_>) -> RustvelloResult<Reply<Op
         }
         let run = entry.run.clone();
         let delivery = hand_out(tx, entry)?;
-        if let Some(number) = delivery.entry {
-            tx.if_unheard(GiveBack {
-                run: delivery.invocation_id.clone(),
-                delivery: number,
-            });
-        }
         return Ok(match stat {
             Some(stat) => with_run(tx, delivery, &run, &stat),
             None => Reply::Now(Some(delivery)),
@@ -480,7 +478,7 @@ fn held(tx: &Tx<'_>, run: &InvocationId, delivery: i64) -> Option<Entry> {
 }
 
 call! {
-    /// Nobody heard of this delivery: its run is ready again at once.
+    /// Nobody heard of this delivery, or who did is gone: its run is ready again at once.
     Write GiveBack { run: InvocationId, delivery: i64 } -> () = give_back
 }
 
@@ -494,6 +492,7 @@ call! {
 }
 
 fn settle(call: &Settle, tx: &mut Tx<'_>) -> RustvelloResult<()> {
+    tx.takes(&call.run);
     if let Some(entry) = held(tx, &call.run, call.delivery) {
         rate::remove(tx, &entry)?;
     }

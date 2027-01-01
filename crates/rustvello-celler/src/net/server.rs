@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conn::write_all;
 use super::errors::WireError;
+use super::handed::{Hand, Handed};
 pub(crate) use super::room::Clients;
 use super::room::{Present, Strangers, Why, REFUSED, STRANGERS};
 use super::secret::{nonce, same, Secret};
@@ -30,7 +31,7 @@ use super::wire::{
     GREETS, LARGEST, LARGEST_CALL, LONGEST_WAIT, PIECE,
 };
 use super::{AdminAsk, FileInfo, FolderInfo};
-use crate::call::{from_wire, to_wire, Entry, Kind, Reply, RequestId};
+use crate::call::{from_wire, to_wire, Entry, Kind, Local, Reply, RequestId};
 use crate::calls::entries;
 use crate::care::machine::share;
 use crate::keeper::decider::{Back, Shared};
@@ -130,6 +131,7 @@ pub(crate) struct Server {
     seat: Option<SeatDesk>,
     memory: Budget,
     files_memory: Budget,
+    handed: Arc<Handed>,
 }
 
 /// Memory for what came over the network, in KiB, and all that there is of it.
@@ -203,6 +205,7 @@ impl Server {
             seat,
             memory: Budget::new(CALLS),
             files_memory: Budget::new(FILES),
+            handed: Arc::default(),
         })
     }
 
@@ -277,6 +280,7 @@ impl Server {
             gone.clone(),
         ));
         let session = Session {
+            hand: Hand::new(&self.handed, stranger, gone.clone()),
             server: self,
             who,
             keeper,
@@ -482,6 +486,26 @@ struct Session {
     waits: Arc<Semaphore>,
     uploads: Uploads,
     gone: CancellationToken,
+    hand: Hand,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let left = self.hand.ends();
+        if left.is_empty() {
+            return;
+        }
+        tracing::debug!(
+            runs = left.len(),
+            "a connection ended before its worker took what it was given; others get it"
+        );
+        // If another keeper writes now, the leases give them back.
+        if let Turn::Here { door, .. } = self.server.served.turn(false) {
+            for (app, back) in left {
+                door.submit(Local::new(app, back).0);
+            }
+        }
+    }
 }
 
 impl Session {
@@ -704,9 +728,10 @@ impl Session {
         let Some(memory) = self.server.memory.take(body.len()).await else {
             return;
         };
+        let hand = Some(self.hand.clone());
         // It may have waited here for the calls before it.
         let left = late.saturating_duration_since(Instant::now());
-        let (job, answer) = match entry.start(app, request, Some(left), &body) {
+        let (job, answer) = match entry.start(app, request, Some(left), hand, &body) {
             Ok(started) => started,
             Err(error) => return out.failed(no, &error).await,
         };
