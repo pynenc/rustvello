@@ -219,6 +219,7 @@ exit code 3 when the log is damaged.
 
 | Line                                 | What to do                                                                                                                                                                                   |
 | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NOT REACHED: ..`                    | Read the reason. Look whether this keeper runs, and whether this machine gets through to it. The keepers themselves may be fine                                                              |
 | `STARTING`                           | Wait: a large store takes a while to load                                                                                                                                                    |
 | `NOT ANSWERING for <n> s`            | Nothing, if it is over soon: it works on one very long call. In a group the keeper ends by itself after `start_ms` (20 s) and another one takes over. Alone: keep the log and start it again |
 | `NOTHING GETS THROUGH for <n> s: ..` | A small test write does not come back. Read the reason, the lines of the other keepers and the disks: work stands still until one keeper writes again                                        |

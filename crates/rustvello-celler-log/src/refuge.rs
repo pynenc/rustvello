@@ -261,8 +261,18 @@ impl Refuge {
         self.inner().lock().found
     }
 
-    /// Go on in memory from now on. Does nothing before a folder is locked.
+    /// Go on in memory from now on. Does nothing before a folder is locked. Returns when
+    /// the calls of before have ended: as long as one runs, the disk is not tried.
     pub fn leave_disk(&self, why: &str) {
+        let inner = self.inner();
+        let mut state = inner.lock();
+        inner.leave(&mut state, why);
+        drop(inner.at_rest(state));
+    }
+
+    /// The same while a call hangs.
+    #[cfg(test)]
+    pub(crate) fn leave_disk_at_once(&self, why: &str) {
         let inner = self.inner();
         inner.leave(&mut inner.lock(), why);
     }

@@ -699,7 +699,9 @@ impl Book {
             Line::HashDifference { what } => {
                 (StoryKind::Damage, format!("The state differs: {what}"))
             }
-            Line::ClockOff { why } | Line::CannotServe { why } => (StoryKind::Other, why.clone()),
+            Line::ClockOff { why } | Line::CannotServe { why } | Line::NotReached { why } => {
+                (StoryKind::Other, why.clone())
+            }
             Line::LostMemory { what } => (StoryKind::MemoryLost, what.clone()),
             Line::Slowed { submits_per_second } => {
                 facts.push(fact("submits_per_second", submits_per_second));
@@ -745,7 +747,11 @@ impl Book {
     fn ends(&mut self, now: Moment, line: &Line) {
         let mut keeper = Some(self.card.name.clone());
         let (kind, text) = match line {
-            Line::Ok | Line::LostMemory { .. } | Line::Stopped { .. } | Line::Starting => return,
+            Line::Ok
+            | Line::LostMemory { .. }
+            | Line::Stopped { .. }
+            | Line::Starting
+            | Line::NotReached { .. } => return,
             Line::InMemory { .. } => {
                 if let Some(refuge) = &mut self.refuge {
                     refuge.over = true;
@@ -1083,7 +1089,8 @@ fn risk_of(line: &Line, others: bool) -> Risk {
         | Line::LostMemory { .. }
         | Line::Stopped { .. }
         | Line::NotAnswering { .. }
-        | Line::NothingGetsThrough { .. } => Risk::High,
+        | Line::NothingGetsThrough { .. }
+        | Line::NotReached { .. } => Risk::High,
         Line::OneCopy
         | Line::WaitingFor { .. }
         | Line::RefereeAway

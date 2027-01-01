@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::conn::{Conn, Question};
 use super::wire::{Ask, Tell, Who, WireKind};
-use super::{keeper_status, parse_url, ClientSettings, Secret};
+use super::{all_statuses, keeper_status, parse_url, ClientSettings, Place, Secret};
 use crate::call::{to_wire, RequestId};
 use crate::calls::entries;
 use crate::calls::status::{
@@ -784,6 +784,40 @@ async fn the_status_of_a_keeper_is_read_over_the_network() {
     assert!(all[0].is_ok(), "{:?}", all[0].lines);
     assert_eq!(all[0].address, address);
     keeper_status(&url, None).await.unwrap_err();
+}
+
+/// Fails if a healthy keeper is shown as lost because its name has one address more than
+/// it listens at.
+#[tokio::test]
+async fn a_name_with_an_address_where_nobody_listens_has_one_keeper() {
+    let served = served().await;
+    let address = served.keeper.address();
+    let port = address.rsplit(':').next().unwrap();
+    let place = |address: String, name: &str| Place {
+        address,
+        name: Some(name.to_owned()),
+    };
+    let secret = Secret::new(SECRET);
+    let at_most = Duration::from_secs(2);
+    let both = vec![
+        place(format!("[::1]:{port}"), "shop:1"),
+        place(address.to_owned(), "shop:1"),
+    ];
+    let (all, _) = all_statuses(both, &secret, at_most, at_most).await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].is_ok(), "{all:?}");
+
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nobody = free.local_addr().unwrap().to_string();
+    drop(free);
+    let other = vec![
+        place(address.to_owned(), "shop:1"),
+        place(nobody, "other:1"),
+    ];
+    let (all, refused) = all_statuses(other, &secret, at_most, at_most).await;
+    let away = all.iter().find(|status| status.role == KeeperRole::Away);
+    assert_eq!(away.unwrap().address, "other:1");
+    assert_eq!((all.len(), refused.is_some()), (2, true));
 }
 
 #[test]

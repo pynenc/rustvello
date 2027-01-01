@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use tokio::time::{timeout, timeout_at, Instant};
 
 use super::conn::{Conn, NoConn};
+use super::looks::Place;
 use super::secret::Secret;
 use super::wire::Who;
 use crate::keeper::hex;
@@ -37,6 +38,11 @@ const ONE_MORE: Duration = Duration::from_secs(5);
 pub(crate) trait Finds: Send + Sync {
     /// `host:port` of each, at least one.
     async fn keepers(&self) -> RustvelloResult<Vec<String>>;
+
+    /// The name that stands for this address and for others.
+    fn name_of(&self, _address: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Names that the user gave. One name can stand for several keepers.
@@ -71,6 +77,21 @@ impl Named {
     }
 }
 
+/// What these names of a url stand for.
+pub(super) async fn places_of(names: Vec<String>) -> RustvelloResult<Vec<Place>> {
+    let named = Named::new(names);
+    let addresses = named.keepers().await?;
+    Ok(with_names(&named, addresses))
+}
+
+fn with_names(finds: &dyn Finds, addresses: Vec<String>) -> Vec<Place> {
+    let place = |address: String| Place {
+        name: finds.name_of(&address),
+        address,
+    };
+    addresses.into_iter().map(place).collect()
+}
+
 async fn look_up(name: String) -> Option<Vec<String>> {
     if name.parse::<SocketAddr>().is_ok() {
         return Some(vec![name]);
@@ -97,6 +118,14 @@ impl Finds for Named {
             }
         }
         Ok(all)
+    }
+
+    fn name_of(&self, address: &str) -> Option<String> {
+        let known = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        let names = known
+            .iter()
+            .filter(|(name, all)| all.iter().any(|at| at == address) && name.as_str() != address);
+        names.map(|(name, _)| name.clone()).min()
     }
 }
 
@@ -228,12 +257,14 @@ impl Ways {
     }
 
     /// All addresses that are known, each once, and the secret.
-    pub fn all(&self) -> (Vec<String>, Secret) {
-        let known = self.lock();
-        let mut addresses = known.addresses.clone();
-        let writer = known.writer.iter();
-        addresses.extend(writer.filter(|at| !known.addresses.contains(at)).cloned());
-        (addresses, self.secret.clone())
+    pub fn all(&self) -> (Vec<Place>, Secret) {
+        let addresses = {
+            let known = self.lock();
+            let writer = known.writer.iter();
+            let more = writer.filter(|at| !known.addresses.contains(at));
+            known.addresses.iter().chain(more).cloned().collect()
+        };
+        (with_names(&*self.finds, addresses), self.secret.clone())
     }
 
     /// Whom to ask: the writer as last heard, else one address after the other. A read
@@ -306,7 +337,8 @@ impl Ways {
                 };
                 let silent = || Err(NoConn::Silent(format!("{address} does not answer")));
                 let opened = opened.unwrap_or_else(silent);
-                if matches!(opened, Err(NoConn::Silent(_))) {
+                // Of a name with an IPv4 and an IPv6 address one may refuse for ever.
+                if matches!(opened, Err(NoConn::Silent(_) | NoConn::Nobody(_))) {
                     self.is_silent(address);
                 }
                 opened?
@@ -413,9 +445,11 @@ mod tests {
         let both = vec![a.clone(), b];
         assert_eq!(named.behind(name, Some(both.clone())), both);
         assert_eq!(named.behind(name, None), both);
+        assert_eq!(named.name_of(&a).as_deref(), Some(name));
         // An answer counts, also when it is a shorter one.
         assert_eq!(named.behind(name, Some(vec![a])), only_the_name);
         assert_eq!(named.behind(name, None), only_the_name);
+        assert_eq!(named.name_of(name), None);
     }
 
     #[tokio::test(start_paused = true)]

@@ -13,7 +13,7 @@ use crate::body::Files;
 use crate::call::{Call, Job, Local};
 use crate::calls::status::{takes_back, NotStarted};
 use crate::keeper::FolderStore;
-use crate::net::Secret;
+use crate::net::{Place, Secret};
 
 /// What somebody waits for: work in one of these queues, or the end of a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,7 +87,7 @@ pub trait Remote: Send + Sync {
     async fn healthy(&self) -> bool;
 
     /// The addresses that are known, and what one has to know to ask there.
-    fn keepers(&self) -> Option<(Vec<String>, Secret)> {
+    fn keepers(&self) -> Option<(Vec<Place>, Secret)> {
         None
     }
 }
@@ -155,7 +155,7 @@ impl Link {
     }
 
     /// See [`Remote::keepers`].
-    pub(crate) fn keepers(&self) -> Option<(Vec<String>, Secret)> {
+    pub(crate) fn keepers(&self) -> Option<(Vec<Place>, Secret)> {
         match &self.to {
             To::Here(_) => None,
             To::There(remote) => remote.keepers(),

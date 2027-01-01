@@ -35,7 +35,7 @@ use crate::calls::story::{NoteStory, Told};
 use crate::id::{micros, time};
 use crate::keeper::folder_store::blocking;
 use crate::keeper::{FolderStore, KeeperRole, KeeperStatus, PlaceStatus};
-use crate::net::{one_status, tell_keeper, Secret};
+use crate::net::{one_status, tell_keeper, Place, Secret};
 use crate::rows::state::AppInfo;
 use crate::tx::Tx;
 use crate::Link;
@@ -98,7 +98,7 @@ enum Way<'a> {
     /// The store is in a folder that this process has.
     Folder(&'a Arc<FolderStore>),
     /// The addresses that the client knows.
-    Keepers(Vec<String>, Secret),
+    Keepers(Vec<Place>, Secret),
 }
 
 /// One turn for the store behind `link`, by the runner `by`. `None`: nothing of it
@@ -243,7 +243,7 @@ impl Way<'_> {
             known: BTreeSet::new(),
             open: JoinSet::new(),
         };
-        asked.ask(addresses.iter().cloned());
+        asked.ask(addresses.iter().map(|place| place.address.clone()));
         let end = Instant::now() + LOOK;
         let mut found: Vec<Look> = Vec::new();
         let mut reached = Reached::new();

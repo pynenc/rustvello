@@ -4,7 +4,6 @@
 // Every call has a function of the same shape, also one that cannot fail.
 #![allow(clippy::unnecessary_wraps)]
 
-use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::time::Duration;
 
@@ -23,9 +22,8 @@ use crate::call::{Entry, Reply};
 use crate::cold::merge::List;
 use crate::cold::ColdView;
 use crate::id::Id;
-use crate::keeper::status::{KeeperRole, KeeperStatus, Line};
 use crate::keeper::story::page_of;
-use crate::net::{one_status, Secret};
+use crate::net::all_statuses;
 use crate::rows::work::Worker;
 use crate::rows::RunnerInfo;
 use crate::state::App;
@@ -151,54 +149,6 @@ fn contexts_alone(
     Ok(unnamed(app, found, last.filter(|_| looked == OLD_ROWS)))
 }
 
-/// What the keepers at these addresses say, and those that they name. Each is asked
-/// once, all at the same time.
-async fn pages_of(mut open: Vec<String>, secret: &Secret) -> Vec<KeeperPage> {
-    let until = tokio::time::Instant::now() + ALL_KEEPERS;
-    let (mut asked, mut known) = (BTreeSet::new(), BTreeSet::new());
-    let mut pages = Vec::new();
-    // They name each other: the second round has at most those that no url names.
-    while !open.is_empty() {
-        let mut looks = tokio::task::JoinSet::new();
-        let left = until.saturating_duration_since(tokio::time::Instant::now());
-        for address in open.drain(..) {
-            if asked.insert(address.clone()) {
-                let secret = secret.clone();
-                looks.spawn(async move {
-                    let said = one_status(&address, &secret, PATIENCE.min(left)).await;
-                    said.unwrap_or_else(|error| away(address, &error))
-                });
-            }
-        }
-        while let Some(look) = looks.join_next().await {
-            let Ok(status) = look else { continue };
-            // One keeper can have several addresses. One that is away or just starts tells
-            // no id.
-            if !status.id.is_empty() && !known.insert(status.id.clone()) {
-                continue;
-            }
-            let places = status.places.iter();
-            let others = places.filter(|place| place.id != status.id);
-            open.extend(others.map(|place| place.address.clone()));
-            open.extend(status.writer.clone());
-            pages.push(page_of(&status));
-        }
-    }
-    pages.sort_by(|a, b| a.name.cmp(&b.name));
-    pages
-}
-
-fn away(address: String, error: &RustvelloError) -> KeeperStatus {
-    KeeperStatus {
-        address,
-        role: KeeperRole::Away,
-        lines: vec![Line::Stopped {
-            why: error.to_string(),
-        }],
-        ..KeeperStatus::default()
-    }
-}
-
 #[async_trait]
 impl StateBackendRunner for CellerStateBackend {
     async fn store_runner_context(&self, context: &StoredRunnerContext) -> RustvelloResult<()> {
@@ -260,10 +210,11 @@ impl StateBackendRunner for CellerStateBackend {
     }
 
     async fn store_keepers(&self) -> RustvelloResult<Option<Vec<KeeperPage>>> {
-        let Some((addresses, secret)) = self.link.keepers() else {
+        let Some((places, secret)) = self.link.keepers() else {
             return Ok(None);
         };
-        Ok(Some(pages_of(addresses, &secret).await))
+        let (all, _) = all_statuses(places, &secret, PATIENCE, ALL_KEEPERS).await;
+        Ok(Some(all.iter().map(page_of).collect()))
     }
 
     async fn care_for_store(

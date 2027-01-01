@@ -18,6 +18,7 @@ mod client;
 pub(crate) mod conn;
 pub(crate) mod errors;
 pub(crate) mod handed;
+mod looks;
 mod room;
 pub(crate) mod secret;
 pub(crate) mod server;
@@ -26,23 +27,24 @@ mod tests;
 mod ways;
 pub(crate) mod wire;
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use rustvello_celler_log::folder::{Kind, Named};
 use rustvello_celler_log::End;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
 
 pub use client::{Client, ClientSettings};
+pub use looks::Place;
 pub use secret::Secret;
 
 pub(crate) use client::{ask_one, begin_put, told, Tried};
+pub(crate) use looks::all_statuses;
 pub(crate) use ways::Finds;
 
-use crate::keeper::status::{KeeperRole, KeeperStatus, Line};
+use crate::keeper::status::{KeeperRole, KeeperStatus};
 use conn::Conn;
+use ways::places_of;
 use wire::{Ask, Who, WireKind};
 
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -165,62 +167,13 @@ fn unquote(text: &str) -> Option<String> {
 /// The status of all keepers of a store: those in the url, and those they name.
 /// One that does not answer is in the list too, as away.
 pub async fn keeper_status(url: &str, secret: Option<&str>) -> RustvelloResult<Vec<KeeperStatus>> {
-    let (mut open, in_url) = parse_url(url)?;
+    let (names, in_url) = parse_url(url)?;
     let secret = secret.map_or(in_url, Secret::new);
-    let mut seen = BTreeSet::new();
-    let mut all: Vec<KeeperStatus> = Vec::new();
-    let mut refused = None;
-    // All at once: one that is away does not hold up the others.
-    let mut looks = JoinSet::new();
-    loop {
-        for address in open.drain(..) {
-            if seen.insert(address.clone()) {
-                let secret = secret.clone();
-                looks.spawn(async move {
-                    let status = one_status(&address, &secret, LOOK).await;
-                    (address, status)
-                });
-            }
-        }
-        let Some(looked) = looks.join_next().await else {
-            break;
-        };
-        let Ok((address, status)) = looked else {
-            continue;
-        };
-        match status {
-            Ok(status) => {
-                // The same keeper can be reached by more than one address.
-                if all.iter().any(|known| known.id == status.id) {
-                    continue;
-                }
-                open.extend(status.writer.clone());
-                open.extend(
-                    status
-                        .places
-                        .iter()
-                        .filter(|place| place.id != status.id)
-                        .map(|place| place.address.clone()),
-                );
-                all.push(status);
-            }
-            Err(error) => {
-                all.push(KeeperStatus {
-                    address,
-                    role: KeeperRole::Away,
-                    lines: vec![Line::Stopped {
-                        why: error.to_string(),
-                    }],
-                    ..KeeperStatus::default()
-                });
-                refused.get_or_insert(error);
-            }
-        }
-    }
+    let open = places_of(names).await?;
+    let (all, refused) = all_statuses(open, &secret, LOOK, LOOK * 2).await;
     if all.iter().all(|status| status.role == KeeperRole::Away) {
         return Err(refused.unwrap_or_else(|| RustvelloError::connection_err("no keeper answers")));
     }
-    all.sort_by(|a, b| a.address.cmp(&b.address));
     Ok(all)
 }
 

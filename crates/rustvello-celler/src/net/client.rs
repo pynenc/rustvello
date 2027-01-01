@@ -17,6 +17,7 @@ use tokio::time::{sleep, sleep_until, timeout_at, Instant};
 use super::chance::Chance;
 use super::conn::{Conn, NoConn, Question};
 use super::errors::WireError;
+use super::looks::Place;
 use super::secret::Secret;
 use super::ways::{Finds, Named, Ways};
 use super::wire::{Ask, Tell, WireKind, LONGEST_WAIT, PIECE};
@@ -743,7 +744,7 @@ impl Remote for Client {
         .is_ok()
     }
 
-    fn keepers(&self) -> Option<(Vec<String>, Secret)> {
+    fn keepers(&self) -> Option<(Vec<Place>, Secret)> {
         Some(self.ways.all())
     }
 }

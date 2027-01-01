@@ -79,10 +79,15 @@ pub enum Line {
     SeatLost {
         what: String,
     },
+    /// What who asks says about a keeper that it did not reach. No keeper says it of itself.
+    NotReached {
+        why: String,
+    },
 }
 
 impl Line {
-    /// The words of every kind of line, without what differs from one to the next.
+    /// The words of every kind of line that a keeper says of itself, without what differs
+    /// from one to the next.
     pub const KINDS: [&'static str; 21] = [
         "OK",
         "ONE COPY",
@@ -107,7 +112,7 @@ impl Line {
         "SEAT LOST",
     ];
 
-    /// The one of [`Self::KINDS`] that this line begins with.
+    /// What this line begins with: one of [`Self::KINDS`], or `NOT REACHED`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Ok => "OK",
@@ -131,6 +136,7 @@ impl Line {
             Self::OwnWorkFails { .. } => "OWN WORK FAILS",
             Self::SlowCopy { .. } => "SLOW COPY",
             Self::SeatLost { .. } => "SEAT LOST",
+            Self::NotReached { .. } => "NOT REACHED",
         }
     }
 
@@ -170,6 +176,10 @@ impl Line {
             }
             Self::Slowed { .. } => "Start more workers, or raise the memory budget.",
             Self::Stopped { .. } => "Read the reason, mend it and start the store again.",
+            Self::NotReached { .. } => {
+                "Read the reason. Look whether this keeper runs, and whether this machine gets \
+                 through to it."
+            }
             Self::Starting => "Wait: a large store takes a while to load.",
             Self::NotAnswering { .. } => {
                 "Nothing, if it is over soon: it works on one very long call. Else keep the log \
@@ -218,9 +228,10 @@ impl fmt::Display for Line {
             Self::Slowed { submits_per_second } => {
                 write!(f, ": {submits_per_second} submits per second")
             }
-            Self::ClockOff { why } | Self::CannotServe { why } | Self::Stopped { why } => {
-                write!(f, ": {why}")
-            }
+            Self::ClockOff { why }
+            | Self::CannotServe { why }
+            | Self::Stopped { why }
+            | Self::NotReached { why } => write!(f, ": {why}"),
             Self::NotAnswering { seconds } => write!(f, " for {seconds} s"),
             Self::NothingGetsThrough { seconds, why } => {
                 write!(f, " for {seconds} s: {why}")

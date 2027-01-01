@@ -374,4 +374,6 @@ fn every_state_line_begins_with_one_of_the_known_kinds() {
         "SLOW COPY: b:1 needs 900 ms for a frame, the others 3 ms; it is off the list"
     );
     assert_eq!(all[20].to_string(), "SEAT LOST: why");
+    let away = Line::NotReached { why: text() };
+    assert_eq!(away.to_string(), "NOT REACHED: why");
 }

@@ -590,7 +590,7 @@ fn a_rename_that_hangs_when_the_disk_is_left_is_done() {
             until("the rename does not begin", || {
                 refuge.inner_state_has_a_rename()
             });
-            refuge.leave_disk("a test");
+            refuge.leave_disk_at_once("a test");
             assert!(!refuge.exists(&at("a")).unwrap());
             machine.disk.set_away(Away::No);
             rename.join().unwrap().unwrap();
