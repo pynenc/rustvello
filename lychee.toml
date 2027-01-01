@@ -10,7 +10,7 @@ exclude = [
   '^https?://(localhost|127\.0\.0\.1|0\.0\.0\.0)',
   '^https?://[^/]*\.(local|example|invalid)(/|$)',
   '^https?://example\.(com|org)',
-  '^(amqp|redis|mongodb|postgres|postgresql)://',
+  '^(amqp|redis|mongodb|postgres|postgresql|celler)://',
   '\$\{?[A-Z_]+',
   '<[^>]+>',
   # Links to this repository's main branch: a file added by a pull request

@@ -143,8 +143,8 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Build Rust API docs (docs.rs compat)
         run: cargo doc --workspace --all-features --no-deps --exclude py-rustvello

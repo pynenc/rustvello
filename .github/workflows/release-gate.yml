@@ -1,60 +1,86 @@
 name: Release Gate
 
-# The durability gate: the single definition of the guarantee-matrix check, the
-# fault-injection suites and the external-backend suites.
+# The durability gate: every test that docs/guarantees.md names, so the Rust tests
+# with their process kills and the suites of the backends that need a server.
 # - release-rust.yml and release-python.yml call it and make their publish jobs
 #   depend on it, so a release with a failing fault or backend suite is blocked;
-# - backend-and-stress.yml calls it weekly, on demand, and on pull requests that
-#   touch a backend or the contracts backends implement.
+# - backend-and-stress.yml calls it every night, on demand, and on pull requests,
+#   each time with the jobs that scripts/ci_matrix.py chooses.
 
 on:
   workflow_call:
+    inputs:
+      jobs:
+        description: The jobs to run, a JSON list; without it, all
+        type: string
+        default: '["rust", "compile-fail", "postgres", "mongodb", "redis", "rabbitmq", "celler-long"]'
+      celler_seed:
+        description: The first seed of the long random tests, or `new`; without it, their own seeds
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
+# As in main.yml, whose caches are read here.
 env:
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
+  CARGO_TERM_COLOR: always
   RUSTUP_MAX_RETRIES: 10
 
 jobs:
-  guarantee-matrix:
-    name: Guarantee matrix is current
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Regenerate the matrix and compare with docs/guarantees.md
-        run: cargo test -p rustvello-core --lib guarantees -- --nocapture
-      - name: Publish the generated page as a build artifact
-        run: RUSTVELLO_WRITE_GUARANTEES=1 cargo test -p rustvello-core --lib guarantees::tests::docs_page_matches_declarations
-      - uses: actions/upload-artifact@v7
-        with:
-          name: guarantee-matrix
-          path: docs/guarantees.md
-
-  fault-suites:
-    name: Fault suites (SQLite process kills, in-process trigger faults)
-    runs-on: ubuntu-latest
+  rust-tests:
+    name: Rust tests with process kills, guarantee matrix
+    # not on a pull request: there main.yml runs them
+    if: contains(fromJSON(inputs.jobs), 'rust')
+    # the system, Python version and command of "Rust tests" in main.yml, so its
+    # cache of compiled dependencies fits
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # publication, trigger, stale-owner, delayed-retry, waiting and rate-limit
-      # process kills on SQLite, trigger outbox faults on the memory fallback
-      # path, SQLite suite with failpoints
-      - name: make test-fault
-        run: make test-fault
+          shared-key: rust-tests
+          save-if: false
+      # the suites of the backends without a server; process kills on SQLite and
+      # Celler at every publication, trigger, join, retry, step, sleep, signal and
+      # rate-limit boundary; errors at failpoints; crashes at every disk call; and
+      # docs/guarantees.md against the code
+      - name: make test-rust
+        run: make test-rust
+      # the tests above compared the page with the code
+      - name: Keep the guarantee matrix of this commit
+        uses: actions/upload-artifact@v7
+        with:
+          name: guarantee-matrix
+          path: docs/guarantees.md
+      - name: make test-soak
+        run: make test-soak
 
+  compile-fail:
+    name: Compiler messages of the task macros
+    if: contains(fromJSON(inputs.jobs), 'compile-fail')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
+      - name: make test-compile-fail
+        run: make test-compile-fail
+
+  # The four jobs with servers build the same dependencies with the same features
+  # (SERVER_TESTS in the Makefile), so they share one cache.
   postgres-suites:
     name: PostgreSQL suites and process kills
+    if: contains(fromJSON(inputs.jobs), 'postgres')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
@@ -72,30 +98,36 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
-    env:
-      RUSTVELLO_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=rustvello_gate
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: server-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # compliance, network gates, publication, trigger, delayed-retry and
       # rate-limit process kills
       - name: make test-fault-postgres
+        env:
+          # here and not for the job: it would be part of the cache's name
+          RUSTVELLO_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres password=postgres dbname=rustvello_gate
         run: make test-fault-postgres
 
   mongodb-suites:
     name: MongoDB suites and process kills
+    if: contains(fromJSON(inputs.jobs), 'mongodb')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: server-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # compliance on a replica set and on a standalone server, races, and
+      # compliance on a replica set, a standalone server and MongoDB 3.6, races, and
       # publication, trigger, retry, step, sleep, signal, concurrency- and
       # rate-limit process kills; no lost run on MongoDB 3.6 and with RabbitMQ. It
       # starts its own servers: a service container cannot be a replica set
@@ -104,52 +136,56 @@ jobs:
 
   redis-suites:
     name: Redis suites and process kills
+    if: contains(fromJSON(inputs.jobs), 'redis')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: server-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # compliance, network gates, script failpoints, and retry, step, sleep,
       # signal and delivery process kills
       - name: make test-fault-redis
         run: make test-fault-redis
 
-  backend-suites:
-    name: Backend suite (${{ matrix.package }})
+  rabbitmq-suite:
+    name: RabbitMQ suite
+    if: contains(fromJSON(inputs.jobs), 'rabbitmq')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: server-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # compliance; the process kills with RabbitMQ as the queue are in the MongoDB job
+      - name: make test-fault-rabbitmq
+        run: make test-fault-rabbitmq
+
+  celler-long:
+    name: Celler long random tests
+    # not on a pull request: every night, on demand and before releases
+    if: contains(fromJSON(inputs.jobs), 'celler-long')
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        package:
-          - rustvello-mongo
-          - rustvello-mongo3
-          - rustvello-rabbitmq
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: celler-long
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run backend compliance suite (Docker)
-        run: cargo test -p "${{ matrix.package }}" -- --include-ignored --test-threads=1
-
-  soak:
-    name: Persistent and runner soak tests
-    # long-running: weekly, on demand and before releases, not on every backend PR
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run high-volume runner tests
-        run: cargo test -p rustvello --test concurrency_stress_tests -- --ignored --test-threads=1
-      - name: Run SQLite contention tests
-        run: cargo test -p rustvello-sqlite --test stress -- --ignored --test-threads=1
+      # crashes with random disks, keepers under a random network, comparison
+      # with SQLite, and a process that is killed again and again
+      - name: make test-celler-long
+        env:
+          CELLER_SEED: ${{ inputs.celler_seed }}
+        run: make test-celler-long

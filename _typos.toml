@@ -7,3 +7,5 @@ ba = "ba"
 ot = "ot"
 # MongoDB operator $nin ("not in")
 nin = "nin"
+# Celler, the store of its own
+celler = "celler"

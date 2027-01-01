@@ -1,55 +1,91 @@
 name: Backend and Stress Tests
 
-# Runs the release gate (release-gate.yml: guarantee matrix, fault-injection
-# suites, PostgreSQL/Redis/MongoDB/RabbitMQ suites, soak tests) weekly, on
-# demand, and on pull requests that touch a backend or the contracts backends
-# implement. The release workflows call the same gate before publishing.
+# Runs the release gate (release-gate.yml), which the release workflows call before
+# publishing. scripts/ci_matrix.py chooses its jobs:
+# - a pull request: the backends whose files or contracts it changes, often none;
+# - every night: the long random tests of Celler, with new seeds;
+# - Monday night and on demand: everything, and the fuzz targets for longer.
 on:
   schedule:
-    - cron: "30 3 * * 1"
+    - cron: "30 3 * * *"
   workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "crates/rustvello-core/**"
-      - "crates/rustvello-proto/**"
-      - "crates/rustvello-test-suite/**"
-      - "crates/rustvello-mem/**"
-      - "crates/rustvello-sqlite/**"
-      - "crates/rustvello-postgres/**"
-      - "crates/rustvello-redis/**"
-      - "crates/rustvello-mongo/**"
-      - "crates/rustvello-mongo3/**"
-      - "crates/rustvello-rabbitmq/**"
-      - "crates/rustvello/src/orchestration/**"
-      - "crates/rustvello/tests/publication_crash_acceptance.rs"
-      - "crates/rustvello/tests/stale_owner_concurrency.rs"
-      - "crates/rustvello/tests/trigger_crash_acceptance.rs"
-      - "crates/rustvello/tests/trigger_fallback_faults.rs"
-      - "crates/rustvello/tests/durable_retry_kill.rs"
-      - "crates/rustvello/tests/idempotency_kill.rs"
-      - "crates/rustvello/tests/retry_carry_kill.rs"
-      - "crates/rustvello/tests/step_kill.rs"
-      - "crates/rustvello/tests/wait_kill.rs"
-      - "crates/rustvello/tests/waiting_kill.rs"
-      - "crates/rustvello/tests/limit_kill.rs"
-      - "crates/rustvello/tests/rate_limit_kill.rs"
-      - "crates/rustvello/tests/saved_steps.rs"
-      - "crates/rustvello/src/runner/executor_common.rs"
-      - "docs/guarantees.md"
-      - "Cargo.lock"
-      - "Makefile"
-      - ".github/workflows/backend-and-stress.yml"
-      - ".github/workflows/release-gate.yml"
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  choose:
+    name: Choose what to run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      gate: ${{ steps.jobs.outputs.gate }}
+      fuzz: ${{ steps.jobs.outputs.fuzz }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Choose the jobs
+        id: jobs
+        uses: ./.github/actions/choose-jobs
+
   gate:
     name: Release gate
+    needs: choose
+    if: needs.choose.outputs.gate != '[]'
     uses: ./.github/workflows/release-gate.yml
+    with:
+      jobs: ${{ needs.choose.outputs.gate }}
+      # A pull request does not run the tests that use it.
+      celler_seed: new
+
+  # Each run starts from the inputs that the runs before it found; the 30 seconds of a
+  # pull request in main.yml start from them too.
+  fuzz:
+    name: Fuzz testing (10 minutes per target)
+    needs: choose
+    if: needs.choose.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+
+      - name: Read the inputs of the last run
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      - name: Fuzz JSON trigger and TOML config parsing
+        run: make fuzz FUZZ_SECONDS=600
+
+      - name: Keep the inputs
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # With it `cargo +nightly fuzz run <target> <file>` shows the crash again.
+      - name: Keep the input that crashed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crash
+          path: fuzz/artifacts
+          if-no-files-found: ignore
