@@ -730,8 +730,10 @@ mod tests {
         // Goes on only after the test has seen the step before.
         let dir = tempfile::tempdir().unwrap();
         let Some(mut command) = python_worker(
+            // The limit ends it when a crash of the test left it alone.
             "import os, time\n\
-             def seen(name):\n    while not os.path.exists(os.path.join(sys.argv[1], name)): time.sleep(0.005)\n\
+             end = time.time() + 60\n\
+             def seen(name):\n    while not os.path.exists(os.path.join(sys.argv[1], name)) and time.time() < end: time.sleep(0.005)\n\
              def say(**line): print(json.dumps(line), flush=True)\n\
              sys.stdin.readline()\n\
              say(event='wait', on=['a', 'b'])\n\
