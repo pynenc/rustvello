@@ -62,39 +62,40 @@ These answers need **no secret** and are not encrypted. They show numbers, the a
 keepers and the state lines, and change nothing. Keep the port inside the private network.
 ```
 
-| Metric                                                            | What it says                                                                                                                      |
-| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `celler_info{version}`                                            | Always 1                                                                                                                          |
-| `celler_writer`                                                   | 1: this keeper is the writer                                                                                                      |
-| `celler_state{line}`                                              | 1: the status shows [this line](#what-a-state-line-asks-for), for example `ONE COPY`                                              |
-| `celler_epoch`                                                    | Goes up with each new writer. Only with a referee                                                                                 |
-| `celler_places`                                                   | Keepers on the list                                                                                                               |
-| `celler_copy_behind_frames{keeper}`                               | Frames (groups of changes) that a copy lacks: told by the writer for the others, by a copy for itself                             |
-| `celler_canary_seconds`, `celler_canary_last_success_age_seconds` | A small write that the writer makes every 10 seconds: how long the last one took, and how long ago one worked. Only on the writer |
-| `celler_clients`                                                  | Clients with a connection                                                                                                         |
-| `celler_connections_refused_total{why}`                           | Connections that did not get in: `full`, `secret`, `version`, `slow`, or `files` (no file handle was left)                        |
-| `celler_status_age_seconds`                                       | How old the numbers of the store in this answer may be                                                                            |
-| `celler_accepted_position`                                        | Number of the last frame that every place has                                                                                     |
-| `celler_memory_bytes`, `celler_memory_budget_bytes`               | Memory of what is not finished, and `memory_bytes`                                                                                |
-| `celler_disk_bytes`, `celler_disk_budget_bytes`                   | Size of the store, and `disk_bytes`. No budget is set: the second one is missing                                                  |
-| `celler_disk_free_bytes`                                          | Free space on the disk                                                                                                            |
-| `celler_waiting_calls`, `celler_waiting_answers`                  | Calls that wait for their turn, and answers that wait for the disks                                                               |
-| `celler_rows{kind}`                                               | Rows in memory of each kind, over all apps                                                                                        |
-| `celler_large_payload_bytes`                                      | Size of large arguments and results                                                                                               |
-| `celler_set_aside_calls`                                          | Calls that a person has to release                                                                                                |
-| `celler_flushes_total`, `celler_flush_seconds_total`              | How often the log was brought to the disk, and how long that took all together                                                    |
-| `celler_calls_answered_total`                                     | Calls that got an answer                                                                                                          |
-| `celler_calls_total{line}`                                        | Calls whose turn came. `ends`: they end something or are a sign of life, and go first; then `claims`; then `rest`                 |
-| `celler_calls_dropped_total`                                      | Calls that nobody waited for any more when their turn came                                                                        |
-| `celler_waiting_callers`                                          | Callers that wait outside, because 10,000 calls wait already                                                                      |
-| `celler_call_seconds_bucket{stage,le}`, `_sum`, `_count`          | Time of a call in each part of its way. `queue`: until its turn, `decide`, `accept`: until every place has what its answer shows  |
-| `celler_waiting_workers{app,queue,language}`                      | Workers that wait for work                                                                                                        |
-| `celler_own_work_failing{work}`                                   | 1: this work of the store itself fails again and again                                                                            |
-| `celler_footing`                                                  | What answers stand on. 0: the disk, 1: the disk catches up, 2: memory                                                             |
-| `celler_refuge_bytes`                                             | What only the memory of the machine has                                                                                           |
-| `celler_risk`                                                     | 0: none, 1: one more fault can lose something, 2: something is lost or on one memory only                                         |
-| `celler_worst_flush_seconds`                                      | The longest flush of the last ten seconds                                                                                         |
-| `celler_events_total{kind}`                                       | What happened, for example `on_memory`, `disk_back`, `writer_changed`                                                             |
+| Metric                                                             | What it says                                                                                                                      |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| `celler_info{version}`                                             | Always 1                                                                                                                          |
+| `celler_writer`                                                    | 1: this keeper is the writer                                                                                                      |
+| `celler_state{line}`                                               | 1: the status shows [this line](#what-a-state-line-asks-for), for example `ONE COPY`                                              |
+| `celler_epoch`                                                     | Goes up with each new writer. Only with a referee                                                                                 |
+| `celler_places`                                                    | Keepers on the list                                                                                                               |
+| `celler_copy_behind_frames{keeper}`                                | Frames (groups of changes) that a copy lacks: told by the writer for the others, by a copy for itself                             |
+| `celler_canary_seconds`, `celler_canary_last_success_age_seconds`  | A small write that the writer makes every 10 seconds: how long the last one took, and how long ago one worked. Only on the writer |
+| `celler_clients`                                                   | Clients with a connection                                                                                                         |
+| `celler_connections_refused_total{why}`                            | Connections that did not get in: `full`, `secret`, `version`, `slow`, or `files` (no file handle was left)                        |
+| `celler_status_age_seconds`                                        | How old the numbers of the store in this answer may be                                                                            |
+| `celler_accepted_position`                                         | Number of the last frame that every place has                                                                                     |
+| `celler_memory_bytes`, `celler_memory_budget_bytes`                | Memory of what is not finished, and `memory_bytes`                                                                                |
+| `celler_disk_bytes`, `celler_disk_budget_bytes`                    | Size of the store, and `disk_bytes`. No budget is set: the second one is missing                                                  |
+| `celler_disk_free_bytes`                                           | Free space on the disk                                                                                                            |
+| `celler_waiting_calls`, `celler_waiting_answers`                   | Calls that wait for their turn, and answers that wait for the disks                                                               |
+| `celler_rows{kind}`                                                | Rows in memory of each kind, over all apps                                                                                        |
+| `celler_large_payload_bytes`                                       | Size of large arguments and results                                                                                               |
+| `celler_set_aside_calls`                                           | Calls that a person has to release                                                                                                |
+| `celler_flushes_total`, `celler_flush_seconds_total`               | How often the log was brought to the disk, and how long that took all together                                                    |
+| `celler_calls_answered_total`                                      | Calls that got an answer                                                                                                          |
+| `celler_calls_total{line}`                                         | Calls whose turn came. `ends`: they end something or are a sign of life, and go first; then `claims`; then `rest`                 |
+| `celler_calls_dropped_total`                                       | Calls that nobody waited for any more when their turn came                                                                        |
+| `celler_waiting_callers`                                           | Callers that wait outside, because 10,000 calls wait already                                                                      |
+| `celler_call_seconds_bucket{stage,le}`, `_sum`, `_count`           | Time of a call in each part of its way. `queue`: until its turn, `decide`, `accept`: until every place has what its answer shows  |
+| `celler_long_steps_total{step}`, `celler_long_steps_seconds_total` | Steps of the thread that decides of 0.1 s or more, and their time. Nobody gets an answer meanwhile; `step` and the log say why    |
+| `celler_waiting_workers{app,queue,language}`                       | Workers that wait for work                                                                                                        |
+| `celler_own_work_failing{work}`                                    | 1: this work of the store itself fails again and again                                                                            |
+| `celler_footing`                                                   | What answers stand on. 0: the disk, 1: the disk catches up, 2: memory                                                             |
+| `celler_refuge_bytes`                                              | What only the memory of the machine has                                                                                           |
+| `celler_risk`                                                      | 0: none, 1: one more fault can lose something, 2: something is lost or on one memory only                                         |
+| `celler_worst_flush_seconds`                                       | The longest flush of the last ten seconds                                                                                         |
+| `celler_events_total{kind}`                                        | What happened, for example `on_memory`, `disk_back`, `writer_changed`                                                             |
 
 A number that a keeper does not know is missing; it is never a false 0. While a keeper starts or copies
 the whole store, only the first few are there. All totals begin at 0 when a keeper starts or goes on in a

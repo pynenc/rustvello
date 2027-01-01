@@ -1,9 +1,11 @@
 //! Where the calls are, and where their time goes: numbers for people who ask why a
 //! store is slow. They count from the start of the process.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
-use super::status::{FlowStatus, QueueWaiting, StageStatus};
+use super::status::{FlowStatus, LongSteps, QueueWaiting, StageStatus};
 use crate::call::Importance;
 
 /// The upper ends of the steps of [`Stage`], microseconds. What takes longer is in a
@@ -48,6 +50,8 @@ pub(crate) struct Flow {
     /// In its line.
     queue: Stage,
     pub decide: Stage,
+    /// How often, and for how long in all; see [`super::steps`].
+    long_steps: Mutex<BTreeMap<&'static str, (u64, u64)>>,
 }
 
 impl Flow {
@@ -58,6 +62,24 @@ impl Flow {
 
     pub fn dropped(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn long_step(&self, step: &'static str, micros: u64) {
+        let steps = self.long_steps.lock();
+        let mut steps = steps.unwrap_or_else(PoisonError::into_inner);
+        let (times, all) = steps.entry(step).or_default();
+        (*times, *all) = (*times + 1, *all + micros);
+    }
+
+    pub fn long_steps(&self) -> Vec<LongSteps> {
+        let steps = self.long_steps.lock();
+        let steps = steps.unwrap_or_else(PoisonError::into_inner);
+        let steps = steps.iter().map(|(step, (times, micros))| LongSteps {
+            step: (*step).to_owned(),
+            times: *times,
+            micros: *micros,
+        });
+        steps.collect()
     }
 
     /// `accept`: from the decision until the answer leaves.
@@ -75,6 +97,7 @@ impl Flow {
                 self.decide.status("decide"),
                 accept.status("accept"),
             ],
+            long_steps: self.long_steps(),
             workers_waiting,
         }
     }

@@ -338,6 +338,16 @@ pub struct StageStatus {
     pub calls: Vec<u64>,
 }
 
+/// One kind of work that held the thread that decides for long.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LongSteps {
+    /// The name of a call, or work of the store itself.
+    pub step: String,
+    pub times: u64,
+    pub micros: u64,
+}
+
 /// Where the calls are and where their time goes, since this process began.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -349,6 +359,8 @@ pub struct FlowStatus {
     /// Callers that wait outside, because too many calls wait already.
     pub callers_waiting: u64,
     pub stages: Vec<StageStatus>,
+    /// What the thread that decides was at when nobody got an answer for 0.1 s or more.
+    pub long_steps: Vec<LongSteps>,
     pub workers_waiting: Vec<QueueWaiting>,
 }
 

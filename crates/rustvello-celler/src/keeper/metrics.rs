@@ -163,6 +163,26 @@ fn flow(text: &mut PrometheusText, flow: &FlowStatus) {
         "The calls in this part of their way.",
         &by_ref(&counts),
     );
+    let long = flow.long_steps.iter();
+    let (times, seconds): (Vec<Sample<'_>>, Vec<Sample<'_>>) = long
+        .map(|long| {
+            let step = || vec![("step", long.step.as_str())];
+            (
+                (step(), long.times as f64),
+                (step(), long.micros as f64 / 1e6),
+            )
+        })
+        .unzip();
+    text.counter(
+        "celler_long_steps_total",
+        "Steps of the thread that decides of 0.1 s or more, by what it did: no answers meanwhile.",
+        &by_ref(&times),
+    );
+    text.counter(
+        "celler_long_steps_seconds_total",
+        "How long they took together.",
+        &by_ref(&seconds),
+    );
     let waiting = flow.workers_waiting.iter();
     let waiting: Vec<Sample<'_>> = waiting
         .map(|queue| {
@@ -373,7 +393,7 @@ mod tests {
     use rustvello_proto::identifiers::TaskLanguage;
 
     use super::*;
-    use crate::keeper::status::{CanaryStatus, PlaceStatus, QueueWaiting, StageStatus};
+    use crate::keeper::status::{CanaryStatus, LongSteps, PlaceStatus, QueueWaiting, StageStatus};
 
     fn place(id: &str, behind: Option<u64>) -> PlaceStatus {
         PlaceStatus {
@@ -440,6 +460,11 @@ mod tests {
                     micros: 2_500_000,
                     calls: vec![1, 0, 2, 0, 0, 0, 0, 0, 1],
                 }],
+                long_steps: vec![LongSteps {
+                    step: "a frame".into(),
+                    times: 2,
+                    micros: 750_000,
+                }],
                 workers_waiting: vec![QueueWaiting {
                     app: "shop".into(),
                     queue: "mail".into(),
@@ -462,6 +487,8 @@ mod tests {
             "celler_calls_total{line=\"ends\"} 5\n",
             "celler_calls_total{line=\"claims\"} 0\n",
             "celler_calls_dropped_total 3\n",
+            "celler_long_steps_total{step=\"a frame\"} 2\n",
+            "celler_long_steps_seconds_total{step=\"a frame\"} 0.75\n",
             "celler_waiting_callers 7\n",
             "celler_call_seconds_bucket{stage=\"accept\",le=\"0.0001\"} 1\n",
             "celler_call_seconds_bucket{stage=\"accept\",le=\"0.005\"} 3\n",

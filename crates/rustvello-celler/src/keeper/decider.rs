@@ -33,6 +33,7 @@ use super::load::{load, Loaded};
 use super::own_work::OwnWork;
 use super::settings::StoreSettings;
 use super::status::{Line, StoreStatus};
+use super::steps::{self, Steps};
 use crate::call::{line_of, Job, Kind};
 use crate::calls::store::{
     begin_alone, end_alone, failures, is_fault, note_failure, note_success, trust, Trust,
@@ -463,10 +464,13 @@ pub(crate) struct Decider {
     nudge_at: u64,
     /// Calls that waited when a pause ended: signs of life may be among them.
     owed: usize,
+    /// Until then it is the turn of the calls that wait, see [`Self::chore`].
+    calls_until: u64,
     /// Files that a frame made unnecessary, until it is accepted.
     unnamed: VecDeque<(u64, Signals)>,
     at_work: AtWork,
     alone: Option<Alone>,
+    steps: Steps,
 }
 
 impl Decider {
@@ -518,9 +522,11 @@ impl Decider {
             due_at: 0,
             nudge_at: 0,
             owed: 0,
+            calls_until: 0,
             unnamed: VecDeque::new(),
             at_work,
             alone: None,
+            steps: Steps::new(),
         }
     }
 
@@ -540,6 +546,7 @@ impl Decider {
     pub fn run(mut self) {
         loop {
             self.lives();
+            self.is_at(steps::TAKES);
             loop {
                 match self.from.try_recv() {
                     Ok(message) => {
@@ -554,6 +561,7 @@ impl Decider {
             if self.turn() {
                 continue;
             }
+            self.is_at(steps::RESTS);
             match self.from.recv_timeout(self.sleep()) {
                 Ok(message) => {
                     if self.take(message).is_break() {
@@ -568,6 +576,11 @@ impl Decider {
 
     fn lives(&self) {
         self.shared.round.store(steady(), Ordering::Relaxed);
+    }
+
+    /// What this thread does from now on, see [`Steps`].
+    pub fn is_at(&mut self, step: &'static str) {
+        self.steps.begins(step, steady(), &self.shared.flow);
     }
 
     fn sleep(&self) -> Duration {
@@ -591,6 +604,7 @@ impl Decider {
             ToState::Accepted(position) => self.accept(position),
             ToState::Do(work) => {
                 self.lives();
+                self.is_at(steps::RESULT);
                 work(self);
             }
             ToState::Failed(why) => self.stop(Line::Stopped { why }),
@@ -634,6 +648,9 @@ impl Decider {
                     return true;
                 }
             }
+            if now >= self.calls_until && self.chore(now) {
+                return true;
+            }
             // Signs of life are in the first line: after a pause all of them come
             // before the store looks who is dead.
             if let Some(waiting) = self.queue.pop(self.owed > 0) {
@@ -653,8 +670,11 @@ impl Decider {
 
     /// Reads only, on what is accepted.
     fn turn_copy(&mut self) -> bool {
+        let now = self.now();
+        if now >= self.calls_until && self.chore(now) {
+            return true;
+        }
         let Some(waiting) = self.queue.pop(false) else {
-            let now = self.now();
             return self.chore(now);
         };
         self.took(&waiting);
@@ -697,9 +717,25 @@ impl Decider {
         Some(job)
     }
 
-    /// A slice of the store's own long work. Only between two frames.
+    /// A slice of the store's own long work, only between two frames. It and the calls that
+    /// wait take turns, or one of them could wait until the other has nothing left to do: a
+    /// slice can take longer than a flush, and calls that only ask never end a frame. The
+    /// calls get as much time as the slice took, or a quarter of it while memory fills up.
     fn chore(&mut self, now: u64) -> bool {
-        !self.engine.changed() && self.mode != Mode::Stopped && Chores::step(self, now)
+        let is_their_turn = now < self.calls_until && !self.queue.is_empty();
+        if is_their_turn || self.engine.changed() || self.mode == Mode::Stopped {
+            return false;
+        }
+        let did = Chores::step(self, now);
+        let end = self.now();
+        let took = end.saturating_sub(now);
+        self.calls_until = end
+            + match did {
+                false => GATHER,
+                true if self.chores.is_behind(&self.settings) => took / 4,
+                true => took,
+            };
+        did
     }
 
     /// Open the next frame: its times, and what became due by them.
@@ -707,6 +743,7 @@ impl Decider {
         if self.engine.changed() {
             return;
         }
+        self.is_at(DUE);
         // A call may have signalled something without a change.
         let (_, signals) = self.engine.end();
         self.signal(self.last.position, signals);
@@ -869,6 +906,7 @@ impl Decider {
 
     fn decide(&mut self, mut job: Box<dyn Job>, mark: Option<u128>) {
         let begin = steady();
+        self.steps.begins(job.name(), begin, &self.shared.flow);
         let ran = self.engine.run(&mut *job);
         let took = steady().saturating_sub(begin);
         self.shared.flow.decide.took(took);
@@ -958,6 +996,7 @@ impl Decider {
 
     /// End the open frame and hand it over. Nothing may be in flight.
     fn close(&mut self) {
+        self.is_at(steps::FRAME);
         self.at_work.clear();
         self.begun = false;
         let times = self.engine.times();

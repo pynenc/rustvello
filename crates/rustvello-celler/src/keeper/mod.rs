@@ -57,6 +57,7 @@ pub(crate) mod seats;
 pub mod serve;
 pub mod settings;
 pub mod status;
+pub(crate) mod steps;
 pub(crate) mod story;
 #[cfg(test)]
 mod tests;

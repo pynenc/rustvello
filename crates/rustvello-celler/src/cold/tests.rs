@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -30,6 +30,7 @@ use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIden
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 use rustvello_test_suite::whole::WholeState;
+use tokio::task::JoinSet;
 
 use super::keys::section;
 use super::merge::{
@@ -51,6 +52,9 @@ use crate::calls::runs::CellerStateBackend;
 use crate::calls::store::DropApp;
 use crate::engine::Engine;
 use crate::id::{time, Id, Sym};
+use crate::keeper::clock::machine_clocks;
+use crate::keeper::folder_store::FolderStore;
+use crate::keeper::settings::StoreSettings;
 use crate::link::{Door, Link, Wants};
 use crate::row::InTables as _;
 use crate::rows::cold::ColdFile;
@@ -1010,25 +1014,29 @@ async fn finished(store: &Arc<Store>, runs: u64) {
     finish(store, 0..runs).await;
 }
 
+async fn finish_one(backend: &CellerStateBackend, link: &Link, n: u64) {
+    let call = call_of(n);
+    let id = InvocationId::from_string(format!("run-{n:03}"));
+    let run = InvocationDTO::new(id.clone(), call.task_id.clone(), call.call_id.clone());
+    backend.upsert_invocation(&run, &call).await.unwrap();
+    backend.store_result(&id, &payload(2 * n)).await.unwrap();
+    let (run, task) = (Id::from(&id), call.task_id.clone());
+    let purge = true;
+    link.call(SetStat {
+        run,
+        task,
+        call,
+        status: 11,
+        purge,
+    })
+    .await
+    .unwrap();
+}
+
 async fn finish(store: &Arc<Store>, runs: std::ops::Range<u64>) {
     let (backend, link) = (store.backend(), store.link());
     for n in runs {
-        let call = call_of(n);
-        let id = InvocationId::from_string(format!("run-{n:03}"));
-        let run = InvocationDTO::new(id.clone(), call.task_id.clone(), call.call_id.clone());
-        backend.upsert_invocation(&run, &call).await.unwrap();
-        backend.store_result(&id, &payload(2 * n)).await.unwrap();
-        let (run, task) = (Id::from(&id), call.task_id.clone());
-        let purge = true;
-        link.call(SetStat {
-            run,
-            task,
-            call,
-            status: 11,
-            purge,
-        })
-        .await
-        .unwrap();
+        finish_one(&backend, &link, n).await;
     }
     store.inside().now += 100 * SECOND;
 }
@@ -1752,4 +1760,69 @@ async fn a_dropped_app_leaves_no_file() {
     }
     store.chores(20);
     store.audit();
+}
+
+crate::call! {
+    Read HowFar {} -> (u32, u32) = how_far
+}
+
+/// Runs of the newest file that have left memory, and all runs in it. Takes long enough that
+/// one of many callers always waits.
+fn how_far(_: &HowFar, tx: &mut Tx<'_>) -> RustvelloResult<(u32, u32)> {
+    std::thread::sleep(Duration::from_micros(200));
+    let view = ColdView::of(tx.app());
+    let newest = view.files.values().next_back();
+    Ok(newest.map_or((0, 0), |file| (file.sealed, file.runs)))
+}
+
+/// A flush can take less time than a slice of the store's own work. The next slice must
+/// not go first then, or nobody gets an answer until all of it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callers_get_answers_between_the_slices_of_long_work() {
+    const RUNS: u32 = 2_000;
+    let settings = StoreSettings {
+        cold_runs: RUNS as usize,
+        // Nobody writes any more when the first ones are old enough.
+        cold_seconds: 1,
+        nightly_hour: None,
+        refuge: false,
+        ..StoreSettings::default()
+    };
+    let (disk, folder) = (SimDisk::new(5).boot(), Path::new("/store"));
+    let store = FolderStore::open_on(disk, folder, settings, machine_clocks()).unwrap();
+    let door: Arc<dyn Door> = Arc::<FolderStore>::clone(&store);
+    let link = Link::here(door, "app");
+    let mut callers = JoinSet::new();
+    for first in (0..u64::from(RUNS)).step_by(20) {
+        let link = link.clone();
+        callers.spawn(async move {
+            let backend = CellerStateBackend::new(link.clone());
+            for n in first..first + 20 {
+                finish_one(&backend, &link, n).await;
+            }
+        });
+    }
+    callers.join_all().await;
+
+    // They only ask, so no frame ends, and work has to begin all the same.
+    let mut callers = JoinSet::new();
+    for _ in 0..16 {
+        let link = link.clone();
+        callers.spawn(async move {
+            let (begin, mut seen) = (Instant::now(), BTreeSet::new());
+            loop {
+                let (left, all) = link.call(HowFar {}).await.unwrap();
+                seen.insert(left);
+                if all > 0 && left == all {
+                    return seen;
+                }
+                let waited = begin.elapsed();
+                assert!(waited < Duration::from_secs(30), "{left} of {all}");
+            }
+        });
+    }
+    let seen: BTreeSet<u32> = callers.join_all().await.into_iter().flatten().collect();
+    // A slice is 1,000 rows, and a run has four or more.
+    assert!(seen.len() > 4, "answers only at {seen:?}");
+    store.close().unwrap();
 }

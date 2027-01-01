@@ -22,6 +22,7 @@ use super::files::{from_log, StoreFiles};
 use super::load::{prove_until, write_block};
 use super::settings::StoreSettings;
 use super::status::{Line, SnapshotStatus, StoreStatus};
+use super::steps;
 use crate::calls::cold::{
     close_unfinished, cold_names, lowest_needed, rewrite_old, shipped, Plan, Planner,
     RewriteCursor, Shipment, Step,
@@ -305,6 +306,11 @@ impl Chores {
         }
     }
 
+    /// Half of the memory is taken: finished runs have to leave it faster than they come.
+    pub fn is_behind(&self, settings: &StoreSettings) -> bool {
+        self.memory >= rows_budget(settings) / 2
+    }
+
     /// Which budget is used up, for new submits (rule 25).
     pub fn full(&self, shared: &Shared, settings: &StoreSettings) -> Option<Line> {
         if self.memory >= rows_budget(settings) {
@@ -339,17 +345,23 @@ impl Chores {
     pub fn step(d: &mut Decider, now: u64) -> bool {
         if now >= d.chores.next_second {
             d.chores.next_second = now + SECOND;
+            d.is_at(steps::SECOND);
             Self::second(d, now);
             return true;
         }
-        if Self::walk(d) {
-            return true;
+        if d.chores.walk.is_some() {
+            d.is_at(SNAPSHOT);
+            if Self::walk(d) {
+                return true;
+            }
         }
         if let Some(app) = d.chores.audit.pop() {
+            d.is_at(steps::AUDIT);
             Self::audit(d, app);
             return true;
         }
         if !d.chores.sweep.is_empty() {
+            d.is_at(steps::SWEEP);
             let from = d.chores.sweep.len().saturating_sub(SWEEP);
             let mut names = d.chores.sweep.split_off(from);
             names.retain(|name| !d.files.was_put_lately(name));
@@ -362,10 +374,12 @@ impl Chores {
     // --- Finished runs leave memory ---
 
     fn cold(d: &mut Decider, now: u64) -> bool {
+        d.is_at(COLD);
         match &mut d.chores.cold {
             Cold::Build => false,
             Cold::Look(from) if now < *from => false,
             Cold::Look(from) => {
+                let wall = d.engine.times().wall.max(d.last_times.wall);
                 if d.chores.planner.is_none() {
                     let files = Arc::clone(&d.engine.files);
                     let settings = d.settings.cold();
@@ -375,7 +389,7 @@ impl Chores {
                     *from = u64::MAX;
                     return false;
                 };
-                match planner.step(&d.engine.state, d.last_times.wall) {
+                match planner.step(&d.engine.state, wall) {
                     Step::Idle => {
                         *from = now + SECOND;
                         false
@@ -456,6 +470,7 @@ impl Chores {
         let Some((below, mut cursor)) = d.chores.rewrite.take() else {
             return false;
         };
+        d.is_at(OLD_FILES);
         match d.upkeep(|tx| rewrite_old(tx, below, &mut cursor, REWRITE_BYTES)) {
             Ok(true) => d.chores.rewrite = Some((below, cursor)),
             // The files go with the next snapshot.
@@ -505,7 +520,9 @@ impl Chores {
         }
         Self::look_after_itself(d, now);
         if d.chores.snapshot_due(d.last.position, now, &d.settings) {
+            d.is_at(SNAPSHOT);
             Self::begin_snapshot(d, now);
+            d.is_at(steps::SECOND);
         }
         Self::scrub(d, now);
         Self::publish(d);

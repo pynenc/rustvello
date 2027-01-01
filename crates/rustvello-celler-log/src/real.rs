@@ -103,8 +103,10 @@ impl DiskFile for RealFile {
         self.read_at(offset, into)
     }
 
+    /// Without the times of the file, which nobody reads. On Linux to flush them too can
+    /// mean to wait for what was written into other files. The size does go along.
     fn sync(&self) -> LogResult<()> {
-        self.file.sync_all().map_err(|e| self.failed(&e))
+        self.file.sync_data().map_err(|e| self.failed(&e))
     }
 
     fn len(&self) -> LogResult<u64> {
