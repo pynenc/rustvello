@@ -10,6 +10,10 @@ exclude = [
   '^https?://(localhost|127\.0\.0\.1|0\.0\.0\.0)',
   '^https?://[^/]*\.(local|example|invalid)(/|$)',
   '^https?://example\.(com|org)',
+  # Services inside a Kubernetes cluster.
+  '^https?://[^/:]*\.svc(:|/|$)',
+  # These pages exist once the crates are published for the first time.
+  '^https://docs\.rs/rustvello-celler',
   '^(amqp|redis|mongodb|postgres|postgresql|celler)://',
   '\$\{?[A-Z_]+',
   '<[^>]+>',
