@@ -40,7 +40,8 @@ Python and external Pynenc integration boundaries.
 
 ![Trigger and atomic-service coordination flow](_static/architecture-atomic-trigger.svg)
 
-Global service election, recovery, and trigger evaluation.
+Recovery, trigger evaluation, and who does them. The store gives out the turns, one for each service
+(`take_turn`, [below](#invocationcontrolbackend)).
 
 ![Monitoring data flow from backend traits to browser views](_static/architecture-monitoring.svg)
 
@@ -71,6 +72,9 @@ rustvello-core               Trait definitions + business logic managers
     ├── rustvello-mongo       MongoDB implementations (driver v3)
     ├── rustvello-mongo3      MongoDB implementations (driver v2 — legacy)
     ├── rustvello-rabbitmq    RabbitMQ broker
+    ├── rustvello-celler      Celler, an optional store of our own (new)
+    │   ├── rustvello-celler-log   its log and files on one disk
+    │   └── rustvello-celler-repl  how several keepers agree
     │
 rustvello-macros              #[rustvello::task] proc-macro — zero-cost compile-time
     │                         task registration via inventory crate
@@ -242,7 +246,31 @@ Mermaid source: [`_static/invocation-status-fsm.mmd`](_static/invocation-status-
 ## Core Traits (`rustvello-core`)
 
 All core traits are `Send + Sync` and use `#[async_trait]` for object safety with
-`Arc<dyn Trait>` dispatch.
+`Arc<dyn Trait>` dispatch. The code blocks below show the main methods of each, not all.
+
+### Lists come in pages
+
+No call to a store returns a list that grows with the number of runs. `rustvello_core::page` has the
+types for it:
+
+- **`PageSize`** is 1 to 1,000 lines, whatever was asked for.
+- **`Page { items, next }`**: `next` is a cursor, the place of the last line. The next page begins
+  behind it, not at a number of lines to skip (an offset), so nothing is shown twice or missed when
+  runs come in between, and the last page costs what the first one costs.
+- **Order**: by a time that never changes, then by id. Runs are listed with the last submitted first.
+- **`Count`** stops at a limit: `Exact(n)`, or `AtLeast(n)` when there are more.
+- A call that gets a list of ids, such as `get_invocations`, takes at most 500 of them.
+
+```rust
+let failed = RunFilter { statuses: vec![InvocationStatus::Failed], ..RunFilter::default() };
+let mut after = None;
+loop {
+    let page = backend.list_runs(&failed, after.as_ref(), PageSize::new(200)).await?;
+    for run in &page.items { /* ... */ }
+    after = page.next;
+    if after.is_none() { break; }
+}
+```
 
 ### Broker
 
@@ -250,14 +278,34 @@ Routes invocations into queues and retrieves the next one for a worker.
 
 ```rust
 pub trait Broker: Send + Sync {
-    async fn route_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()>;
-    async fn retrieve_invocation(&self, task_id: Option<&TaskId>) -> RustvelloResult<Option<InvocationId>>;
-    async fn retrieve_invocation_for_language(
-        &self, language: &str, task_id: Option<&TaskId>
+    async fn route_invocation_with_options(
+        &self, id: &InvocationId, task_id: Option<&TaskId>, queue: &str, priority: f64
+    ) -> RustvelloResult<()>;
+    async fn retrieve_invocation_for_language_from_queue(
+        &self, language: TaskLanguage, queue: &str
     ) -> RustvelloResult<Option<InvocationId>>;
-    async fn purge(&self) -> RustvelloResult<()>;
+    async fn count_invocations_in_queues(
+        &self, queues: &[String], task_id: Option<&TaskId>
+    ) -> RustvelloResult<usize>;
+    async fn purge(&self, task_id: Option<&TaskId>) -> RustvelloResult<()>;
+
+    // Optional, each with a default
+    async fn next_delivery(
+        &self, language: TaskLanguage, queues: &[String]
+    ) -> RustvelloResult<Option<Delivery>>;                  // works when picks_next()
+    async fn wait_for_work(
+        &self, wants: &WorkWants<'_>, cancel: &CancellationToken
+    ) -> bool;                                               // ends by itself when tells_of_work()
+    async fn oldest_waiting(&self, queue: &str) -> RustvelloResult<Option<Duration>>;
 }
 ```
+
+- **`next_delivery`** is one question for the next run: one that somebody waits for, else the first of
+  the queues. Where the store has the run too, the answer brings it along with its call and its
+  number of retries. SQLite, PostgreSQL, Redis, Celler and memory have it.
+- **`wait_for_work`** is told what the worker looks for. Memory and Celler end it when such work comes;
+  with the others one of the worker's idle slots asks again after `idle_sleep_ms`, for all of them
+  (`runner/lookout.rs`).
 
 ### InvocationControlBackend
 
@@ -268,27 +316,52 @@ It does not publish work or persist calls, results, or history.
 ```rust
 pub trait InvocationControlBackend: Send + Sync {
     // Lifecycle
-    async fn register_invocation(&self, call: &CallDTO, id: &InvocationId) -> RustvelloResult<()>;
+    async fn register_invocation_with_id(
+        &self, id: &InvocationId, call: &CallDTO, runner_id: Option<&RunnerId>
+    ) -> RustvelloResult<InvocationStatusRecord>;
     async fn set_invocation_status(
         &self, id: &InvocationId, status: InvocationStatus, runner_id: Option<&RunnerId>
-    ) -> RustvelloResult<()>;
+    ) -> RustvelloResult<InvocationStatusRecord>;
     async fn get_invocation_status(&self, id: &InvocationId) -> RustvelloResult<InvocationStatusRecord>;
 
     // Concurrency control
-    async fn check_concurrency_control(
+    async fn check_running_concurrency(
         &self, task_id: &TaskId, config: &TaskConfig, cc_args: Option<&SerializedArguments>
     ) -> RustvelloResult<bool>;
 
-    // Recovery
-    async fn register_heartbeat(&self, runner_id: &RunnerId) -> RustvelloResult<()>;
-    async fn get_stale_pending_invocations(&self, max_pending_seconds: f64) -> RustvelloResult<Vec<InvocationId>>;
-    async fn get_stale_running_invocations(&self, runner_dead_after_seconds: f64) -> RustvelloResult<Vec<InvocationId>>;
+    // Queries
+    async fn list_runs(
+        &self, filter: &RunFilter, after: Option<&RunCursor>, size: PageSize
+    ) -> RustvelloResult<Page<RunRow, RunCursor>>;
+    async fn count_runs(&self, filter: &RunFilter, most: u64) -> RustvelloResult<Count>;
+    async fn wait_for_end(&self, ids: &[InvocationId], at_most: Duration) -> RustvelloResult<()>;
+
+    // Runners and recovery
+    async fn register_heartbeat(
+        &self, runner_id: &RunnerId, can_run_atomic_service: bool
+    ) -> RustvelloResult<()>;
+    async fn leave(&self, runner_ids: &[RunnerId]) -> RustvelloResult<()>;
+    async fn take_turn(
+        &self, service: &str, runner_id: &RunnerId, hold: Duration
+    ) -> RustvelloResult<bool>;
+    async fn stale_runs(
+        &self, status: InvocationStatus, older: Duration, after: Option<&SinceCursor>, size: PageSize
+    ) -> RustvelloResult<Page<StaleRun, SinceCursor>>;
 }
 ```
 
+The trait is made of smaller ones: `OrchestratorStatus`, `OrchestratorConcurrency`,
+`OrchestratorBlocking`, `OrchestratorQuery` and `OrchestratorRecovery`.
+
+- **`wait_for_end`** returns when one of the runs may have ended. Whoever waits for a result uses it
+  instead of asking again and again.
+- **`take_turn`** says "I do this service for so long, unless somebody else has it". One process then
+  does recovery, triggers, purge and the like for all. **`leave`** gives the turns back at an orderly
+  stop, and the runner is no longer counted as alive.
+
 ### StateBackend
 
-Stores and retrieves calls, task results and errors (simplified).
+Stores and retrieves calls, task results, errors and history (simplified).
 
 ```rust
 pub trait StateBackendCore: Send + Sync {
@@ -296,8 +369,15 @@ pub trait StateBackendCore: Send + Sync {
     async fn get_result(&self, id: &InvocationId) -> RustvelloResult<Option<Payload>>;
     async fn store_error(&self, id: &InvocationId, error: &TaskError) -> RustvelloResult<()>;
     async fn get_error(&self, id: &InvocationId) -> RustvelloResult<Option<TaskError>>;
+    async fn list_history(
+        &self, id: &InvocationId, after: Option<&HistoryCursor>, size: PageSize, order: Order
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>>;
 }
 ```
+
+`StateBackendQuery` adds the lists of children and of workflows (`list_related`,
+`list_workflow_runs`), `StateBackendRunner` the contexts of the runners and the history of a time range
+(`history_page`), and `StateBackendJoin` what `then` and `when_all` store.
 
 A `Payload` is either inline text or a reference to a stored value. The
 payload layer seals values before the state backend sees them, so a backend
@@ -380,15 +460,26 @@ Runner process
 
 The concrete orchestrator modules are split by use case:
 
-| Module           | Responsibility                                                         |
-| ---------------- | ---------------------------------------------------------------------- |
-| `backends.rs`    | Private `RuntimeBackends` bundle of shared backend ports               |
-| `submission.rs`  | Submit/register use cases, workflow identity, runner-context history   |
-| `routing.rs`     | Caller-owned routing, registration concurrency, and explicit rerouting |
-| `dispatch.rs`    | Queue polling, language-aware retrieval, and execution admission       |
-| `maintenance.rs` | Retry, recovery, auto-purge, and helper maintenance operations         |
-| `retrieval.rs`   | Query helpers and trigger context lookup                               |
-| `triggers.rs`    | Trigger-loop execution and atomic global service scheduling            |
+| Module                        | Responsibility                                                                            |
+| ----------------------------- | ----------------------------------------------------------------------------------------- |
+| `backends.rs`                 | Private `RuntimeBackends` bundle of shared backend ports                                  |
+| `submission.rs`               | Submit/register use cases, workflow identity, runner-context history                      |
+| `routing.rs`                  | Caller-owned routing and explicit rerouting                                               |
+| `queueing.rs`                 | Runs reach their queue also when a process dies on the way                                |
+| `dispatch.rs`, `retrieval.rs` | Which run a worker gets next, and query helpers                                           |
+| `taking.rs`                   | How a worker takes the run that its queue handed out, and begins it                       |
+| `control.rs`                  | Retry delays and cancellation                                                             |
+| `suspension.rs`               | Workflows that sleep or wait for a signal                                                 |
+| `joins.rs`                    | What `then` and `when_all` start, with no worker waiting                                  |
+| `parking.rs`, `rate.rs`       | Runs that wait for a concurrency limit or a rate limit                                    |
+| `turns.rs`                    | Work that one process does for all: which service, how often, who has the turn            |
+| `maintenance.rs`              | Recovery of lost runs, and the repair of joins and parked runs                            |
+| `at_once.rs`                  | The same upkeep for many runs, 16 at a time, or fewer where the store has few connections |
+| `retention.rs`                | The purge of old runs, events and runners                                                 |
+| `outbox.rs`                   | Claimed trigger runs that are not submitted yet                                           |
+| `triggers.rs`                 | Trigger-loop execution and the rounds of the atomic service                               |
+| `care.rs`                     | The part of the atomic service that looks after a store such as Celler                    |
+| `workflow_events.rs`          | One event for the start and one for the end of a workflow run                             |
 
 For example, `InvocationControlBackend::set_invocation_status` atomically
 validates and stores one control-state transition. The concrete orchestrator's
@@ -446,7 +537,7 @@ Supported attributes:
 | Attribute              | Type     | Description                                                          |
 | ---------------------- | -------- | -------------------------------------------------------------------- |
 | `max_retries`          | `u32`    | Retry attempts on failure                                            |
-| `module`               | `&str`   | Override the module component of `TaskId`                            |
+| `module`               | `&str`   | Module in the `TaskId`; default: `shop::orders` as `shop.orders`     |
 | `concurrency`          | `&str`   | `"unlimited"` \| `"task"` \| `"argument"` \| `"none"`                |
 | `key_arguments`        | `[&str]` | Argument names used as concurrency key                               |
 | `is_workflow_task`     | `bool`   | Workflow marker set by the workflow macro or adapters                |
@@ -578,8 +669,8 @@ python::my_module.add    ← Python task (handled by Python workers)
 ### Routing
 
 The broker maintains a separate physical execution lane for each language and
-logical queue. Each worker fetches only from its immutable language via
-`retrieve_invocation_for_language()`. Native queue brokers such as RabbitMQ use
+logical queue. Each worker fetches only work of its own language: every call that
+hands out a run takes the language. Native queue brokers such as RabbitMQ use
 separate physical queues; database-backed brokers may use indexed partitions.
 This keeps Rust workers and Python workers isolated while sharing lifecycle and
 result state.
@@ -612,7 +703,11 @@ library required.
 
 Redis-backed broker, orchestrator, and state backend via `redis-rs`. Atomic
 publication prevents partially visible submissions, dequeue uses expiring delivery
-leases, and bounded connections recover after restart. The optional durable profile
+leases, and bounded connections recover after restart. Each list that a page or a service reads is a
+sorted set, changed in the same script as the run, and only `purge()` looks through all keys. Work that
+grows with the number of runs is cut in scripts of about 1,000 lines. An end wakes the parked runs of
+all keys of its task when they are at most 16, otherwise only those of its own key; the maintenance
+pass looks at the others. The optional durable profile
 requires non-eviction plus AOF or RDB; private-CA TLS retains hostname validation.
 See {doc}`contributing/redis-runtime-profile`. Deployment still owns Redis backup,
 resource isolation and HA policy.
@@ -626,7 +721,19 @@ so a worker that dies while it takes a run blocks nobody; recovery completes wha
 missing. On a standalone server it writes in separate, ordered steps. The
 {doc}`guarantees` page has one row for each of the two.
 
-`rustvello-mongo3` is for servers from 3.6 and never uses transactions.
+Every list reads one page from an index that already has its order, and recovery reads only what is
+due. Lines that an older version wrote have no date and count as the oldest.
+
+`rustvello-mongo3` is for servers from 3.6 and never uses transactions. It recovers the runs of dead
+workers like the other one, in separate writes.
+
+### `rustvello-celler`
+
+Celler, an optional store of our own, new and not yet used in production. One thread decides
+on rows in memory. The changes of each step go as one frame into a log, and the caller gets
+its answer when the frame is on the disk of every keeper. `rustvello-celler-log` owns the
+files, `rustvello-celler-repl` the agreement between several keepers. Both run in simulations with
+random crashes. See {doc}`celler` and {doc}`celler-operations`.
 
 ### `rustvello-monitoring`
 
@@ -723,12 +830,12 @@ The 5 hot-path composites cover the most frequently executed orchestration paths
 
 Additional composites for less frequent but still critical operations:
 
-| Method                     | Description                                                              |
-| -------------------------- | ------------------------------------------------------------------------ |
-| `route_call()`             | Task submission: register + concurrency check + broker route in one call |
-| `set_invocation_retry()`   | Retry handling: update status + re-enqueue + history                     |
-| `check_atomic_services()`  | Recovery: detect stale invocations + re-queue + trigger evaluation       |
-| `trigger_loop_iteration()` | Evaluate all pending trigger conditions in one pass                      |
+| Method                     | Description                                                                                                                |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `route_call()`             | Task submission: register + concurrency check + broker route in one call                                                   |
+| `set_invocation_retry()`   | Retry handling: update status + re-enqueue + history                                                                       |
+| `check_atomic_services()`  | One round of the atomic service: triggers, care for the store, a record of both. Nothing when another process has the turn |
+| `trigger_loop_iteration()` | Evaluate all pending trigger conditions in one pass                                                                        |
 
 ---
 
@@ -818,8 +925,10 @@ CompositeCondition::Any(vec![
 
 ### Evaluation Flow
 
-1. The management loop calls `trigger_loop_iteration()` in native mode.
-2. Rust iterates all registered trigger conditions.
+1. The runner that has the turn calls `trigger_loop_iteration()`.
+2. It looks at the cron conditions, and at the conditions that events and runs have met since the last
+   time. Those are read in rounds of a limited size. One that waits for the other half of a trigger
+   stays, and does not hold up other triggers.
 3. Each condition is checked against current state.
 4. A deterministic execution claim prevents duplicate runs across runners.
 5. Supporting stores persist the run and its condition participants.
@@ -928,4 +1037,18 @@ To add a new backend (e.g., Redis):
 1. Create a new crate `crates/rustvello-redis/`
 2. Implement the `Broker`, `InvocationControlBackend`, `StateBackend` and `PayloadStore` traits from `rustvello-core`
 3. Add its dependency to the workspace and wire it into `App` construction
-4. Keep any build-time feature flags separate from the required trait contract
+4. Run the whole suite of `rustvello-test-suite` on it: it also checks the order and the cursors of the
+   pages
+5. Keep any build-time feature flags separate from the required trait contract
+
+What to know before you write the lists:
+
+- Ask your database for `PageSize::and_one()` lines and let `Page::of` make the page: the extra line
+  only says whether there is a next one. Compare ids byte by byte, not by the rules of a language.
+- Give each list an index that has its order. A list that reads all rows and sorts them passes the
+  tests, and stops the process of somebody with a million runs.
+- A new method of a trait that answers with a list takes a `PageSize`, a limit or the ids that are
+  asked for. A test in `rustvello-core/src/list_rule.rs` fails otherwise.
+- Methods with a default work without your code, but often with one call per id, or by asking again
+  and again. Write your own for `next_delivery`, `wait_for_end`, `register_heartbeats`, `leave`,
+  `forget_runners`, and the reads of many ids (`get_histories`, `get_errors`).

@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 372" width="760" height="372" role="img" aria-labelledby="celler-refuge-title celler-refuge-text">
+<title id="celler-refuge-title">A disk goes away and comes back</title>
+<desc id="celler-refuge-text">Lanes over time for one keeper. The disk works, hangs, and works again. Answers stand on the disk, then on shared memory, then the disk catches up, then they stand on the disk again. The journal in memory grows while the disk is away and shrinks when it is back. A killed process loses nothing at any moment. A lost machine loses what only its memory had, until the disk has caught up.</desc>
+
+<rect width="760" height="372" fill="#1e1210"/>
+<path d="M288.8 22V334" stroke="#b39f94" stroke-width="1.2" stroke-dasharray="3 4"/>
+<circle cx="288.8" cy="344" r="9" fill="#fbf1ea"/>
+<text x="288.8" y="348.4" font-size="12.5" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">1</text>
+<path d="M332.2 22V334" stroke="#b39f94" stroke-width="1.2" stroke-dasharray="3 4"/>
+<circle cx="332.2" cy="344" r="9" fill="#fbf1ea"/>
+<text x="332.2" y="348.4" font-size="12.5" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">2</text>
+<path d="M536.8 22V334" stroke="#b39f94" stroke-width="1.2" stroke-dasharray="3 4"/>
+<circle cx="536.8" cy="344" r="9" fill="#fbf1ea"/>
+<text x="536.8" y="348.4" font-size="12.5" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">3</text>
+<path d="M648.4 22V334" stroke="#b39f94" stroke-width="1.2" stroke-dasharray="3 4"/>
+<circle cx="648.4" cy="344" r="9" fill="#fbf1ea"/>
+<text x="648.4" y="348.4" font-size="12.5" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">4</text>
+<text x="0" y="49" font-size="14" font-weight="600" text-anchor="start" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">Disk</text>
+<text x="0" y="59" font-size="11.5" font-weight="400" text-anchor="start" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94"></text>
+<text x="0" y="115" font-size="14" font-weight="600" text-anchor="start" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">Answers stand on</text>
+<text x="0" y="125" font-size="11.5" font-weight="400" text-anchor="start" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94"></text>
+<text x="0" y="181" font-size="14" font-weight="600" text-anchor="start" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">Only in memory</text>
+<text x="0" y="191" font-size="11.5" font-weight="400" text-anchor="start" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94"></text>
+<text x="0" y="241" font-size="14" font-weight="600" text-anchor="start" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">Process killed</text>
+<text x="0" y="257" font-size="11.5" font-weight="400" text-anchor="start" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94">loses</text>
+<text x="0" y="307" font-size="14" font-weight="600" text-anchor="start" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">Machine lost</text>
+<text x="0" y="323" font-size="11.5" font-weight="400" text-anchor="start" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94">loses, with one keeper</text>
+<rect x="140.0" y="26" width="146.8" height="36" rx="4" fill="#170d0b"/>
+<text x="213.4" y="48" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">works</text>
+<rect x="288.8" y="26" width="246.0" height="36" rx="4" fill="#4a2115" stroke="#e8683f" stroke-width="1.2"/>
+<path d="M294.8 62L316.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M303.8 62L325.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M312.8 62L334.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M321.8 62L343.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M330.8 62L352.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M339.8 62L361.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M348.8 62L370.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M357.8 62L379.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M366.8 62L388.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M375.8 62L397.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M384.8 62L406.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M393.8 62L415.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M402.8 62L424.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M411.8 62L433.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M420.8 62L442.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M429.8 62L451.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M438.8 62L460.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M447.8 62L469.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M456.8 62L478.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M465.8 62L487.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M474.8 62L496.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M483.8 62L505.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M492.8 62L514.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M501.8 62L523.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<path d="M510.8 62L532.4 26" stroke="#e8683f" stroke-width="1.6" opacity=".45"/>
+<rect x="360.8" y="33" width="104" height="22" rx="5" fill="#35241e" stroke="#e8683f" stroke-width="1.5"/>
+<text x="412.8" y="48" font-size="12" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#ffa07c">does not answer</text>
+<rect x="536.8" y="26" width="221.2" height="36" rx="4" fill="#170d0b"/>
+<text x="647.4" y="48" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">works</text>
+<rect x="140.0" y="92" width="190.2" height="36" rx="4" fill="#170d0b"/>
+<text x="235.1" y="114" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">disk</text>
+<rect x="332.2" y="92" width="202.6" height="36" rx="4" fill="#e8683f"/>
+<text x="433.5" y="114" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">memory</text>
+<rect x="536.8" y="92" width="109.6" height="36" rx="4" fill="#dda259"/>
+<text x="591.6" y="114" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">catching up</text>
+<rect x="648.4" y="92" width="109.6" height="36" rx="4" fill="#170d0b"/>
+<text x="703.2" y="114" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">disk</text>
+<rect x="140" y="158" width="620" height="36" rx="5" fill="#2a1b17"/>
+<path d="M332.2 194L536.8 161L648.4 194Z" fill="#e8683f" opacity=".85"/>
+<rect x="140.0" y="224" width="618.0" height="36" rx="4" fill="#170d0b"/>
+<text x="449" y="246" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#6cc487">nothing</text>
+<rect x="140.0" y="290" width="190.2" height="36" rx="4" fill="#170d0b"/>
+<text x="235.1" y="312" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#6cc487">nothing</text>
+<rect x="332.2" y="290" width="314.2" height="36" rx="4" fill="#4a2115"/>
+<text x="489.3" y="312" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#ffa07c">what only its memory had, and it says so</text>
+<rect x="648.4" y="290" width="109.6" height="36" rx="4" fill="#170d0b"/>
+<text x="703.2" y="312" font-size="12" font-weight="500" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#6cc487">nothing</text>
+</svg>

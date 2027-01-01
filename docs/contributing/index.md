@@ -34,7 +34,8 @@ make install
 `make install` will:
 
 1. Install Python dependencies via `uv sync --group dev`
-2. Build the Python bindings via `maturin develop`
+2. Build the Python bindings via `maturin develop`, with the Cargo profile `ext`: a release build
+   without its slow last step. `make develop EXT_PROFILE=release` builds what the benchmarks use
 3. Install pre-commit hooks
 
 ## Makefile Targets
@@ -43,11 +44,11 @@ make install
 | ---------------------- | ------------------------------------------------------------------- |
 | `make install`         | Install all dependencies and pre-commit hooks                       |
 | `make develop`         | Build Python bindings with maturin                                  |
-| `make check`           | Run all lints and checks (Rust + Python)                            |
 | `make check`           | Run all Rust and Python quality checks                              |
-| `make test`            | Run all tests (Rust + Python)                                       |
-| `make test-rust`       | Run Rust tests only                                                 |
-| `make test-python`     | Run Python tests with pytest                                        |
+| `make test`            | Run all tests that need no server (Rust + Python)                   |
+| `make test-rust`       | Run Rust tests only, the process kills included                     |
+| `make test-python`     | Build the bindings and run the Python tests                         |
+| `make test-docker`     | Run the tests on PostgreSQL, MongoDB, Redis and RabbitMQ            |
 | `make build-rust`      | Build all Rust crates                                               |
 | `make monitoring-load` | Generate cross-language monitoring data and keep the dashboard open |
 | `make docs-build`      | Build Sphinx documentation                                          |

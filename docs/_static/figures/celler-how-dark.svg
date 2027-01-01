@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 588" width="760" height="588" role="img" aria-labelledby="celler-how-title celler-how-text">
+<title id="celler-how-title">How Celler works</title>
+<desc id="celler-how-text">Workers stand above the ground and hold no data; some come and go. Their calls run down to one keeper in the cellar, the writer. It sends each change to the other keepers, and the answer goes back up only when the change is on the disk of all three. All three compare a checksum. Below them the referee says who writes, with a number that only goes up.</desc>
+<style>.moves{opacity:0}@media (prefers-reduced-motion:no-preference){@keyframes celler-how-a0{0%,44%{opacity:0;transform:translateY(-14px)}48%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.celler-how-a0{animation:celler-how-a0 7s ease-out infinite}@keyframes celler-how-a1{0%,23%{opacity:0;transform:translateY(-14px)}27%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.celler-how-a1{animation:celler-how-a1 7s ease-out infinite}@keyframes celler-how-a2{0%,44%{opacity:0;transform:translateY(-14px)}48%,96%{opacity:1;transform:none}100%{opacity:0;transform:none}}.celler-how-a2{animation:celler-how-a2 7s ease-out infinite}@keyframes celler-how-t3{0%,2%{offset-distance:0%;opacity:0}2.6%{opacity:1}19.4%{opacity:1}20%,100%{offset-distance:100%;opacity:0}}.celler-how-t3{offset-path:path('M304 110C304 148 380 148 380 186V262');animation:celler-how-t3 7s linear infinite}@keyframes celler-how-t4{0%,54%{offset-distance:0%;opacity:0}54.6%{opacity:1}71.4%{opacity:1}72%,100%{offset-distance:100%;opacity:0}}.celler-how-t4{offset-path:path('M380 262V186C380 148.0 304 148.0 304 110');animation:celler-how-t4 7s linear infinite}@keyframes celler-how-t5{0%,30%{offset-distance:0%;opacity:0}30.6%{opacity:1}43.4%{opacity:1}44%,100%{offset-distance:100%;opacity:0}}.celler-how-t5{offset-path:path('M326 356H172');animation:celler-how-t5 7s linear infinite}@keyframes celler-how-t6{0%,30%{offset-distance:0%;opacity:0}30.6%{opacity:1}43.4%{opacity:1}44%,100%{offset-distance:100%;opacity:0}}.celler-how-t6{offset-path:path('M434 356H588');animation:celler-how-t6 7s linear infinite}}</style>
+<rect width="760" height="588" fill="#1e1210"/>
+<path d="M0 150H760V576q0 12 -12 12H12q-12 0 -12 -12Z" fill="#2a1b17"/>
+<path d="M0 163q47.5 -3 95 0q47.5 3 95 0q47.5 -3 95 0q47.5 3 95 0q47.5 -3 95 0q47.5 3 95 0q47.5 -3 95 0q47.5 3 95 0" fill="none" stroke="#4d3a33" stroke-width="1" opacity="0.8"/>
+<path d="M0 174q47.5 4 95 0q47.5 -4 95 0q47.5 4 95 0q47.5 -4 95 0q47.5 4 95 0q47.5 -4 95 0q47.5 4 95 0q47.5 -4 95 0" fill="none" stroke="#4d3a33" stroke-width="1" opacity="0.55"/>
+<path d="M0 185q47.5 -3 95 0q47.5 3 95 0q47.5 -3 95 0q47.5 3 95 0q47.5 -3 95 0q47.5 3 95 0q47.5 -3 95 0q47.5 3 95 0" fill="none" stroke="#4d3a33" stroke-width="1" opacity="0.30000000000000004"/>
+<path d="M0 150H760" stroke="#d07a50" stroke-width="2.5"/>
+<text x="0" y="20" font-size="16" font-weight="600" text-anchor="start" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">Workers, from 1 to 200</text>
+<text x="0" y="40" font-size="13" font-weight="400" text-anchor="start" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94">They hold no data, so they can come and go.</text>
+<path d="M150 110C150 148 380 148 380 186" fill="none" stroke="#6f4531" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="2 7"/>
+<path d="M228 110C228 148 380 148 380 186" fill="none" stroke="#d07a50" stroke-width="3" stroke-linecap="round"/>
+<path d="M304 110C304 148 380 148 380 186" fill="none" stroke="#d07a50" stroke-width="3" stroke-linecap="round"/>
+<path d="M380 110C380 148 380 148 380 186" fill="none" stroke="#d07a50" stroke-width="3" stroke-linecap="round"/>
+<path d="M456 110C456 148 380 148 380 186" fill="none" stroke="#d07a50" stroke-width="3" stroke-linecap="round"/>
+<path d="M532 110C532 148 380 148 380 186" fill="none" stroke="#d07a50" stroke-width="3" stroke-linecap="round"/>
+<path d="M610 110C610 148 380 148 380 186" fill="none" stroke="#6f4531" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="2 7"/>
+<path d="M380 186V226" fill="none" stroke="#d07a50" stroke-width="4.5" stroke-linecap="round"/>
+<circle cx="380" cy="186" r="7.5" fill="#e8683f"/>
+<circle cx="380" cy="186" r="3.4" fill="#35241e"/>
+<g ><polygon points="150,71 176,86 150,101 124,86" fill="none" stroke="#b39f94" stroke-width="1.1" stroke-dasharray="3 3" stroke-linejoin="round"/><polygon points="176,86 150,101 150,121 176,106" fill="none" stroke="#b39f94" stroke-width="1.1" stroke-dasharray="3 3" stroke-linejoin="round"/><polygon points="124,86 150,101 150,121 124,106" fill="none" stroke="#b39f94" stroke-width="1.1" stroke-dasharray="3 3" stroke-linejoin="round"/></g>
+<g ><polygon points="202,86 228,101 228,121 202,106" fill="#43332c"/><polygon points="254,86 228,101 228,121 254,106" fill="#30241f"/><polygon points="228,71 254,86 228,101 202,86" fill="#5a463d"/></g>
+<ellipse cx="228" cy="86" rx="8" ry="4.6" fill="#e8683f"/>
+<g ><polygon points="278,86 304,101 304,121 278,106" fill="#43332c"/><polygon points="330,86 304,101 304,121 330,106" fill="#30241f"/><polygon points="304,71 330,86 304,101 278,86" fill="#5a463d"/></g>
+<ellipse cx="304" cy="86" rx="8" ry="4.6" fill="#e8683f"/>
+<g ><polygon points="354,86 380,101 380,121 354,106" fill="#43332c"/><polygon points="406,86 380,101 380,121 406,106" fill="#30241f"/><polygon points="380,71 406,86 380,101 354,86" fill="#5a463d"/></g>
+<ellipse cx="380" cy="86" rx="8" ry="4.6" fill="#e8683f"/>
+<g ><polygon points="430,86 456,101 456,121 430,106" fill="#43332c"/><polygon points="482,86 456,101 456,121 482,106" fill="#30241f"/><polygon points="456,71 482,86 456,101 430,86" fill="#5a463d"/></g>
+<ellipse cx="456" cy="86" rx="8" ry="4.6" fill="#e8683f"/>
+<g ><polygon points="506,86 532,101 532,121 506,106" fill="#43332c"/><polygon points="558,86 532,101 532,121 558,106" fill="#30241f"/><polygon points="532,71 558,86 532,101 506,86" fill="#5a463d"/></g>
+<ellipse cx="532" cy="86" rx="8" ry="4.6" fill="#e8683f"/>
+<g ><polygon points="610,71 636,86 610,101 584,86" fill="none" stroke="#b39f94" stroke-width="1.1" stroke-dasharray="3 3" stroke-linejoin="round"/><polygon points="636,86 610,101 610,121 636,106" fill="none" stroke="#b39f94" stroke-width="1.1" stroke-dasharray="3 3" stroke-linejoin="round"/><polygon points="584,86 610,101 610,121 584,106" fill="none" stroke="#b39f94" stroke-width="1.1" stroke-dasharray="3 3" stroke-linejoin="round"/></g>
+<path d="M8 452V290A114 74 0 0 1 236 290V452Z" fill="#170d0b" stroke="#4d3a33" stroke-width="2"/>
+<path d="M266 452V290A114 74 0 0 1 494 290V452Z" fill="#4a2115" stroke="#e8683f" stroke-width="2"/>
+<path d="M524 452V290A114 74 0 0 1 752 290V452Z" fill="#170d0b" stroke="#4d3a33" stroke-width="2"/>
+<path d="M266 356H236" fill="none" stroke="#a86c2e" stroke-width="4.5" stroke-linecap="round"/>
+<path d="M494 356H524" fill="none" stroke="#a86c2e" stroke-width="4.5" stroke-linecap="round"/>
+<polygon points="122,332.8 193.4,374 122,415.2 50.6,374" fill="#fbf1ea" opacity=".07"/>
+<g ><polygon points="64.8,360 122,393 122,402 64.8,369" fill="#a86c2e"/><polygon points="179.2,360 122,393 122,402 179.2,369" fill="#74481b"/><polygon points="122,327 179.2,360 122,393 64.8,360" fill="#dda259"/></g>
+<g ><polygon points="64.8,347 122,380 122,389 64.8,356" fill="#a86c2e"/><polygon points="179.2,347 122,380 122,389 179.2,356" fill="#74481b"/><polygon points="122,314 179.2,347 122,380 64.8,347" fill="#dda259"/></g>
+<g ><polygon points="64.8,334 122,367 122,376 64.8,343" fill="#a86c2e"/><polygon points="179.2,334 122,367 122,376 179.2,343" fill="#74481b"/><polygon points="122,301 179.2,334 122,367 64.8,334" fill="#dda259"/></g>
+<g ><polygon points="64.8,321 122,354 122,363 64.8,330" fill="#a86c2e"/><polygon points="179.2,321 122,354 122,363 179.2,330" fill="#74481b"/><polygon points="122,288 179.2,321 122,354 64.8,321" fill="#dda259"/></g>
+<g ><polygon points="64.8,308 122,341 122,350 64.8,317" fill="#a86c2e"/><polygon points="179.2,308 122,341 122,350 179.2,317" fill="#74481b"/><polygon points="122,275 179.2,308 122,341 64.8,308" fill="#dda259"/></g>
+<g class="celler-how-a0 lands"><polygon points="64.8,295 122,328 122,337 64.8,304" fill="#a86c2e"/><polygon points="179.2,295 122,328 122,337 179.2,304" fill="#74481b"/><polygon points="122,262 179.2,295 122,328 64.8,295" fill="#dda259"/></g>
+<text x="122" y="428" font-size="14.5" font-weight="600" text-anchor="middle" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">keeper 2: copy</text>
+<text x="122" y="444" font-size="12" font-weight="400" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94">log on its own disk</text>
+<polygon points="380,332.8 451.4,374 380,415.2 308.6,374" fill="#fbf1ea" opacity=".07"/>
+<g ><polygon points="322.8,360 380,393 380,402 322.8,369" fill="#b9461f"/><polygon points="437.2,360 380,393 380,402 437.2,369" fill="#7f2c11"/><polygon points="380,327 437.2,360 380,393 322.8,360" fill="#e8683f"/></g>
+<g ><polygon points="322.8,347 380,380 380,389 322.8,356" fill="#b9461f"/><polygon points="437.2,347 380,380 380,389 437.2,356" fill="#7f2c11"/><polygon points="380,314 437.2,347 380,380 322.8,347" fill="#e8683f"/></g>
+<g ><polygon points="322.8,334 380,367 380,376 322.8,343" fill="#b9461f"/><polygon points="437.2,334 380,367 380,376 437.2,343" fill="#7f2c11"/><polygon points="380,301 437.2,334 380,367 322.8,334" fill="#e8683f"/></g>
+<g ><polygon points="322.8,321 380,354 380,363 322.8,330" fill="#b9461f"/><polygon points="437.2,321 380,354 380,363 437.2,330" fill="#7f2c11"/><polygon points="380,288 437.2,321 380,354 322.8,321" fill="#e8683f"/></g>
+<g ><polygon points="322.8,308 380,341 380,350 322.8,317" fill="#b9461f"/><polygon points="437.2,308 380,341 380,350 437.2,317" fill="#7f2c11"/><polygon points="380,275 437.2,308 380,341 322.8,308" fill="#e8683f"/></g>
+<g class="celler-how-a1 lands"><polygon points="322.8,295 380,328 380,337 322.8,304" fill="#b9461f"/><polygon points="437.2,295 380,328 380,337 437.2,304" fill="#7f2c11"/><polygon points="380,262 437.2,295 380,328 322.8,295" fill="#e8683f"/></g>
+<text x="380" y="428" font-size="14.5" font-weight="600" text-anchor="middle" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">keeper 1: writer</text>
+<text x="380" y="444" font-size="12" font-weight="400" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94">log on its own disk</text>
+<polygon points="638,332.8 709.4,374 638,415.2 566.6,374" fill="#fbf1ea" opacity=".07"/>
+<g ><polygon points="580.8,360 638,393 638,402 580.8,369" fill="#a86c2e"/><polygon points="695.2,360 638,393 638,402 695.2,369" fill="#74481b"/><polygon points="638,327 695.2,360 638,393 580.8,360" fill="#dda259"/></g>
+<g ><polygon points="580.8,347 638,380 638,389 580.8,356" fill="#a86c2e"/><polygon points="695.2,347 638,380 638,389 695.2,356" fill="#74481b"/><polygon points="638,314 695.2,347 638,380 580.8,347" fill="#dda259"/></g>
+<g ><polygon points="580.8,334 638,367 638,376 580.8,343" fill="#a86c2e"/><polygon points="695.2,334 638,367 638,376 695.2,343" fill="#74481b"/><polygon points="638,301 695.2,334 638,367 580.8,334" fill="#dda259"/></g>
+<g ><polygon points="580.8,321 638,354 638,363 580.8,330" fill="#a86c2e"/><polygon points="695.2,321 638,354 638,363 695.2,330" fill="#74481b"/><polygon points="638,288 695.2,321 638,354 580.8,321" fill="#dda259"/></g>
+<g ><polygon points="580.8,308 638,341 638,350 580.8,317" fill="#a86c2e"/><polygon points="695.2,308 638,341 638,350 695.2,317" fill="#74481b"/><polygon points="638,275 695.2,308 638,341 580.8,308" fill="#dda259"/></g>
+<g class="celler-how-a2 lands"><polygon points="580.8,295 638,328 638,337 580.8,304" fill="#a86c2e"/><polygon points="695.2,295 638,328 638,337 695.2,304" fill="#74481b"/><polygon points="638,262 695.2,295 638,328 580.8,295" fill="#dda259"/></g>
+<text x="638" y="428" font-size="14.5" font-weight="600" text-anchor="middle" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">keeper 3: copy</text>
+<text x="638" y="444" font-size="12" font-weight="400" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94">log on its own disk</text>
+<circle class="celler-how-t3 moves" r="5" fill="#7f2c11"/>
+<circle class="celler-how-t4 moves" r="5" fill="#6cc487"/>
+<rect class="celler-how-t5 moves" x="-5.5" y="-5.5" width="11.0" height="11.0" rx="1.5" fill="#e8683f"/>
+<rect class="celler-how-t6 moves" x="-5.5" y="-5.5" width="11.0" height="11.0" rx="1.5" fill="#e8683f"/>
+<circle cx="402" cy="206" r="11" fill="#fbf1ea"/>
+<text x="402" y="210.4" font-size="12.5" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">1</text>
+<circle cx="251" cy="336" r="11" fill="#fbf1ea"/>
+<text x="251" y="340.4" font-size="12.5" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">2</text>
+<circle cx="509" cy="336" r="11" fill="#fbf1ea"/>
+<text x="509" y="340.4" font-size="12.5" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">2</text>
+<rect x="93" y="469" width="58" height="22" rx="5" fill="#35241e" stroke="#4d3a33" stroke-width="1.5"/>
+<text x="122" y="484" font-size="11.5" font-weight="500" text-anchor="middle" font-family="'Geist Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" fill="#6cc487">#9f3c</text>
+<path d="M122 455V466" fill="none" stroke="#6cc487" stroke-width="2" stroke-linecap="round"/>
+<path d="M196 457V516" fill="none" stroke="#b39f94" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 7"/>
+<rect x="351" y="469" width="58" height="22" rx="5" fill="#35241e" stroke="#4d3a33" stroke-width="1.5"/>
+<text x="380" y="484" font-size="11.5" font-weight="500" text-anchor="middle" font-family="'Geist Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" fill="#6cc487">#9f3c</text>
+<path d="M380 455V466" fill="none" stroke="#6cc487" stroke-width="2" stroke-linecap="round"/>
+<path d="M454 457V516" fill="none" stroke="#b39f94" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 7"/>
+<rect x="609" y="469" width="58" height="22" rx="5" fill="#35241e" stroke="#4d3a33" stroke-width="1.5"/>
+<text x="638" y="484" font-size="11.5" font-weight="500" text-anchor="middle" font-family="'Geist Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" fill="#6cc487">#9f3c</text>
+<path d="M638 455V466" fill="none" stroke="#6cc487" stroke-width="2" stroke-linecap="round"/>
+<path d="M712 457V516" fill="none" stroke="#b39f94" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 7"/>
+<text x="251" y="486" font-size="20" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#6cc487">=</text>
+<text x="509" y="486" font-size="20" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#6cc487">=</text>
+<circle cx="72" cy="480" r="11" fill="#fbf1ea"/>
+<text x="72" y="484.4" font-size="12.5" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">4</text>
+<rect x="8" y="520" width="744" height="52" rx="8" fill="#35241e" stroke="#4d3a33" stroke-width="1.5"/>
+<circle cx="34" cy="546" r="11" fill="#fbf1ea"/>
+<text x="34" y="550.4" font-size="12.5" font-weight="600" text-anchor="middle" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#241d19">3</text>
+<text x="54" y="551" font-size="14.5" font-weight="600" text-anchor="start" font-family="'Bricolage Grotesque','Helvetica Neue',Arial,sans-serif" fill="#fbf1ea">Referee</text>
+<text x="116" y="551" font-size="13" font-weight="400" text-anchor="start" font-family="Inter,'Helvetica Neue',Arial,sans-serif" fill="#b39f94">outside the keepers, says who writes</text>
+<text x="734" y="551" font-size="12.5" font-weight="500" text-anchor="end" font-family="'Geist Mono',ui-monospace,Menlo,monospace" fill="#fbf1ea">writer: keeper 1 &#160; number: 7</text>
+</svg>

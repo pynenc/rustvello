@@ -198,8 +198,8 @@ if __name__ == "__main__":
   context variables. `loop.run_in_executor` and `threading.Thread` do not copy them:
   give them `contextvars.copy_context().run` and your function, also in a synchronous
   task. A timeout is raised only in the body's own thread.
-- Inside an async body use `await invocation.result_async(...)`;
-  `invocation.result(...)` blocks the loop while it polls. For many children at once,
+- Inside an async body use `await invocation.result_async(...)`, which holds a thread only
+  while it asks the store; `invocation.result(...)` blocks the loop while it waits. For many children at once,
   `await asyncio.to_thread(app.wait_results, children)` reads all their states together.
 - In dev mode (`dev_mode_force_sync=True`) calling an async task runs the
   coroutine to completion before the call returns. If the caller is itself

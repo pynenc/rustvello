@@ -37,6 +37,7 @@ rustvello/
 │   ├── rustvello-postgres/    # PostgreSQL backend (WIP)
 │   ├── rustvello-mongo/       # MongoDB backend (WIP)
 │   ├── rustvello-rabbitmq/    # RabbitMQ backend (WIP)
+│   ├── rustvello-celler/      # Celler, an optional store of our own (new); with -log (files) and -repl (keepers)
 │   ├── rustvello-otel/        # OTLP lifecycle exporter
 │   ├── rustvello-macros/      # #[rustvello::task] proc-macro
 │   ├── rustvello/             # Main library (app, builder, runner, trigger builder)
@@ -65,15 +66,16 @@ rustvello-proto → rustvello-core → rustvello-mem / rustvello-sqlite / ...
 
 ### Feature Flags
 
-| Flag            | Description          |
-| --------------- | -------------------- |
-| `mem` (default) | In-memory backends   |
-| `sqlite`        | SQLite backends      |
-| `redis`         | Redis backends       |
-| `mongodb`       | MongoDB backends     |
-| `rabbitmq`      | RabbitMQ backends    |
-| `postgres`      | PostgreSQL backends  |
-| `full`          | All backends enabled |
+| Flag            | Description              |
+| --------------- | ------------------------ |
+| `mem` (default) | In-memory backends       |
+| `sqlite`        | SQLite backends          |
+| `redis`         | Redis backends           |
+| `mongodb`       | MongoDB backends         |
+| `rabbitmq`      | RabbitMQ backends        |
+| `postgres`      | PostgreSQL backends      |
+| `celler`        | Celler, optional and new |
+| `full`          | All backends enabled     |
 
 ---
 
@@ -260,10 +262,10 @@ pattern.
 
 ```bash
 # Run all monitoring integration tests
-cargo test -p rustvello-monitoring --test monitoring_dashboard
+cargo test -p rustvello-monitoring --test pages
 
 # Run a specific test
-cargo test -p rustvello-monitoring --test monitoring_dashboard test_invocations_timeline
+cargo test -p rustvello-monitoring --test pages test_invocations_timeline
 ```
 
 #### Hierarchical timeline test
@@ -272,7 +274,7 @@ The `test_hierarchical_timeline` test is the most comprehensive monitoring test.
 It mirrors pynmon's `test_invocations_timeline_multi_runner.py`, exercising:
 
 - **3 hierarchical tasks**: `grandparent_task` → `parent_task` → `child_task`
-- **2 concurrent `TaskRunner` instances** sharing the same in-memory backends
+- **3 concurrent runners** (two Tokio, one Rayon) sharing the same in-memory backends
 - **51 invocations** matching pynmon's test structure:
   familyA(2) + familyB(3) + familyC(4) + familyD(1) + familyE(2)
   = 5 grandparents + 12 parents + 34 children
@@ -285,11 +287,11 @@ This is the best test for validating the monitoring dashboard end-to-end:
 ```bash
 # Run the hierarchical test
 cargo test -p rustvello-monitoring \
-    --test monitoring_dashboard test_hierarchical_timeline
+    --test pages test_hierarchical_timeline
 
 # Run with KEEP_ALIVE to explore in a browser
 RUSTVELLO_MONITOR_KEEP_ALIVE=1 cargo test -p rustvello-monitoring \
-    --test monitoring_dashboard test_hierarchical_timeline -- --nocapture
+    --test pages test_hierarchical_timeline -- --nocapture
 ```
 
 When running with `KEEP_ALIVE`, the test will print the server URL
@@ -306,36 +308,25 @@ When running with `KEEP_ALIVE`, the test will print the server URL
 #### Browser debugging with KEEP_ALIVE
 
 When developing or debugging the dashboard, you can keep the monitoring server
-running after the test completes so you can explore it in your browser. There are
-two ways:
-
-**1. Environment variable (recommended for ad-hoc debugging):**
+running after the test completes so you can explore it in your browser:
 
 ```bash
 RUSTVELLO_MONITOR_KEEP_ALIVE=1 cargo test -p rustvello-monitoring \
-    --test monitoring_dashboard test_invocations_timeline -- --nocapture
+    --test pages test_invocations_timeline -- --nocapture
 ```
 
-**2. Source constant (for sustained development):**
-
-Edit `crates/rustvello-monitoring/tests/monitoring_dashboard.rs` and set:
-
-```rust
-const KEEP_ALIVE: bool = true;
-```
-
-In both cases the test will print the server URL (e.g. `http://127.0.0.1:52861`)
+The test will print the server URL (e.g. `http://127.0.0.1:52861`)
 and block until you press Ctrl-C. Open the URL in your browser to explore the
 dashboard with real test data.
 
 #### Architecture
 
-The test infrastructure lives in two files:
+The test infrastructure lives in two places:
 
-| File                            | Purpose                                                                                                                                                                                              |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tests/common/mod.rs`           | Shared helpers: `create_test_app()`, `seed_invocations()`, `create_hierarchical_test_app()`, `seed_hierarchical_invocations()`, `submit_with_parent()`, `start_test_server()`, `should_keep_alive()` |
-| `tests/monitoring_dashboard.rs` | 20 integration tests covering every dashboard route                                                                                                                                                  |
+| File                  | Purpose                                                                                                                                                                                                                                                              |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tests/common/mod.rs` | Shared helpers: `create_test_app()`, `seed_invocations()`, `create_hierarchical_test_app()`, `seed_hierarchical_invocations()`, `submit_with_parent()`, `start_test_server()`, `should_keep_alive()`; a `TestServer` reads pages with `page()`, `json()` and `get()` |
+| `tests/pages/`        | One test program with a module for each subject: the pages (`dashboard`, `depth`), `logs`, `rate_limits`, `store`, the buttons that change something (`writes`) and a backend that is away (`outage`)                                                                |
 
 Key design decisions that mirror pynmon's test approach:
 
@@ -349,8 +340,7 @@ Key design decisions that mirror pynmon's test approach:
 - **Shared `Arc` backends** — the runner and monitoring server share the same
   `Arc<dyn Broker>`, `Arc<dyn StateBackend>`, etc., so data seeded via `app.submit()`
   is immediately visible in the dashboard.
-- **KEEP_ALIVE** — identical to pynmon's debugging pattern, controlled by both a
-  source constant and an environment variable.
+- **KEEP_ALIVE** — pynmon's debugging pattern, controlled by an environment variable.
 
 #### Writing new monitoring tests
 

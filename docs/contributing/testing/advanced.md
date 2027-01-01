@@ -78,23 +78,22 @@ fuzz_target!(|data: &[u8]| {
 # Install cargo-fuzz (requires nightly)
 cargo +nightly install cargo-fuzz --locked
 
-# Run a fuzz target
-cargo +nightly fuzz run fuzz_json_trigger
+# Run every target for 30 seconds, or longer
+make fuzz
+make fuzz FUZZ_SECONDS=600
 
-# Run for a fixed duration
-cargo +nightly fuzz run fuzz_json_trigger -- -max_total_time=60
+# Run one target until Ctrl-C
+cargo +nightly fuzz run fuzz_json_trigger
 
 # List available targets
 cargo +nightly fuzz list
 ```
 
-Fuzz tests run indefinitely by default. Use `-max_total_time` to limit
-duration, or Ctrl+C to stop.
-
 ### Corpus
 
-The fuzzer builds a corpus of interesting inputs in `fuzz/corpus/<target>/`.
-Commit the corpus to source control to improve future runs.
+The fuzzer keeps the inputs that reached new code in `fuzz/corpus/<target>/`. CI fuzzes each
+target for 10 minutes every week and keeps the corpus for the next run; the 30 seconds of a pull
+request start from it.
 
 ---
 
@@ -148,7 +147,7 @@ The `rustvello-monitoring` crate has a specialized test setup:
 cargo test -p rustvello-monitoring --lib
 
 # Integration tests (full HTTP server)
-cargo test -p rustvello-monitoring --test monitoring_dashboard
+cargo test -p rustvello-monitoring --test pages
 ```
 
 Integration tests start a real Axum server on a random port, populate it with
@@ -158,7 +157,7 @@ For manual browser inspection:
 
 ```bash
 KEEP_ALIVE=1 cargo test -p rustvello-monitoring \
-  --test monitoring_dashboard test_hierarchical_timeline -- --nocapture
+  --test pages test_hierarchical_timeline -- --nocapture
 ```
 
 This keeps the server running after the selected test completes so you can open

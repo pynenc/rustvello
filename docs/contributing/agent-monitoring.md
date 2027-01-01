@@ -46,7 +46,8 @@ curl -sS \
 - The stored error of a failed invocation (`error_type`, `message` and the
   last 4000 characters of the traceback), or `null`.
 - Ordered history enriched with runner class, language, executor, host, PID,
-  thread, and parent-runner context.
+  thread, and parent-runner context. Of more than 220 states it has the first 20 and
+  the last 200, and `history_gap_at` is where the others are missing.
 - The runner and timestamp that created the `Registered` event.
 - The atomic-service execution containing that registration, when present.
 - Trigger runs linked to the invocation, when the trigger store supports
@@ -58,7 +59,7 @@ From Python, `App.start_monitor(port=0)` binds a free port and
 `server.address` reports it; the socket is bound when the call returns.
 
 The response is deliberately bounded: trigger evidence is limited to 50 rows
-around the registration timestamp. It is an investigation view, not an
+around the registration timestamp, and a long history has a gap. It is an investigation view, not an
 unbounded export API.
 
 ## Registration provenance
@@ -78,23 +79,23 @@ making the task appear to originate in the middle of an unrelated lane.
 
 ## Complementary endpoints
 
-| Endpoint                                              | Use                                                             |
-| ----------------------------------------------------- | --------------------------------------------------------------- |
-| `/invocations/{id}/investigation`                     | One-shot provenance and integrity report.                       |
-| `/invocations/{id}/api`                               | Core invocation record.                                         |
-| `/invocations/{id}/history`                           | Ordered status history with runner contexts.                    |
-| `/invocations/timeline?inv_ids={id}`                  | Interactive scoped timeline.                                    |
-| `/invocations?workflow_type={task}&workflow_id={run}` | Workflow member invocation list.                                |
-| `/workflows/{type}/{run}`                             | Workflow comparison page with that run selected.                |
-| `/workflows/{type}?histogram_workflow={a},{b}`        | Compare multiple workflow runs.                                 |
-| `/atomic-service`                                     | Recorded atomic-service execution windows.                      |
-| `/atomic-service/execution?...`                       | Trigger and housekeeping detail for one service window.         |
-| `/events`, `/events/{id}`                             | Trigger event monitoring.                                       |
-| `/events/{id}/api`                                    | Event record, related trigger runs, and dashboard links.        |
-| `/events/{id}/trigger-runs`                           | Bounded trigger-run evidence for one event.                     |
-| `/events/{id}/trace`                                  | Source and generated invocation IDs for timeline investigation. |
-| `/trigger-runs`, `/trigger-runs/{id}`                 | Trigger run monitoring.                                         |
-| `/runners/{runner_id}`                                | Runner context, children, and activity.                         |
+| Endpoint                                              | Use                                                                                |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `/invocations/{id}/investigation`                     | One-shot provenance and integrity report.                                          |
+| `/invocations/{id}/api`                               | Core invocation record.                                                            |
+| `/invocations/{id}/history`                           | Status history with runner contexts, oldest first, in pages: `history` and `next`. |
+| `/invocations/timeline?inv_ids={id}`                  | Interactive scoped timeline.                                                       |
+| `/invocations?workflow_type={task}&workflow_id={run}` | Workflow member invocation list: the whole workflow, 200 runs at a time.           |
+| `/workflows/{type}/{run}`                             | Redirects to the workflow comparison page with that run.                           |
+| `/workflows/{type}?histogram_workflow={a},{b}`        | Compare multiple workflow runs.                                                    |
+| `/atomic-service`                                     | Recorded atomic-service execution windows.                                         |
+| `/atomic-service/execution?...`                       | Trigger and housekeeping detail for one service window.                            |
+| `/events`, `/events/{id}`                             | Trigger event monitoring.                                                          |
+| `/events/{id}/api`                                    | Event record, related trigger runs, and dashboard links.                           |
+| `/events/{id}/trigger-runs`                           | Trigger-run evidence for one event, in pages (`after`, `next`).                    |
+| `/events/{id}/trace`                                  | Source and generated invocation IDs for timeline investigation.                    |
+| `/trigger-runs`, `/trigger-runs/{id}`                 | Trigger run monitoring.                                                            |
+| `/runners/{runner_id}`                                | Runner context, children, and activity.                                            |
 
 ## Agent workflow
 
@@ -107,7 +108,7 @@ automation.
 For the cross-language load fixture:
 
 ```bash
-KEEP_ALIVE=1 cargo test -p rustvello-monitoring --test monitoring_load -- --ignored --nocapture
+KEEP_ALIVE=1 cargo test -p rustvello-monitoring --features demo --test monitoring_load -- --ignored --nocapture
 ```
 
 The command prints the monitoring URL. Query it while it remains open, then

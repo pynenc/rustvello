@@ -71,8 +71,8 @@ that refers to it, then add the hold.
 - When a finished invocation is purged (`auto_final_invocation_purge_hours`,
   see {doc}`configuration/index`), its holds are released.
 - The **sweep** deletes values that nobody holds and that nobody used for
-  `sweep_grace_secs` (one hour by default). Workers run it in their
-  maintenance slot, also when retention is off.
+  `sweep_grace_secs` (one hour by default). One worker runs it for all, together
+  with the purge, also when retention is off.
 
 The grace period covers a value stored just before the record that holds it,
 and the chunks of an upload that crashed. A value shared by a run still in
@@ -136,7 +136,7 @@ let app = Rustvello::builder()
 ```
 
 The backend presets (`.sqlite(..)`, `.postgres(..)`, `.redis(..)`,
-`.mongodb(..)`, `.mongo3(..)`) pick that backend's payload store. `.payload_store(Arc<dyn PayloadStore>)`
+`.mongodb(..)`, `.mongo3(..)`, `.celler(..)`) pick that backend's payload store. `.payload_store(Arc<dyn PayloadStore>)`
 sets another one. `app.payloads()` returns the app's `PayloadManager`.
 
 From Python, the state backend classes take the two size settings as
@@ -145,7 +145,7 @@ keywords, for example
 
 ## Where stored values live
 
-In the same database as the rest of the application's state, created at
+In the same database, or store, as the rest of the application's state, created at
 start-up with the other tables. What each backend creates:
 
 | Backend               | Payload store                                                                                                                                                          |
@@ -154,6 +154,7 @@ start-up with the other tables. What each backend creates:
 | PostgreSQL            | Tables `payloads` (manifests), `payload_chunks`, `payload_holders`, in the application's schema                                                                        |
 | MongoDB and MongoDB 3 | Collections `payloads` (manifests, with their holders) and `payload_chunks`, in the application's database                                                             |
 | Redis                 | Keys under `rustvello:<app_id>:payload:` (`m:<digest>` manifest, `c:<digest>:<n>` chunks, `h:<digest>` holders, `by_holder:<holder>`, `used`, `count`, `stored_bytes`) |
+| Celler                | One file per value in the folder of the store, on each keeper                                                                                                          |
 | Memory                | In the process                                                                                                                                                         |
 
 Rights needed: the same as for the other tables or collections; see

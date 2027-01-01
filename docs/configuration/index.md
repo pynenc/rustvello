@@ -63,26 +63,27 @@ PYNENC__CLIENT_DATA_STORE_CLS=RustSqliteClientDataStore
 
 Application-level settings that apply to the entire `RustvelloApp`.
 
-| Field                                 | Type                      | Default       | Description                                                                                                                          |
-| ------------------------------------- | ------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `app_id`                              | `String`                  | `"rustvello"` | Unique identifier for the application                                                                                                |
-| `broker_queues`                       | `Vec<String>`             | `["default"]` | Logical queues available for routing; `default` is inserted when omitted                                                             |
-| `runner_queues`                       | `Vec<String>`             | `[]`          | Queues consumed by runners; empty consumes every broker queue                                                                        |
-| `queue_selection_strategy`            | `enum`                    | `RoundRobin`  | Queue attempt order: `round_robin`, `random`, or `ordered`                                                                           |
-| `priority_rules`                      | `Vec<BrokerPriorityRule>` | `[]`          | Task-ID wildcard rules; the highest matching priority overrides task priority                                                        |
-| `dev_mode_force_sync`                 | `bool`                    | `false`       | Execute tasks synchronously in-process (for testing)                                                                                 |
-| `max_pending_seconds`                 | `f64`                     | `300.0`       | Max seconds an invocation can stay `Pending` before recovery re-queues it                                                            |
-| `heartbeat_interval_seconds`          | `f64`                     | `30.0`        | How often a runner publishes its heartbeat                                                                                           |
-| `runner_dead_after_seconds`           | `u64`                     | `300`         | Heartbeat age after which a runner is considered dead; at least 2 times `heartbeat_interval_seconds`, or the app does not start      |
-| `recovery_check_interval_seconds`     | `f64`                     | `60.0`        | How often the management loop scans for stale invocations                                                                            |
-| `max_invocation_recoveries`           | `u32`                     | `3`           | Recoveries after which an invocation fails with `RecoveryLimitExceeded` instead of being re-queued again; `0` recovers without limit |
-| `num_workers`                         | `usize`                   | CPU count     | Number of concurrent async workers per runner                                                                                        |
-| `max_lent_slots`                      | `Option<u32>`             | `None`        | Most extra slots a worker lends to tasks that wait for others; `0` lends none. See [below](#tasks-that-wait-for-other-tasks)         |
-| `idle_sleep_ms`                       | `u64`                     | `100`         | Longest a worker waits after finding its queues empty before it polls again (brokers that notify, like memory, may wake it sooner)   |
-| `logging_level`                       | `String`                  | `"info"`      | Log level for both Rust and Python runtimes (`trace`, `debug`, `info`, `warn`, `error`)                                              |
-| `log_format`                          | `LogFormat`               | `Text`        | Log output format: `Text` (human-readable) or `Json` (NDJSON)                                                                        |
-| `cancellation_check_interval_seconds` | `f64`                     | `1.0`         | How often a worker re-reads a running invocation's status to notice a cancel (0 = off)                                               |
-| `auto_final_invocation_purge_hours`   | `f64`                     | `168.0`       | Hours a finished invocation is kept before a worker purges it (7 days); `0` keeps finished invocations forever                       |
+| Field                                   | Type                      | Default       | Description                                                                                                                                                                            |
+| --------------------------------------- | ------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `app_id`                                | `String`                  | `"rustvello"` | Unique identifier for the application                                                                                                                                                  |
+| `broker_queues`                         | `Vec<String>`             | `["default"]` | Logical queues available for routing; `default` is inserted when omitted                                                                                                               |
+| `runner_queues`                         | `Vec<String>`             | `[]`          | Queues consumed by runners; empty consumes every broker queue                                                                                                                          |
+| `queue_selection_strategy`              | `enum`                    | `RoundRobin`  | Queue attempt order: `round_robin`, `random`, or `ordered`                                                                                                                             |
+| `priority_rules`                        | `Vec<BrokerPriorityRule>` | `[]`          | Task-ID wildcard rules; the highest matching priority overrides task priority                                                                                                          |
+| `dev_mode_force_sync`                   | `bool`                    | `false`       | Execute tasks synchronously in-process (for testing)                                                                                                                                   |
+| `max_pending_seconds`                   | `u64`                     | `300`         | Max seconds an invocation can stay `Pending` before recovery re-queues it                                                                                                              |
+| `heartbeat_interval_seconds`            | `u64`                     | `30`          | How often a runner publishes its heartbeat                                                                                                                                             |
+| `runner_dead_after_seconds`             | `u64`                     | `300`         | Heartbeat age after which a runner is considered dead; at least 2 times `heartbeat_interval_seconds`, or the app does not start                                                        |
+| `recovery_check_interval_seconds`       | `u64`                     | `60`          | How often the runners look for lost invocations; one of them does it for all                                                                                                           |
+| `max_invocation_recoveries`             | `u32`                     | `3`           | Recoveries after which an invocation fails with `RecoveryLimitExceeded` instead of being re-queued again; `0` recovers without limit. Only an attempt that had begun counts            |
+| `num_workers`                           | `usize`                   | CPU count     | Number of concurrent async workers per runner                                                                                                                                          |
+| `max_lent_slots`                        | `Option<u32>`             | `None`        | Most extra slots a worker lends to tasks that wait for others; `0` lends none. See [below](#tasks-that-wait-for-other-tasks)                                                           |
+| `idle_sleep_ms`                         | `u64`                     | `50`          | Longest pause before a worker without work asks its queues again. One of its idle slots asks for all of them. Only for a queue that cannot tell of new work; memory and Celler tell it |
+| `logging_level`                         | `String`                  | `"info"`      | Log level for both Rust and Python runtimes (`trace`, `debug`, `info`, `warn`, `error`)                                                                                                |
+| `log_format`                            | `LogFormat`               | `Text`        | Log output format: `Text` (human-readable) or `Json` (NDJSON)                                                                                                                          |
+| `cancellation_check_interval_seconds`   | `f64`                     | `1.0`         | How often a worker re-reads a running invocation's status to notice a cancel (0 = off)                                                                                                 |
+| `atomic_service_check_interval_minutes` | `f64`                     | `0.5`         | How often a runner asks for its turn at the triggers, the purge and other upkeep. The one that has the turn works for all                                                              |
+| `auto_final_invocation_purge_hours`     | `f64`                     | `168.0`       | Hours a finished invocation is kept before a worker purges it (7 days); `0` keeps finished invocations forever                                                                         |
 
 See {doc}`../monitoring/logging` for details on the unified logging format.
 
@@ -110,7 +111,7 @@ limit says so in its log. Tasks that do not wait cost nothing extra.
 ### Retention of finished invocations
 
 A worker purges finished invocations (success, failure, cancelled) older than
-`auto_final_invocation_purge_hours`, during its maintenance slot. The default
+`auto_final_invocation_purge_hours`. The default
 is 168 hours (7 days); Celery's `result_expires` is 1 day. Set it to `0` to
 keep them forever:
 
@@ -123,6 +124,11 @@ From Python: `config.auto_final_invocation_purge_hours = 24`. `App.health()`,
 `/health`, `/api/config` and `python -m rustvello.doctor` show the setting
 under `retention` (`"purge": "off"` when it is `0`).
 
+Events and trigger runs go with the same setting, but never within 7 days; `0` keeps them too. A
+finished run stays longer while something needs it: a run that waits for it, its parent or workflow,
+or an open `when_all` or `then`. The purge removes several runs at once and goes on without a pause
+while more are due.
+
 **What a purge removes.** Every stored record of the invocation, on every
 backend: its status, history, result and error, its task and call index
 entries, retries, concurrency and waiting records, its submission record and
@@ -134,14 +140,19 @@ holds any more is deleted by the payload sweep after `sweep_grace_secs` (see
 `when_all` stored about the steps after it goes too, once the next step has
 started or failed; while that step still waits, it is kept.
 
+Events and trigger runs of the same age are removed too, but never before they are 7 days old.
+
 **What it keeps.** An invocation that is not finished, one another invocation
 waits on, and one whose parent or workflow root is still running. These are
 checked again one retention period later.
 
-**How often and how much.** A worker purges in its maintenance slot (every
-`atomic_service_interval_minutes`, 5 minutes by default), at most 10 batches
+**How often and how much.** One worker purges for all, every
+`atomic_service_check_interval_minutes` (30 seconds by default), at most 10 batches
 of 500 invocations per pass, oldest first. Each pass reads an index of
 finished invocations by time, so its cost does not grow with history.
+
+**Workers that are gone** are forgotten about an hour after they count as dead
+(`runner_dead_after_seconds`), when no stored invocation names them, also without a retention.
 
 ---
 
@@ -188,7 +199,6 @@ in a TOML file, or via env vars.
 | `key_arguments`        | `Vec<String>`            | `[]`               | Arg names used as the concurrency key for `Keys` mode                       |
 | `retry_for_errors`     | `Vec<String>`            | `[]`               | Error type names that trigger a retry (exact names)                         |
 | `is_workflow_task`     | `bool`                   | `false`            | Internal marker set by `#[rustvello::workflow]` or language adapters        |
-| `parallel_batch_size`  | `usize`                  | `100`              | Batch size used by `parallelize()`                                          |
 | `blocking`             | `bool`                   | `false`            | Run on a blocking (OS) thread rather than Tokio                             |
 | `retry_delay_ms`       | `u64`                    | `0`                | First retry delay; `0` retries immediately (previous behaviour)             |
 | `retry_max_delay_ms`   | `u64`                    | `300000`           | Cap of the exponential retry delay, before jitter                           |
@@ -311,10 +321,12 @@ that task frees its place, the oldest parked run of a key with room gets the
 place and goes back to its queue (`REROUTED`, one history entry). So a waiting
 run has exactly one `CONCURRENCY_CONTROLLED` and one `REROUTED` entry, however
 long it waited. SQLite and PostgreSQL wake in the same transaction that frees
-the place; the other backends wake right after it. The runner's maintenance
+the place, and so does Celler; the other backends wake right after it. The runner's maintenance
 pass (with recovery, every `recovery_check_interval_seconds`) wakes any parked
-run whose key has room, so a wake lost in a crash is repaired. Cancelling a
-parked run removes it from the parked set.
+run whose key has room, so a wake lost in a crash is repaired. When you raise a limit, the same pass
+gives the new one to the runs that wait, up to 1,000 of each key per pass, and starts as many as there
+are new places. When you remove it, all go back to the queue. Each pass looks at 500 keys and the next
+one goes on there. Cancelling a parked run removes it from the parked set.
 
 ```rust
 #[rustvello::task(concurrency = "task", on_concurrency_limit = "wait")]
@@ -349,10 +361,13 @@ A bad value here stops the worker when it starts, with a message that names the 
 
 ### Skip a trigger firing while the task runs: `skip_if_running`
 
-A cron or interval trigger with `skip_if_running` publishes nothing while the
-task's concurrency check refuses a new run with the trigger's arguments; the
-trigger run is recorded as skipped (`skipped_reason`). A task without a limit
-counts as limited to one pending or running run.
+A cron or interval trigger with `skip_if_running` publishes nothing while its last run
+is not over: it runs, waits in a queue or for its retry, or was submitted with a delay.
+The trigger run is recorded as skipped (`skipped_reason`).
+
+Every run of the task counts. For a task with a concurrency limit by arguments, only
+the runs with the same arguments count; with a limit above one, as many as the limit
+allows may be open.
 
 ```python
 app.trigger(nightly_report).on_cron("0 3 * * *", skip_if_running=True).register()

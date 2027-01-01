@@ -10,7 +10,7 @@ expand differently for each backend implementation.
 | ---------------------------- | ---------------------------------------------------------------------------------------------------- |
 | Inline unit tests            | Internal modules across workspace crates                                                             |
 | Shared compliance functions  | Broker, orchestrator, state, trigger, payload store, lifecycle, isolation, and concurrency contracts |
-| Backend suite instantiations | Memory, SQLite, Redis, PostgreSQL, MongoDB, MongoDB 3, and RabbitMQ (broker-only)                    |
+| Backend suite instantiations | Memory, SQLite, Celler, Redis, PostgreSQL, MongoDB, MongoDB 3, and RabbitMQ (broker-only)            |
 | Integration tests            | Cross-component runner, workflow, trigger, monitoring, CLI, and binding behavior                     |
 | Property tests               | Serde, status graphs, argument/concurrency keys, trigger filters, and workflow histories             |
 | Fuzz targets                 | JSON trigger and TOML configuration parsing                                                          |
@@ -33,15 +33,16 @@ Shared test functions are grouped by contract module:
 
 ## Backend Instantiation Matrix
 
-| Backend    | Style         | Docker | Coverage                                                                            |
-| ---------- | ------------- | :----: | ----------------------------------------------------------------------------------- |
-| Memory     | Sync macros   |   No   | Complete local backend contracts plus concurrency                                   |
-| SQLite     | Manual wiring |   No   | Complete local backend contracts plus isolation, concurrency, and persistent stress |
-| Redis      | Async macros  |  Yes   | Complete distributed backend contracts plus isolation and concurrency               |
-| MongoDB    | Async macros  |  Yes   | Complete distributed backend contracts plus isolation and concurrency               |
-| MongoDB 3  | Async macros  |  Yes   | Complete legacy distributed backend contracts plus isolation and concurrency        |
-| PostgreSQL | Async macros  |  Yes   | Complete distributed backend contracts plus isolation and concurrency               |
-| RabbitMQ   | Async macros  |  Yes   | Complete Broker contract                                                            |
+| Backend    | Style         | Docker | Coverage                                                                             |
+| ---------- | ------------- | :----: | ------------------------------------------------------------------------------------ |
+| Memory     | Sync macros   |   No   | Complete local backend contracts plus concurrency                                    |
+| SQLite     | Manual wiring |   No   | Complete local backend contracts plus isolation, concurrency, and persistent stress  |
+| Celler     | Sync macros   |   No   | Complete contracts in memory and in a folder, comparison with SQLite, crashes, kills |
+| Redis      | Async macros  |  Yes   | Complete distributed backend contracts plus isolation and concurrency                |
+| MongoDB    | Async macros  |  Yes   | Complete distributed backend contracts plus isolation and concurrency                |
+| MongoDB 3  | Async macros  |  Yes   | Complete legacy distributed backend contracts plus isolation and concurrency         |
+| PostgreSQL | Async macros  |  Yes   | Complete distributed backend contracts plus isolation and concurrency                |
+| RabbitMQ   | Async macros  |  Yes   | Complete Broker contract                                                             |
 
 ## Inline Unit Tests by Crate
 
@@ -62,37 +63,29 @@ Shared test functions are grouped by contract module:
 
 ## Integration Tests (Main Crate)
 
-| File                        | Lines | Tests | Focus                                    |
-| --------------------------- | ----: | ----: | ---------------------------------------- |
-| `typed_task_tests.rs`       | 1,398 |   ~30 | Task type ergonomics, compilation checks |
-| `trigger_tests.rs`          |   502 |   ~12 | Trigger system end-to-end                |
-| `app_integration_tests.rs`  |   435 |    11 | Full application lifecycle               |
-| `combination_tests.rs`      |   408 |     8 | Backend × runner × serializer matrix     |
-| `runner_hardening_tests.rs` |   317 |     8 | Runner edge cases, error recovery        |
-| `workflow_tests.rs`         |   300 |   ~14 | Multi-step workflow orchestration        |
-| `runner_context_tests.rs`   |   261 |     4 | Runner context and spans                 |
-| `runner_span_tests.rs`      |   190 |    ~4 | Tracing span propagation                 |
-| `discovery_tests.rs`        |   174 |    ~6 | Task discovery and registration          |
+The programs of `crates/rustvello/tests` and what belongs in which:
+[Test architecture](architecture.md).
 
 ## Other Integration Tests
 
-| Crate                  | File                      | Focus                      |
-| ---------------------- | ------------------------- | -------------------------- |
-| `rustvello-test-suite` | `all_tests_validator.rs`  | Completeness guarantee     |
-| `rustvello-monitoring` | `monitoring_dashboard.rs` | Full HTTP dashboard        |
-| `rustvello-cli`        | `cli_tests.rs`            | CLI argument parsing       |
-| `rustvello-proto`      | `proptest_roundtrips.rs`  | Property-based serde tests |
+| Crate                  | File                     | Focus                                                                                                 |
+| ---------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `rustvello-test-suite` | `src/wiring.rs`          | Completeness guarantee                                                                                |
+| `rustvello-monitoring` | `pages/`                 | Every page and button over HTTP                                                                       |
+| `rustvello-cli`        | `cli/`                   | CLI argument parsing, commands on a Celler store                                                      |
+| `rustvello-proto`      | `proptest_roundtrips.rs` | Property-based serde tests                                                                            |
+| `rustvello-celler`     | `store/`, `keepers/`     | Contracts, random comparison with SQLite, crashes at every disk call; process kills, disks in trouble |
 
 ## Known Limits
 
-| Area                            | Status                            | Notes                                                                                                     |
-| ------------------------------- | --------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| Docker backend tests            | Release gate, weekly, backend PRs | `.github/workflows/release-gate.yml` runs ignored suites against real containers and a PostgreSQL service |
-| Python bindings                 | Default CI                        | PyO3 extension is built before pytest on supported Python versions                                        |
-| Persistent contention           | SQLite covered                    | Route/retrieve, claim, concurrency slot, and recovery tests run in the soak lane                          |
-| Distributed stress              | Backend compliance only           | Longer contention campaigns remain follow-up work for service-backed implementations                      |
-| Exhaustive concurrency modeling | Not implemented                   | Stress tests exercise contention, but the project does not yet use `loom`                                 |
-| SQLite broker routing           | Covered                           | Local SQLite still exercises task-aware, language-aware, and global routing                               |
-| Atomic-service history          | Covered                           | Every orchestrator persists and queries bounded history through its native backend                        |
+| Area                            | Status                            | Notes                                                                                                    |
+| ------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Docker backend tests            | Release gate, weekly, backend PRs | `.github/workflows/release-gate.yml` runs `make test-fault-postgres`, `-mongo`, `-redis` and `-rabbitmq` |
+| Python bindings                 | Default CI                        | PyO3 extension is built before pytest on supported Python versions                                       |
+| Persistent contention           | SQLite covered                    | Route/retrieve, claim, concurrency slot, and recovery tests run in the soak lane                         |
+| Distributed stress              | Backend compliance only           | Longer contention campaigns remain follow-up work for service-backed implementations                     |
+| Exhaustive concurrency modeling | Not implemented                   | Stress tests exercise contention, but the project does not yet use `loom`                                |
+| SQLite broker routing           | Covered                           | Local SQLite still exercises task-aware, language-aware, and global routing                              |
+| Atomic-service history          | Covered                           | Every orchestrator persists and queries bounded history through its native backend                       |
 
 See {doc}`backend-constraints` for backend facts and the normative contract rule.

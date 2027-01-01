@@ -32,7 +32,7 @@ is not necessarily the runner that registered it.
 
 ## CLI Investigation
 
-The CLI can inspect SQLite-backed Rustvello data without starting the
+The CLI can inspect Rustvello data in SQLite, or in a Celler store, without starting the
 monitoring server:
 
 ```bash
@@ -65,8 +65,17 @@ rustvello list --status Running --db-path ./prod.sqlite
   not stuck. `rustvello signal <id> <name> [json] --db-path <db>` sends the signal it
   waits for; ask before you do that on a real system
 
-The CLI currently targets SQLite because it can construct those backends
-locally with no app code. For Mongo/Postgres/Redis/RabbitMQ production stacks,
+`--db-path` also takes a Celler store, its folder or `celler://host:port`; `rustvello
+celler status|verify|show|log|dump|bisect` look deeper into one (`docs/celler.md`, and
+`docs/celler-operations.md` for what each state line asks for).
+
+`rustvello list --db-path <db> [--status FAILED] [--task python::shop.pay]` finds ids, the
+last submitted first: 50 by default, `--limit` up to 1000, and it prints the `--after` of the
+next page. `investigate` shows the last 200 entries of a history; `older_history_left_out`
+says whether there are more.
+
+The CLI targets SQLite and Celler because it can construct those backends
+with no app code. For Mongo/Postgres/Redis/RabbitMQ production stacks,
 start a monitoring instance for the app or add an equivalent backend-specific
 CLI constructor.
 
@@ -92,16 +101,21 @@ curl -sS -o /dev/null -w '%{http_code}\n' "$BASE/health"   # 200 or 503
 curl -sS "$BASE/api/health" | jq '.status, .problems'
 curl -sS "$BASE/api/runners" | jq '.count, .runners[] | {runner_cls, hostname, last_heartbeat_secs_ago}'
 curl -sS "$BASE/api/invocations?status=Failed&limit=20" | jq '.invocations[] | {invocation_id, task_id, status}'
+curl -sS "$BASE/api/invocations?status=Failed&limit=20&after=<next>" | jq   # the page that follows
 curl -sS "$BASE/api/queues" | jq
+curl -sS "$BASE/metrics"   # waiting and running runs, in the text format of Prometheus
 curl -sS "$BASE/api/config" | jq '.implementations, .config.runner_queues'
 ```
 
+`/api/runners` and `/api/invocations` give pages: `limit` is 50 by default and at
+most 500, and `next` is the `after` of the next page, or null.
+
 `/health` probes every backend with one read; 503 means a backend refused
-the monitor's credentials and the body names it. "No active runners" is in
-`problems`, not an error. Without a server:
-`python -m rustvello.doctor module:app --json` prints the same report and
-exits 1 (backend error) or 2 (no runners). A monitor started read-only
-(`RUSTVELLO_MONITORING_READ_ONLY=1`) answers 403 to purge, rerun and cancel.
+the monitor's credentials, or did not answer within 2 seconds, and the body names
+it. "No active runners" is in `problems`, not an error. Without a server:
+`python -m rustvello.doctor module:app --json` prints the same report, with the
+length of each queue, and exits 1 (backend error) or 2 (no runners). A monitor started read-only
+(`RUSTVELLO_MONITORING_READ_ONLY=1`) answers 403 to purge, sweep and run again.
 
 ### Invocation Endpoints
 
@@ -128,13 +142,17 @@ curl -sS "$BASE/invocations/<id>/history" | jq
 `/invocations/{id}/api` is the compact invocation record. Use it when you only
 need task, call, parent, workflow, and current status.
 
-`/invocations/{id}/history` is the event sequence. Use it to verify timing,
-runner handoffs, retries, and whether the same invocation moved across runners.
+`/invocations/{id}/history` is the event sequence, oldest first: `history` has 200
+states (at most 1000 with `limit`), and `next` is the address of the next page, or
+null. Use it to verify timing, runner handoffs, retries, and whether the same
+invocation moved across runners. The investigation has the first 20 and the last 200
+states of a longer history; `history_gap_at` is where the others are missing.
 
 ### Invocation List And Timeline
 
 ```bash
 curl -sS "$BASE/invocations?workflow_type=<task-id>&workflow_id=<run-id>&limit=100"
+curl -sS "$BASE/invocations?parent=<id>"     # the runs that this run submitted
 curl -sS "$BASE/invocations/timeline?inv_ids=<id>"
 curl -sS "$BASE/invocations/timeline?selected=<id>&inv_ids=<id>"
 curl -sS "$BASE/invocations/timeline?workflow_type=<task-id>&workflow_id=<run-id>"
@@ -177,12 +195,13 @@ Workflow terms:
 - `histogram_workflow`: comma-separated run ids selected for comparison
 
 Use `/workflows/{type}/{run}` when a timeline or details panel links to a
-specific workflow run. It redirects to the workflow page with that run selected
-and jumps to the page where the run is visible.
+specific workflow run. It redirects to the workflow page with that run compared,
+also when it is not on the first page of the list.
 
 Use `/invocations?workflow_type=...&workflow_id=...` for the detailed member
-list, and `/invocations/timeline?workflow_type=...&workflow_id=...` for the
-same run on the timeline.
+list: without `time_range` the whole workflow, 200 runs at a time. Use
+`/invocations/timeline?workflow_type=...&workflow_id=...` for the same run on the
+timeline.
 
 ### Runner Endpoints
 
@@ -272,7 +291,7 @@ curl -sS "$BASE/workflows/<workflow-type>/<run-id>" -I
 curl -sS "$BASE/invocations/timeline?workflow_type=<workflow-type>&workflow_id=<run-id>"
 ```
 
-The workflow route should land on the workflow page with that run selected. The
+The workflow route should land on the workflow page with that run compared. The
 timeline route should echo `workflow_id` in the filter and render only members
 of that run.
 
@@ -282,7 +301,7 @@ Check the task id and runner context separately:
 
 ```bash
 curl -sS "$BASE/invocations/<id>/api" | jq '.task_id, .task_language'
-curl -sS "$BASE/invocations/<id>/history" | jq '.[].runner_info'
+curl -sS "$BASE/invocations/<id>/history" | jq '.history[].runner_info'
 ```
 
 A `python::...` task may be registered by a Rust runner if Rust evaluated the
@@ -294,14 +313,14 @@ Rust worker.
 ```bash
 cargo check -p rustvello-cli -p rustvello-monitoring
 cargo test -p rustvello-monitoring --lib --no-fail-fast
-cargo test -p rustvello-monitoring --test monitoring_dashboard -- --nocapture
-cargo test -p rustvello-monitoring --test monitoring_load -- --ignored --nocapture
+cargo test -p rustvello-monitoring --test pages -- --nocapture
+cargo test -p rustvello-monitoring --features demo --test monitoring_load -- --ignored --nocapture
 ```
 
 For visual/manual debugging:
 
 ```bash
-KEEP_ALIVE=1 cargo test -p rustvello-monitoring --test monitoring_load -- --ignored --nocapture
+KEEP_ALIVE=1 cargo test -p rustvello-monitoring --features demo --test monitoring_load -- --ignored --nocapture
 ```
 
 The command prints the monitoring URL. Query the API first, then use the HTML

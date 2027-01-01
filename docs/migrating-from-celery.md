@@ -184,7 +184,7 @@ Higher `priority` values are claimed first within a queue.
 | Celery                      | Rustvello                                                                          |
 | --------------------------- | ---------------------------------------------------------------------------------- |
 | `result_expires` (1 day)    | `auto_final_invocation_purge_hours` (default 168 = 7 days; `0` keeps them forever) |
-| `ResultSet` / `GroupResult` | `app.wait_results([...])` waits for several invocations in one polling loop        |
+| `ResultSet` / `GroupResult` | `app.wait_results([...])` waits for several invocations at once                    |
 | `ignore_result=True`        | Not needed: the result is stored with the invocation and purged with it            |
 
 Results live in the same backend as the queue, with the invocation's status
@@ -208,8 +208,8 @@ app.trigger(nightly_report).on_cron("0 0 7 * * *").register()
 app.trigger(cleanup).on_interval(300).register()  # every 300 s
 ```
 
-Every runner may evaluate triggers; the atomic service lets one runner at a
-time do it, and each firing publishes one invocation even across crashes
+Every runner may evaluate triggers; one at a time does it for all, and each firing
+publishes one invocation even across crashes
 (trigger atomicity in the [guarantee matrix](guarantees.md)).
 
 ## Canvas → plain code, or `then`

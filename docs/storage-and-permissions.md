@@ -53,7 +53,7 @@ are no longer used; they can be dropped.
 | Exact name instead | `App(mongo_db="ops_tasks", mongo_db_verbatim=True)`                                                                                                                                                                                                        |
 | Collections        | `broker_queue`, `orch_*` (status, retries, auto purge, atomic service timeline), `state_*` (invocations, history, runner contexts, workflow runs), `trg_*` (conditions, definitions, events, trigger runs), `payloads` and `payload_chunks` (large values) |
 | Minimal role       | `readWrite` on that database, also for transactions                                                                                                                                                                                                        |
-| Indexes            | Created on first connect; needs `readWrite`. If it fails, a replica set (`backend="mongo"`) does not start; elsewhere the app logs it and runs without them                                                                                                |
+| Indexes            | Created on first connect; needs `readWrite`. If it fails, a replica set (`backend="mongo"`) does not start; elsewhere the app logs it and runs without them. Those that no query uses any more are removed                                                 |
 | `purge()`          | `delete_many` on every collection: `readWrite` is enough; `dropDatabase` is never needed                                                                                                                                                                   |
 
 `mongo_db` is a prefix, not the final name, so that several applications can
@@ -83,6 +83,11 @@ db.getSiblingDB("admin").createUser({
 
 The Python pool objects report the final name:
 `RustMongo3Pool(url, "rustvello", "shop").database_name == "rustvello_shop"`.
+
+The version after 0.21.0 changes how runs under a concurrency limit are stored, and its indexes. The
+first process that connects moves the stored runs; with many runs this takes a while. With
+`backend="mongo3"`, stop the workers of the old version first. With `backend="mongo"` both versions
+can run side by side for a while, but a task that refuses a second submission may accept one then.
 
 ### Replica set or standalone server
 
@@ -154,13 +159,30 @@ workers run with a smaller role, start one process of the new version with the o
 first. 0.17.0 adds the tables `rate_limits` and `rate_starts`, and three columns to
 `broker_queue`.
 
+The version after 0.21.0 adds the table `service_turns`, columns to `broker_queue`, `joins`,
+`join_members`, `workflow_runs`, `trg_events` and `runner_heartbeats`, and new indexes. With many
+stored runs the first start can take minutes (it gives up after ten), and the other processes wait for
+it. Stop the workers of the old version first.
+
+### When a connection fails
+
+The error names its cause: the code (SQLSTATE) and message of the server, or that the connection was
+refused, timed out, or that the name was not found. It never has the connection string, a user or a
+password. For `too many clients already`, raise `max_connections` of the server or lower
+`max_pool_size`. It is 4, and the upkeep of a worker uses half of them at most, so that its
+heartbeats always find one: with a larger pool the runs of dead workers come back sooner.
+
 ## Redis (`backend="redis"`)
 
-| Setting        | Value                                                                                                                    |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Keys           | Prefixed with `rustvello:<app_id>:`; large values under `rustvello:<app_id>:payload:`                                    |
-| Minimal rights | Read and write on those keys (an ACL rule such as `~rustvello:<app_id>:*` with `+@all`, or a dedicated logical database) |
-| `purge()`      | Deletes the app's keys                                                                                                   |
+| Setting        | Value                                                                                                                     |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Keys           | Prefixed with `rustvello:<app_id>:`; large values under `rustvello:<app_id>:payload:`                                     |
+| Minimal rights | Read and write on those keys (an ACL rule such as `~rustvello:<app_id>:*` with `+@all`, or a dedicated logical database)  |
+| `purge()`      | Deletes the app's keys                                                                                                    |
+| Layout         | The key `rustvello:<app_id>:format` has its number. A store with another layout is refused, and the error says what to do |
+
+The version after 0.21.0 has a new layout. Let the old workers finish and stop them. Then delete the
+keys `rustvello:<app_id>:*`, or use another app id.
 
 ## SQLite (`backend="sqlite"`)
 
@@ -169,16 +191,28 @@ One file (`db_path`) holds everything, large values included (tables
 access to the file and its directory (SQLite creates `-wal` and `-shm` files
 next to it). Every process of the app must use the same path.
 
+A new version adds its columns and indexes when it opens the file for the first time. With many stored
+runs that takes a while. Stop the workers of the old version first.
+
 Do not open this file with Python's `sqlite3` module (or an ORM that uses it) inside a
 process that also runs the app. That module is a second copy of SQLite, and two copies in
 one process [undo each other's file locks](https://www.sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application):
 a committed write can be lost. Read the file from another process, for example with the
 `sqlite3` command line tool.
 
+## Celler (`backend="celler"`)
+
+Optional and new, see [Celler](celler.md). One folder (`celler_url`) holds everything, for one
+or more apps: `list.a` and `list.b`, `log-*` files, and `snapshot-*`, `payload-*` and `cold-*`
+files. Leave them all where they are. The process that opens the folder needs read and write
+access to it and holds it alone (`LOCK`). With a keeper, the apps need only the address and the
+secret. `purge()` deletes the app's rows. The settings are in
+[Operating Celler](celler-operations.md#settings), and copies in [Backups](celler.md#backups).
+
 ## RabbitMQ (`broker="rabbitmq"`)
 
 RabbitMQ carries only the queue; state and results stay in the backend. It works with
-`backend="mongo"`, `"mongo3"` and `"memory"`. SQLite, PostgreSQL and Redis need their
+`backend="mongo"`, `"mongo3"`, `"celler"` and `"memory"`. SQLite, PostgreSQL and Redis need their
 own queue, because they change the queue and the status together: with them, creating
 the app fails with a configuration error.
 Queues are durable and messages persistent.

@@ -43,7 +43,7 @@ Yes — there are two ways:
    ```
 
    The standalone Python API supports backend selection (memory, sqlite, redis, postgres,
-   mongo, mongo3), a persistent task runner (`app.run()`), trigger scheduling, and extended task
+   mongo, mongo3, celler), a persistent task runner (`app.run()`), trigger scheduling, and extended task
    configuration (concurrency control, key arguments, batch size, etc.).
 
 The pynenc integration is additive — not required.
@@ -64,6 +64,9 @@ RabbitMQ is only a queue: it works beside MongoDB or memory, not with the other 
 (Rust feature `rabbitmq`, Python `broker="rabbitmq"`). Choose it when you already run it, not for
 speed: in our [benchmarks](benchmarks.md) RabbitMQ with MongoDB is slower than PostgreSQL. The
 [guarantee matrix](guarantees.md) says what each backend promises.
+
+{doc}`celler` (`celler`, `"celler"`) is a store of our own that needs no server. It is optional
+and new: not yet used in production.
 
 Start with memory during development. When you need persistence, use SQLite; for several hosts
 use PostgreSQL, MongoDB or Redis. The tasks do not change, only the app's configuration.
@@ -130,7 +133,8 @@ Or override at runtime via TOML config or env vars without recompiling.
 4. Both recovery states re-route the invocation back to `Pending` so another runner
    can pick it up.
 
-Recovery runs in the management loop at `recovery_check_interval_seconds` cadence.
+One runner does this for all, every `recovery_check_interval_seconds`. When it is gone, another one
+takes over.
 No operator intervention is needed.
 
 ---
@@ -231,8 +235,8 @@ app.trigger(AddTask)
     .register()?;
 ```
 
-The trigger system uses an _atomic service_ algorithm that ensures exactly one runner
-evaluates triggers per time slot — even with N runners running simultaneously.
+However many runners there are, one at a time looks at the triggers for all: it has the turn of the
+_atomic service_. When it stops or dies, another one takes over.
 
 ---
 

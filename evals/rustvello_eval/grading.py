@@ -152,7 +152,8 @@ def execute(code: str, task: dict[str, Any]) -> tuple[bool, str]:
             result = subprocess.run(
                 [sys.executable, str(script)],
                 cwd=workdir,
-                env=_clean_env(),
+                # What the code leaves in the temporary folder goes with this one.
+                env={**_clean_env(), "TMPDIR": scratch},
                 capture_output=True,
                 text=True,
                 timeout=task.get("timeout", EXECUTION_TIMEOUT_SECONDS),

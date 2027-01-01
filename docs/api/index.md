@@ -24,6 +24,7 @@ All public Rust APIs are documented with `cargo doc` and published to docs.rs.
 | `rustvello-mongo`      | [docs.rs/rustvello-mongo](https://docs.rs/rustvello-mongo)           | MongoDB backend implementations                            |
 | `rustvello-rabbitmq`   | [docs.rs/rustvello-rabbitmq](https://docs.rs/rustvello-rabbitmq)     | RabbitMQ broker                                            |
 | `rustvello-postgres`   | [docs.rs/rustvello-postgres](https://docs.rs/rustvello-postgres)     | PostgreSQL trigger store                                   |
+| `rustvello-celler`     | [docs.rs/rustvello-celler](https://docs.rs/rustvello-celler)         | Celler store, optional and new                             |
 | `rustvello-otel`       | [docs.rs/rustvello-otel](https://docs.rs/rustvello-otel)             | OTLP lifecycle exporter                                    |
 | `rustvello-monitoring` | [docs.rs/rustvello-monitoring](https://docs.rs/rustvello-monitoring) | Web dashboard                                              |
 | `rustvello-cli`        | [docs.rs/rustvello-cli](https://docs.rs/rustvello-cli)               | CLI binary                                                 |
@@ -47,47 +48,49 @@ The methods below are the operational surface used by the pynenc adapters.
 These methods execute multi-step orchestration flows in Rust (single FFI boundary)
 and are used by pynenc's native orchestrator path.
 
-| Method                                                               | Description                                                 |
-| -------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `set_invocation_status(inv_id, status, runner_id)`                   | Status transition + history + trigger + waiter side-effects |
-| `register_invocations(batch, runner_id)`                             | Batch registration + broker routing + history               |
-| `set_invocation_result(inv_id, serialized_result, runner_id)`        | Persist result + success transition + downstream updates    |
-| `set_invocation_exception(inv_id, error_type, error_msg, runner_id)` | Persist error + failure/retry transition                    |
-| `set_invocation_retry(inv_id, runner_id)`                            | Retry transition + re-enqueue                               |
-| `get_invocations_to_run(max_num, runner_id)`                         | Pull runnable invocations for execution                     |
-| `route_call(call)`                                                   | Task submission in one call                                 |
-| `reroute_invocations(inv_ids, runner_id)`                            | Requeue invocations for execution                           |
-| `trigger_loop_iteration(runner_id)`                                  | Evaluate all trigger conditions                             |
-| `check_atomic_services(runner_id, ...)`                              | Heartbeats + recovery + trigger window checks               |
+| Method                                                               | Description                                                                                                    |
+| -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `set_invocation_status(inv_id, status, runner_id)`                   | Status transition + history + trigger + waiter side-effects                                                    |
+| `register_invocations(batch, runner_id)`                             | Batch registration + broker routing + history                                                                  |
+| `set_invocation_result(inv_id, serialized_result, runner_id)`        | Persist result + success transition + downstream updates                                                       |
+| `set_invocation_exception(inv_id, error_type, error_msg, runner_id)` | Persist error + failure/retry transition                                                                       |
+| `set_invocation_retry(inv_id, runner_id)`                            | Retry transition + re-enqueue                                                                                  |
+| `get_invocations_to_run(max_num, runner_id)`                         | Pull runnable invocations for execution                                                                        |
+| `route_call(call)`                                                   | Task submission in one call                                                                                    |
+| `reroute_invocations(inv_ids, runner_id)`                            | Requeue invocations for execution                                                                              |
+| `trigger_loop_iteration(runner_id)`                                  | Evaluate all trigger conditions                                                                                |
+| `check_atomic_services(runner_id)`                                   | One round of the atomic service: triggers and the care for the store. `None` when another process has the turn |
 
 ### Query Methods
 
-Methods exposed for querying invocation and runner state:
+Methods exposed for querying invocation and runner state. Lists come in pages: `limit` is 100 by
+default and at most 1,000, and the answer is `(lines, next)`. Pass `next` as `after` for the next page;
+`None` means that this was the last one.
 
-| Method                                                                 | Description                                           |
-| ---------------------------------------------------------------------- | ----------------------------------------------------- |
-| `get_invocation_status(inv_id)`                                        | Get current status record                             |
-| `get_invocations_by_status(status)`                                    | Query invocations by status                           |
-| `get_invocations_by_status(status, task_module?, task_name?)`          | Query invocations by status with optional task filter |
-| `get_invocations_by_task(task_id)`                                     | Query invocations by task                             |
-| `get_invocations_by_call(call_id)`                                     | Query invocations by call ID                          |
-| `count_invocations(task_module?, task_name?, statuses?)`               | Count invocations matching filters                    |
-| `get_invocation_ids_paginated(..., limit, offset)`                     | Paginated invocation listing                          |
-| `get_existing_invocations(task_module, task_name, statuses, cc_args?)` | Existing invocation lookup for CC                     |
-| `get_blocking_invocations(max_num)`                                    | Fetch invocations currently blocked on dependencies   |
-| `filter_by_status(inv_ids, statuses)`                                  | Filter a set of invocation IDs by status              |
+| Method                                                                    | Description                                                            |
+| ------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `get_invocation_status(inv_id)`                                           | Get current status record                                              |
+| `list_runs(task_module?, task_name?, statuses?, call_id?, limit, after?)` | The runs that fit, the last submitted first                            |
+| `count_runs(task_module?, task_name?, statuses?, call_id?, most)`         | How many fit, as `(number, exact)`; the count stops at `most` (10,000) |
+| `find_existing(task_module, task_name, statuses, cc_args?)`               | The run submitted first that fits, or `None`                           |
+| `get_blocking_invocations(max_num)`                                       | Fetch invocations currently blocked on dependencies                    |
+| `filter_by_status(inv_ids, statuses)`                                     | Filter a set of invocation IDs by status                               |
+
+The state stores have `list_history`, `history_page`, `list_child_invocations`,
+`list_workflow_invocations`, `workflow_types`, `list_workflow_runs`, `list_runner_contexts` and
+`list_attempts` (the runs that a worker had), with the same `limit` and `after`.
 
 ### Lifecycle Methods
 
-| Method                                                     | Description                                       |
-| ---------------------------------------------------------- | ------------------------------------------------- |
-| `init_logging(...)`                                        | Initialize Rust logging subscriber from Python    |
-| `get_active_runner_ids(timeout_seconds)`                   | List active runners from heartbeat data           |
-| `get_stale_pending_invocations(max_pending_seconds)`       | List stale pending invocations                    |
-| `get_stale_running_invocations(runner_dead_after_seconds)` | List stale running invocations                    |
-| `record_atomic_service_execution(...)`                     | Persist atomic service execution windows          |
-| `run_auto_purge(max_age_secs)`                             | Purge finalized invocations past retention window |
-| `register_heartbeat(runner_id)`                            | Publish runner heartbeat                          |
+| Method                                                                             | Description                                                                                    |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `init_logging(...)`                                                                | Initialize Rust logging subscriber from Python                                                 |
+| `list_active_runners(seen_within_seconds, can_run_atomic_service?, limit, after?)` | Runners with a recent sign of life                                                             |
+| `stale_runs(status, older_seconds, limit, after?)`                                 | Runs that have to be taken back: `PENDING` for too long, or `RUNNING` on a runner that is dead |
+| `service_turns(runner_id?, limit, after?)`                                         | The last rounds of the atomic service                                                          |
+| `record_atomic_service_execution(runner_id, start_ts, end_ts)`                     | Persist one round of the atomic service                                                        |
+| `run_auto_purge(max_age_secs)`                                                     | Purge finalized invocations past retention window                                              |
+| `register_heartbeat(runner_id, can_run_atomic_service)`                            | Publish runner heartbeat                                                                       |
 
 ---
 

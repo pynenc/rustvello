@@ -55,7 +55,7 @@ make monitoring-pictures URL=http://127.0.0.1:8765  # retake docs/_static/img/mo
 Seed 32 completed runs with different durations, task counts, and worker counts:
 
 ```bash
-KEEP_ALIVE=1 cargo test -p rustvello-monitoring --test monitoring_dashboard \
+KEEP_ALIVE=1 cargo test -p rustvello-monitoring --test pages \
   test_workflow_comparison_pages -- --nocapture
 ```
 
@@ -84,7 +84,7 @@ Two customers with a limit of 60 starts per minute each. The runs are submitted 
 after the start, so that a recording can begin first:
 
 ```bash
-cargo test -p rustvello-monitoring --test monitoring_rate_limits \
+cargo test -p rustvello-monitoring --test pages \
   rate_limit_clip_fixture -- --ignored --nocapture
 ```
 
@@ -104,7 +104,7 @@ status history, family tree links, and timeline rendering.
 
 ```bash
 KEEP_ALIVE=1 RUST_LOG=rustvello=debug,rustvello_monitoring=debug \
-  cargo test -p rustvello-monitoring --test monitoring_dashboard \
+  cargo test -p rustvello-monitoring --test pages \
   test_timeline_renders_complete_invocation_history -- --nocapture
 ```
 
@@ -129,7 +129,7 @@ Equivalent direct command:
 
 ```bash
 KEEP_ALIVE=1 RUST_LOG=rustvello=debug,rustvello_monitoring=debug \
-  cargo test -p rustvello-monitoring --test monitoring_load \
+  cargo test -p rustvello-monitoring --features demo --test monitoring_load \
   monitoring_cross_language_load_fixture -- --ignored --nocapture
 ```
 
@@ -150,25 +150,26 @@ Use this fixture when improving:
 Cross-language contract tests without monitoring:
 
 ```bash
-cargo test -p rustvello --test cross_language_tests -- --nocapture
+cargo test -p rustvello --test it cross_language_tests:: -- --nocapture
 ```
 
 Runner lifecycle, heartbeat, shutdown, and recovery behavior:
 
 ```bash
-cargo test -p rustvello --test runner_hardening_tests -- --nocapture
+cargo test -p rustvello --test it runner_hardening_tests:: -- --nocapture
 ```
 
 Workflow identity propagation and child invocation tracking:
 
 ```bash
-cargo test -p rustvello --test workflow_tests -- --nocapture
+cargo test -p rustvello --test it workflow_tests:: -- --nocapture
+cargo test -p rustvello-mem --test suite workflow -- --nocapture
 ```
 
 Trigger scheduling and evidence storage in the shared test suite:
 
 ```bash
-cargo test -p rustvello --test trigger_tests -- --nocapture
+cargo test -p rustvello --test it trigger_tests:: -- --nocapture
 cargo test -p rustvello-mem trigger -- --nocapture
 ```
 
@@ -181,5 +182,5 @@ cargo test -p rustvello-rabbitmq --test suite language -- --ignored --nocapture
 Run full dashboard coverage before shipping monitoring changes:
 
 ```bash
-cargo test -p rustvello-monitoring --test monitoring_dashboard -- --nocapture
+cargo test -p rustvello-monitoring --test pages -- --nocapture
 ```

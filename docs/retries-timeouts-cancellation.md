@@ -147,7 +147,7 @@ ordinary failure that retries leaves it as it is. It is stored in the state
 backend (all backends) before the retry is recorded, so it survives a crash of
 the next attempt's worker. If the worker dies between the two writes, the
 recovered run already sees the new carry
-(`crates/rustvello/tests/retry_carry_kill.rs`). The monitor's
+(`crates/rustvello/tests/kills/retry_carry_kill.rs`). The monitor's
 `/invocations/{id}/investigation` shows it as `retry_carry`.
 
 **A service that answers 429 (too many requests).** `Retry(delay=...)` with the time the
@@ -171,10 +171,10 @@ second claim.
 If the worker that scheduled the retry dies during the backoff, nothing is
 lost and nothing is duplicated. Any worker started later runs the retry once,
 at or after the not-before time. The kill test
-`crates/rustvello/tests/durable_retry_kill.rs` checks this: it SIGKILLs the
-worker during a 2-second backoff and starts two competing replacement workers.
+`crates/rustvello/tests/kills/durable_retry_kill.rs` checks this: it SIGKILLs the
+worker during a 3-second backoff and starts two competing replacement workers.
 It then asserts that exactly one retry ran, and that it ran no earlier than
-2 seconds after the failure.
+3 seconds after the failure.
 
 Every built-in backend stores the delay. They differ in where the
 not-before time lives and in how strongly the delay is proven:
@@ -182,6 +182,7 @@ not-before time lives and in how strongly the delay is proven:
 | Backend    | Delayed retry | Where the not-before time lives                                                                     |
 | ---------- | ------------- | --------------------------------------------------------------------------------------------------- |
 | SQLite     | Durable       | Queue row plus an unheld delivery lease, committed in the same transaction as `RETRY` (local clock) |
+| Celler     | Durable       | The queued entry, saved together with `RETRY`, on the clock of the store                            |
 | PostgreSQL | Durable       | Queue row `reserved_until`, set on the **database clock** in the `RETRY` transaction                |
 | Redis      | Durable       | Stored in Redis with the queued entry; survives a restart as far as Redis persistence allows        |
 | MongoDB    | Durable       | Queue document field `not_before`, on the clock of the worker that queued the retry                 |
@@ -388,7 +389,7 @@ Waiters are released, and triggers see the `CANCELLED` status. Reading the
 result of a cancelled invocation fails with `RustvelloError::InvocationCancelled`
 (Rust) or `rustvello.InvocationCancelledError` (Python).
 
-The behaviour above is covered by `crates/rustvello/tests/retry_timeout_cancel.rs`
+The behaviour above is covered by `crates/rustvello/tests/it/retry_timeout_cancel.rs`
 (memory backend; the async abort cases also on SQLite),
 `py-rustvello/tests/test_retry_timeout_cancel.py` and
 `py-rustvello/tests/test_timeout_grace.py` (threads, coroutines and worker
@@ -405,6 +406,9 @@ can set its own limit with `max_recoveries`:
 | ------------------------- | ------------------ | ------- | -------------------------------------------------------- |
 | `max_recoveries`          | `max_recoveries`   | none    | Recoveries allowed; replaces the app value for this task |
 
+Only an attempt that had begun counts. A run whose worker died before it began it is queued again
+without counting, as often as needed.
+
 `max_recoveries = 0` never recovers: a run whose worker died fails with
 `RecoveryLimitExceeded` instead of running again, so the body runs **at most
 once** (like Celery's `acks_late=False`). Use it for work that must not repeat
@@ -418,9 +422,6 @@ know, the app value applies.
 
 Rustvello runs each invocation **at least once**:
 
-- a retry re-runs the whole task body;
-- a synchronous body in a thread that ignores its timeout, or is cancelled, may
-  keep running after the invocation is already `FAILED`, `RETRY` or `CANCELLED`. It can finish its side effects
 - a retry re-runs the whole task body (unless the task sets
   `max_recoveries = 0`, a run whose worker died is run again too);
 - a timed-out or cancelled synchronous body may keep running after the invocation

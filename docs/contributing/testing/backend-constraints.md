@@ -5,7 +5,7 @@ implementation must provide every required operation in the traits it exposes,
 and every backend suite must exercise that contract. A backend must not turn a
 required operation into a no-op, an empty result, or `NotSupported`.
 
-The shared suites apply to Memory, SQLite, Redis, PostgreSQL, MongoDB, and
+The shared suites apply to Memory, SQLite, Celler, Redis, PostgreSQL, MongoDB, and
 MongoDB 3.6. That includes broker routing, state, triggers and trigger
 evidence, payload stores, orchestration recovery, and atomic-service timelines.
 RabbitMQ is a deliberately specialized broker backend; it implements the full
@@ -20,6 +20,7 @@ These are deployment and storage facts, not Rustvello feature switches:
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Memory      | Process-local and non-durable. Useful for tests and local development.                                                                                                                            |
 | SQLite      | Local single-node storage. It still implements the complete Rustvello contracts, including task-aware and language-aware broker routing.                                                          |
+| Celler      | Local storage of one process, or a keeper over the network. What is not finished has to fit into memory.                                                                                          |
 | Redis       | Requires a reachable Redis service. Atomic Redis commands and scripts provide the coordination primitives used by Rustvello.                                                                      |
 | PostgreSQL  | Requires a reachable PostgreSQL service. Transactions and indexes provide durable multi-record coordination.                                                                                      |
 | MongoDB     | Requires a MongoDB deployment. Rustvello uses a short atomic-document mutex for concurrency admission, so full concurrency control works on standalone servers as well as replica sets.           |

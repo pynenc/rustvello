@@ -31,12 +31,25 @@ It is never published or used at runtime.
 rustvello-test-suite/src/
 ├── lib.rs                  # Module declarations
 ├── helpers.rs              # Utility functions (ID generation, test task IDs)
-├── broker.rs               # 11 test functions + broker_suite! + async_broker_suite!
-├── orchestrator.rs         # 10 test functions + orchestrator_suite! + async_orchestrator_suite!
-├── state_backend.rs        # 7 test functions + state_backend_suite! + async_state_backend_suite!
-├── trigger.rs              # 11 test functions + trigger_suite! + async_trigger_suite!
-├── payload_store.rs        # payload store tests + payload_store_suite! (also payload_store_suite!(ignored: ..))
-└── lifecycle.rs            # 5 test functions + lifecycle_suite! + async_lifecycle_suite!
+├── broker.rs               # broker_suite!, waited_delivery_suite!
+├── next_delivery.rs        # next_delivery_suite!: one call finds the next run
+├── orchestrator.rs         # orchestrator_suite!, waiting_suite!
+├── recovery.rs             # Signs of life, turns, lost runs; part of orchestrator_suite!
+├── pages.rs                # Lists in pages; part of the orchestrator, state backend and trigger suites
+├── state_backend.rs        # state_backend_suite!
+├── publication.rs          # publication_suite!: several writes as one
+├── concurrency.rs          # concurrency_suite!
+├── rate.rs                 # rate_store_suite!, rate_publication_suite!
+├── join.rs                 # join_suite!
+├── suspension.rs           # suspension_suite!: workflows that sleep or wait for a signal
+├── queue_intent.rs         # queue_intent_suite!: runs that are about to be queued
+├── purge.rs                # purge_suite!
+├── isolation.rs            # async_isolation_suite!: two apps in one store
+├── trigger.rs              # trigger_suite!
+├── payload_store.rs        # payload_store_suite! (also payload_store_suite!(ignored: ..))
+├── lifecycle.rs            # lifecycle_suite!
+├── whole.rs                # Whole lists for tests, which have few rows
+└── wiring.rs               # Every backend runs every suite
 ```
 
 ### Shared Test Functions
@@ -58,7 +71,7 @@ pub async fn test_route_and_retrieve(broker: &dyn Broker) {
 ```
 
 This pattern means the test logic is written **exactly once** and reused across
-all 6 backend implementations (mem, sqlite, redis, mongo, postgres, rabbitmq).
+all backend implementations (mem, sqlite, celler, redis, mongo, postgres, rabbitmq).
 
 ### Test Suite Macros
 
@@ -66,7 +79,7 @@ Each module provides two macro variants:
 
 | Macro                         | Use case                                           | Test annotation                                    |
 | ----------------------------- | -------------------------------------------------- | -------------------------------------------------- |
-| `broker_suite!($setup)`       | In-process backends (mem, sqlite)                  | `#[tokio::test]`                                   |
+| `broker_suite!($setup)`       | In-process backends (mem, sqlite, celler)          | `#[tokio::test]`                                   |
 | `async_broker_suite!($setup)` | Docker backends (redis, mongo, postgres, rabbitmq) | `#[tokio::test]` + `#[ignore = "requires Docker"]` |
 
 **Sync macros** expect `$setup` to be a synchronous expression that returns the
@@ -110,33 +123,28 @@ async fn suite_broker_retrieve_empty() {
     let (_c, broker) = make_broker().await;
     $crate::broker::test_retrieve_empty(&broker).await;
 }
-// ... 9 more tests
+// ... and the others
 ```
 
 The `_c` binding is critical — dropping the container guard would stop the
 Docker container mid-test.
 
-## All-Tests Validator
+## Every Backend Runs Every Suite
 
-The file `crates/rustvello-test-suite/tests/all_tests_validator.rs` contains a
-single test: `all_shared_tests_are_consumed()`.
+The test `every_backend_runs_every_suite` in `crates/rustvello-test-suite/src/wiring.rs`
+reads the source files, so it needs no server and no backend. It fails when a shared
+function is in no suite, and when a backend neither runs a suite nor stands in the list
+of exceptions, each with its reason.
 
-This test:
+## No List Without a Limit
 
-1. **Parses** all 6 test-suite source modules to extract every `pub async fn test_*` name
-2. **Scans consumers** — checks `rustvello-mem/tests/suite.rs` and
-   `rustvello-sqlite/tests/suite.rs` for direct references like `::test_route_and_retrieve(`
-3. **Scans macros** — checks for `$crate::module::test_*` patterns inside
-   `macro_rules!` blocks
-4. **Asserts** every shared function is either directly called by a consumer or
-   present in a macro expansion
-5. **Sanity check**: verifies at least 30 shared test functions exist
+Two tests keep a store or a page from reading everything that is stored:
 
-If a developer adds a new `test_*` function to a suite module but forgets to
-add it to the corresponding macro, this test fails at compile time.
-
-This approach is unique among Rust projects — most rely on convention alone. It
-mirrors the Python `test_all_tests_for_plugins.py` pattern from pynenc.
+- `every_list_of_a_backend_is_bounded` in `crates/rustvello-core/src/list_rule.rs` reads the traits.
+  A method that answers with a list takes a page, a limit or the ids that are asked for.
+- `crates/rustvello-monitoring/tests/pages/bounds.rs` says how many calls and rows each page of the
+  monitor may read, and asks every address with 2,000 and with 4,000 of everything. A new route needs a
+  line there.
 
 ## Test Layers
 
@@ -177,17 +185,16 @@ fixtures in pytest.
 The main `rustvello` crate has 9 integration test files (3,985 lines) testing
 cross-component behavior:
 
-| File                        | Focus                                |
-| --------------------------- | ------------------------------------ |
-| `typed_task_tests.rs`       | Task type ergonomics and compilation |
-| `trigger_tests.rs`          | Trigger system end-to-end            |
-| `app_integration_tests.rs`  | Full application lifecycle           |
-| `combination_tests.rs`      | Backend × runner × serializer matrix |
-| `runner_hardening_tests.rs` | Runner edge cases and error recovery |
-| `workflow_tests.rs`         | Multi-step workflow orchestration    |
-| `runner_context_tests.rs`   | Runner context and tracing           |
-| `runner_span_tests.rs`      | Tracing span propagation             |
-| `discovery_tests.rs`        | Task discovery and registration      |
+One folder is one program. A program costs a link, so a new test file is a new
+module of one of these, not a new program:
+
+| Program (`crates/rustvello/tests/`) | What is in it                                                                                      |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `it/`                               | Tasks, triggers, joins, workflows, retries, the runner and its context, in memory                  |
+| `stores/`                           | What needs SQLite, a file or another process: saved steps, waits, large payloads, lent slots       |
+| `spans/`                            | Tracing spans. A process decides once which spans are wanted, so these tests have one of their own |
+| `kills/`                            | A worker is killed at each boundary, on every backend                                              |
+| `celler_kill`                       | Workers and keepers of a Celler store are killed at random; a storm of workers and keepers         |
 
 ### Layer 4: Property & Fuzz Tests
 
@@ -207,9 +214,8 @@ cross-component behavior:
   shared state between tests.
 - **SQLite**: Uses `Database::in_memory()` — each test gets a separate in-memory
   database.
-- **Docker backends**: Each test function starts its own container via
-  `testcontainers`. Tests run in parallel safely because they use independent
-  database instances.
+- **Docker backends**: The tests of a make target share a server and each takes an
+  app id, prefix or database of its own. See {doc}`docker-tests`.
 - **OTLP tests**: Use bounded lifecycle fixtures and unit test assertions —
   no global state leakage.
 - **Monitoring tests**: Bind to port 0 (OS-assigned random port) to avoid
@@ -217,15 +223,9 @@ cross-component behavior:
 
 ## CI Integration
 
-The GitHub Actions workflow (`.github/workflows/main.yml`) runs:
-
-```bash
-make test  # → cargo test --workspace --exclude py-rustvello --exclude rustvello-python
-```
-
-Docker-dependent tests are **skipped** in CI because no Docker service containers
-are configured. They can be enabled by adding Docker services to the workflow
-and running with `--include-ignored`.
+`.github/workflows/main.yml` runs `make test-rust` and the Python tests for every pull
+request. `.github/workflows/backend-and-stress.yml` runs the targets that need Docker for a
+pull request that changes their backend. {doc}`index` has the whole table.
 
 ## 4× Test Parametrization (Python Integration)
 

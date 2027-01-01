@@ -81,7 +81,7 @@ assert config["timeout"] == 10, f"timeout={config['timeout']}"
 
 store = app._backend_objects["trigger"]
 crons = {}
-for condition_id, raw in store.get_all_conditions():
+for condition_id, raw in store.get_cron_conditions():
     condition = json.loads(raw)
     if "Cron" in condition:
         crons[condition_id] = condition["Cron"]["cron_expression"]

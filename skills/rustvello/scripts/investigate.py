@@ -18,6 +18,8 @@ import sys
 import urllib.error
 import urllib.request
 
+from pathlib import Path
+
 
 def get_json(base: str, path: str) -> dict:
     with urllib.request.urlopen(base.rstrip("/") + path, timeout=30) as response:
@@ -42,6 +44,12 @@ def main() -> int:
     source.add_argument("--url", help="base URL of a running monitor")
     parser.add_argument("--app-id", default="rustvello", help="app_id used by the app (default: rustvello)")
     args = parser.parse_args()
+    if args.db_path:
+        # The store makes the file of a name that it does not know.
+        base_file = Path(args.db_path)
+        file = base_file.with_name(f"{base_file.stem}_{args.app_id}{base_file.suffix}")
+        if not file.is_file():
+            parser.error(f"there is no database {file}: check --db-path and --app-id")
 
     server = None
     base = args.url

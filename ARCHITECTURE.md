@@ -36,8 +36,10 @@ The Cargo workspace contains 16 packages under `crates/` plus the
 - `rustvello` owns `RustvelloApp`, its builder, task submission, orchestration
   composites, task discovery, and native runners.
 - `rustvello-mem`, `rustvello-sqlite`, `rustvello-redis`, `rustvello-postgres`,
-  `rustvello-mongo`, `rustvello-mongo3`, and `rustvello-rabbitmq` implement one
-  or more core traits.
+  `rustvello-mongo`, `rustvello-mongo3`, `rustvello-rabbitmq`, and `rustvello-celler`
+  implement one or more core traits.
+- `rustvello-celler-log` and `rustvello-celler-repl` are parts of `rustvello-celler`
+  and know nothing of tasks: files on one disk, and how several keepers agree.
 - `rustvello-macros` generates typed tasks and link-time `inventory`
   registrations. Generated code targets public APIs exposed by `rustvello`.
 - `rustvello-monitoring`, `rustvello-otel`, and `rustvello-cli` are edge
@@ -100,14 +102,15 @@ is the executable contract shared by implementations.
 
 The current implementation families are:
 
-| Backend             | Primary role                                                    |
-| ------------------- | --------------------------------------------------------------- |
-| Memory              | Complete local development and test stack                       |
-| SQLite              | Persistent single-host stack                                    |
-| Redis               | Distributed broker, orchestration, state, trigger, and payloads |
-| PostgreSQL          | Persistent database-backed components                           |
-| MongoDB / MongoDB 3 | Current and legacy-driver database-backed components            |
-| RabbitMQ            | Broker transport; other components must be supplied separately  |
+| Backend             | Primary role                                                                 |
+| ------------------- | ---------------------------------------------------------------------------- |
+| Memory              | Complete local development and test stack                                    |
+| SQLite              | Persistent single-host stack                                                 |
+| Redis               | Distributed broker, orchestration, state, trigger, and payloads              |
+| PostgreSQL          | Persistent database-backed components                                        |
+| MongoDB / MongoDB 3 | Current and legacy-driver database-backed components                         |
+| RabbitMQ            | Broker transport; other components must be supplied separately               |
+| Celler              | Optional and new: a store of our own, in a folder or behind a keeper process |
 
 ## Python And Pynenc Boundaries
 
@@ -136,18 +139,23 @@ contracts, or the external adapter, depending on which side owns the concern.
 ![Trigger and atomic-service coordination](docs/_static/architecture-atomic-trigger.svg)
 
 `TriggerManager` evaluates persisted condition definitions through a
-`TriggerStore`. The runner management loop performs global work through
-`OrchestratorCoordinator::check_atomic_services`:
+`TriggerStore`. Some work looks at the whole store, so one process does it for all:
+triggers, recovery of lost runs, unfinished joins and parked runs, the purge, care for
+the store, and gauges. `crates/rustvello/src/orchestration/turns.rs` holds who does it:
 
-1. Register an eligible runner heartbeat.
-2. Read active atomic-service runners.
-3. Deterministically elect whether this runner may execute the service window.
-4. Recover stale pending/running invocations.
-5. Evaluate trigger conditions, claim each run, and persist its participants
-   when the trigger store supports monitoring records.
-6. Submit matching task invocations and link each invocation back to its run
-   and participating events.
-7. Persist the atomic-service execution interval.
+1. Each process asks the store for the turn of a service (`take_turn`). Who asks first
+   has it, and keeps it by asking again.
+2. The turn is free at once when that process stops in order, and after two rounds when
+   it was killed. Processes that know other tasks have turns of their own for triggers,
+   recovery and joins.
+3. For triggers, the one with the turn evaluates the conditions, claims each trigger
+   run, and stores its participants.
+4. It submits the matching tasks and links each new invocation to its trigger run and
+   the events.
+5. It stores when the service ran and how long it took, for the monitor.
+
+A turn saves work and protects nothing. Two processes that do the same at the same moment
+must do no harm, so every change of a run is still checked by the store.
 
 Backends own atomicity for shared state. The coordinator owns sequencing and
 must remain backend-independent. Trigger condition evaluation is JSON/data
