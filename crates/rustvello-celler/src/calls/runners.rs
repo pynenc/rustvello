@@ -178,7 +178,7 @@ async fn pages_of(mut open: Vec<String>, secret: &Secret) -> Vec<KeeperPage> {
                 continue;
             }
             let places = status.places.iter();
-            let others = places.filter(|place| place.kind != "bucket" && place.id != status.id);
+            let others = places.filter(|place| place.id != status.id);
             open.extend(others.map(|place| place.address.clone()));
             open.extend(status.writer.clone());
             pages.push(page_of(&status));

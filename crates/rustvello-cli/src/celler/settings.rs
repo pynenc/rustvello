@@ -45,12 +45,6 @@ pub(crate) struct Settings {
     #[arg(long)]
     referee: Option<String>,
 
-    /// A bucket that keeps every change too, `s3://bucket/path`, `gs://..` or `az://..`.
-    /// Hidden: never tried against a real bucket, and a bucket that is lost for good
-    /// stops every answer
-    #[arg(long, hide = true)]
-    bucket: Option<String>,
-
     /// `keeper`: its disk goes with its machine. `disk`: the disk outlives it
     #[arg(long, value_parser = ["keeper", "disk"])]
     kind: Option<String>,
@@ -197,7 +191,6 @@ impl Settings {
         set_some(&mut all.secret_file, self.secret_file);
         set_some(&mut all.secret_env, self.secret_env);
         set(&mut all.referee, self.referee);
-        set_some(&mut all.bucket, self.bucket);
         set(&mut all.kind, self.kind);
         set(&mut all.floor, self.floor);
         set(&mut all.limit_ms, self.limit_ms);

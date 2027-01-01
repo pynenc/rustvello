@@ -18,6 +18,8 @@ use tokio::task::JoinSet;
 
 use super::files::from_log;
 use super::http_tests::{get, until_fine, value, watched};
+#[cfg(feature = "bucket")]
+use super::member::referee_of;
 use super::member::{Event, Phase};
 use super::status::{KeeperRole, Line};
 use super::{open, Keeper, KeeperHandle, KeeperSettings, OpenOptions, StoreSettings};
@@ -34,13 +36,9 @@ pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 
 pub(super) struct Group {
     pub keepers: Vec<Option<KeeperHandle>>,
-    referee: Arc<MemoryReferee>,
+    referee: Arc<dyn Referee>,
     folder: TempDir,
     store: StoreSettings,
-    /// The address of a bucket that is a place too.
-    pub bucket: Option<String>,
-    /// That bucket is the referee as well.
-    pub referee_in_bucket: bool,
     /// The keeper with this number has no room for new files when it says so.
     tight: Option<(usize, Arc<AtomicBool>)>,
     /// The time limits of the settings: `limit_ms`, `silent_ms`, `start_ms`.
@@ -153,8 +151,6 @@ impl Group {
             keepers: Vec::new(),
             referee: Arc::new(MemoryReferee::new()),
             folder: TempDir::new().unwrap(),
-            bucket: None,
-            referee_in_bucket: false,
             tight: None,
             times: [500, 900, 2_500],
         }
@@ -167,15 +163,12 @@ impl Group {
     }
 
     pub fn settings(&self, n: usize) -> KeeperSettings {
-        let bucket = self.bucket.clone();
-        let referee = bucket.clone().filter(|_| self.referee_in_bucket);
         let [limit_ms, silent_ms, start_ms] = self.times;
         KeeperSettings {
             folder: self.folder.path().join(format!("keeper-{n}")),
             listen: "127.0.0.1:0".into(),
             metrics_listen: Some("127.0.0.1:0".into()),
-            referee: referee.unwrap_or_else(|| "of the test".into()),
-            bucket,
+            referee: "of the test".into(),
             limit_ms,
             silent_ms,
             start_ms,
@@ -185,17 +178,13 @@ impl Group {
     }
 
     pub async fn start(&mut self, n: usize) {
-        let referee: Arc<dyn Referee> = Arc::<MemoryReferee>::clone(&self.referee);
+        let referee = Arc::clone(&self.referee);
         let tight = self.tight.as_ref().filter(|(tight, _)| *tight == n);
         let disk = Arc::new(Quick {
             disk: RealDisk::new(),
             full: tight.map(|(_, full)| Arc::clone(full)),
         });
-        let keeper = if self.referee_in_bucket {
-            Keeper::start_with_disk(self.settings(n), disk).await
-        } else {
-            Keeper::start_on_disk(self.settings(n), Some(referee), disk).await
-        };
+        let keeper = Keeper::start_on_disk(self.settings(n), Some(referee), disk).await;
         self.keepers[n] = Some(keeper.unwrap());
     }
 
@@ -236,19 +225,6 @@ impl Group {
     /// The folder that this keeper lives in now.
     fn store_of(&self, n: usize) -> PathBuf {
         super::store_folder(&self.settings(n).folder)
-    }
-
-    /// The machine is gone with its disk. What the keeper was still writing may
-    /// come in between, so it is tried until the folder is gone.
-    #[cfg_attr(not(feature = "bucket"), allow(dead_code))]
-    pub async fn lose_disk(&mut self, n: usize) {
-        drop(self.keepers[n].take());
-        let folder = self.settings(n).folder;
-        let begin = Instant::now();
-        while let Err(error) = std::fs::remove_dir_all(&folder) {
-            assert!(begin.elapsed() < PATIENCE, "{error}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
     }
 
     pub fn files_of(&self, n: usize) -> Vec<String> {
@@ -378,6 +354,35 @@ async fn when_the_writer_is_lost_another_takes_over_and_nothing_that_was_answere
         writers += value(&text, "celler_writer").unwrap();
     }
     assert_eq!(writers, 1.0);
+}
+
+/// Fails when keepers cannot agree through the record in a bucket, each with a
+/// connection of its own.
+#[cfg(feature = "bucket")]
+#[tokio::test(flavor = "multi_thread")]
+async fn keepers_with_a_bucket_as_referee_replace_a_writer_that_is_lost() {
+    let mut group = Group::new(StoreSettings::default());
+    for _ in 0..3 {
+        // In memory; it keeps conditions as the real ones do.
+        let settings = KeeperSettings {
+            referee: "memory://a-group/stores/one".into(),
+            ..KeeperSettings::default()
+        };
+        let referee = tokio::task::spawn_blocking(move || referee_of(&settings));
+        group.referee = referee.await.unwrap().unwrap().unwrap();
+        group.add().await;
+    }
+    group.until_listed(3).await;
+    let link = group.link(ClientSettings::default()).await;
+    register(&link, 1).await.unwrap();
+    let first = group.writer().unwrap();
+    drop(group.keepers[first].take());
+    register(&link, 2).await.unwrap();
+    for n in 1..3 {
+        let there = link.call(GetStatus { run: run(n) }).await.unwrap();
+        assert_eq!(there.status, InvocationStatus::Registered, "run {n}");
+    }
+    assert_ne!(group.writer(), Some(first));
 }
 
 #[tokio::test(flavor = "multi_thread")]

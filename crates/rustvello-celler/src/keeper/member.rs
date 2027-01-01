@@ -16,9 +16,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use rustvello_celler_log::disk::Disk;
 use rustvello_celler_log::folder::Kind as FileKind;
-use rustvello_celler_log::{End, Frame};
+use rustvello_celler_log::Frame;
 use rustvello_celler_repl::{
-    FileReferee, Input, KeeperId, MemoryReferee, Message, Place, PlaceKind, Record, Referee, Role,
+    FileReferee, Input, KeeperId, MemoryReferee, Message, PlaceKind, Record, Referee, Role,
 };
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use tokio::runtime::Handle;
@@ -26,14 +26,13 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::bucket::BucketPlace;
 use super::chores::hex;
 use super::clock::{moment, off_by, steady, Heard, Witness};
 use super::copy::{CopyProgress, Layout};
 use super::decider::{is_stuck, Back, FolderWork, Shared, ToState, WAITING};
 use super::driver::{open_life, supervise};
 use super::files::{from_log, StoreFiles};
-use super::folder_store::{blocking, flow_status, put_blob, raise_format, store_status, submit};
+use super::folder_store::{flow_status, put_blob, raise_format, store_status, submit};
 use super::gate::{ask_again, Gate};
 use super::ground::{self, Grounds};
 use super::peers::{open_letter, Peers};
@@ -85,39 +84,12 @@ pub(super) enum Event {
     Missing(Vec<String>),
     /// Those that it had are here, or why not.
     Got(Result<(), String>),
-    /// About the bucket, for the reign with this epoch.
-    #[cfg_attr(not(feature = "bucket"), allow(dead_code))]
-    Bucket(u64, BucketNews),
     Force(String),
     AcceptLoss(String),
     /// Rows are written in this format from now on.
     RaiseFormat(u32),
     Retire,
     Abandon,
-}
-
-/// What the thread of a bucket tells besides what a keeper would say.
-#[cfg_attr(not(feature = "bucket"), allow(dead_code))]
-pub(super) enum BucketNews {
-    /// Its log is closed, and the own folder ends as it does. `reload`: the own
-    /// folder was empty and began with a snapshot.
-    Closed {
-        place: KeeperId,
-        end: End,
-        last: Option<Box<Frame>>,
-        reload: bool,
-    },
-    /// It has no frames any more that the own folder needs: only an empty folder
-    /// can start from it.
-    TooFar,
-    /// It has nearly everything: the next frame should wait for it.
-    Nearly,
-    /// It has everything, and can be listed as this place.
-    Here(Place),
-    /// Something in it is not as it should be; the work goes on.
-    Damage(String),
-    /// This keeper cannot go on with it.
-    Wrong(String),
 }
 
 /// The driver's news for everybody else.
@@ -142,8 +114,6 @@ pub(super) struct Links {
     /// Keepers that copy the files and are not listed yet. A row names a file
     /// only when it is there too, so that they can be listed at any moment.
     pub joining: Mutex<HashMap<KeeperId, (String, Instant)>>,
-    /// The bucket that gets the files of this writer.
-    pub bucket: Mutex<Option<Arc<BucketPlace>>>,
     pub ended: CancellationToken,
     pub runtime: Handle,
 }
@@ -164,7 +134,7 @@ impl Links {
         let view = lock(&self.view);
         let list = view.record.iter().flat_map(|record| &record.list);
         let mut places: Vec<_> = list
-            .filter(|place| place.id != me && place.kind != PlaceKind::Bucket)
+            .filter(|place| place.id != me)
             .map(|place| (place.id, place.address.clone(), true))
             .collect();
         for one in joining {
@@ -196,7 +166,6 @@ impl Links {
             .map_err(from_log)?
             .ok_or_else(|| ask_again(format!("the file {name} is gone again")))?;
         let mut done = HashSet::new();
-        let mut in_bucket = false;
         loop {
             // Again after each round: the list may have changed meanwhile.
             let places = self
@@ -211,15 +180,7 @@ impl Links {
                     (Arc::clone(&self.peers), reader.clone(), named.clone());
                 puts.spawn(async move {
                     let put = peers.put(id, &address, &reader, &named).await;
-                    (Some(id), listed, put)
-                });
-            }
-            let bucket = lock(&self.bucket).clone();
-            if let Some(bucket) = bucket.filter(|_| !in_bucket) {
-                let named = named.clone();
-                puts.spawn(async move {
-                    let put = blocking(move || bucket.put(&named)).await;
-                    (None, true, put.unwrap_or_else(Err))
+                    (id, listed, put)
                 });
             }
             if puts.is_empty() {
@@ -228,19 +189,18 @@ impl Links {
             let mut again = false;
             while let Some(put) = puts.join_next().await {
                 match put {
-                    Ok((Some(id), _, Ok(()))) => {
+                    Ok((id, _, Ok(()))) => {
                         done.insert(id);
                     }
-                    Ok((None, _, Ok(()))) => in_bucket = true,
                     Ok((_, true, Err(error))) => {
                         tracing::debug!(%error, name, "a place has not taken a file yet");
                         again = true;
                     }
                     // It has to look at all files again before it can be listed.
-                    Ok((Some(id), false, Err(_))) => {
+                    Ok((id, false, Err(_))) => {
                         lock(&self.joining).remove(&id);
                     }
-                    Ok((None, false, Err(_))) | Err(_) => again = true,
+                    Err(_) => again = true,
                 }
             }
             if again {
@@ -272,12 +232,11 @@ impl Back for Links {
         let view = lock(&self.view);
         let mut list = view.record.iter().flat_map(|record| &record.list);
         let me = self.files.reader().id();
-        list.any(|place| place.id != me && place.kind != PlaceKind::Bucket)
+        list.any(|place| place.id != me)
     }
 
     async fn ship_now(&self, kind: FileKind, name: &str) -> RustvelloResult<()> {
-        let alone = lock(&self.bucket).is_none();
-        if alone && self.places().is_some_and(|places| places.is_empty()) {
+        if self.places().is_some_and(|places| places.is_empty()) {
             return Ok(());
         }
         // A place that is silent leaves the list earlier than this.
@@ -535,9 +494,6 @@ impl Member {
         disk: Arc<dyn Disk>,
         beside: Beside,
     ) -> RustvelloResult<Arc<Self>> {
-        if let Some(address) = &settings.bucket {
-            BucketPlace::check(address)?;
-        }
         let kind = match settings.kind.as_str() {
             "keeper" => PlaceKind::Keeper,
             "disk" => PlaceKind::Disk,
@@ -698,7 +654,6 @@ impl Member {
             let view = lock(&life.links.view);
             let mut list = view.record.iter().flat_map(|record| &record.list);
             list.find(|place| place.address == to && place.id != life.id)
-                .filter(|place| place.kind != PlaceKind::Bucket)
                 .map(|place| place.id)
         };
         let id = id.ok_or_else(|| wrong(format!("{to} is not a copy on the list")))?;
@@ -821,7 +776,6 @@ impl Member {
                     address: place.address.clone(),
                     kind: match place.kind {
                         PlaceKind::Disk => "disk",
-                        PlaceKind::Bucket => "bucket",
                         _ => "keeper",
                     }
                     .into(),

@@ -2,9 +2,8 @@
 //! epoch it writes in, or the newest one it has seen. A place refuses everything
 //! from a writer with an older one (rule 2).
 //!
-//! The driver carries messages without looking inside, with two exceptions: it
-//! makes the [`Message::Frame`]s of an [`crate::Output::SendLog`], and it speaks
-//! for a bucket (see the comment on [`crate::node`]).
+//! The driver carries messages without looking inside, with one exception: it
+//! makes the [`Message::Frame`]s of an [`crate::Output::SendLog`].
 
 use bytes::Bytes;
 use rustvello_celler_log::End;

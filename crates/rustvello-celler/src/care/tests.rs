@@ -186,7 +186,7 @@ fn a_writer_does_not_go_back_and_forth() {
 #[test]
 fn a_writer_stays_when_nobody_can_do_better() {
     type Change = fn(&mut World);
-    let cases: [(&str, usize, Change); 10] = [
+    let cases: [(&str, usize, Change); 9] = [
         ("all are slow", 3, |world| world.flush = vec![SLOW; 3]),
         ("not slow enough", 2, |world| {
             world.flush = vec![4 * FAST, FAST / 2];
@@ -219,11 +219,6 @@ fn a_writer_stays_when_nobody_can_do_better() {
         }),
         ("the referee is away", 2, |world| {
             world.keepers[0].lines = vec![Line::RefereeAway];
-        }),
-        ("only a bucket beside it", 2, |world| {
-            for keeper in &mut world.keepers {
-                keeper.places[1].kind = "bucket".into();
-            }
         }),
     ];
     for (what, count, change) in cases {

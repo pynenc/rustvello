@@ -23,10 +23,8 @@
 //!   process that was frozen has not heard [`Output::HoldDoor`] yet.
 //! - After [`Output::CopyFrom`] and [`Output::NewFolder`] this node is finished:
 //!   it answers nothing more, and the driver makes a new one.
-//! - A node that [`Node::is_over`] without one of these, or without
-//!   [`Output::MayLeave`] or [`Output::Stop`], lost its place while the driver
-//!   closed a bucket for it. Its folder may have changed meanwhile: when that
-//!   work has ended, the driver makes a new node for the same folder.
+//! - When the driver could not carry out what came with [`Node::is_over`], it makes
+//!   a new node for the same folder.
 //! - It tells the node what only it can know: [`Input::NobodyThere`], and
 //!   [`Node::others_copy`] and [`Node::others_live`] before a [`Input::Tick`].
 //! - Frames for a keeper that does not take them fast enough may be dropped, so
@@ -48,29 +46,6 @@
 //! A newer epoch in [`Output::Facts`] has no writer that waits for a mark. The
 //! driver looks at [`Node::epoch_may_be_in_memory`]: when it may not, its folder
 //! is finished.
-//!
-//! # A bucket on the list
-//!
-//! A bucket cannot speak, so the driver of the writer speaks for it, under the id
-//! that the list gives it:
-//!
-//! - A [`Message::Frame`] to the bucket: create the object; when it is there,
-//!   pass in `Mine` from the bucket with that end. The node does not send it
-//!   again: the driver tries until it is there. A name that is taken by a closing
-//!   marker: pass in `Refused` with the marker's epoch.
-//! - A [`Message::Accepted`] with `at`: look whether the next name is free (no
-//!   marker), then pass in `Mine` with the same `at` and the bucket's end. This
-//!   comes from a new writer too, when it took long to close the bucket.
-//! - A new writer gets [`Output::CloseBucket`] before it asks anybody. The driver
-//!   writes the marker at the first free name, reads the bucket's log up to it,
-//!   sets aside what the own folder has beyond it, appends and syncs what the
-//!   folder lacks, and answers [`Input::BucketClosed`] with the end that both now
-//!   have. That may take long: the node goes on telling the places that it lives.
-//!   Should the bucket's log miss frames that are known to be accepted, the node
-//!   stops and says so.
-//! - A silent bucket is never taken off the list: answers wait for it.
-//! - To add a bucket to a running store, the driver copies the log into it and
-//!   then passes in `Join` and `Mine` as if the bucket were a keeper.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -99,13 +74,11 @@ pub struct Settings {
     /// A new writer that does not serve this long after its referee write may
     /// be replaced (rule 3). More than `silent_ms` twice.
     pub start_ms: u64,
-    /// Places the list must have (rule 4); a disk or a bucket on it is enough.
+    /// Places the list must have (rule 4); a disk on it is enough.
     pub floor: usize,
     /// The newest record format this program reads. A store founded here gets
     /// it; a store with a newer one is not taken over (rule 26).
     pub format: u32,
-    /// Other places of a store that this keeper founds: its bucket.
-    pub with: Vec<Place>,
     /// Another number for each start of the process, always a higher one.
     pub life: u64,
 }
@@ -123,7 +96,6 @@ impl Settings {
             start_ms: 20_000,
             floor: 2,
             format: 1,
-            with: Vec::new(),
             life: 1,
         }
     }
@@ -171,14 +143,6 @@ pub enum Input {
         of: KeeperId,
         end: Option<End>,
     },
-    /// Answer to [`Output::CloseBucket`]: the bucket's log is closed, and the own
-    /// folder now ends here too. `last` is the frame there, when the bucket still
-    /// has it.
-    BucketClosed {
-        place: KeeperId,
-        end: End,
-        last: Option<Frame>,
-    },
     /// The engine's next frame. Only after [`Output::Lead`], one at a time, the
     /// next one after [`Output::Accepted`]; `head.accepted` is the position
     /// before it.
@@ -207,10 +171,10 @@ pub enum Input {
     /// A person's `takeover --force`, `start --from` or `accept-loss`: this
     /// keeper becomes the writer with the log it has; the text is recorded.
     ///
-    /// An old writer that still runs hears of it from the places, from the bucket,
-    /// or from the referee, where it looks from time to time: the new one waits
-    /// for that. One that reaches none of them cannot know. The person has to make
-    /// sure that it does not run.
+    /// An old writer that still runs hears of it from the places, or from the
+    /// referee, where it looks from time to time: the new one waits for that. One
+    /// that reaches none of them cannot know. The person has to make sure that it
+    /// does not run.
     Force {
         note: String,
     },
@@ -288,11 +252,6 @@ pub enum Output {
         writer: KeeperId,
         address: String,
     },
-    /// A new writer needs the bucket's log closed (see the top of this file).
-    CloseBucket {
-        epoch: u64,
-        place: Place,
-    },
     /// The disk failed: go on with a new, empty folder (rule 19).
     NewFolder,
     /// The answer to [`Input::Retire`]: nobody needs this keeper any more.
@@ -363,8 +322,6 @@ const MAX_GIVEN: u32 = 4;
 /// limits after a dead one on the list was silent for too long.
 const LISTENS: u64 = 3;
 const LISTENS_LIMITS: u64 = 2;
-/// It waits before a start from the bucket as if it had tried so often already.
-const DEAF_STARTS: u32 = 4;
 /// How much of its history the referee record keeps.
 const MAX_HISTORY: usize = 100;
 
@@ -628,13 +585,9 @@ impl Other {
         self.left_at.is_some_and(|at| now < at + 3 * beat)
     }
 
-    fn is_bucket(&self) -> bool {
-        self.place.kind == PlaceKind::Bucket
-    }
-
     /// It is on the list and there, and does not ask to be taken off.
     fn stays(&self, now: u64, beat: u64) -> bool {
-        self.listed && !self.is_bucket() && !self.leaves(now, beat) && !self.nobody_there
+        self.listed && !self.leaves(now, beat) && !self.nobody_there
     }
 
     /// Until then it follows no other writer, as one with this time limit counts.
@@ -644,8 +597,8 @@ impl Other {
     }
 
     /// Its time limit is near this one. With a much shorter one it would take the
-    /// role again and again; with a much longer one it could not keep it. A bucket
-    /// has none, and one that said nothing yet is not asked.
+    /// role again and again; with a much longer one it could not keep it. One
+    /// that said nothing yet is not asked.
     fn fits(&self, limit_ms: u64) -> bool {
         self.holds == u64::MAX
             || (self.holds <= 2 * limit_ms && limit_ms <= self.holds.saturating_mul(2))
@@ -851,20 +804,14 @@ struct Reign {
     looked: bool,
     /// A look counts when it was asked for after this time.
     look_after: u64,
-    /// A person or the bucket made this keeper the writer.
-    forced: bool,
     /// It is allowed to go on without accepted frames.
     by_person: bool,
     /// It had to leave already when it took the role.
     goes_last: bool,
-    /// The time limit that an older writer may count with.
-    old_limit: u64,
     others: BTreeMap<KeeperId, Other>,
     /// Of this keeper's own disk.
     speed: Speed,
     next_judgement: u64,
-    /// Buckets whose log is not closed yet.
-    closing: Vec<KeeperId>,
     accepted: End,
     flight: Option<Flight>,
     next_beat: u64,
@@ -952,9 +899,6 @@ pub struct Node {
     /// and how often.
     left_to: Option<(End, u32)>,
     reach: Reach,
-    /// So often it became the writer from the bucket without having heard from
-    /// any other writer since.
-    bucket_starts: u32,
 
     clock_off: bool,
     ground: Ground,
@@ -1035,7 +979,6 @@ impl Node {
             short_until: known,
             left_to: None,
             reach: Reach::Somebody,
-            bucket_starts: 0,
             linked: Vec::new(),
             clock_off: false,
             ground: Ground {
@@ -1090,9 +1033,7 @@ impl Node {
                 if from != self.settings.me {
                     if let Some(reign) = &mut self.reign {
                         reign.struck.remove(&from);
-                        if !reign.others.get(&from).is_some_and(Other::is_bucket) {
-                            reign.heard_at = Some(self.now);
-                        }
+                        reign.heard_at = Some(self.now);
                     }
                     self.message(from, message);
                 }
@@ -1105,9 +1046,6 @@ impl Node {
             Input::Checked { end, good } => self.checked(end, good),
             Input::Applied { position, state } => self.applied(position, state),
             Input::Found { of, end } => self.found(of, end),
-            Input::BucketClosed { place, end, last } => {
-                self.bucket_closed(place, end, last.as_ref());
-            }
             Input::Propose { frame } => self.propose(frame),
             Input::ClockOff(off) => self.clock_off = off,
             Input::RaiseFormat(format) => self.new_format = Some(format),
@@ -1179,7 +1117,6 @@ impl Node {
         let (now, late) = (self.now, 2 * self.beat_ms());
         let others = self.reign.iter().flat_map(|reign| &reign.others);
         others
-            .filter(|(_, other)| !other.is_bucket())
             .filter(|(_, other)| other.asked_since.is_some_and(|at| now >= at + late))
             .map(|(id, _)| *id)
             .collect()
@@ -1421,14 +1358,11 @@ impl Node {
             return Some(self.difference());
         }
         let end = self.log.written().position;
-        let in_bucket = self
-            .record()
-            .is_some_and(|record| record.list.iter().any(|p| p.kind == PlaceKind::Bucket));
         let others = self.record().is_some_and(|record| {
             let me = self.settings.me;
             record.list.iter().any(|place| place.id != me)
         });
-        if self.ground.lost && others && !in_bucket && !self.breaks(Broken::TakesOverAfterLoss) {
+        if self.ground.lost && others && !self.breaks(Broken::TakesOverAfterLoss) {
             return Some(format!(
                 "this keeper lost what only the memory of its machine had: its log ends at \
                  position {end}, and frames after it may have been accepted. Start the other \
@@ -1436,8 +1370,7 @@ impl Node {
                  the one with the longest log"
             ));
         }
-        // From a bucket on the list a new writer gets what it lacks.
-        if end < self.short_until && !in_bucket {
+        if end < self.short_until {
             return Some(format!(
                 "the log of this keeper ends at position {end}, but frames up to {} were \
                  accepted: its disk lost some. Start the other keepers of the list. One that \
@@ -1600,11 +1533,6 @@ impl Node {
         self.out.push(Output::Follow {
             accepted: self.accepted,
         });
-        if !reign.closing.is_empty() {
-            // The driver may have cut or filled the folder: this node does not
-            // know any more how the own log ends, and must not say it.
-            self.finish();
-        }
     }
 
     /// Step down and tell the places, so that nobody waits out a time limit.
@@ -1616,7 +1544,7 @@ impl Node {
         let places: Vec<KeeperId> = reign
             .others
             .iter()
-            .filter(|(_, other)| other.listed && !other.is_bucket())
+            .filter(|(_, other)| other.listed)
             .map(|(id, _)| *id)
             .collect();
         self.step_down();
@@ -1934,7 +1862,6 @@ impl Node {
         self.left_to = None;
         self.gone_at = None;
         if heard {
-            self.bucket_starts = 0;
             self.reach = Reach::Somebody;
         }
         self.writer_accepted = end.position;
@@ -2224,7 +2151,7 @@ impl Node {
         let me = self.settings.me;
         let list = self.record().map(|record| record.list.clone());
         for place in list.unwrap_or_default() {
-            if place.id != me && place.kind != PlaceKind::Bucket {
+            if place.id != me {
                 let message = Message::Gone {
                     epoch: self.facts.epoch,
                     next: None,
@@ -2395,8 +2322,7 @@ impl Node {
         let Some(epoch) = self.next_epoch(self.facts.epoch) else {
             return;
         };
-        let mut list = vec![self.place()];
-        list.extend(self.settings.with.iter().cloned());
+        let list = vec![self.place()];
         let record = Record {
             store: self.facts.store.unwrap_or(self.settings.me),
             format: if empty {
@@ -2534,15 +2460,7 @@ impl Node {
             return;
         };
         let listed = self.listed() || self.breaks(Broken::AnyoneTakesOver);
-        let others = record
-            .list
-            .iter()
-            .any(|place| place.id != me && place.kind != PlaceKind::Bucket);
-        let bucket = record
-            .list
-            .iter()
-            .find(|place| place.kind == PlaceKind::Bucket)
-            .map(|place| place.address.clone());
+        let others = record.list.iter().any(|place| place.id != me);
         let was_writer =
             !self.answered && record.writer == me && record.epoch == self.epoch_at_start;
         if self.retired_at.is_some() {
@@ -2565,7 +2483,7 @@ impl Node {
                 self.force = None;
                 self.call_a_person(text);
             } else {
-                self.take_over(Some(note), true);
+                self.take_over(Some(note));
             }
             return;
         }
@@ -2596,22 +2514,7 @@ impl Node {
         let silent = self.silent_since().is_some_and(|at| now >= at + waits);
         let free = silent && now >= self.promise.1.max(offered) && !deaf;
         if listed && ((was_writer && waits == 0) || free || self.early()) {
-            self.take_over(None, false);
-        } else if let (false, Some(bucket)) = (listed, bucket) {
-            // Rule 7: the bucket has everything that was accepted. Listed keepers
-            // go first. A writer that this keeper cannot hear may live all the
-            // same: whoever pushed it out again gets more time each time.
-            // One that nobody answered leaves them the most time.
-            let deaf = matches!(self.reach, Reach::NobodyThoughTheyLive(_));
-            let starts = self.bucket_starts.max(if deaf { DEAF_STARTS } else { 0 });
-            let long = self.settings.start_ms << starts.min(6);
-            if free && now >= self.heard_at + long {
-                let note = format!(
-                    "started from the bucket {bucket} by {}: no listed keeper took over",
-                    self.settings.address
-                );
-                self.take_over(Some(note), true);
-            }
+            self.take_over(None);
         }
     }
 
@@ -2624,13 +2527,12 @@ impl Node {
         };
         let me = self.settings.me;
         let list = self.record().map_or(&[][..], |record| &record.list);
-        let in_bucket = list.iter().any(|place| place.kind == PlaceKind::Bucket);
         let leaves = |place: &Place| place.id == me || self.leavers.contains(&place.id);
         let all_leave = list.iter().all(leaves);
-        !in_bucket && (all_leave || self.now >= told.max(gone) + 2 * self.beat_ms())
+        all_leave || self.now >= told.max(gone) + 2 * self.beat_ms()
     }
 
-    fn take_over(&mut self, note: Option<String>, wait: bool) {
+    fn take_over(&mut self, note: Option<String>) {
         let Some((version, mut record)) = self.record.clone() else {
             return;
         };
@@ -2667,6 +2569,7 @@ impl Node {
         record
             .epochs
             .push((epoch, self.log.written().position.saturating_add(1)));
+        let wait = note.is_some();
         record.notes.extend(note);
         let old_epochs = record.epochs.len().saturating_sub(MAX_HISTORY);
         record.epochs.drain(..old_epochs);
@@ -2863,22 +2766,9 @@ impl Node {
                 }
             }
         }
-        let closing: Vec<Place> = record
-            .list
-            .iter()
-            .filter(|place| place.kind == PlaceKind::Bucket)
-            .cloned()
-            .collect();
-        // The closing marker stops an old writer; without a bucket it has to look
-        // at the referee by itself.
-        if wait && self.force.is_none() {
-            self.bucket_starts += 1;
-        }
-        let limits = match (wait, closing.is_empty()) {
-            (false, _) => 0,
-            (true, false) => 1,
-            (true, true) => FORCED_WAITS,
-        };
+        // An old writer that no place has answered may still run: it has to look at the
+        // referee by itself.
+        let limits = if wait { FORCED_WAITS } else { 0 };
         self.reign = Some(Reign {
             epoch: record.epoch,
             since: now,
@@ -2887,10 +2777,8 @@ impl Node {
             wait_until: now + limits * old_limit,
             looked: true,
             look_after: now,
-            forced: wait,
             by_person: self.force.is_some(),
             goes_last: self.retired_at.is_some(),
-            old_limit,
             others: BTreeMap::new(),
             speed: Speed::default(),
             struck: BTreeMap::new(),
@@ -2899,7 +2787,6 @@ impl Node {
             given_by,
             answered: false,
             next_judgement: now + SLOW_LIMITS * self.settings.limit_ms,
-            closing: closing.iter().map(|place| place.id).collect(),
             accepted: End::default(),
             flight: None,
             next_beat: now,
@@ -2911,7 +2798,6 @@ impl Node {
             door: None,
             submits: None,
         });
-        let epoch = record.epoch;
         self.set_record(version, record);
         if let Some(reign) = &mut self.reign {
             for (id, other) in &mut reign.others {
@@ -2920,45 +2806,6 @@ impl Node {
                 other.asked_since = Some(since.map_or(now, |(_, heard_at)| heard_at));
             }
         }
-        for place in closing {
-            self.out.push(Output::CloseBucket { epoch, place });
-        }
-    }
-
-    fn bucket_closed(&mut self, bucket: KeeperId, end: End, last: Option<&Frame>) {
-        let now = self.now;
-        let Some(reign) = &mut self.reign else {
-            return;
-        };
-        if !reign.closing.contains(&bucket) {
-            return;
-        }
-        let known = self.short_until.max(self.accepted);
-        if end.position < known && !reign.by_person {
-            self.stop(format!(
-                "the log in the bucket ends at position {}, but frames up to {known} were \
-                 accepted: it lost some. If no keeper of the list has them, run `accept-loss` \
-                 to go on without them",
-                end.position
-            ));
-            return;
-        }
-        reign.closing.retain(|id| *id != bucket);
-        if reign.forced {
-            // The old writer's last look at the bucket was before the marker.
-            reign.wait_until = now + reign.old_limit;
-        }
-        if let Some(other) = reign.others.get_mut(&bucket) {
-            other.end = Some(end);
-            // Its marker went in after that. How long ago, nobody says: another
-            // keeper may have closed the bucket since.
-            other.confirmed_at = Some(reign.since);
-        }
-        // Now the ends of the places can be compared.
-        reign.next_beat = now;
-        // The driver made the folder end like the bucket.
-        self.log = Log::new(end, last.filter(|last| last.end() == end));
-        self.proved = self.proved.filter(|proved| *proved <= end.position);
     }
 
     fn writer_goes_on(&mut self) {
@@ -2981,7 +2828,7 @@ impl Node {
         let own_disk_slow = reign.flight.as_ref().is_some_and(|flight| {
             self.now >= flight.since + self.settings.silent_ms
                 && self.log.synced != written
-                && reign.others.values().any(|o| o.listed && !o.is_bucket())
+                && reign.others.values().any(|o| o.listed)
                 && reign
                     .others
                     .values()
@@ -3041,13 +2888,8 @@ impl Node {
         let Some(reign) = &self.reign else {
             return false;
         };
-        if reign.others.values().any(|o| o.listed && o.is_bucket()) {
-            // The bucket has everything.
-            return false;
-        }
         let comes = |other: &Other| {
             !other.listed
-                && !other.is_bucket()
                 && !other.nobody_there
                 && other.left_at.is_none()
                 && self.now < other.heard_at + self.settings.silent_ms
@@ -3064,7 +2906,7 @@ impl Node {
         let (now, limit, end) = (self.now, self.settings.limit_ms, self.log.written());
         let reign = self.reign.as_ref().filter(|reign| reign.serving);
         let other = reign.and_then(|reign| reign.others.get(&to));
-        let known = other.is_some_and(|other| other.listed && !other.is_bucket());
+        let known = other.is_some_and(|other| other.listed);
         if !known || now >= until {
             self.successor = None;
             return false;
@@ -3091,7 +2933,7 @@ impl Node {
         let Some(reign) = &mut self.reign else {
             return;
         };
-        if reign.serving || !settled || !reign.closing.is_empty() || now < reign.wait_until {
+        if reign.serving || !settled || now < reign.wait_until {
             return;
         }
         let equal = reign
@@ -3123,7 +2965,7 @@ impl Node {
         }
         self.out.push(Output::Lead { epoch, after: end });
         if self.ground.lost {
-            // Alone, with a bucket, or by a person's word: its log is the truth now.
+            // Alone, or by a person's word: its log is the truth now.
             self.whole_again();
         }
     }
@@ -3161,7 +3003,6 @@ impl Node {
                 other.asked_since.get_or_insert(now);
                 let again = reign.flight.as_ref().filter(|flight| {
                     now >= flight.since + beat
-                        && !other.is_bucket()
                         && other.end != Some(flight.frame.end())
                         && (other.listed || other.end == Some(reign.accepted))
                 });
@@ -3173,19 +3014,6 @@ impl Node {
                             bytes: flight.frame.bytes().clone(),
                         },
                     });
-                }
-            } else if other.listed && other.is_bucket() {
-                if reign.closing.is_empty() {
-                    let (at, end) = (Some(now), self.log.written());
-                    let life = other.ground.life;
-                    let message = Message::Accepted {
-                        epoch,
-                        at,
-                        end,
-                        life,
-                        heard: true,
-                    };
-                    self.out.push(Output::Send { to: *to, message });
                 }
             } else if other.listed {
                 self.out.push(Output::Send {
@@ -3211,21 +3039,14 @@ impl Node {
         reign.next_judgement = now + SLOW_LIMITS * limit;
         let listed = || reign.others.values().filter(|other| other.listed);
         let mut times: Vec<u64> = listed()
-            .filter(|other| !other.is_bucket())
             .filter_map(|other| other.speed.takes())
             .chain(reign.speed.takes())
             .collect();
         times.sort_unstable();
-        // With only the fastest that suffice the store would be this fast. But a
-        // bucket on the list it waits for in any case.
-        let bucket = listed()
-            .filter(|other| other.is_bucket())
-            .filter_map(|other| other.speed.takes())
-            .max();
-        let others = times.get(enough - 1).copied().max(bucket);
+        // With only the fastest that suffice the store would be this fast.
+        let others = times.get(enough - 1).copied();
         for other in reign.others.values_mut() {
-            let judged = others.filter(|_| !other.is_bucket());
-            if judged.is_some_and(|others| other.speed.judge(others, slow_ms)) {
+            if others.is_some_and(|others| other.speed.judge(others, slow_ms)) {
                 let (takes, others) = other.speed.was;
                 let address = &other.place.address;
                 if other.speed.slow {
@@ -3259,10 +3080,7 @@ impl Node {
         let (Some(reign), Some((version, record))) = (&mut self.reign, &self.record) else {
             return;
         };
-        if now < reign.next_change
-            || (now < reign.wait_until && !hurry)
-            || !reign.closing.is_empty()
-        {
+        if now < reign.next_change || (now < reign.wait_until && !hurry) {
             return;
         }
         let late = reign
@@ -3272,7 +3090,7 @@ impl Node {
         let gone: Vec<KeeperId> = reign
             .others
             .iter()
-            .filter(|(_, other)| other.listed && !other.is_bucket())
+            .filter(|(_, other)| other.listed)
             .filter(|(_, other)| {
                 other.leaves(now, beat)
                     || other.asked_since.is_some_and(|at| now >= at + silent_ms)
@@ -3283,7 +3101,7 @@ impl Node {
         let all_silent = reign
             .others
             .values()
-            .filter(|other| other.listed && !other.is_bucket())
+            .filter(|other| other.listed)
             .all(|other| {
                 let known = other.nobody_there || other.leaves(now, beat);
                 gone.contains(&other.place.id) && !known && now >= other.held_until(limit)
@@ -3311,9 +3129,7 @@ impl Node {
         } else {
             deaf || gone.iter().any(linked)
         };
-        let answered = |other: &Other| {
-            !other.is_bucket() && !gone.contains(&other.place.id) && lately(other.answered_at)
-        };
+        let answered = |other: &Other| !gone.contains(&other.place.id) && lately(other.answered_at);
         let heard_by = reign.others.values().any(answered) || lately(reign.outsider_at);
         let cut_off = (struck.len() > 1 || one_way) && !heard_by;
         let (before, most) = match self.reach {
@@ -3343,7 +3159,7 @@ impl Node {
         // Without these the store does better, if enough others are left.
         let unwanted = reign.others.iter().filter(|(_, other)| {
             let useless = other.nobody_there || other.speed.slow || !other.fits(limit);
-            other.listed && !other.is_bucket() && useless
+            other.listed && useless
         });
         for (id, _) in unwanted {
             let mut rest = record.list.clone();
@@ -3412,7 +3228,8 @@ impl Node {
         let ready = reign.others.iter().find(|(_, other)| {
             moved(other)
                 && other.end == Some(newest)
-                && (other.is_bucket() || (other.state.is_some() && other.state == stated))
+                && other.state.is_some()
+                && other.state == stated
         });
         if let Some((id, other)) = ready {
             let (id, mut place) = (*id, other.place.clone());
@@ -3476,9 +3293,7 @@ impl Node {
         }
         let comes = |other: &Other| {
             let moves = now < other.moved_at + silent_ms && !other.leaves(now, beat);
-            let end = other
-                .end
-                .filter(|_| moves && !other.listed && !other.is_bucket());
+            let end = other.end.filter(|_| moves && !other.listed);
             end.map(|end| end.position)
         };
         if reign.pace.is_none() && now >= reign.next_pace {
@@ -3667,7 +3482,6 @@ impl Node {
                 }
             }
         }
-        let bucket = reign.others.values().any(|o| o.listed && o.is_bucket());
         let Some(other) = reign.others.get_mut(&from) else {
             if at.is_some() {
                 reign.answered = true;
@@ -3676,7 +3490,7 @@ impl Node {
             }
             return;
         };
-        if at.is_some() && !other.is_bucket() {
+        if at.is_some() {
             other.answered_at = Some(now);
             reign.answered = true;
             self.reach = Reach::Somebody;
@@ -3685,23 +3499,16 @@ impl Node {
         other.spoke_at = Some(now);
         other.nobody_there = false;
         other.speed.has(end.position, now);
-        if !reign.closing.is_empty() {
-            // It lives. How its log ends says nothing before the own end is known.
-            other.asked_since = None;
-            return;
-        }
         let at = at.filter(|at| *at <= now);
         let good = end == newest || (reign.serving && end == reign.accepted) || unequal;
         if other.listed {
             // Its log goes on after this one. The frame may be accepted, when a
             // disk forgot it here; so the longer log goes first. A few times only:
-            // that keeper may be unable to take over. A bucket has said already what
-            // counts.
+            // that keeper may be unable to take over.
             let before = self.left_to.filter(|(at, _)| *at == end);
             let offers = before.map_or(0, |(_, offers)| offers);
             let longer = end.position > newest.position
                 && counts
-                && !bucket
                 && !other.ground.lost
                 && offers < MAX_OFFERS;
             if !reign.serving && !reign.by_person && (longer || accepted > newest.position) {

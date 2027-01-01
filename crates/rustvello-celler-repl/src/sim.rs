@@ -15,9 +15,6 @@
 //! - a disk goes away and the keeper goes on in the memory of its machine; the disk
 //!   comes back and gets everything, or the process dies and finds the memory
 //!   again, or the machine dies and the disk is as it was when it went away;
-//! - some stores have a bucket on the list: it is away, loses answers, takes
-//!   writes long after they were given up, also after the closing marker, and
-//!   closing it can take longer than the time limit;
 //! - some stores have a person who forces the keeper with the longest log when
 //!   nobody answers. There every copy may get lost at once.
 //!
@@ -52,8 +49,7 @@
 //! To prove that the checker sees something, tests switch one rule off
 //! ([`Broken`]) and expect a broken promise within some seeds.
 //!
-//! Not in here: damaged files, a referee whose record is set back, and a bucket
-//! whose lists are behind (see the tests of [`crate::bucket`]).
+//! Not in here: damaged files, and a referee whose record is set back.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -65,7 +61,7 @@ use rustvello_celler_log::{End, Frame, Head};
 use crate::message::Message;
 use crate::node::{Broken, Input, Node, Output, Settings};
 use crate::referee::{
-    Ground, KeeperId, MemoryReferee, Place, PlaceKind, Record, Referee, RefereeError, Version,
+    Ground, KeeperId, MemoryReferee, PlaceKind, Record, Referee, RefereeError, Version,
 };
 
 mod scenes;
@@ -84,7 +80,6 @@ const NEVER: u64 = u64::MAX / 2;
 /// A person looks this often, and acts when nobody answered for so long.
 const PERSON_LOOKS: u64 = 1_000;
 const PERSON_WAITS: u64 = 2 * START;
-const BUCKET: KeeperId = [250; 16];
 
 /// What a run does, besides the seed.
 #[derive(Debug, Clone, Default)]
@@ -267,64 +262,6 @@ impl Folder {
     }
 }
 
-/// What lies under one name of the bucket's log.
-#[derive(Debug, Clone, PartialEq)]
-enum Object {
-    Frame(Frame),
-    /// Closes the epoch; this one goes on.
-    Marker(u64),
-}
-
-/// A bucket that keeps conditions: each name is written once.
-#[derive(Default)]
-struct Bucket {
-    /// By epoch and position.
-    objects: BTreeMap<(u64, u64), Object>,
-    /// The log: what the markers lead to, from the first epoch on.
-    frames: Vec<Frame>,
-    /// The epoch that nobody closed; 0: there is no log yet.
-    open: u64,
-    away_until: u64,
-    /// A frame of its log does not follow the one before.
-    torn: bool,
-}
-
-impl Bucket {
-    fn end(&self) -> End {
-        self.frames.last().map_or_else(End::default, Frame::end)
-    }
-
-    fn holds(&self, end: End) -> bool {
-        let Some(index) = end.position.checked_sub(1) else {
-            return true;
-        };
-        let index = usize::try_from(index).unwrap_or(usize::MAX);
-        self.frames.get(index).map(Frame::end) == Some(end)
-    }
-
-    fn first_free(&self) -> (u64, u64) {
-        (self.open, self.frames.len() as u64 + 1)
-    }
-
-    /// `None`: it is created. Otherwise what has the name already.
-    fn create(&mut self, name: (u64, u64), object: Object) -> Option<Object> {
-        if let Some(there) = self.objects.get(&name) {
-            return Some(there.clone());
-        }
-        self.objects.insert(name, object);
-        while let Some(next) = self.objects.get(&self.first_free()) {
-            match next {
-                Object::Frame(frame) => {
-                    self.torn |= frame.head.prev != self.end().hash;
-                    self.frames.push(frame.clone());
-                }
-                Object::Marker(by) => self.open = *by,
-            }
-        }
-        None
-    }
-}
-
 /// The engine: its whole state is one hash over all changes.
 #[derive(Debug, Clone, Copy, Default)]
 struct Engine {
@@ -365,9 +302,6 @@ struct Machine {
     retiring: bool,
     engine: Engine,
     leading: Option<u64>,
-    /// The epoch in which this process may write to the bucket, and the last
-    /// frame that the bucket confirmed to it.
-    bucket: Option<(u64, End)>,
     door_shut: bool,
     submits_wait: bool,
     waiting_submits: bool,
@@ -390,13 +324,6 @@ enum Step {
     DiskBack(u64),
     /// The driver waited long enough for `MayLeave`.
     Exit,
-    /// Close the bucket's log for this epoch; then: it is closed, and ends here.
-    Close(u64),
-    Closed(u64, End),
-    /// Write a frame of this epoch to the bucket.
-    Put(u64, Frame),
-    /// Look whether somebody closed the bucket's log; the time it was asked.
-    Look(u64, u64),
 }
 
 enum Event {
@@ -408,8 +335,6 @@ enum Event {
     Copied(usize, KeeperId),
     Start(usize),
     Fault,
-    /// A write to the bucket arrives long after its writer gave up on it.
-    Lands((u64, u64), Object),
     /// Somebody looks at the store.
     Person,
     Storm,
@@ -450,7 +375,6 @@ pub(crate) struct Sim {
     hunt: bool,
     /// A person looks after the store, so everything may break at once.
     people: bool,
-    bucket: Option<Bucket>,
     /// Hash and state of every accepted frame, the first position first.
     accepted: Vec<([u8; 16], [u8; 16])>,
     /// The newest epoch in which somebody served.
@@ -461,8 +385,6 @@ pub(crate) struct Sim {
     /// The epochs for which a person forced a keeper, until somebody serves in
     /// them or in a later one.
     open_forces: BTreeSet<u64>,
-    /// The same for the keepers that started from the bucket.
-    open_starts: BTreeMap<KeeperId, u64>,
     /// Accepted frames that a person gave up.
     given_up: BTreeSet<[u8; 16]>,
     /// Every frame that was ever accepted, with the one before it and its state.
@@ -475,8 +397,6 @@ pub(crate) struct Sim {
     started_at: u64,
     /// Until then a write to the referee may still arrive there.
     writes_until: u64,
-    /// The first strange thing that was seen where no error can be returned.
-    strange: Option<String>,
     counts: Counts,
     tracing: bool,
     trace: Vec<String>,
@@ -516,7 +436,6 @@ impl Sim {
         };
         let hunt = plan.stormy || random.chance(250);
         let people = !quiet && random.chance(200) && !plan.lasting;
-        let bucket = (!quiet && random.chance(300)).then(Bucket::default);
         let fault_pause = random.between(200, if hunt { 800 } else { 3_000 });
         let mut sim = Self {
             random,
@@ -542,20 +461,17 @@ impl Sim {
             fault_pause,
             hunt,
             people,
-            bucket,
             accepted: Vec::new(),
             led: 0,
             answered_at: 0,
             forced_at: 0,
             open_forces: BTreeSet::new(),
-            open_starts: BTreeMap::new(),
             given_up: BTreeSet::new(),
             once: BTreeMap::new(),
             short: None,
             since_healed: 0,
             started_at: 0,
             writes_until: 0,
-            strange: None,
             counts: Counts::new(),
             tracing,
             trace: Vec::new(),
@@ -584,7 +500,6 @@ impl Sim {
                 retiring: false,
                 engine: Engine::default(),
                 leading: None,
-                bucket: None,
                 door_shut: true,
                 submits_wait: true,
                 waiting_submits: false,
@@ -663,9 +578,6 @@ impl Sim {
         } else {
             self.counts.insert(SLOWEST, self.now - FAULTS);
         }
-        if self.bucket.is_some() {
-            self.count("runs with a bucket");
-        }
         if self.plan.lasting && !self.people {
             self.live_with_ill_one()?;
         }
@@ -694,14 +606,6 @@ impl Sim {
             Event::Copied(machine, writer) => self.copied(machine, writer),
             Event::Start(machine) => self.start(machine),
             Event::Fault => self.fault(),
-            Event::Lands(name, object) => {
-                if let Some(bucket) = &mut self.bucket {
-                    let there = bucket.create(name, object);
-                    if there.is_none() {
-                        self.count("late writes that landed in the bucket");
-                    }
-                }
-            }
             Event::Person => self.person(),
             Event::Storm => self.storm(),
             Event::Ill => self.dies_again(),
@@ -761,12 +665,6 @@ impl Sim {
 
     /// Looked at after every step.
     fn checks(&self) -> Checked {
-        if let Some(text) = &self.strange {
-            return Err(text.clone());
-        }
-        if self.bucket.as_ref().is_some_and(|bucket| bucket.torn) {
-            return Err("the log in the bucket is no chain".to_owned());
-        }
         if !self.plan.only_loss {
             for machine in 0..self.machines.len() {
                 self.answers_are_new(machine)?;
@@ -777,22 +675,19 @@ impl Sim {
             return Ok(());
         };
         for place in &record.list {
-            if !self.open_forces.is_empty() || self.open_starts.contains_key(&place.id) {
+            if !self.open_forces.is_empty() {
                 // It is on the list already, and gets the log before it serves.
                 continue;
             }
             let folder = self.folder_of(place.id).filter(|folder| !folder.gone);
-            let lacks = match (&self.bucket, folder) {
-                (Some(bucket), _) if place.id == BUCKET => !bucket.holds(last),
+            let lacks = match folder {
                 // It lost some, and the record tells everybody that it may.
-                (_, Some(folder)) if folder.lost && place.ground.memory => false,
+                Some(folder) if folder.lost && place.ground.memory => false,
                 // The only place goes on with what it has, and says what it lost.
                 _ if self.memory_only_lost(place.id) => false,
-                (_, Some(_)) if place.ground.lost => false,
-                (_, Some(folder)) => {
-                    !folder.holds_as(last, place.ground) && !self.is_short(place.id)
-                }
-                _ => false,
+                Some(_) if place.ground.lost => false,
+                Some(folder) => !folder.holds_as(last, place.ground) && !self.is_short(place.id),
+                None => false,
             };
             if lacks {
                 return Err(format!(
@@ -962,7 +857,6 @@ impl Sim {
         }
         self.led = epoch;
         self.open_forces.retain(|by| *by > epoch);
-        self.open_starts.retain(|_, by| *by > epoch);
         let Some(record) = self.record.clone() else {
             return Err("a writer without a referee record".to_owned());
         };
@@ -990,13 +884,10 @@ impl Sim {
         }
         for place in &list {
             let folder = self.folder_of(place.id).filter(|folder| !folder.gone);
-            let bucket = self.bucket.as_ref().filter(|_| place.id == BUCKET);
-            if bucket.is_some_and(|bucket| bucket.end() != after)
-                || folder.is_some_and(|folder| {
-                    let excused = folder.lost && place.ground.memory;
-                    !excused && (folder.durable_end() != after || folder.end() != after)
-                })
-            {
+            if folder.is_some_and(|folder| {
+                let excused = folder.lost && place.ground.memory;
+                !excused && (folder.durable_end() != after || folder.end() != after)
+            }) {
                 return Err(format!(
                     "{} serves, but {} does not end like its log",
                     name(id),
@@ -1025,15 +916,12 @@ impl Sim {
             return Err("accepted without a log or a list".to_owned());
         };
         for place in &record.list {
-            let holds = match &self.bucket {
-                Some(bucket) if place.id == BUCKET => bucket.holds(end),
-                _ => self.folder_of(place.id).is_some_and(|f| {
-                    // Its word stood on memory, everybody could know it, and
-                    // then the memory was lost.
-                    let told = place.ground.memory || place.ground.lost;
-                    f.holds_as(end, place.ground) || (f.lost && told)
-                }),
-            };
+            let holds = self.folder_of(place.id).is_some_and(|f| {
+                // Its word stood on memory, everybody could know it, and then the
+                // memory was lost.
+                let told = place.ground.memory || place.ground.lost;
+                f.holds_as(end, place.ground) || (f.lost && told)
+            });
             if !holds && !self.is_short(place.id) {
                 return Err(format!(
                     "{} accepts {}, but {} on its list has not synced it",
@@ -1065,7 +953,7 @@ impl Sim {
 
     fn well(&self) -> bool {
         let writer = (0..self.machines.len()).find(|machine| self.answers(*machine));
-        let places = self.machines.len() + usize::from(self.bucket.is_some());
+        let places = self.machines.len();
         let all = self.record.as_ref().is_some_and(|record| {
             record.list.len() == places
                 && self.machines.iter().all(|m| {
@@ -1082,11 +970,10 @@ impl Sim {
     fn no_listed_place_left(&self) -> bool {
         self.record.as_ref().is_some_and(|record| {
             record.list.iter().all(|place| {
-                place.id != BUCKET
-                    && self.folder_of(place.id).is_none_or(|folder| {
-                        let node = self.machines[folder.machine].node.as_ref();
-                        folder.gone || folder.lost || node.is_some_and(|node| node.ground().lost)
-                    })
+                self.folder_of(place.id).is_none_or(|folder| {
+                    let node = self.machines[folder.machine].node.as_ref();
+                    folder.gone || folder.lost || node.is_some_and(|node| node.ground().lost)
+                })
             })
         })
     }
@@ -1108,11 +995,10 @@ impl Sim {
         self.record.as_ref().is_some_and(|record| {
             let listed = record.list.iter().any(|place| place.id == id);
             let others = record.list.iter().filter(|place| place.id != id);
-            let safe = self.bucket.is_some()
-                || others
-                    .filter_map(|place| self.folder_of(place.id))
-                    .filter(|folder| !folder.gone && !folder.lost)
-                    .any(|folder| !self.machines[folder.machine].fail_next_sync);
+            let safe = others
+                .filter_map(|place| self.folder_of(place.id))
+                .filter(|folder| !folder.gone && !folder.lost)
+                .any(|folder| !self.machines[folder.machine].fail_next_sync);
             !listed || safe
         })
     }
@@ -1160,10 +1046,10 @@ impl Sim {
         let kind = if self.plan.stormy {
             8
         } else if self.plan.forgetful {
-            [0, 4, 8, 21, 18, 18, 18, 20, 20, 20]
+            [0, 4, 8, 19, 16, 16, 16, 18, 18, 18]
                 [usize::try_from(self.random.below(10)).unwrap_or(0)]
         } else {
-            self.random.below(22)
+            self.random.below(20)
         };
         if self.hunt && matches!(kind, 4..=8) {
             let writer = self.machines.iter().position(|this| this.leading.is_some());
@@ -1238,15 +1124,7 @@ impl Sim {
                     self.clock_off(machine, self.now + long);
                 }
             }
-            15 | 16 => {
-                let long = self.random.between(100, 6_000);
-                if let Some(bucket) = &mut self.bucket {
-                    bucket.away_until = self.now + long;
-                    self.count("bucket away");
-                    self.note(|_| format!("the bucket is away for {long} ms"));
-                }
-            }
-            17 => {
+            15 => {
                 self.count("power cuts");
                 for machine in 0..self.machines.len() {
                     // A cut of the power for all may lose all memory.
@@ -1258,8 +1136,8 @@ impl Sim {
                     }
                 }
             }
-            18 | 19 => self.lose_disk(machine),
-            20 => {
+            16 | 17 => self.lose_disk(machine),
+            18 => {
                 if self.folders[self.machines[machine].folder].disk.is_some()
                     && self.machines[machine].node.is_some()
                     && (self.people || self.may_lose(machine))
@@ -1268,7 +1146,7 @@ impl Sim {
                     self.crash(machine);
                 }
             }
-            21 => self.hand_over(),
+            19 => self.hand_over(),
             _ => {
                 let life = self.machines[machine].life;
                 self.count("leaving");
@@ -1398,10 +1276,8 @@ impl Sim {
         });
         let on_list = record.list.iter().any(|place| place.id == id);
         let all_there = record.list.iter().all(|place| {
-            place.id == BUCKET
-                || self
-                    .folder_of(place.id)
-                    .is_some_and(|folder| !folder.gone && folder.holds(last))
+            self.folder_of(place.id)
+                .is_some_and(|folder| !folder.gone && folder.holds(last))
         });
         // A list without the others may be on its way.
         let written = self.now > self.writes_until;
@@ -1487,9 +1363,6 @@ impl Sim {
         (self.loss, self.twice, self.slow) = (0, 0, 0);
         self.away_until = 0;
         self.referee.set_away(false);
-        if let Some(bucket) = &mut self.bucket {
-            bucket.away_until = 0;
-        }
         for machine in 0..self.machines.len() {
             self.machines[machine].fail_next_sync = false;
             let until = self.machines[machine].disk_away_until;
@@ -1506,7 +1379,6 @@ impl Sim {
         this.node = None;
         this.life += 1;
         this.retiring = false;
-        this.bucket = None;
         this.leading = None;
         this.door_shut = true;
         this.submits_wait = true;
@@ -1594,13 +1466,12 @@ impl Sim {
         };
         let folder = &self.folders[self.machines[machine].folder];
         let address = letter(machine).to_string();
-        let kind = if self.machines.len() == 1 && self.bucket.is_none() {
+        let kind = if self.machines.len() == 1 {
             PlaceKind::Disk
         } else {
             PlaceKind::Keeper
         };
         let mut settings = Settings::new(folder.id, address, kind);
-        settings.with = self.bucket.iter().map(|_| bucket_place()).collect();
         settings.limit_ms = limit;
         settings.silent_ms = SILENT * limit / LIMIT;
         settings.slow_ms = limit / 50;
@@ -1753,186 +1624,12 @@ impl Sim {
                 let frame = self.make_frame(machine, epoch);
                 self.input(machine, Input::Propose { frame })
             }
-            Step::Close(epoch) => self.close_bucket(machine, epoch),
-            Step::Closed(epoch, end) => self.bucket_closed(machine, epoch, end),
-            Step::Put(epoch, frame) => self.put_in_bucket(machine, epoch, frame),
-            Step::Look(epoch, at) => {
-                self.look_at_bucket(machine, epoch, at);
-                Ok(())
-            }
         }
     }
-
-    // ---- what the driver of a writer does with the bucket ----
 
     fn step_in(&mut self, late: u64, machine: usize, step: Step) {
         let life = self.machines[machine].life;
         self.at(self.now + late, Event::Of(machine, life, step));
-    }
-
-    fn bucket_says(&mut self, machine: usize, message: Message) {
-        let late = self.random.between(1, 30);
-        let from = BUCKET;
-        self.step_in(late, machine, Step::Input(Input::From { from, message }));
-    }
-
-    fn close_bucket(&mut self, machine: usize, epoch: u64) -> Checked {
-        let late = self.faults && self.random.chance(200);
-        let again = self.random.between(1, 40);
-        let Some(bucket) = &mut self.bucket else {
-            return Err("there is no bucket".to_owned());
-        };
-        if bucket.away_until > self.now {
-            self.step_in(300, machine, Step::Close(epoch));
-            return Ok(());
-        }
-        if bucket.open > epoch {
-            let epoch = bucket.open;
-            self.bucket_says(machine, Message::Refused { epoch });
-            return Ok(());
-        }
-        if bucket.open == 0 {
-            bucket.open = epoch;
-        }
-        if bucket.open < epoch {
-            let (name, marker) = (bucket.first_free(), Object::Marker(epoch));
-            if late {
-                let at = self.now + self.random.between(1, 2_000);
-                self.at(at, Event::Lands(name, marker));
-            } else {
-                bucket.create(name, marker);
-            }
-            self.step_in(again, machine, Step::Close(epoch));
-            return Ok(());
-        }
-        // Closed. First set aside what only the own folder has.
-        let end = bucket.end();
-        let folder = &mut self.folders[self.machines[machine].folder];
-        let mut keep = folder.frames.len();
-        while keep > 0 && !bucket.holds(folder.frames[keep - 1].end()) {
-            keep -= 1;
-        }
-        if folder.facts.accepted > end.position || (keep == 0 && !bucket.holds(folder.base)) {
-            return Err(format!(
-                "{} knows of more accepted frames than the bucket, which ends at {}",
-                letter(machine),
-                show(end)
-            ));
-        }
-        folder.frames.truncate(keep);
-        folder.synced = folder.synced.min(keep);
-        let long = if self.random.chance(100) {
-            self.count("slow closings of the bucket");
-            self.random.between(LIMIT, 3 * LIMIT)
-        } else {
-            self.random.between(1, 200)
-        };
-        self.step_in(long, machine, Step::Closed(epoch, end));
-        Ok(())
-    }
-
-    /// Then fetch what it lacks.
-    fn bucket_closed(&mut self, machine: usize, epoch: u64, end: End) -> Checked {
-        let Some(bucket) = &self.bucket else {
-            return Ok(());
-        };
-        let index = |position| usize::try_from(position).unwrap_or(usize::MAX);
-        let folder = &mut self.folders[self.machines[machine].folder];
-        let have = index(folder.end().position);
-        let Some(lacks) = bucket.frames.get(have..index(end.position)) else {
-            return Err(format!(
-                "the folder of {} got longer while its bucket was closed",
-                letter(machine)
-            ));
-        };
-        folder.frames.extend_from_slice(lacks);
-        folder.synced = folder.frames.len();
-        let last = bucket.frames[..index(end.position)].last().cloned();
-        self.machines[machine].bucket = Some((epoch, end));
-        self.count("buckets closed");
-        let place = BUCKET;
-        self.input(machine, Input::BucketClosed { place, end, last })
-    }
-
-    /// The driver speaks for the bucket.
-    fn tell_bucket(&mut self, machine: usize, message: Message) {
-        match message {
-            Message::Frame { epoch, bytes } => {
-                let long = if self.random.chance(100) { 600 } else { 60 };
-                let late = self.random.between(1, long);
-                if let Ok(Some(frame)) = Frame::read(&bytes) {
-                    self.step_in(late, machine, Step::Put(epoch, frame));
-                }
-            }
-            Message::Accepted {
-                epoch,
-                at: Some(at),
-                ..
-            } => {
-                let late = self.random.between(1, 40);
-                self.step_in(late, machine, Step::Look(epoch, at));
-            }
-            Message::Accepted { .. } => {}
-            other => {
-                let text = format!("the bucket is asked: {}", show_message(&other));
-                self.strange.get_or_insert(text);
-            }
-        }
-    }
-
-    fn put_in_bucket(&mut self, machine: usize, epoch: u64, frame: Frame) -> Checked {
-        if self.machines[machine].bucket.map(|(epoch, _)| epoch) != Some(epoch) {
-            return Ok(());
-        }
-        let name = (epoch, frame.head.position);
-        let lost = self.faults && self.random.chance(100);
-        let done = self.random.chance(500);
-        let late = self.random.between(1, 2_000);
-        let Some(bucket) = &mut self.bucket else {
-            return Ok(());
-        };
-        if bucket.away_until > self.now || lost {
-            // No answer. It may have been carried out, or arrive later.
-            if lost && done {
-                bucket.create(name, Object::Frame(frame.clone()));
-            } else if lost {
-                let object = Object::Frame(frame.clone());
-                self.at(self.now + late, Event::Lands(name, object));
-            }
-            self.step_in(200, machine, Step::Put(epoch, frame));
-            return Ok(());
-        }
-        let end = frame.end();
-        match bucket.create(name, Object::Frame(frame.clone())) {
-            Some(Object::Marker(epoch)) => {
-                self.bucket_says(machine, Message::Refused { epoch });
-                return Ok(());
-            }
-            Some(Object::Frame(there)) if there != frame => {
-                return Err(format!("two frames want the name {name:?} in the bucket"));
-            }
-            _ => {}
-        }
-        self.machines[machine].bucket = Some((epoch, end));
-        self.bucket_says(machine, bucket_ends(epoch, None, end));
-        Ok(())
-    }
-
-    fn look_at_bucket(&mut self, machine: usize, epoch: u64, at: u64) {
-        let (Some(bucket), Some((own, end))) = (&self.bucket, self.machines[machine].bucket) else {
-            return;
-        };
-        if own != epoch || bucket.away_until > self.now {
-            return;
-        }
-        // An own frame may be there without a clear answer, and a marker behind it.
-        let after = (end.position + 1..).map(|next| bucket.objects.get(&(epoch, next)));
-        let found = after.take_while(Option::is_some).flatten().last();
-        let message = match found {
-            Some(Object::Marker(by)) => Message::Refused { epoch: *by },
-            _ => bucket_ends(epoch, Some(at), end),
-        };
-        self.bucket_says(machine, message);
     }
 
     fn referee_answers(&mut self, machine: usize, input: Input) {
@@ -1953,13 +1650,8 @@ impl Sim {
         if result.is_ok() {
             self.count("referee writes");
             let notes = self.record.as_ref().map_or(0, |old| old.notes.len());
-            if let Some(note) = record.notes.get(notes) {
-                if note.starts_with("started from the bucket") {
-                    self.count("starts from the bucket");
-                    self.open_starts.insert(record.writer, record.epoch);
-                } else {
-                    self.open_forces.insert(record.epoch);
-                }
+            if record.notes.len() > notes {
+                self.open_forces.insert(record.epoch);
             }
             self.record = Some(record.clone());
             self.note(|_| format!("the referee has now {}", show_record(record)));
@@ -2280,10 +1972,6 @@ impl Sim {
                 let at = self.now + self.random.between(1, 500);
                 self.at(at, Event::Start(machine));
             }
-            Output::CloseBucket { epoch, .. } => {
-                let late = self.random.between(1, 50);
-                self.step_in(late, machine, Step::Close(epoch));
-            }
             Output::Say(_) => {}
         }
         Ok(())
@@ -2349,10 +2037,6 @@ impl Sim {
     // ---- the network ----
 
     fn send(&mut self, machine: usize, to: KeeperId, message: Message) {
-        if to == BUCKET {
-            self.tell_bucket(machine, message);
-            return;
-        }
         let from = self.folders[self.machines[machine].folder].id;
         if self.random.chance(self.loss) {
             return;
@@ -2424,30 +2108,6 @@ impl Sim {
     }
 }
 
-fn bucket_place() -> Place {
-    Place {
-        id: BUCKET,
-        kind: PlaceKind::Bucket,
-        address: "memory://bucket".to_owned(),
-        ground: Ground::default(),
-    }
-}
-
-/// What the driver passes in for a bucket whose log ends here.
-fn bucket_ends(epoch: u64, at: Option<u64>, end: End) -> Message {
-    Message::Mine {
-        epoch,
-        at,
-        end,
-        before: None,
-        accepted: 0,
-        state: None,
-        ground: Ground::default(),
-        holds: u64::MAX,
-        refused: false,
-    }
-}
-
 // ---- traces ----
 
 fn letter(machine: usize) -> char {
@@ -2455,9 +2115,6 @@ fn letter(machine: usize) -> char {
 }
 
 fn name(id: KeeperId) -> String {
-    if id == BUCKET {
-        return "bucket".to_owned();
-    }
     let letter = letter(usize::from(id[0]));
     match id[1] {
         0 => letter.to_string(),
@@ -2629,13 +2286,8 @@ mod tests {
             "takeovers",
             "unclear referee answers",
             "accepted frames given up by a person",
-            "bucket away",
-            "buckets closed",
             "disks that lost their end",
             "forced by a person",
-            "late writes that landed in the bucket",
-            "slow closings of the bucket",
-            "starts from the bucket",
             "storms",
             "disks away",
             "disks back",
@@ -2702,18 +2354,32 @@ mod tests {
         }
     }
 
+    /// Alone and together with other troubles: a fault that needed a writer that
+    /// came back, a disk that had lost its end and a copy with another time limit
+    /// stayed hidden for long, for each plan had been played alone.
     #[test]
     fn keepers_with_other_time_limits_do_no_harm() {
-        let plan = Plan {
-            times: true,
-            ..Plan::default()
-        };
-        let (counts, failed) = run_some(&seeds::and_new(0..50), &plan, 3);
-        assert!(failed.is_empty(), "{}\n{counts:?}", failed[0]);
-        assert!(
-            counts["starts with a shorter time limit"] > 50,
-            "{counts:?}"
-        );
+        for (stormy, muddled, crowd) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let plan = Plan {
+                times: true,
+                stormy,
+                muddled,
+                forgetful: muddled,
+                crowd,
+                ..Plan::default()
+            };
+            let (counts, failed) = run_some(&seeds::and_new(0..50), &plan, 3);
+            assert!(failed.is_empty(), "{}\n{counts:?}", failed[0]);
+            assert!(
+                crowd || counts["starts with a shorter time limit"] > 50,
+                "{counts:?}"
+            );
+        }
     }
 
     /// Fails when a store without this rule keeps all promises in all seeds.

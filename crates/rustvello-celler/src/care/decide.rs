@@ -341,7 +341,6 @@ fn risk(looks: &[Look]) -> Risk {
     let (mut on_disk, mut on_memory) = (0, 0);
     for place in &status.places {
         match footing(&place.address) {
-            _ if place.kind == "bucket" => on_disk += 1,
             Footing::Disk => on_disk += 1,
             Footing::Memory => on_memory += 1,
             _ => {}
@@ -493,9 +492,10 @@ impl Turn<'_> {
                         | Line::NothingGetsThrough { .. }
                 )
             };
-            let place = status.places.iter().find(|place| {
-                place.address == other.address && place.kind != "bucket" && place.id == copy.id
-            });
+            let place = status
+                .places
+                .iter()
+                .find(|place| place.address == other.address && place.id == copy.id);
             let is_near = place
                 .and_then(|place| place.behind)
                 .is_some_and(|behind| behind <= NEAR);

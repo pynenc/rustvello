@@ -135,17 +135,12 @@ impl Keeper {
         let secret = settings.secret()?;
         if referee.is_none() {
             // Nobody may believe in a second copy that is not there.
-            for (name, set) in [
-                ("bucket", settings.bucket.is_some()),
-                ("start_from", settings.start_from.is_some()),
-            ] {
-                if set {
-                    return Err(RustvelloError::Configuration {
-                        message: format!(
-                            "the setting `{name}` is for a group of keepers and needs a referee"
-                        ),
-                    });
-                }
+            if settings.start_from.is_some() {
+                return Err(RustvelloError::Configuration {
+                    message: "the setting `start_from` is for a group of keepers and needs a \
+                              referee"
+                        .into(),
+                });
             }
         } else if settings.linger_seconds.is_some() {
             return Err(RustvelloError::Configuration {

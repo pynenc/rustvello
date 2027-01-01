@@ -1,37 +1,29 @@
-//! A bucket as referee and as a place: every write is conditional (rule 23).
+//! A bucket as referee: every write is conditional (rule 23).
 //!
 //! What lies in it, under the prefix of its address:
 //!
 //! | Name | What | Written |
 //! | --- | --- | --- |
-//! | `referee` | the referee record and the name of the newest proven snapshot | only if unchanged |
-//! | `log/start` | which epoch began the log, and after which frame | once |
-//! | `log/<epoch>/<position>` | a run of frames, or the marker that closes the epoch | once |
-//! | `files/<kind>/<name>/…` | snapshots, payloads and other files, in parts | once |
+//! | `referee` | the referee record | only if unchanged |
 //! | `check/…`, `clock/…` | short-lived objects of the checks | once, then deleted |
 //!
 //! - [`BucketReferee`]: the first line.
-//! - [`BucketLog`]: the log.
-//! - [`Bucket`]: the connection, the files, and [`Bucket::prove_conditional`].
+//! - [`Bucket`]: the connection, and [`Bucket::prove_conditional`].
 //!
 //! Everything here blocks: call it from a thread that may wait. The requests
 //! run on threads of the bucket's own, or on a runtime that the caller names.
 
-mod files;
-mod log;
 mod referee;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::ops::Range;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::azure::MicrosoftAzureBuilder;
 use object_store::gcp::GoogleCloudStorageBuilder;
@@ -42,9 +34,7 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-pub use files::StoredFile;
-pub use log::{BucketLog, Compared, Frames};
-pub use referee::{BucketReferee, SnapshotPointer};
+pub use referee::BucketReferee;
 
 /// What can go wrong with a bucket.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -56,22 +46,10 @@ pub enum BucketError {
     /// The write may or may not have happened. Ask again with the same bytes.
     #[error("no clear answer from the bucket: {0}")]
     Unclear(String),
-    /// A newer writer closed this epoch: nothing more of it becomes part of the log.
-    #[error("the log was closed by the writer of epoch {by}")]
-    Superseded { by: u64 },
-    /// An object of this name with other content is there already.
-    #[error("the bucket holds something else as {object}")]
-    Taken { object: String },
     /// An object is not what was written.
     #[error("damage in the bucket, object {object}: {message}")]
     Damage { object: String, message: String },
-    /// The log in the bucket has no frame at this position any more.
-    #[error("the frame at {position} is not in the bucket: start from a snapshot")]
-    Gone { position: u64 },
-    /// The bucket's log and the writer's are not the same.
-    #[error("the bucket's log and the writer's differ at frame {position}")]
-    Differs { position: u64 },
-    /// The bucket ignores or lacks conditional writes: no place and no referee.
+    /// The bucket ignores or lacks conditional writes: it can be no referee.
     #[error("this bucket cannot be used, it does not keep conditions: {0}")]
     NotConditional(String),
     #[error("{0}")]
@@ -88,10 +66,6 @@ pub struct BucketSettings {
     pub tries: u32,
     /// The wait before the second try; it doubles with each further one.
     pub pause: Duration,
-    /// Size of the parts of a file.
-    pub part_bytes: usize,
-    /// How many objects are read at the same time.
-    pub read_ahead: usize,
     /// Run the requests here (time and network have to be enabled on it)
     /// instead of on own threads.
     pub runtime: Option<Handle>,
@@ -103,8 +77,6 @@ impl Default for BucketSettings {
             limit: Duration::from_secs(10),
             tries: 5,
             pause: Duration::from_millis(100),
-            part_bytes: 16 * 1024 * 1024,
-            read_ahead: 16,
             runtime: None,
         }
     }
@@ -416,74 +388,15 @@ impl Bucket {
         })
     }
 
-    /// A piece of an object; it may be shorter at the end of the object.
-    fn read_range(&self, name: &Path, range: Range<u64>) -> BucketResult<Option<Bytes>> {
-        let (store, settings, name) =
-            (Arc::clone(&self.store), self.settings.clone(), name.clone());
-        self.run(async move {
-            let mut last = "nothing was tried".to_owned();
-            for turn in 0..settings.tries.max(1) {
-                wait(&settings, turn).await;
-                match timeout(settings.limit, store.get_range(&name, range.clone())).await {
-                    Ok(Ok(bytes)) => return Ok(Some(bytes)),
-                    Ok(Err(object_store::Error::NotFound { .. })) => return Ok(None),
-                    Ok(Err(error)) => last = error.to_string(),
-                    Err(_) => last = late(settings.limit),
-                }
-            }
-            Err(BucketError::Away(format!("{name}: {last}")))
-        })
-    }
-
-    /// Several objects at the same time, in the order of `names`.
-    fn read_all(&self, names: Vec<Path>) -> BucketResult<Vec<Option<Bytes>>> {
-        let (store, settings) = (Arc::clone(&self.store), self.settings.clone());
-        self.run(async move {
-            futures_util::stream::iter(names)
-                .map(|name| get(Arc::clone(&store), name, settings.clone()))
-                .buffered(settings.read_ahead.max(1))
-                .map_ok(|found| found.map(|found| found.bytes))
-                .try_collect()
-                .await
-        })
-    }
-
-    /// Names and sizes of the objects under `folder`, after `after` if given.
-    fn list(&self, folder: Path, after: Option<Path>) -> BucketResult<Vec<(Path, u64)>> {
-        let (store, settings) = (Arc::clone(&self.store), self.settings.clone());
-        self.run(async move {
-            let mut last = "nothing was tried".to_owned();
-            for turn in 0..settings.tries.max(1) {
-                wait(&settings, turn).await;
-                match list_once(&store, &folder, after.as_ref(), settings.limit).await {
-                    Ok(names) => return Ok(names),
-                    Err(text) => last = text,
-                }
-            }
-            Err(BucketError::Away(format!("no list of {folder}: {last}")))
-        })
-    }
-
     /// An object that is not there is fine.
     fn delete(&self, name: &Path) -> BucketResult<()> {
-        self.delete_all(vec![name.clone()])
-    }
-
-    fn delete_all(&self, names: Vec<Path>) -> BucketResult<()> {
-        let (store, settings) = (Arc::clone(&self.store), self.settings.clone());
+        let (store, limit, name) = (Arc::clone(&self.store), self.settings.limit, name.clone());
         self.run(async move {
-            futures_util::stream::iter(names.into_iter().map(Ok::<_, BucketError>))
-                .try_for_each_concurrent(settings.read_ahead.max(1), |name| {
-                    let (store, limit) = (Arc::clone(&store), settings.limit);
-                    async move {
-                        match timeout(limit, store.delete(&name)).await {
-                            Ok(Ok(()) | Err(object_store::Error::NotFound { .. })) => Ok(()),
-                            Ok(Err(error)) => Err(BucketError::Unclear(error.to_string())),
-                            Err(_) => Err(BucketError::Unclear(late(limit))),
-                        }
-                    }
-                })
-                .await
+            match timeout(limit, store.delete(&name)).await {
+                Ok(Ok(()) | Err(object_store::Error::NotFound { .. })) => Ok(()),
+                Ok(Err(error)) => Err(BucketError::Unclear(error.to_string())),
+                Err(_) => Err(BucketError::Unclear(late(limit))),
+            }
         })
     }
 
@@ -591,27 +504,6 @@ async fn get(
         }
     }
     Err(BucketError::Away(format!("{name}: {last}")))
-}
-
-async fn list_once(
-    store: &Arc<dyn ObjectStore>,
-    folder: &Path,
-    after: Option<&Path>,
-    limit: Duration,
-) -> Result<Vec<(Path, u64)>, String> {
-    let mut objects = match after {
-        Some(after) => store.list_with_offset(Some(folder), after),
-        None => store.list(Some(folder)),
-    };
-    let mut names = Vec::new();
-    loop {
-        match timeout(limit, objects.try_next()).await {
-            Ok(Ok(Some(meta))) => names.push((meta.location, meta.size)),
-            Ok(Ok(None)) => return Ok(names),
-            Ok(Err(error)) => return Err(error.to_string()),
-            Err(_) => return Err(late(limit)),
-        }
-    }
 }
 
 async fn put(

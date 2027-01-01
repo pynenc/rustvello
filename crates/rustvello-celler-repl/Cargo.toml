@@ -14,7 +14,7 @@ categories.workspace = true
 
 [features]
 default = []
-# A referee record in Kubernetes, and a bucket as referee and as a place.
+# A referee record in Kubernetes, and one in a bucket.
 kubernetes = ["dep:reqwest", "dep:serde_json"]
 bucket = ["dep:object_store", "dep:tokio", "dep:futures-util", "dep:serde_json"]
 

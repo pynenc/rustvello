@@ -19,13 +19,12 @@ use rustvello_celler_log::disk::Disk;
 use rustvello_celler_log::folder::{Facts, Kind as FileKind};
 use rustvello_celler_log::{End, Folder, Frame, LogError, Options};
 use rustvello_celler_repl::{
-    Input, KeeperId, Message, Node, Output, Place, PlaceKind, Record, Referee, RefereeError, Role,
-    Settings, Version,
+    Input, KeeperId, Message, Node, Output, Place, Record, Referee, RefereeError, Role, Settings,
+    Version,
 };
 use rustvello_core::error::{InfraErrorKind, RustvelloError, RustvelloResult};
 use tokio_util::sync::CancellationToken;
 
-use super::bucket::BucketPlace;
 use super::chores::{hex, Chore, Chores};
 use super::clock::{machine_clocks, steady};
 use super::copy::{copy_store, get_files, look_at_folder, open_folder, CopyProgress, Layout};
@@ -34,7 +33,7 @@ use super::files::{from_log, StoreFiles};
 use super::folder_store::{damage_that_can_wait, measure, thread, Spares};
 use super::gate::Gate;
 use super::load::{snapshots, Loaded};
-use super::member::{lock, BucketNews, Event, Life, Links, Member, Phase, View};
+use super::member::{lock, Event, Life, Links, Member, Phase, View};
 use super::peers::Peers;
 use super::status::Line;
 use crate::net::FileInfo;
@@ -59,8 +58,6 @@ const FAR: u64 = 512 << 20;
 /// How long a disk that is full or slow may take for the epoch and what else a
 /// keeper must not forget.
 const NOTE_WAIT: Duration = Duration::from_secs(2);
-/// How long the next frame waits for a bucket that nearly has the others.
-const HOLD: Duration = Duration::from_secs(5);
 /// How long a new life waits for the lock of the folder.
 const LOCKED: Duration = Duration::from_secs(60);
 /// How long the last full copy waits for whoever copies from it. Kubernetes ends a
@@ -85,18 +82,6 @@ struct Unsynced {
     end: End,
     since: Instant,
     frames: usize,
-}
-
-/// How far a bucket is that the settings name and the list does not.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Adding {
-    No,
-    /// It gets the store.
-    Copies,
-    /// It has everything and waits to be listed.
-    Here,
-    /// Not in this reign any more.
-    GivenUp,
 }
 
 /// A question to the referee that has no answer yet.
@@ -179,14 +164,6 @@ pub(super) struct Driver {
     submits_wait: bool,
     accept_loss: bool,
     clean: Option<Box<dyn FnOnce() + Send>>,
-    bucket: Option<Arc<BucketPlace>>,
-    adding: Adding,
-    /// Whether the record named this keeper before its last write.
-    was_listed: bool,
-    /// Frames of the engine wait until then, so that a bucket can catch up.
-    hold_until: Option<Instant>,
-    hold_next: Instant,
-    proposal: Option<Frame>,
 }
 
 /// One life after the other, until the keeper goes.
@@ -430,7 +407,6 @@ fn open_in(member: &Arc<Member>, layout: &Layout) -> RustvelloResult<Driver> {
         }),
         leading: AtomicBool::new(false),
         joining: Mutex::new(HashMap::new()),
-        bucket: Mutex::new(None),
         ended,
         runtime: member.runtime.clone(),
     });
@@ -525,12 +501,6 @@ fn open_in(member: &Arc<Member>, layout: &Layout) -> RustvelloResult<Driver> {
         submits_wait: false,
         accept_loss: false,
         clean: layout.old_ones(),
-        bucket: None,
-        adding: Adding::No,
-        was_listed: false,
-        hold_until: None,
-        hold_next: now,
-        proposal: None,
     })
 }
 
@@ -562,9 +532,6 @@ impl Driver {
         if let Some(unsynced) = &self.unsynced {
             at = at.min(unsynced.since + self.gather);
         }
-        if let Some(until) = self.hold_until {
-            at = at.min(until);
-        }
         at.saturating_duration_since(Instant::now())
     }
 
@@ -595,7 +562,6 @@ impl Driver {
                 self.input(input);
             }
         }
-        self.look_at_hold(now);
         if now >= self.tick_at {
             let every = Duration::from_millis((self.member.settings.limit_ms / 10).max(5));
             self.tick_at = now + every;
@@ -606,7 +572,6 @@ impl Driver {
     fn event(&mut self, event: Event) {
         match event {
             Event::From(from, message) => self.from(from, message),
-            Event::Propose(frame) if self.hold_until.is_some() => self.proposal = Some(frame),
             Event::Propose(frame) => self.input(Input::Propose { frame }),
             Event::Work(work) => {
                 work(&mut self.folder);
@@ -665,11 +630,6 @@ impl Driver {
                 self.fetching = false;
                 if let Err(why) = done {
                     tracing::warn!(%why, "the missing files are still not here");
-                }
-            }
-            Event::Bucket(epoch, news) => {
-                if epoch == self.folder.facts().epoch {
-                    self.bucket_news(epoch, news);
                 }
             }
             Event::Force(note) => self.input(Input::Force { note }),
@@ -783,9 +743,7 @@ impl Driver {
         if record.list != self.list {
             self.list.clone_from(&record.list);
             for place in &self.list {
-                if place.kind != PlaceKind::Bucket {
-                    self.life.links.peers.lives_at(place.id, &place.address);
-                }
+                self.life.links.peers.lives_at(place.id, &place.address);
             }
         }
     }
@@ -798,7 +756,7 @@ impl Driver {
     /// A keeper that is not listed counts only after it has looked at all files
     /// here: only then new ones go there too (rule 25).
     fn counts(&self, id: &KeeperId) -> bool {
-        self.is_listed(id) || self.life.links.is_joining(id) || self.is_bucket(id)
+        self.is_listed(id) || self.life.links.is_joining(id)
     }
 
     fn from(&mut self, from: KeeperId, message: Message) {
@@ -812,9 +770,7 @@ impl Driver {
         }
         match &message {
             Message::Join { place, .. } if self.leading => {
-                if place.kind != PlaceKind::Bucket {
-                    self.life.links.peers.lives_at(from, &place.address);
-                }
+                self.life.links.peers.lives_at(from, &place.address);
                 if !self.counts(&from) {
                     return;
                 }
@@ -872,11 +828,7 @@ impl Driver {
                 tracing::info!(after = after.position, "the end of the log was set aside");
             }
             Output::ReadReferee => self.ask(None),
-            Output::WriteReferee { expect, record } => {
-                self.was_listed = self.is_listed(&life.id);
-                self.ask(Some((expect, record)));
-            }
-            Output::CloseBucket { epoch, place } => self.close_bucket(epoch, place),
+            Output::WriteReferee { expect, record } => self.ask(Some((expect, record))),
             Output::Check(frame) if !self.later.is_empty() => self.later.push(Output::Check(frame)),
             Output::Check(frame) => {
                 self.checking = true;
@@ -918,13 +870,8 @@ impl Driver {
             Output::Find { of, ends } => self.find(of, ends),
             Output::SendLog { to, epoch, after } => {
                 let up_to = self.folder.end().position;
-                match self.bucket.as_ref().filter(|_| self.is_bucket(&to)) {
-                    Some(bucket) => bucket.log(epoch, up_to),
-                    None => {
-                        let reader = life.links.files.reader().clone();
-                        life.links.peers.send_log(to, reader, epoch, after, up_to);
-                    }
-                }
+                let reader = life.links.files.reader().clone();
+                life.links.peers.send_log(to, reader, epoch, after, up_to);
             }
             Output::CopyFrom { writer, address } => self.next = Some(Next::Copy(writer, address)),
             Output::NewFolder => self.next = Some(Next::NewFolder),
@@ -973,13 +920,6 @@ impl Driver {
         self.submits_wait = false;
         self.accept_loss = false;
         self.ends.clear();
-        if let Some(bucket) = &self.bucket {
-            bucket.leave();
-        }
-        *lock(&life.links.bucket) = None;
-        self.adding = Adding::No;
-        self.hold_until = None;
-        self.proposal = None;
         if !over {
             self.on_state(move |decider| {
                 decider
@@ -1014,7 +954,7 @@ impl Driver {
     /// Which of these ends the own log has.
     fn find(&self, of: KeeperId, ends: Vec<End>) {
         let reader = self.life.links.files.reader().clone();
-        let listed = self.is_listed(&of) || self.is_bucket(&of);
+        let listed = self.is_listed(&of);
         self.on_state(move |_| {
             let has = |end: &End| matches!(reader.end_at(end.position), Ok(Some(at)) if at == *end);
             let end = ends.into_iter().find(has).filter(|end| {
@@ -1033,181 +973,7 @@ impl Driver {
         });
     }
 
-    // --- A bucket ---
-
-    fn is_bucket(&self, id: &KeeperId) -> bool {
-        self.bucket
-            .as_ref()
-            .is_some_and(|bucket| bucket.id() == Some(*id))
-    }
-
-    fn listed_bucket(&self) -> Option<&Place> {
-        let record = self.node.record()?;
-        record
-            .list
-            .iter()
-            .find(|place| place.kind == PlaceKind::Bucket)
-    }
-
-    /// The bucket at this address, with a thread that speaks for it.
-    fn bucket_at(&mut self, address: &str) -> RustvelloResult<Arc<BucketPlace>> {
-        if let Some(bucket) = self.bucket.as_ref().filter(|old| old.address() == address) {
-            return Ok(Arc::clone(bucket));
-        }
-        if let Some(old) = &self.bucket {
-            old.leave();
-        }
-        let (settings, life) = (&self.member.settings, &self.life);
-        let bucket = BucketPlace::open(settings, &life.links, &life.shared, address)?;
-        self.bucket = Some(Arc::clone(&bucket));
-        Ok(bucket)
-    }
-
-    fn close_bucket(&mut self, epoch: u64, place: Place) {
-        match self.bucket_at(&place.address) {
-            Ok(bucket) => {
-                *lock(&self.life.links.bucket) = Some(Arc::clone(&bucket));
-                let accepted = self.life.accepted.load(Ordering::Acquire);
-                let accepted = accepted.max(self.folder.facts().accepted);
-                bucket.close(epoch, place, accepted, !self.was_listed);
-            }
-            Err(error) => {
-                self.next = Some(Next::Stopped(format!(
-                    "the store has a bucket on its list, and this keeper cannot use it: {error}"
-                )));
-            }
-        }
-    }
-
-    fn bucket_news(&mut self, epoch: u64, news: BucketNews) {
-        match news {
-            BucketNews::Closed {
-                place,
-                end,
-                last,
-                reload,
-            } => {
-                self.unsynced = None;
-                // The folder ends as the bucket does, with that frame or without.
-                self.stuck = None;
-                self.only_checks_later();
-                if reload {
-                    // The memory was made from an empty folder.
-                    let generation = self.life.gate.next_generation(end.position);
-                    self.on_state(move |decider| {
-                        decider.follow(generation, end.position);
-                        None
-                    });
-                }
-                let last = last.map(|last| *last);
-                self.input(Input::BucketClosed { place, end, last });
-            }
-            BucketNews::TooFar => {
-                tracing::warn!("this folder is too old to go on from the bucket: a new one begins");
-                self.next = Some(Next::NewFolder);
-            }
-            BucketNews::Nearly => self.hold(Instant::now()),
-            BucketNews::Here(place) => {
-                self.adding = Adding::Here;
-                self.from(place.id, Message::Join { epoch, place });
-            }
-            BucketNews::Damage(what) => self.on_state(move |decider| {
-                decider.chores.note_damage(what);
-                None
-            }),
-            BucketNews::Wrong(why) if self.leading && self.listed_bucket().is_none() => {
-                // The store goes on as it did without it.
-                self.adding = Adding::GivenUp;
-                self.hold_until = None;
-                *lock(&self.life.links.bucket) = None;
-                self.on_state(move |decider| {
-                    decider
-                        .chores
-                        .note_damage(format!("it was not made a place: {why}"));
-                    None
-                });
-            }
-            BucketNews::Wrong(why) => self.next = Some(Next::Stopped(why)),
-        }
-    }
-
-    /// A writer whose list lacks the bucket of its settings puts it there; one
-    /// that has it keeps it in order.
-    fn look_at_bucket(&mut self, now: Instant) {
-        if !self.leading || self.leaves_since.is_some() {
-            return;
-        }
-        let epoch = self.folder.facts().epoch;
-        if self.listed_bucket().is_some() {
-            if let Some(bucket) = &self.bucket {
-                bucket.keep(epoch);
-            }
-            return;
-        }
-        match self.adding {
-            Adding::No => {
-                let Some(address) = self.member.settings.bucket.clone() else {
-                    return;
-                };
-                match self.bucket_at(&address) {
-                    Ok(bucket) => {
-                        self.adding = Adding::Copies;
-                        // First: what is not put there from now on is copied.
-                        *lock(&self.life.links.bucket) = Some(Arc::clone(&bucket));
-                        bucket.add(epoch);
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "the bucket is not used");
-                        self.adding = Adding::GivenUp;
-                    }
-                }
-            }
-            // Under load it is always one frame behind: wait for it again.
-            Adding::Here if now >= self.hold_next => self.hold(now),
-            _ => {}
-        }
-    }
-
-    fn hold(&mut self, now: Instant) {
-        self.hold_until = Some(now + HOLD);
-        self.hold_next = now + 4 * HOLD;
-    }
-
-    fn look_at_hold(&mut self, now: Instant) {
-        let Some(until) = self.hold_until else {
-            return;
-        };
-        if now >= until || self.listed_bucket().is_some() {
-            self.hold_until = None;
-            if let Some(frame) = self.proposal.take() {
-                self.input(Input::Propose { frame });
-            }
-        }
-    }
-
-    fn tell_bucket(&self, message: &Message) {
-        let Some(bucket) = &self.bucket else {
-            return;
-        };
-        match message {
-            Message::Frame { epoch, bytes } => match Frame::read(bytes) {
-                Ok(Some(frame)) => bucket.frame(*epoch, frame),
-                _ => tracing::error!("a frame for the bucket is not readable"),
-            },
-            Message::Accepted {
-                epoch,
-                at: Some(at),
-                ..
-            } => bucket.look(*epoch, *at),
-            // The rest is for keepers.
-            _ => {}
-        }
-    }
-
     fn send(&mut self, to: KeeperId, message: Message) {
-        if self.is_bucket(&to) {
-            return self.tell_bucket(&message);
-        }
         match &message {
             Message::Join { .. } => {
                 // Once it is on the list, it looks once more: see `look_at_files`.
@@ -1273,7 +1039,7 @@ impl Driver {
         let others: Vec<KeeperId> = record
             .iter()
             .flat_map(|record| &record.list)
-            .filter(|place| place.id != me && place.kind != PlaceKind::Bucket)
+            .filter(|place| place.id != me)
             .map(|place| place.id)
             .collect();
         if others.is_empty() {
@@ -1548,7 +1314,6 @@ impl Driver {
         self.look_at_reads(now);
         self.look_at_clock();
         self.look_at_referee(now);
-        self.look_at_bucket(now);
         self.publish();
         if self.member.abandoned.is_cancelled() {
             self.next = Some(Next::Abandoned);
@@ -1758,12 +1523,6 @@ impl Driver {
     fn end(mut self, next: Next) -> Next {
         let life = Arc::clone(&self.life);
         life.links.leading.store(false, Ordering::Release);
-        if let Some(bucket) = self.bucket.take() {
-            // Its thread ends by itself; the bucket refuses it from the next
-            // writer on.
-            bucket.leave();
-        }
-        *lock(&life.links.bucket) = None;
         self.member.set_life(None);
         if !matches!(next, Next::Abandoned) {
             // The others wait less when they hear that this one goes.

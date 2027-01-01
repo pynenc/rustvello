@@ -114,8 +114,6 @@ pub struct KeeperSettings {
     /// `none`, `file:<path>`, `kubernetes:<namespace>/<name>`, the address of a
     /// bucket, or `peers:<host:port>,..`: the keepers at these addresses.
     pub referee: String,
-    /// The address of a bucket that is a place of its own.
-    pub bucket: Option<String>,
     /// `keeper` (the disk goes with its machine) or `disk` (it outlives it).
     pub kind: String,
     /// How many places have to have every change before submits are answered.
@@ -147,7 +145,6 @@ impl Default for KeeperSettings {
             secret_file: None,
             secret_env: None,
             referee: "none".into(),
-            bucket: None,
             kind: "keeper".into(),
             floor: 2,
             limit_ms: 5_000,

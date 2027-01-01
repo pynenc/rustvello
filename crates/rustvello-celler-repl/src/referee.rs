@@ -24,7 +24,6 @@ pub enum PlaceKind {
     Keeper,
     /// A keeper on a disk that outlives its machine.
     Disk,
-    Bucket,
 }
 
 /// A place whose confirmation every frame needs.
@@ -32,7 +31,7 @@ pub enum PlaceKind {
 pub struct Place {
     pub id: KeeperId,
     pub kind: PlaceKind,
-    /// `host:port` of a keeper, the address of a bucket.
+    /// `host:port` of the keeper.
     pub address: String,
     #[serde(default)]
     pub ground: Ground,

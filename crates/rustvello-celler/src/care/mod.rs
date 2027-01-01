@@ -258,7 +258,7 @@ impl Way<'_> {
             if !ids.insert(status.id.clone()) {
                 continue;
             }
-            let places = status.places.iter().filter(|place| place.kind != "bucket");
+            let places = status.places.iter();
             asked.ask(
                 places
                     .map(|place| place.address.clone())

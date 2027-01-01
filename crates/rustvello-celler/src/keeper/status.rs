@@ -408,7 +408,7 @@ impl fmt::Display for KeeperRole {
 pub struct PlaceStatus {
     pub id: String,
     pub address: String,
-    /// `keeper`, `disk` or `bucket`.
+    /// `keeper` or `disk`.
     pub kind: String,
     /// The last position it confirmed; only the writer knows.
     pub position: Option<u64>,

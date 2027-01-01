@@ -199,7 +199,7 @@ pub async fn keeper_status(url: &str, secret: Option<&str>) -> RustvelloResult<V
                     status
                         .places
                         .iter()
-                        .filter(|place| place.kind != "bucket" && place.id != status.id)
+                        .filter(|place| place.id != status.id)
                         .map(|place| place.address.clone()),
                 );
                 all.push(status);

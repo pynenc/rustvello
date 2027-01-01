@@ -11,7 +11,6 @@
 //! - `member`, `driver`, `peers`, `copy`: a keeper of a group: what others see
 //!   of it, what it carries out, its connections, and full copies.
 //! - `seats`: the seats of a referee that lives in the keepers.
-//! - `bucket`: a bucket as a place of a group.
 //! - `chores`: snapshots, old files, checks, budgets.
 //! - `own_work`: what of that goes wrong.
 //! - `canary`: a small write again and again, to see that one gets through.
@@ -20,13 +19,6 @@
 //! - [`load`]: from files to a state, and the proof of a snapshot.
 //! - [`clock`]: the two guarded times of a frame.
 
-#[cfg(feature = "bucket")]
-mod bucket;
-#[cfg(not(feature = "bucket"))]
-#[path = "no_bucket.rs"]
-mod bucket;
-#[cfg(all(test, feature = "bucket"))]
-mod bucket_tests;
 mod canary;
 mod chores;
 pub mod clock;

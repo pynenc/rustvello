@@ -742,85 +742,6 @@ fn a_keeper_off_the_list_takes_over_only_when_a_person_says_so_and_waits_the_lim
         .any(|o| matches!(o, Output::Lead { epoch: 2, .. })));
 }
 
-fn bucket_record(epoch: u64, writer: u8) -> Record {
-    let mut record = record(epoch, writer, &[writer]);
-    record.list.push(place(200, PlaceKind::Bucket));
-    record
-}
-
-#[test]
-fn with_a_bucket_its_log_up_to_the_marker_is_the_truth() {
-    let first = frame(1, End::default(), 1);
-    let second = frame(1, first.end(), 2);
-    // Keeper 1 was the writer; the bucket never got its last frame.
-    let mut bench = Bench::new(settings(1, PlaceKind::Keeper), facts(1, 1), Some(&second));
-    bench.does(Input::Tick);
-    bench.read(1, bucket_record(1, 1));
-    let out = bench.wrote(2);
-    assert!(out.contains(&Output::CloseBucket {
-        epoch: 2,
-        place: place(200, PlaceKind::Bucket)
-    }));
-    assert_eq!(sent(&out), [] as [&Message; 0]);
-    let out = bench.does(Input::BucketClosed {
-        place: id(200),
-        end: first.end(),
-        last: Some(first.clone()),
-    });
-    assert!(out.contains(&Output::Lead {
-        epoch: 2,
-        after: first.end()
-    }));
-    assert!(out.contains(&Output::HoldSubmits(false)));
-
-    // A frame counts when the bucket has it, however long that takes.
-    let third = frame(2, first.end(), 3);
-    let out = bench.does(Input::Propose {
-        frame: third.clone(),
-    });
-    assert!(out
-        .iter()
-        .any(|o| matches!(o, Output::Send { to, .. } if *to == id(200))));
-    bench.does(Input::Synced { end: third.end() });
-    let out = bench.wait_with_referee(10 * LIMIT);
-    assert!(!out.contains(&Output::Accepted { position: 2 }));
-    assert!(!out.iter().any(|o| matches!(o, Output::WriteReferee { .. })));
-    let out = bench.mine(200, third.end(), None);
-    assert!(out.contains(&Output::Accepted { position: 2 }));
-}
-
-#[test]
-fn a_new_keeper_starts_from_the_bucket_when_no_listed_one_does() {
-    let mut bench = Bench::new(settings(4, PlaceKind::Keeper), Facts::default(), None);
-    bench.does(Input::Tick);
-    bench.read(1, bucket_record(1, 1));
-    bench.wait(3_900);
-    let writes = |out: &[Output]| out.iter().any(|o| matches!(o, Output::WriteReferee { .. }));
-    assert!(!writes(&bench.read(1, bucket_record(1, 1))));
-    bench.wait(200);
-    let out = bench.read(1, bucket_record(1, 1));
-    let write = Bench::written(&out);
-    assert_eq!(write.writer, id(4));
-    assert!(write.notes[0].contains("started from the bucket"));
-    bench.wrote(2);
-    let first = frame(1, End::default(), 1);
-    let (closed, end) = (bench.now, first.end());
-    bench.does(Input::BucketClosed {
-        place: id(200),
-        end,
-        last: Some(first),
-    });
-    // The old writer last looked at the bucket before the marker was there.
-    let mut out = Vec::new();
-    while !writes(&out) {
-        out = bench.wait_with_referee(50);
-        assert!(bench.now < closed + 3 * LIMIT);
-    }
-    assert!(bench.now >= closed + LIMIT);
-    let out = [bench.wrote(3), bench.mine(200, end, None)].concat();
-    assert!(out.iter().any(|o| matches!(o, Output::Lead { .. })));
-}
-
 #[test]
 fn only_the_writer_raises_the_format() {
     let mut bench = alone(PlaceKind::Disk);
@@ -841,64 +762,6 @@ fn has_write(out: &[Output]) -> bool {
 fn says_stop(out: &[Output], words: &str) -> bool {
     out.iter()
         .any(|o| matches!(o, Output::Stop(text) if text.contains(words)))
-}
-
-/// Keeper 2, listed with keeper 1 and a bucket, has just become the writer and
-/// waits for the bucket to be closed.
-fn closing() -> (Bench, Frame) {
-    let first = frame(1, End::default(), 1);
-    let mut bench = Bench::new(settings(2, PlaceKind::Keeper), facts(1, 1), Some(&first));
-    bench.does(Input::Tick);
-    let mut record = record(1, 1, &[1, 2, 3]);
-    record.list.push(place(200, PlaceKind::Bucket));
-    bench.read(1, record.clone());
-    bench.wait(LIMIT);
-    assert!(has_write(&bench.read(1, record)));
-    let out = bench.wrote(2);
-    assert!(out
-        .iter()
-        .any(|o| matches!(o, Output::CloseBucket { epoch: 2, .. })));
-    (bench, first)
-}
-
-#[test]
-fn a_writer_that_closes_a_bucket_shows_the_places_that_it_lives() {
-    let (mut bench, first) = closing();
-    let out = bench.wait(2 * LIMIT);
-    let asks = sent(&out)
-        .iter()
-        .filter(|message| matches!(message, Message::Ask { epoch: 2, .. }))
-        .count();
-    assert!(asks >= 10, "{asks} signs of life in {out:?}");
-    // Its own log may still change: what a place says about its end is no reason
-    // to cut that place.
-    let more = frame(1, first.end(), 2);
-    let message = Message::Mine {
-        epoch: 2,
-        at: Some(bench.now),
-        end: more.end(),
-        before: Some(first.end()),
-        accepted: 1,
-        state: None,
-        ground: Ground::default(),
-        holds: LIMIT,
-        refused: false,
-    };
-    let out = bench.from(3, message);
-    assert!(!out.iter().any(|o| matches!(o, Output::Find { .. })));
-    assert!(sent(&out).is_empty(), "{out:?}");
-}
-
-#[test]
-fn a_writer_replaced_while_it_closes_a_bucket_does_not_know_its_folder_any_more() {
-    let (mut bench, _) = closing();
-    // The driver may have cut or filled the folder already.
-    let out = bench.from(3, Message::Ask { epoch: 3, at: 9 });
-    assert!(!confirms(&out));
-    assert!(out
-        .iter()
-        .any(|o| matches!(o, Output::Facts(facts) if facts.epoch == 3)));
-    assert!(bench.node.is_over(), "the driver has to make a new node");
 }
 
 #[test]
@@ -1200,70 +1063,6 @@ fn a_keeper_whose_disk_lost_accepted_frames_says_so_when_nobody_else_serves() {
 }
 
 #[test]
-fn a_bucket_that_no_longer_has_its_last_frame_still_says_where_its_log_ends() {
-    let (mut bench, first) = closing();
-    let out = bench.does(Input::BucketClosed {
-        place: id(200),
-        end: first.end(),
-        last: None,
-    });
-    assert!(sent(&out).iter().any(|m| matches!(m, Message::Ask { .. })));
-    // Keeper 3 answers all the time, the old writer never.
-    let mut out = Vec::new();
-    for _ in 0..2 * LIMIT / 200 {
-        out.extend(bench.mine(3, first.end(), None));
-        out.extend(bench.wait_with_referee(200));
-    }
-    let shorter = out.iter().find_map(|o| match o {
-        Output::WriteReferee { record, .. } => Some(record.list.len()),
-        _ => None,
-    });
-    assert_eq!(shorter, Some(3), "only the old writer leaves the list");
-    let out = [
-        bench.wrote(3),
-        bench.mine(200, first.end(), None),
-        bench.mine(3, first.end(), None),
-    ]
-    .concat();
-    assert!(out.contains(&Output::Lead {
-        epoch: 2,
-        after: first.end()
-    }));
-}
-
-#[test]
-fn a_keeper_whose_disk_lost_its_end_gets_it_back_from_the_bucket() {
-    // It is the only keeper, and its log lacks a frame that the bucket has.
-    let first = frame(1, End::default(), 1);
-    let second = frame(1, first.end(), 2);
-    let mut bench = Bench::new(settings(1, PlaceKind::Keeper), facts(1, 2), Some(&first));
-    bench.does(Input::Tick);
-    let out = bench.read(1, bucket_record(1, 1));
-    assert!(has_write(&out), "nobody serves: {out:?}");
-    bench.wrote(2);
-    let out = bench.does(Input::BucketClosed {
-        place: id(200),
-        end: second.end(),
-        last: Some(second.clone()),
-    });
-    let after = second.end();
-    assert!(out.contains(&Output::Lead { epoch: 2, after }));
-}
-
-#[test]
-fn a_bucket_that_lost_accepted_frames_is_said_and_not_taken_for_the_truth() {
-    let (mut bench, first) = closing();
-    assert_eq!(first.end().position, 1);
-    let out = bench.does(Input::BucketClosed {
-        place: id(200),
-        end: End::default(),
-        last: None,
-    });
-    assert!(says_stop(&out, "accept-loss"), "{out:?}");
-    assert!(bench.node.is_over(), "its folder may be cut already");
-}
-
-#[test]
 fn a_confirmation_ends_when_the_place_says_later_that_its_log_is_shorter() {
     let first = frame(1, End::default(), 1);
     let mut bench = writer_with_a_copy(&first);
@@ -1302,36 +1101,6 @@ fn a_confirmation_ends_when_the_place_says_later_that_its_log_is_shorter() {
     bench.from(2, late);
     let out = bench.does(Input::Synced { end: third.end() });
     assert!(out.contains(&Output::Accepted { position: 3 }));
-}
-
-#[test]
-fn a_bucket_that_was_closed_before_this_process_stood_still_is_asked_again() {
-    let first = frame(1, End::default(), 1);
-    let mut bench = Bench::new(settings(1, PlaceKind::Keeper), facts(1, 1), Some(&first));
-    bench.does(Input::Tick);
-    assert!(has_write(&bench.read(1, bucket_record(1, 1))));
-    bench.wrote(2);
-    // Somebody else may have closed the bucket after it, and served.
-    bench.now += 60_000;
-    let end = first.end();
-    let out = bench.does(Input::BucketClosed {
-        place: id(200),
-        end,
-        last: Some(first),
-    });
-    assert!(!out.iter().any(|o| matches!(o, Output::Lead { .. })));
-    let out = [out, bench.wait(LIMIT / 2)].concat();
-    let asks = |o: &Output| {
-        matches!(o, Output::Send { to, message: Message::Accepted { at: Some(_), .. } }
-            if *to == id(200))
-    };
-    assert!(out.iter().any(asks), "{out:?}");
-    let out = bench.mine(200, end, None);
-    assert!(out.contains(&Output::Lead {
-        epoch: 2,
-        after: end
-    }));
-    assert!(out.contains(&Output::HoldDoor(false)));
 }
 
 #[test]
@@ -1385,70 +1154,6 @@ fn a_late_request_for_a_full_copy_is_not_obeyed_by_a_log_that_fits_by_now() {
         },
     );
     assert!(out.iter().any(|o| matches!(o, Output::CopyFrom { .. })));
-}
-
-#[test]
-fn a_keeper_that_was_pushed_out_starts_from_the_bucket_later_each_time() {
-    // It hears no writer and nobody answers it, but the listed writer lives, and
-    // comes back each time.
-    let mut bench = Bench::new(settings(4, PlaceKind::Keeper), Facts::default(), None);
-    bench.does(Input::Tick);
-    let mut waits = Vec::new();
-    for round in 0..3 {
-        let begin = bench.now;
-        let theirs = bucket_record(1 + 2 * round, 1);
-        while !has_write(&bench.read(1, theirs.clone())) {
-            bench.wait(100);
-            assert!(bench.now < begin + 100_000);
-        }
-        waits.push(bench.now - begin);
-        // Its write wins, and then the other one takes over again.
-        bench.wrote(1);
-        bench.does(Input::BucketClosed {
-            place: id(200),
-            end: End::default(),
-            last: None,
-        });
-        bench.read(1, bucket_record(3 + 2 * round, 1));
-    }
-    assert!(
-        waits[1] >= waits[0] * 3 / 2 && waits[2] >= waits[1],
-        "{waits:?}"
-    );
-}
-
-#[test]
-fn a_start_from_the_bucket_is_tried_again_soon_after_the_referee_was_away() {
-    let mut bench = Bench::new(settings(4, PlaceKind::Keeper), Facts::default(), None);
-    bench.does(Input::Tick);
-    let away = || Input::RefereeWrote(Err(RefereeError::Away("not there".to_owned())));
-    let mut last = None;
-    for _ in 0..6 {
-        while !has_write(&bench.read(1, bucket_record(1, 1))) {
-            bench.wait(100);
-            assert!(bench.now < last.unwrap_or(bench.now) + 2 * LIMIT);
-        }
-        bench.does(away());
-        last = Some(bench.now);
-    }
-}
-
-#[test]
-fn a_keeper_that_starts_from_a_bucket_knows_when_the_bucket_lost_frames() {
-    let first = frame(1, End::default(), 1);
-    let second = frame(1, first.end(), 2);
-    let mut bench = Bench::new(settings(4, PlaceKind::Keeper), facts(1, 2), Some(&second));
-    bench.does(Input::Tick);
-    bench.read(1, bucket_record(1, 1));
-    bench.wait(4_100);
-    assert!(has_write(&bench.read(1, bucket_record(1, 1))));
-    bench.wrote(2);
-    let out = bench.does(Input::BucketClosed {
-        place: id(200),
-        end: first.end(),
-        last: Some(first),
-    });
-    assert!(says_stop(&out, "accept-loss"), "{out:?}");
 }
 
 #[test]

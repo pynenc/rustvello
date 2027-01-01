@@ -210,7 +210,7 @@ impl Frame {
         }))
     }
 
-    /// The bytes as they are on every disk, in a bucket and on the network.
+    /// The bytes as they are on every disk and on the network.
     pub fn bytes(&self) -> &Bytes {
         &self.bytes
     }
