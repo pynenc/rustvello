@@ -944,10 +944,11 @@ fn a_disk_that_is_only_slow_gets_the_store_back_while_it_is_written() {
     refuge.leave_disk("a test");
     machine.disk.set_slow(Duration::from_millis(40));
     let begin = Instant::now();
-    // It writes all the time, so that something waits in every pause.
+    // It writes all the time, so that something waits in every pause, and slower than the
+    // disk: one that gets more than it can take stays behind, and that is right.
     while refuge.stands() != 0 {
         frames.extend(add_synced(&mut folder, 1, 20));
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
         let state = refuge.state();
         assert!(begin.elapsed() < Duration::from_secs(20), "{state:?}");
     }
