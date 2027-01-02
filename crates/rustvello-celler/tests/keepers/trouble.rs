@@ -32,6 +32,7 @@ use rustvello_celler_log::disk::RealDisk;
 use rustvello_celler_log::folder::Kind as FileKind;
 use rustvello_celler_log::{seeds, Folder, Options};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::invocation::SavedOn;
 use rustvello_core::publication::PublicationChange;
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskLanguage};
 use rustvello_proto::invocation::TraceContextCarrier;
@@ -227,6 +228,20 @@ impl Group {
         }
     }
 
+    /// Until one more submit was answered that the run is saved on this.
+    fn until_saved_on(&self, ledger: &Ledger, what: SavedOn) {
+        let answers = || ledger.told().saved_on.get(what.as_str()).copied();
+        let (began, before) = (Instant::now(), answers());
+        while answers() == before {
+            assert!(
+                began.elapsed() < AT_MOST,
+                "no submit says {what}: {:#?}",
+                self.pages()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn until_on_memory(&self, keepers: &[usize]) {
         self.until("their answers stand on memory", |all| {
             keepers.iter().all(|n| {
@@ -340,6 +355,8 @@ impl Times {
 
 struct Told {
     submitted: Vec<InvocationId>,
+    /// How many answers to a submit said "disk", and how many "memory".
+    saved_on: BTreeMap<&'static str, usize>,
     /// With its result.
     finished: HashMap<InvocationId, String>,
     /// From the yes to a claim until its worker gives the run away.
@@ -361,6 +378,7 @@ impl Ledger {
     fn new() -> Self {
         Self(Mutex::new(Told {
             submitted: Vec::new(),
+            saved_on: BTreeMap::new(),
             finished: HashMap::new(),
             owners: HashMap::new(),
             wrong: Vec::new(),
@@ -415,9 +433,12 @@ impl Ledger {
         let ids = block.iter().map(|run| run.invocation.invocation_id.clone());
         let ids: Vec<InvocationId> = ids.collect();
         let asked = self.asks(me, "a submit");
-        let answer = on.publication.submit_block(block).await;
-        if self.note(asked, "a submit", answer).is_some() {
-            self.told().submitted.extend(ids);
+        let answer = on.publication.submit_block_saved(block).await;
+        if let Some((_, saved_on)) = self.note(asked, "a submit", answer) {
+            let mut told = self.told();
+            told.submitted.extend(ids);
+            let saved_on = saved_on.map_or("nothing", SavedOn::as_str);
+            *told.saved_on.entry(saved_on).or_default() += 1;
         }
         for n in 0..runs {
             self.take(on, me, &format!("\"{me}/{turn}/{n}\"")).await;
@@ -571,6 +592,7 @@ fn make_trouble(group: &mut Group, ledger: &Ledger, who: &Who, what: &What) -> u
         What::ToMemory(order) => {
             tell(group, order);
             group.until_on_memory(&hit);
+            group.until_saved_on(ledger, SavedOn::Memory);
             group.until_some_work(ledger);
             std::thread::sleep(LASTS);
             group.until_some_work(ledger);
@@ -607,6 +629,7 @@ fn make_trouble(group: &mut Group, ledger: &Ledger, who: &Who, what: &What) -> u
         }
     }
     let ended = group.until_well();
+    group.until_saved_on(ledger, SavedOn::Disk);
     group.until_some_work(ledger);
     ended
 }
@@ -891,6 +914,10 @@ fn a_machine_that_loses_its_memory_says_so_and_has_a_whole_older_store() {
     let mut later = runtime.block_on(submit(&on, 5));
     group.until_on_memory(&[0]);
     later.extend(runtime.block_on(submit(&on, 20)));
+    let last = plain();
+    later.push(last.invocation.invocation_id.clone());
+    let (_, saved_on) = runtime.block_on(on.publication.submit_saved(last)).unwrap();
+    assert_eq!(saved_on, Some(SavedOn::Memory), "the caller is not told");
 
     group.keepers[0].0.end();
     std::fs::remove_dir_all(memory_of(&group.folder_of(0))).unwrap();

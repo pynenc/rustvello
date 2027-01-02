@@ -12,7 +12,7 @@ use rustvello_celler::call::Job;
 use rustvello_celler::keeper::clock::{machine_clocks, Clocks, Moment};
 use rustvello_celler::keeper::status::StoreStatus;
 use rustvello_celler::keeper::{Keeper, KeeperHandle};
-use rustvello_celler::link::{Door, Remote, Wants};
+use rustvello_celler::link::{Door, Heard, Remote, Wants};
 use rustvello_celler::net::{Client, ClientSettings, Secret};
 use rustvello_celler::state::State;
 use rustvello_celler::{
@@ -202,7 +202,7 @@ impl Remote for Served {
         name: &'static str,
         writes: bool,
         call: Vec<u8>,
-    ) -> RustvelloResult<Vec<u8>> {
+    ) -> RustvelloResult<Heard> {
         self.client.call(app, name, writes, call).await
     }
     fn store_id(&self) -> Arc<str> {

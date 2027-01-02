@@ -231,7 +231,8 @@ fn lose_the_writer(times: u64) {
             some_work(&group);
             std::thread::sleep(Duration::from_millis(dice.below(100) as u64));
             let (writer, epoch) = group.writer();
-            let kill = turn.is_multiple_of(2);
+            // Windows has no signal that lets a process stand still.
+            let kill = cfg!(windows) || turn.is_multiple_of(2);
             if kill {
                 group.kill_and_start_again(writer);
             } else {

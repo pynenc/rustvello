@@ -424,8 +424,11 @@ fn every_file_of_tests_is_part_of_its_program() {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             let is_part = path.is_dir() || path.extension().is_some_and(|kind| kind == "rs");
             if is_part && name != "main" {
-                let line = format!("\nmod {name};\n");
-                assert!(main.contains(&line), "{program}/main.rs has no {line:?}");
+                let line = format!("mod {name};");
+                assert!(
+                    main.lines().any(|there| there == line),
+                    "{program}/main.rs has no `{line}`"
+                );
             }
         }
     }
