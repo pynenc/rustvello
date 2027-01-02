@@ -207,6 +207,49 @@ async fn one_slot_looks_for_all_that_are_idle() {
     stop(&runner, run).await;
 }
 
+/// Fails if each slot of a busy worker asks on its own where one question can be for all, or
+/// if sharing a question costs an idle worker more of them.
+#[tokio::test(start_paused = true)]
+async fn slots_that_end_together_share_a_question() {
+    const SLOTS: usize = 8;
+    let stores = stores(false);
+    stores.broker.is_mute.store(true, Ordering::SeqCst);
+    stores.broker.gives_many.store(true, Ordering::SeqCst);
+    let (begins, mut began) = tokio::sync::mpsc::unbounded_channel();
+    let mut registry = TaskRegistry::new();
+    let long = Long {
+        id: work(),
+        config: TaskConfig::default(),
+        begins,
+    };
+    registry.register_typed(long).unwrap();
+    let runner = runner_with(&stores, registry, SLOTS).with_idle_sleep(50);
+    for _ in 0..2 * SLOTS {
+        submit(&stores).await;
+    }
+    let run = start(&runner);
+    for _ in 0..SLOTS {
+        began.recv().await.unwrap();
+    }
+    stores.calls.take();
+    // All of them end, and begin the next run.
+    for _ in 0..SLOTS {
+        began.recv().await.unwrap();
+    }
+    let looks = stores.calls.take()["next_deliveries"];
+    assert!(looks <= SLOTS / 2, "{looks} questions for {SLOTS} slots");
+
+    sleep(MINUTE * 2).await;
+    stores.calls.take();
+    sleep(MINUTE).await;
+    let looks = stores.calls.take()["next_deliveries"];
+    assert!(
+        (1_100..=1_250).contains(&looks),
+        "{looks} questions in an idle minute"
+    );
+    stop(&runner, run).await;
+}
+
 /// Fails if the slots rest while there are only runs at the head of the queue whose limit is
 /// reached: a run behind them would wait for a rest per few of them.
 #[tokio::test(start_paused = true)]

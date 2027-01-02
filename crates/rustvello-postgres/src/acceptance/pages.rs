@@ -3,7 +3,7 @@
 //! for every backend by `rustvello-test-suite`.
 use super::{connect, dsn, options, submission, Fixture};
 use crate::{
-    broker::{take, take_any, NEXT_DELIVERY, SHOW_DUE},
+    broker::{take, take_any, NEXT_DELIVERIES, NEXT_DELIVERY, SHOW_DUE},
     db::{ended, PostgresOptions, SCHEMA_DDL_VERSION},
     history,
     join::READY_JOINS,
@@ -421,6 +421,9 @@ async fn a_page_of_a_big_table_reads_a_few_rows() {
     ] {
         let next = run(&f, &NEXT_DELIVERY, &[&queues, &language, &lease]).await;
         check("next delivery", index, next);
+        let many = [&queues as &(dyn ToSql + Sync), &language, &lease, &8_i64];
+        let next = run(&f, &NEXT_DELIVERIES, &many).await;
+        check("next deliveries", index, next);
     }
     let of_task: [&(dyn ToSql + Sync); 3] = [&lease, &"default", &"rust::shop.t1"];
     let of_task = run(&f, &take("q.task_id=$3"), &of_task).await;
@@ -428,6 +431,13 @@ async fn a_page_of_a_big_table_reads_a_few_rows() {
     let languages = vec!["rust", "python"];
     let any = run(&f, &take_any(), &[&lease, &"default", &languages]).await;
     check("any run", "idx_broker_queue_next", any);
+    let client = f.db.conn().await.unwrap();
+    let nobody_waits = "UPDATE broker_queue SET waited=NULL WHERE waited IS NOT NULL";
+    client.batch_execute(nobody_waits).await.unwrap();
+    drop(client);
+    let many = [&queues as &(dyn ToSql + Sync), &"rust", &lease, &8_i64];
+    let next = run(&f, &NEXT_DELIVERIES, &many).await;
+    check("next deliveries of a queue", "idx_broker_queue_next", next);
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 
     // Reads all contexts at worst, but never all entries of all runs.

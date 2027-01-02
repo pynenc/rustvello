@@ -305,11 +305,11 @@ async fn a_claim_has_a_fixed_cost() {
     drop(container);
 }
 
-/// A worker waits once for its next run, with all that it needs to start it, and twice
-/// for the claim and the start.
+/// A worker waits once for its next run, with all that it needs to start it, twice for
+/// the claim and the start, and twice for the end.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Docker"]
-async fn a_worker_waits_three_times_for_a_run() {
+async fn a_worker_waits_five_times_for_a_run() {
     let (container, waits, credentials) = counted_server().await;
     let options = PostgresOptions {
         max_pool_size: 1,
@@ -339,11 +339,51 @@ async fn a_worker_waits_three_times_for_a_run() {
             .await
             .unwrap()
             .unwrap();
-        costs.push((taking, waits.seen()));
+        let starting = waits.seen();
+
+        waits.reset();
+        let success = PublicationChange::Success("1".into());
+        own.change(&next.invocation_id, &runner, success, true)
+            .await
+            .unwrap()
+            .unwrap();
+        costs.push([taking, starting, waits.seen()]);
     }
     // The first round also prepares the statements. The next run: what came due, then the
-    // lease. A claim: BEGIN, status, entry, clock; then all changes, COMMIT.
-    assert_eq!(costs[1], ((1, 2), (2, 6)));
+    // lease. A claim: BEGIN, status, entry, clock; then all changes, COMMIT. The end: BEGIN,
+    // status, clock; then the record, the result, who waits, the purge, COMMIT.
+    assert_eq!(costs[1], [(1, 2), (2, 6), (2, 8)]);
+    drop(container);
+}
+
+/// The free slots of a process get their next runs for what one run costs.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Docker"]
+async fn eight_slots_wait_once_for_eight_runs() {
+    let (container, waits, credentials) = counted_server().await;
+    let options = PostgresOptions {
+        max_pool_size: 1,
+        ..Default::default()
+    };
+    let db = Database::connect_with_options(&credentials, &unique("many"), options)
+        .await
+        .unwrap();
+    let db = Arc::new(db);
+    let broker = PostgresBroker::new(Arc::clone(&db));
+    let own = PostgresOrchestrator::new(db).runtime_publication().unwrap();
+    let queues = ["default".to_owned()];
+    submit(&*own, (0..16).map(|_| submission()).collect()).await;
+    let mut costs = Vec::new();
+    for _ in 0..2 {
+        waits.reset();
+        let next = broker.next_deliveries(TaskLanguage::Rust, &queues, 8).await;
+        costs.push(waits.seen());
+        let next = next.unwrap();
+        assert_eq!(next.len(), 8);
+        assert!(next.iter().all(|delivery| delivery.run.is_some()));
+    }
+    // The first round also prepares the statements.
+    assert_eq!(costs[1], (1, 2));
     drop(container);
 }
 

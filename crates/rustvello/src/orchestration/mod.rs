@@ -15,6 +15,9 @@ mod care;
 mod claim_tests;
 mod control;
 mod dispatch;
+mod fetching;
+#[cfg(all(test, feature = "mem"))]
+mod fetching_tests;
 pub(crate) mod joins;
 mod maintenance;
 #[cfg(all(test, feature = "mem"))]
@@ -80,6 +83,7 @@ pub struct Orchestrator {
     backends: backends::RuntimeBackends,
     stored_runner_cache: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     waited_look: Arc<dispatch::WaitedLook>,
+    fetcher: Arc<fetching::Fetcher>,
     rate_upkeep: Arc<rate::Upkeep>,
     parked_look: Arc<std::sync::Mutex<parking::ParkedLook>>,
     /// Open joins that the last sweep left as they are: see `joins.rs`.
@@ -257,6 +261,7 @@ impl Orchestrator {
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
             ),
             waited_look: Arc::default(),
+            fetcher: Arc::default(),
             rate_upkeep: Arc::default(),
             parked_look: Arc::default(),
             joins_left: Arc::default(),

@@ -5,7 +5,9 @@ use std::sync::{Arc, LazyLock};
 use async_trait::async_trait;
 use tokio_postgres::{types::ToSql, Row};
 
-use rustvello_core::broker::{validate_routing, Broker, DeliveredRun, Delivery, DEFAULT_QUEUE};
+use rustvello_core::broker::{
+    validate_routing, Broker, DeliveredRun, Delivery, QueuedRun, DEFAULT_QUEUE,
+};
 use rustvello_core::error::RustvelloResult;
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
@@ -92,33 +94,43 @@ pub(crate) const DELIVER_WAITED: &str =
        ORDER BY due.priority DESC, due.id LIMIT 1\
      ) RETURNING invocation_id, id";
 
+/// The runs that somebody waits for in the queues `$1`, for a worker of language `$2`: one
+/// search per queue in the index of these only, for `most` at most.
+fn waited(most: usize) -> String {
+    format!(
+        "SELECT e.id, e.priority FROM unnest($1::text[]) AS w(name) CROSS JOIN LATERAL (\
+           SELECT q.id, q.priority FROM broker_queue q \
+           WHERE q.queue_name=w.name AND q.waited=$2::text AND q.rate_key IS NULL \
+             AND q.reserved_until IS NULL \
+             AND (SELECT b.waiter_id FROM waiting_for b \
+               WHERE b.waiter_id >= q.invocation_id ORDER BY b.waiter_id LIMIT 1) \
+               IS DISTINCT FROM q.invocation_id \
+           ORDER BY q.priority DESC, q.id LIMIT {most}) e \
+         ORDER BY e.priority DESC, e.id"
+    )
+}
+
+/// Waited-for runs that one claim finds besides its own: other workers may have locked the
+/// first ones.
+const SPARE: usize = 32;
+
 /// The next run for a worker of language `$2` that takes from the queues `$1`, with a
 /// lease of `$3` milliseconds, and what the worker needs to start it.
 ///
-/// First the runs that somebody waits for: one search per queue in the index of these
-/// only, then they are locked one at a time as in [`DELIVER_WAITED`]. Several of them,
-/// because other workers may have locked the first ones; with more workers than that at
-/// once, this one takes a run from its place in the queue instead. A run in the line of a
-/// rate limit is not among them: it comes when it is called. Whether a run waits itself is
-/// asked as in `WAITED_FOR`.
+/// First the runs that somebody waits for, which are locked one at a time as in
+/// [`DELIVER_WAITED`]. With more workers than [`SPARE`] at once, this one takes a run from
+/// its place in the queue instead. A run in the line of a rate limit is not among them: it
+/// comes when it is called. Whether a run waits itself is asked as in `WAITED_FOR`.
 ///
 /// `COALESCE` asks the second question only if the first one finds nothing, and that one
 /// goes from queue to queue until one has an entry.
 pub(crate) static NEXT_DELIVERY: LazyLock<String> = LazyLock::new(|| {
+    let waited = waited(SPARE);
     format!(
         "WITH taken AS (\
            UPDATE broker_queue SET reserved_until=clock_timestamp() + $3 * interval '1 millisecond' \
            WHERE id = COALESCE((\
-             SELECT free.id FROM (\
-               SELECT e.id, e.priority FROM unnest($1::text[]) AS w(name) CROSS JOIN LATERAL (\
-                 SELECT q.id, q.priority FROM broker_queue q \
-                 WHERE q.queue_name=w.name AND q.waited=$2::text AND q.rate_key IS NULL \
-                   AND q.reserved_until IS NULL \
-                   AND (SELECT b.waiter_id FROM waiting_for b \
-                     WHERE b.waiter_id >= q.invocation_id ORDER BY b.waiter_id LIMIT 1) \
-                     IS DISTINCT FROM q.invocation_id \
-                 ORDER BY q.priority DESC, q.id LIMIT 32) e \
-               ORDER BY e.priority DESC, e.id) due \
+             SELECT free.id FROM ({waited}) due \
              CROSS JOIN LATERAL (\
                SELECT q.id FROM broker_queue q WHERE q.id=due.id AND q.reserved_until IS NULL \
                FOR UPDATE SKIP LOCKED) free \
@@ -141,12 +153,72 @@ pub(crate) static NEXT_DELIVERY: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The first column of [`NEXT_DELIVERY`] after the run and its call.
+/// Runs that [`NEXT_DELIVERIES`] hands out at most, and so the locks that it holds.
+const MOST_AT_ONCE: usize = 32;
+
+/// The next `$4` runs, each as [`NEXT_DELIVERY`] would give it and in that order, in one
+/// statement and one commit: the more slots ask, the fewer of them meet at the first
+/// entries of a queue. No queue may be named twice.
+///
+/// `waiting` is complete before `queued` begins, because that one asks how many are left.
+/// It leaves these runs out by their ids, as they have their places in the queues too and
+/// a transaction does not skip its own locks. Both lock one entry after the other, in the
+/// order of their search, and no more than they hand out.
+///
+/// The limits of the searches are numbers: with a parameter the server plans for a tenth of
+/// the queue, and could sort all of it in place of reading the first lines of the index.
+/// What a run needs is looked up run by run, so that a plan made while the tables were small
+/// reads no whole table later.
+pub(crate) static NEXT_DELIVERIES: LazyLock<String> = LazyLock::new(|| {
+    let waited = waited(SPARE + MOST_AT_ONCE);
+    format!(
+        "WITH waiting AS (\
+           SELECT due.id, 0::bigint AS place, due.priority FROM ({waited}) due \
+           CROSS JOIN LATERAL (\
+             SELECT q.id FROM broker_queue q WHERE q.id=due.id AND q.reserved_until IS NULL \
+             FOR UPDATE SKIP LOCKED) free \
+           ORDER BY due.priority DESC, due.id LIMIT $4::bigint\
+         ), queued AS (\
+           SELECT free.id, w.place, free.priority FROM (\
+             SELECT name, place FROM unnest($1::text[]) WITH ORDINALITY AS w(name, place) \
+             ORDER BY place) w \
+           CROSS JOIN LATERAL (\
+             SELECT q.id, q.priority FROM broker_queue q \
+             WHERE q.queue_name=w.name AND q.reserved_until IS NULL AND {LANGUAGE}=$2::text \
+               AND q.id <> ALL(ARRAY(SELECT id FROM waiting)) \
+             ORDER BY q.priority DESC, q.id LIMIT {MOST_AT_ONCE} FOR UPDATE SKIP LOCKED) free \
+           ORDER BY w.place LIMIT $4::bigint - (SELECT count(*) FROM waiting)\
+         ), chosen AS (\
+           SELECT id, place, priority FROM waiting UNION ALL SELECT id, place, priority FROM queued\
+         ), taken AS (\
+           UPDATE broker_queue SET reserved_until=clock_timestamp() + $3 * interval '1 millisecond' \
+           WHERE id = ANY(ARRAY(SELECT id FROM chosen)) RETURNING invocation_id, id\
+         ) SELECT {INVOCATION}, {CALL}, COALESCE(n.count, 0), t.invocation_id, t.id \
+         FROM taken t JOIN chosen ON chosen.id=t.id \
+         LEFT JOIN LATERAL (\
+           SELECT * FROM invocations r WHERE r.invocation_id=t.invocation_id LIMIT 1) i ON TRUE \
+         LEFT JOIN LATERAL (SELECT * FROM calls r WHERE r.call_id=i.call_id LIMIT 1) c ON TRUE \
+         LEFT JOIN LATERAL (\
+           SELECT * FROM retries r WHERE r.invocation_id=t.invocation_id LIMIT 1) n ON TRUE \
+         ORDER BY chosen.place, chosen.priority DESC, chosen.id"
+    )
+});
+
+/// Show the entry `$1` of run `$2` again, which a claim leased.
+const GIVE_BACK: &str = "UPDATE broker_queue SET reserved_until=NULL \
+     WHERE id=$1 AND invocation_id=$2 AND reserved_until IS NOT NULL";
+
+/// The first column of [`NEXT_DELIVERY`] and [`NEXT_DELIVERIES`] after the run and its call.
 const AFTER_CALL: usize = INVOCATION_COLUMNS + 3;
 
-fn read_next(row: &Row) -> RustvelloResult<Delivery> {
+/// Which run and entry a row of these is.
+fn leased(row: &Row) -> Delivery {
     let id = InvocationId::from_string(row.get::<_, String>(AFTER_CALL + 1));
-    let delivery = Delivery::new(id, Some(row.get(AFTER_CALL + 2)));
+    Delivery::new(id, Some(row.get(AFTER_CALL + 2)))
+}
+
+fn read_next(row: &Row) -> RustvelloResult<Delivery> {
+    let delivery = leased(row);
     let text = |column: usize| row.get::<_, Option<&str>>(column);
     if text(0).is_none() || text(INVOCATION_COLUMNS).is_none() {
         return Ok(delivery);
@@ -168,13 +240,22 @@ impl PostgresBroker {
         Self { db }
     }
 
-    /// What `sql` leases among the entries that are due. One wait for the server, unless
-    /// many came due and none of the first ones is for this worker.
+    /// The one entry that `sql` leases, as in [`Self::claim_all`].
     async fn claim(
         &self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> RustvelloResult<Option<Row>> {
+        Ok(self.claim_all(sql, params).await?.into_iter().next())
+    }
+
+    /// What `sql` leases among the entries that are due. One wait for the server, unless
+    /// many came due and none of the first ones is for this worker.
+    async fn claim_all(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> RustvelloResult<Vec<Row>> {
         let client = self.db.conn().await?;
         let most = limit(MOST_SHOWN);
         let shown: [&(dyn ToSql + Sync); 1] = [&most];
@@ -187,13 +268,13 @@ impl PostgresBroker {
         ];
         for _ in 0..MOST_LOOKS {
             let mut answers = client.send_together(None, &steps, None).await?;
-            let found = answers.pop().and_then(|rows| rows.into_iter().next());
+            let found = answers.pop().unwrap_or_default();
             let has_more = answers.iter().any(|shown| shown.len() == MOST_SHOWN);
-            if found.is_some() || !has_more {
+            if !found.is_empty() || !has_more {
                 return Ok(found);
             }
         }
-        Ok(None)
+        Ok(Vec::new())
     }
 
     /// The lease as the statements take it.
@@ -398,6 +479,80 @@ impl Broker for PostgresBroker {
         let id = delivery.invocation_id.as_str();
         crate::failpoints::boundary("delivery.after_commit", id).await?;
         Ok(Some(delivery))
+    }
+
+    fn delivers_many(&self) -> bool {
+        true
+    }
+
+    async fn next_deliveries(
+        &self,
+        language: TaskLanguage,
+        queues: &[String],
+        most: usize,
+    ) -> RustvelloResult<Vec<Delivery>> {
+        if most == 0 {
+            return Ok(Vec::new());
+        }
+        if most == 1 {
+            let next = self.next_delivery(language, queues).await?;
+            return Ok(next.into_iter().collect());
+        }
+        let mut names: Vec<&str> = Vec::with_capacity(queues.len());
+        for queue_name in queues {
+            validate_routing(queue_name, 0.0)?;
+            if !names.contains(&queue_name.as_str()) {
+                names.push(queue_name);
+            }
+        }
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let most = limit(most.min(MOST_AT_ONCE));
+        let rows = self
+            .claim_all(
+                &NEXT_DELIVERIES,
+                &[&names, &language.as_str(), &self.lease(), &most],
+            )
+            .await?;
+        let mut deliveries = Vec::with_capacity(rows.len());
+        for row in &rows {
+            // Without what cannot be read: who gets this run finds the error, and the others
+            // have theirs.
+            let delivery = read_next(row).unwrap_or_else(|_| leased(row));
+            let id = delivery.invocation_id.as_str();
+            crate::failpoints::boundary("delivery.after_commit", id).await?;
+            deliveries.push(delivery);
+        }
+        Ok(deliveries)
+    }
+
+    async fn give_back(&self, invocation_id: &InvocationId, entry: i64) -> RustvelloResult<()> {
+        let client = self.db.conn().await?;
+        client
+            .execute(GIVE_BACK, &[&entry, &invocation_id.as_str()])
+            .await?;
+        Ok(())
+    }
+
+    async fn queued_runs(&self, ids: &[InvocationId]) -> RustvelloResult<Option<Vec<QueuedRun>>> {
+        let client = self.db.conn().await?;
+        let ids: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+        let rows = client
+            .query(
+                "SELECT invocation_id, id, queue_name, priority, reserved_until FROM broker_queue \
+                 WHERE invocation_id = ANY($1::text[]) AND queue_name <> '~rate'",
+                &[&ids],
+            )
+            .await?;
+        let runs = rows.iter().map(|row| QueuedRun {
+            invocation_id: InvocationId::from_string(row.get::<_, String>(0)),
+            place: format!("{:020}", row.get::<_, i64>(1)),
+            queue: row.get(2),
+            priority: row.get(3),
+            due: row.get(4),
+        });
+        Ok(Some(runs.collect()))
     }
 
     async fn ping(&self) -> RustvelloResult<()> {

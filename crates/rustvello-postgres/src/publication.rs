@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rustvello_core::orchestrator::{claim_refused, require_not_started, MAX_WAKES_PER_KEY};
 use rustvello_core::{
-    error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult},
+    error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult, TaskError},
     execution::{next_execution_identity, IDENTITY_KEY},
     publication::{
         PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
@@ -339,6 +339,107 @@ const BEGIN_CLAIMED: &str = "WITH record AS (\
      SELECT $1::text, s.status, $2::text, $3, $3 \
      FROM unnest(ARRAY['PENDING','RUNNING']) WITH ORDINALITY AS s(status,n) ORDER BY s.n";
 
+/// The clock of the server, and whether run `$1` holds a place of a concurrency limit or
+/// stands in the line of a rate limit: others get what it leaves. Its worker takes and
+/// leaves both before it ends the run. Only a stale second message for the run could take a
+/// place in between, and the general path has the same gap: a place without a living run is
+/// given back by recovery.
+const CLOCK_AND_HOLDS: &str = "SELECT clock_timestamp(), \
+     EXISTS (SELECT 1 FROM cc_arg_pairs WHERE invocation_id=$1) \
+     OR EXISTS (SELECT 1 FROM broker_queue WHERE invocation_id=$1 AND rate_key IS NOT NULL)";
+
+/// The record of a run that ends: its statuses, its history and no queue entry.
+const END: &str = "WITH record AS (\
+       UPDATE status_records SET status=$2::text, runner_id=$3::text, timestamp=$4 \
+       WHERE invocation_id=$1::text\
+     ), run AS (\
+       UPDATE invocations SET status=$2::text, updated_at=$4 WHERE invocation_id=$1::text\
+     ), entry AS (\
+       DELETE FROM broker_queue WHERE invocation_id=$1::text\
+     ) INSERT INTO history (invocation_id,status,runner_id,timestamp,history_timestamp,message) \
+     VALUES ($1::text, $2::text, $5::text, $4, $4, $6::text)";
+
+/// Nobody waits for run `$1` any more.
+const WAITED_FOR_NO_MORE: &str = "DELETE FROM waiting_for WHERE waited_on_id=$1";
+
+const PURGE_LATER: &str = "INSERT INTO auto_purge_schedule (invocation_id,scheduled_at) \
+     VALUES ($1,$2) ON CONFLICT (invocation_id) DO UPDATE SET scheduled_at=$2";
+
+/// What a run leaves when it ends.
+enum Outcome<'a> {
+    Result(String),
+    Error(&'a TaskError),
+}
+
+impl<'a> Outcome<'a> {
+    /// `None` when the run does not end with this change, or leaves nothing.
+    fn of(change: &'a PublicationChange) -> Option<Self> {
+        match change {
+            PublicationChange::Success(result) => Some(Self::Result(result.encode_text())),
+            PublicationChange::Failure(error) | PublicationChange::GiveUp { error, .. } => {
+                Some(Self::Error(error))
+            }
+            _ => None,
+        }
+    }
+
+    fn fits(&self, most: usize) -> RustvelloResult<()> {
+        match self {
+            Self::Result(text) if text.len() > most => Err(invalid("result exceeds payload limit")),
+            Self::Error(error)
+                if error.error_type.len()
+                    + error.message.len()
+                    + error.traceback.as_ref().map_or(0, String::len)
+                    > most =>
+            {
+                Err(invalid("error exceeds payload limit"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The statement that stores it for `run`, with its values.
+    fn stored<'b>(&'b self, run: &'b &'b str) -> (&'static str, Vec<&'b (dyn ToSql + Sync)>) {
+        match self {
+            Self::Result(text) => (
+                "INSERT INTO results (invocation_id,result) VALUES ($1,$2) \
+                 ON CONFLICT (invocation_id) DO UPDATE SET result=$2",
+                vec![run, text],
+            ),
+            Self::Error(error) => (
+                "INSERT INTO errors (invocation_id,error_type,message,traceback) \
+                 VALUES ($1,$2,$3,$4) ON CONFLICT (invocation_id) \
+                 DO UPDATE SET error_type=$2,message=$3,traceback=$4",
+                vec![run, &error.error_type, &error.message, &error.traceback],
+            ),
+        }
+    }
+}
+
+/// A run is ended only by the worker that runs it.
+fn check_owner(
+    id: &InvocationId,
+    runner: &RunnerId,
+    old: &InvocationStatusRecord,
+    status: InvocationStatus,
+) -> RustvelloResult<()> {
+    if old.status == InvocationStatus::Running && old.runner_id.as_ref() == Some(runner) {
+        return Ok(());
+    }
+    Err(RustvelloError::OwnershipViolation {
+        invocation_id: id.clone(),
+        from_status: old.status,
+        to_status: status,
+        current_owner: old
+            .runner_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        attempted_owner: runner.to_string(),
+        reason: "completion requires current Running ownership".into(),
+    })
+}
+
 /// What [`RuntimePublication::claim_and_begin`] found in its first trip.
 struct Claimed {
     record: InvocationStatusRecord,
@@ -421,6 +522,79 @@ impl PostgresPublication {
         tx.commit().await?;
         boundary("status.PENDING.after_commit", id.as_str()).await?;
         Ok(record)
+    }
+
+    /// `Success` or `Failure` of a run that holds no place and stands in no line, as most
+    /// do: two trips to the server, like [`RuntimePublication::claim_and_begin`]. The
+    /// fewer of them, the shorter its connection is taken from the other runs of the
+    /// process. `None`: it holds one, and nothing was written.
+    async fn end(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        status: InvocationStatus,
+        change: &PublicationChange,
+        outcome: &Outcome<'_>,
+        auto_purge: bool,
+    ) -> RustvelloResult<Option<InvocationStatusRecord>> {
+        let run = id.as_str();
+        let client = self.db.conn().await?;
+        client.hold_open_transaction();
+        let own: [&(dyn ToSql + Sync); 1] = [&run];
+        let steps = [CURRENT, CLOCK_AND_HOLDS].map(|sql| Step { sql, params: &own });
+        let answers = client.send_together(Some("BEGIN"), &steps, None).await?;
+        let check = || {
+            let old = answers[0].first().map(read_record).transpose()?;
+            let old = old.ok_or_else(|| RustvelloError::InvocationNotFound {
+                invocation_id: id.clone(),
+            })?;
+            check_owner(id, runner, &old, status)?;
+            let mut record = status_record_transition(Some(&old), status, Some(runner))
+                .map_err(|e| status_machine_error_to_rustvello(e, id, old.status))?;
+            outcome.fits(self.db.options.max_payload_bytes as usize)?;
+            let row = &answers[1][0];
+            record.timestamp = row.get(0);
+            Ok((!row.get::<_, bool>(1)).then_some(record))
+        };
+        let record = match check() {
+            Ok(Some(record)) => record,
+            refused => {
+                roll_back(&client).await?;
+                return refused;
+            }
+        };
+        let (status, message) = (status.to_string(), change.message());
+        let owner = record.runner_id.as_ref().map(RunnerId::as_str);
+        let worker = runner.as_str();
+        let end: [&(dyn ToSql + Sync); 6] = [
+            &run,
+            &status,
+            &owner,
+            &record.timestamp,
+            &worker,
+            &message.as_deref(),
+        ];
+        let (store, stored) = outcome.stored(&run);
+        let later: [&(dyn ToSql + Sync); 2] = [&run, &record.timestamp];
+        let step = |sql, params| Step { sql, params };
+        let mut steps = vec![
+            step(END, &end[..]),
+            step(store, &stored[..]),
+            step(WAITED_FOR_NO_MORE, &own[..]),
+        ];
+        if auto_purge {
+            steps.push(step(PURGE_LATER, &later[..]));
+        }
+        let stops = [
+            ("complete.status_history", 1),
+            ("complete.payload", 2),
+            ("complete.terminal_effects", steps.len()),
+            ("complete.before_commit", steps.len()),
+        ];
+        finish(&client, &steps, &stops, run).await?;
+        client.transaction_closed();
+        boundary("complete.after_commit", run).await?;
+        Ok(Some(record))
     }
 }
 
@@ -680,6 +854,18 @@ impl RuntimePublication for PostgresPublication {
             PublicationChange::Status(status) => format!("status.{status}"),
         };
         boundary(&format!("{operation}.before_begin"), id.as_str()).await?;
+        let outcome = Outcome::of(&change);
+        let ends = match &change {
+            PublicationChange::Success(_) => Some(InvocationStatus::Success),
+            PublicationChange::Failure(_) => Some(InvocationStatus::Failed),
+            _ => None,
+        };
+        if let (Some(status), Some(outcome)) = (ends, &outcome) {
+            let ended = self.end(id, runner, status, &change, outcome, auto_purge);
+            if let Some(record) = ended.await? {
+                return Ok(Some(record));
+            }
+        }
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await?;
         let mut old = current(&tx, id).await?;
@@ -732,29 +918,11 @@ impl RuntimePublication for PostgresPublication {
             PublicationChange::Retry { .. }
             | PublicationChange::DelayedRetry { .. }
             | PublicationChange::Suspend(_) => InvocationStatus::Retry,
-            PublicationChange::Success(_) => InvocationStatus::Success,
-            PublicationChange::Failure(_) | PublicationChange::GiveUp { .. } => {
-                InvocationStatus::Failed
-            }
-            _ => InvocationStatus::Rerouted,
+            PublicationChange::GiveUp { .. } => InvocationStatus::Failed,
+            _ => ends.unwrap_or(InvocationStatus::Rerouted),
         };
-        if matches!(
-            change,
-            PublicationChange::Success(_) | PublicationChange::Failure(_)
-        ) && (old.status != InvocationStatus::Running || old.runner_id.as_ref() != Some(runner))
-        {
-            return Err(RustvelloError::OwnershipViolation {
-                invocation_id: id.clone(),
-                from_status: old.status,
-                to_status: status,
-                current_owner: old
-                    .runner_id
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-                attempted_owner: runner.to_string(),
-                reason: "completion requires current Running ownership".into(),
-            });
+        if ends.is_some() {
+            check_owner(id, runner, &old, status)?;
         }
         let message = change.message();
         let record = transition(
@@ -801,26 +969,14 @@ impl RuntimePublication for PostgresPublication {
                 tx.execute("INSERT INTO retries (invocation_id,count) VALUES ($1,1) ON CONFLICT (invocation_id) DO UPDATE SET count=retries.count+1", &[&id.as_str()]).await?;
                 boundary("retry.counter", id.as_str()).await?;
             }
-            PublicationChange::Success(result) => {
-                let result = result.encode_text();
-                if result.len() > self.db.options.max_payload_bytes as usize {
-                    return Err(invalid("result exceeds payload limit"));
-                }
-                tx.execute("INSERT INTO results (invocation_id,result) VALUES ($1,$2) ON CONFLICT (invocation_id) DO UPDATE SET result=$2", &[&id.as_str(),&result]).await?;
-                boundary("complete.payload", id.as_str()).await?;
-            }
-            PublicationChange::Failure(error) | PublicationChange::GiveUp { error, .. } => {
-                if error.error_type.len()
-                    + error.message.len()
-                    + error.traceback.as_ref().map_or(0, String::len)
-                    > self.db.options.max_payload_bytes as usize
-                {
-                    return Err(invalid("error exceeds payload limit"));
-                }
-                tx.execute("INSERT INTO errors (invocation_id,error_type,message,traceback) VALUES ($1,$2,$3,$4) ON CONFLICT (invocation_id) DO UPDATE SET error_type=$2,message=$3,traceback=$4", &[&id.as_str(),&error.error_type,&error.message,&error.traceback]).await?;
-                boundary("complete.payload", id.as_str()).await?;
-            }
             _ => {}
+        }
+        if let Some(outcome) = &outcome {
+            outcome.fits(self.db.options.max_payload_bytes as usize)?;
+            let run = id.as_str();
+            let (sql, values) = outcome.stored(&run);
+            tx.execute(sql, &values).await?;
+            boundary("complete.payload", run).await?;
         }
         let mut freed: Vec<places::Pair> = Vec::new();
         if let Some(route) = route {
@@ -842,14 +998,11 @@ impl RuntimePublication for PostgresPublication {
             parking::unpark(&tx, id.as_str()).await?;
         }
         if status.is_terminal() {
-            tx.execute(
-                "DELETE FROM waiting_for WHERE waited_on_id=$1",
-                &[&id.as_str()],
-            )
-            .await?;
+            tx.execute(WAITED_FOR_NO_MORE, &[&id.as_str()]).await?;
             freed.extend(places::release(&tx, id.as_str()).await?);
             if auto_purge {
-                tx.execute("INSERT INTO auto_purge_schedule (invocation_id,scheduled_at) VALUES ($1,$2) ON CONFLICT (invocation_id) DO UPDATE SET scheduled_at=$2", &[&id.as_str(),&record.timestamp]).await?;
+                tx.execute(PURGE_LATER, &[&id.as_str(), &record.timestamp])
+                    .await?;
             }
             boundary("complete.terminal_effects", id.as_str()).await?;
         }

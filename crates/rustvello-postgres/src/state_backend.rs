@@ -18,7 +18,7 @@ use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIden
 use rustvello_proto::payload::Payload;
 
 use crate::db::{parse_task, pg_err, Database};
-use crate::page::{distinct, value, Place, Query};
+use crate::page::{distinct, limit, value, Place, Query};
 use crate::{history, runs};
 
 /// As in the index `idx_workflow_runs_started`.
@@ -631,6 +631,26 @@ impl StateBackendQuery for PostgresStateBackend {
             .await
             .map_err(pg_err)?;
         row.map(|r| decode_payload(r.get(0))).transpose()
+    }
+
+    async fn list_workflow_data(
+        &self,
+        workflow_id: &InvocationId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<String, String>> {
+        let client = self.db.conn().await?;
+        let rows = client
+            .query(
+                "SELECT data_key FROM workflow_data \
+                 WHERE workflow_id=$1 AND ($2::text IS NULL OR data_key COLLATE \"C\" > $2::text) \
+                 ORDER BY data_key COLLATE \"C\" LIMIT $3",
+                &[&workflow_id.as_str(), &after, &limit(size.and_one())],
+            )
+            .await
+            .map_err(pg_err)?;
+        let keys = rows.iter().map(|row| row.get(0)).collect();
+        Ok(Page::of(keys, size, String::clone))
     }
 
     async fn store_app_info(&self, app_id: &str, info_json: &str) -> RustvelloResult<()> {

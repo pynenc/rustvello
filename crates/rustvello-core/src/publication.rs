@@ -16,6 +16,7 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::error::{RustvelloError, RustvelloResult, TaskError};
 use crate::history_note::HistoryNote;
+use crate::invocation::SavedOn;
 use crate::orchestrator::ParkedInvocation;
 use crate::rate::{RateRequest, RatedClaim};
 use crate::state_backend::StoredRunnerContext;
@@ -359,6 +360,16 @@ pub trait RuntimePublication: Send + Sync {
     /// The history entry has [`SubmissionPublication::message`].
     async fn submit(&self, submission: SubmissionPublication) -> RustvelloResult<bool>;
 
+    /// [`Self::submit`], and what the run was saved on, for a store that can tell. That
+    /// is what is true when the answer leaves, also on a replay. When in doubt it is
+    /// [`SavedOn::Memory`], never [`SavedOn::Disk`].
+    async fn submit_saved(
+        &self,
+        submission: SubmissionPublication,
+    ) -> RustvelloResult<(bool, Option<SavedOn>)> {
+        Ok((self.submit(submission).await?, None))
+    }
+
     /// Whether [`Self::submit_block`] commits all its submissions or none.
     fn submits_blocks_atomically(&self) -> bool {
         false
@@ -375,6 +386,15 @@ pub trait RuntimePublication: Send + Sync {
             created.push(self.submit(submission).await?);
         }
         Ok(created)
+    }
+
+    /// [`Self::submit_block`], and what all its runs were saved on, as in
+    /// [`Self::submit_saved`].
+    async fn submit_block_saved(
+        &self,
+        submissions: Vec<SubmissionPublication>,
+    ) -> RustvelloResult<(Vec<bool>, Option<SavedOn>)> {
+        Ok((self.submit_block(submissions).await?, None))
     }
 
     /// Commit status, history (with [`PublicationChange::message`]), retry count,

@@ -62,10 +62,15 @@ pub(crate) struct Calls {
 pub(crate) enum Breaks {
     NoAnswer,
     Panic,
+    /// The first call hangs for a minute, the others do not.
+    FirstHangs,
 }
 
 /// How long a call to a store that is far away takes.
 const FAR: Duration = Duration::from_secs(1);
+
+/// How long one that hangs takes.
+pub(crate) const HANGS: Duration = Duration::from_secs(60);
 
 impl Calls {
     pub(crate) fn count(&self, method: &'static str) {
@@ -88,8 +93,16 @@ impl Calls {
             tokio::time::sleep(FAR).await;
         }
         let breaks = *self.breaks.lock().unwrap();
+        if let Some((broken, Breaks::FirstHangs)) = breaks {
+            if broken == method {
+                *self.breaks.lock().unwrap() = None;
+                tokio::time::sleep(HANGS).await;
+            }
+            return Ok(());
+        }
         match breaks.filter(|(broken, _)| *broken == method) {
             None => Ok(()),
+            Some((_, Breaks::FirstHangs)) => unreachable!(),
             Some((_, Breaks::NoAnswer)) => Err(RustvelloError::connection_err("no answer")),
             Some((_, Breaks::Panic)) => panic!("{method} of the test"),
         }
@@ -173,6 +186,7 @@ pub(crate) fn stores(one_step: bool) -> Stores {
             entry: one_step.then_some(1),
             is_away: AtomicBool::new(false),
             is_mute: AtomicBool::new(false),
+            gives_many: AtomicBool::new(false),
         }),
         calls,
     }
@@ -338,6 +352,7 @@ forward!(StateBackendQuery for TestState {
     store_workflow_run(workflow: [&WorkflowIdentity]) -> [()];
     set_workflow_data(workflow_id: [&InvocationId], key: [&str], value: [&Payload]) -> [()];
     get_workflow_data(workflow_id: [&InvocationId], key: [&str]) -> [Option<Payload>];
+    list_workflow_data(workflow_id: [&InvocationId], after: [Option<&str>], size: [PageSize]) -> [Page<String, String>];
     set_workflow_data_if(workflow_id: [&InvocationId], guard: [(&str, &Payload)], key: [&str], value: [&Payload]) -> [bool];
     store_app_info(app_id: [&str], info_json: [&str]) -> [()];
     get_app_info(app_id: [&str]) -> [Option<String>];
@@ -385,6 +400,8 @@ pub(crate) struct TestBroker {
     pub(crate) is_away: AtomicBool,
     /// It cannot tell of new work.
     pub(crate) is_mute: AtomicBool,
+    /// One question may be for many runs.
+    pub(crate) gives_many: AtomicBool,
 }
 
 forward!(Broker for TestBroker {
@@ -435,6 +452,28 @@ forward!(Broker for TestBroker {
             delivery.entry = self.entry;
         }
         Ok(next)
+    }
+
+    fn delivers_many(&self) -> bool {
+        self.gives_many.load(Ordering::SeqCst)
+    }
+
+    async fn next_deliveries(
+        &self,
+        language: TaskLanguage,
+        queues: &[String],
+        most: usize,
+    ) -> RustvelloResult<Vec<Delivery>> {
+        self.calls.goes("next_deliveries").await?;
+        let mut found = Vec::new();
+        while found.len() < most {
+            let Some(mut delivery) = self.mem.next_delivery(language, queues).await? else {
+                break;
+            };
+            delivery.entry = self.entry;
+            found.push(delivery);
+        }
+        Ok(found)
     }
 
     fn tells_of_work(&self) -> bool {

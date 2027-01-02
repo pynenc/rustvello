@@ -1,5 +1,6 @@
 //! Shared tests of [`Broker::next_delivery`]: a worker asks once and gets what is next for
-//! it, with all it needs to start.
+//! it, with all it needs to start. And of [`Broker::next_deliveries`], which does that for
+//! several slots of a worker.
 //!
 //! A broker that does not do this must say so ([`Broker::picks_next`]); workers then ask
 //! in the old way, which the broker suites test.
@@ -181,7 +182,76 @@ pub async fn test_next_delivery_only_what_is_due(b: &BackendTriple) {
     assert_eq!(next_id(b, &["default"]).await, None);
 }
 
-/// Tests of [`Broker::next_delivery`].
+/// Many at once are the same runs in the same order as one after the other, each with its
+/// call. A broker may give fewer than asked for, but none only if there are none.
+pub async fn test_next_deliveries_are_the_next_ones_in_order(b: &BackendTriple) {
+    if !picks_next(b.broker.as_ref()).await {
+        return;
+    }
+    let task = &test_task_id("together");
+    let python = &test_foreign_task_id(TaskLanguage::Python, "together");
+    let add = |name: &'static str, priority| queue(b, task, name, priority, None);
+    let report = add("reports", 9.0).await;
+    let plain = add("default", 0.0).await;
+    let high = add("default", 5.0).await;
+    let waited_old = add("reports", 0.0).await;
+    let waited_high = add("default", 1.0).await;
+    let last = add("reports", 0.0).await;
+    let delayed = queue(b, task, "default", 9.0, Some(HOUR)).await;
+    let foreign = queue(b, python, "default", 9.0, None).await;
+    let waited = [
+        waited_old.clone(),
+        waited_high.clone(),
+        delayed,
+        foreign.clone(),
+    ];
+    b.orchestrator
+        .set_waiting_for_many(&InvocationId::new(), &waited)
+        .await
+        .unwrap();
+
+    let queues = ["default".to_owned(), "reports".to_owned()];
+    let ask = async |language, most| {
+        let found = b.broker.next_deliveries(language, &queues, most).await;
+        let found = found.unwrap();
+        assert!(found.len() <= most, "{} of {most}", found.len());
+        found
+    };
+    assert!(ask(TaskLanguage::Rust, 0).await.is_empty());
+    let mut found = Vec::new();
+    loop {
+        let next = ask(TaskLanguage::Rust, 4).await;
+        if next.is_empty() {
+            break;
+        }
+        found.extend(next);
+    }
+    for delivery in &found {
+        let run = delivery.run.as_ref().expect("the run comes with it");
+        assert_eq!(run.invocation.invocation_id, delivery.invocation_id);
+        assert_eq!(run.call, call_of(task));
+    }
+    let ids: Vec<InvocationId> = found
+        .iter()
+        .map(|delivery| delivery.invocation_id.clone())
+        .collect();
+    let first = waited_high.clone();
+    assert_eq!(ids, [waited_high, waited_old, high, plain, report, last]);
+    let others = ask(TaskLanguage::Python, 4).await;
+    assert_eq!(others.len(), 1);
+    assert_eq!(others[0].invocation_id, foreign);
+
+    if b.broker.delivers_many() {
+        // One that no slot takes comes again at once.
+        let entry = found[0].entry.expect("the entry comes with it");
+        b.broker.give_back(&first, entry).await.unwrap();
+        let again = ask(TaskLanguage::Rust, 4).await;
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].invocation_id, first);
+    }
+}
+
+/// Tests of [`Broker::next_delivery`] and [`Broker::next_deliveries`].
 ///
 /// `$setup` yields `(guard, `[`BackendTriple`]`)` with an empty database for each
 /// test, and may use `.await`. With `ignored:` the tests are
@@ -213,6 +283,7 @@ macro_rules! __next_delivery_tests {
             suite_next_delivery_carries_the_run: $crate::next_delivery::test_next_delivery_carries_the_run(&triple),
             suite_next_delivery_prefers_waited_runs: $crate::next_delivery::test_next_delivery_prefers_waited_runs(&triple),
             suite_next_delivery_only_what_is_due: $crate::next_delivery::test_next_delivery_only_what_is_due(&triple),
+            suite_next_deliveries_are_the_next_ones_in_order: $crate::next_delivery::test_next_deliveries_are_the_next_ones_in_order(&triple),
         });
     };
 }

@@ -9,7 +9,8 @@
 //! A store that has its queue at hand picks the next run itself, waited for or not, and
 //! hands out the run with it
 //! ([`Broker::next_delivery`](rustvello_core::broker::Broker::next_delivery)): one call
-//! in place of six.
+//! in place of six. If it can do that for many at once, the slots of this process ask
+//! together: see `fetching.rs`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -166,14 +167,17 @@ impl Orchestrator {
         Ok(Look::OnlyRefused)
     }
 
-    /// The next entry of the queues: in one call if the broker picks it, else one
-    /// queue after the other.
+    /// The next entry of the queues: in one call if the broker picks it, which other slots
+    /// may share, else one queue after the other.
     async fn next_delivery(
         &self,
         config: &AppConfig,
         runner_language: TaskLanguage,
     ) -> RustvelloResult<Option<Delivery>> {
         let broker = &self.backends.broker;
+        if broker.delivers_many() {
+            return self.fetcher.next(broker, runner_language, config).await;
+        }
         let queues = queue_names_for_retrieval(config);
         if broker.picks_next() {
             return broker.next_delivery(runner_language, &queues).await;
@@ -601,10 +605,15 @@ pub(crate) fn served_queues(config: &AppConfig) -> &[String] {
 }
 
 pub(crate) fn queue_names_for_retrieval(config: &AppConfig) -> Vec<String> {
+    in_order(served_queues(config), config.queue_selection_strategy)
+}
+
+/// The queues in the order in which one question takes from them.
+pub(super) fn in_order(served: &[String], strategy: QueueSelectionStrategy) -> Vec<String> {
     use rand::seq::SliceRandom;
 
-    let mut queues = served_queues(config).to_vec();
-    match config.queue_selection_strategy {
+    let mut queues = served.to_vec();
+    match strategy {
         QueueSelectionStrategy::Ordered => {}
         QueueSelectionStrategy::RoundRobin if !queues.is_empty() => {
             let start = NEXT_QUEUE_INDEX.fetch_add(1, Ordering::Relaxed) % queues.len();
