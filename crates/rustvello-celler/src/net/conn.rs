@@ -10,13 +10,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::secret::{nonce, same, Secret};
 use super::server::SILENCE;
+use super::stream::{begin, Ends, Incoming, Outgoing};
 use super::wire::{
     read, send, some, Ask, Challenge, Head, Hello, Proof, Ready, Talk, Tell, Versions, Welcome,
     Who, GREETS, LARGEST, LARGEST_CALL,
@@ -149,7 +149,13 @@ impl Conn {
                 .await
                 .map_err(|error| NoConn::of(address, &error))?;
             let _ = stream.set_nodelay(true);
-            Self::greet(address, stream, secret, who, silence).await
+            let ends = begin(stream, secret).await.map_err(|error| {
+                NoConn::Away(match error.kind() {
+                    ErrorKind::UnexpectedEof => format!("{address} closed the connection"),
+                    _ => format!("no encrypted connection to {address}: {error}"),
+                })
+            })?;
+            Self::greet(address, ends, secret, who, silence).await
         };
         tokio::time::timeout(patience, opened)
             .await
@@ -158,12 +164,11 @@ impl Conn {
 
     async fn greet(
         address: &str,
-        stream: TcpStream,
+        Ends { from, to, bound }: Ends,
         secret: &Secret,
         who: Who,
         silence: Duration,
     ) -> Result<Arc<Self>, NoConn> {
-        let (from, to) = stream.into_split();
         let mut from = BufReader::with_capacity(BUFFER, from);
         let mut to = BufWriter::with_capacity(BUFFER, to);
         let away = |error: RustvelloError| NoConn::Away(format!("{address}: {error}"));
@@ -193,7 +198,7 @@ impl Conn {
             Challenge::Go { protocol, nonce } => (protocol, nonce),
             Challenge::Refused(why) => return Err(refused(why)),
         };
-        let proof = Proof(secret.proof(&[b"client", &mine, &theirs, &said]));
+        let proof = Proof(secret.proof(&[b"client", &mine, &theirs, &said, &bound]));
         send(&mut to, &proof).await.map_err(away)?;
         let (welcome, _) = read::<Welcome>(&mut from, GREETS, silence)
             .await
@@ -205,7 +210,7 @@ impl Conn {
                 store,
                 keeper,
             } => {
-                let right = secret.proof(&[b"keeper", &mine, &theirs, &said]);
+                let right = secret.proof(&[b"keeper", &mine, &theirs, &said, &bound]);
                 if !same(&proof, &right) {
                     return Err(refused("it does not know the secret itself".into()));
                 }
@@ -324,7 +329,7 @@ fn lost(why: &str) -> RustvelloError {
 
 /// Hand every answer to its question.
 async fn answers(
-    mut from: BufReader<OwnedReadHalf>,
+    mut from: BufReader<Incoming>,
     waiting: Arc<Waiting>,
     talk: Talk,
     silence: Duration,
@@ -364,11 +369,13 @@ async fn answers(
 /// The other side has to take some bytes at least this often: what waits for one
 /// that never reads takes memory from all.
 const TAKES: Duration = Duration::from_millis(if cfg!(test) { 1_500 } else { 30_000 });
+/// The last bytes of a connection have so long to leave.
+const GOODBYE: Duration = Duration::from_secs(1);
 
 /// Write what comes, several messages at once when they wait, and a sign of life
 /// when nothing comes.
 pub(crate) async fn write_all<H: Head>(
-    mut to: BufWriter<OwnedWriteHalf>,
+    mut to: BufWriter<Outgoing>,
     mut queue: mpsc::Receiver<Ready>,
     alive: fn() -> H,
     talk: Talk,
@@ -395,8 +402,14 @@ pub(crate) async fn write_all<H: Head>(
         }
         RustvelloResult::Ok(())
     };
-    tokio::select! {
-        _ = work => {}
-        () = gone.cancelled() => {}
+    let is_well = tokio::select! {
+        done = work => done.is_ok(),
+        () = gone.cancelled() => true,
+    };
+    // Before the goodbye: nobody waits for that.
+    gone.cancel();
+    if is_well {
+        // TLS has a last message of its own. What still waits here gets lost.
+        let _ = tokio::time::timeout(GOODBYE, to.into_inner().shutdown()).await;
     }
 }

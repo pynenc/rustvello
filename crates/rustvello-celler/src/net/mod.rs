@@ -1,9 +1,11 @@
 //! The network: how clients reach a keeper, and keepers each other.
 //!
-//! One port for everything. Both sides prove that they know the shared secret;
-//! nothing is encrypted: put it into a private network.
+//! One port for everything. Both sides prove that they know the shared secret, and with a
+//! secret all that they say is encrypted. Without one a keeper only listens on its own
+//! machine, and there it talks in clear.
 //!
 //! - `wire`: messages and their form;
+//! - `stream`: the bytes below them, encrypted or in clear;
 //! - `secret`: the proof;
 //! - `errors`: errors that keep their meaning;
 //! - `conn`: a connection from the side that opened it;
@@ -22,6 +24,7 @@ mod looks;
 mod room;
 pub(crate) mod secret;
 pub(crate) mod server;
+mod stream;
 #[cfg(test)]
 mod tests;
 mod ways;

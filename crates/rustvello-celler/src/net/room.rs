@@ -23,6 +23,7 @@ const WARN: Duration = Duration::from_secs(10);
 pub(super) enum Why {
     /// There were as many clients as this process can have.
     Full,
+    /// It had another secret, or none.
     Secret,
     /// There is no version that both sides know.
     Version,

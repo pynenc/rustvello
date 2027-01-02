@@ -2,6 +2,7 @@
 
 mod crowd;
 mod handed;
+mod tls;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -258,9 +259,12 @@ async fn without_the_secret_nobody_gets_in() {
     let served = served().await;
     let address = served.keeper.address();
     let begin = Instant::now();
-    for url in [
-        format!("celler://{address}"),
-        format!("celler://open%20sesame@{address}"),
+    for (url, why) in [
+        (format!("celler://{address}"), "you gave none"),
+        (
+            format!("celler://open%20sesame@{address}"),
+            "the secret is not",
+        ),
     ] {
         let Err(error) = open(&url, "app", OpenOptions::default()).await else {
             panic!("{url} was let in");
@@ -269,7 +273,7 @@ async fn without_the_secret_nobody_gets_in() {
             matches!(error, RustvelloError::Configuration { .. }),
             "{error}"
         );
-        assert!(error.to_string().contains("the secret is not"), "{error}");
+        assert!(error.to_string().contains(why), "{error}");
         assert!(!error.to_string().contains("sesame"), "{error}");
     }
     assert!(

@@ -13,6 +13,7 @@ use crate::memory::MemoryStore;
 use crate::net::conn::NoConn;
 use crate::net::secret::nonce;
 use crate::net::server::{listen, Clients, Place, Served as Serves, Server, Turn};
+use crate::net::stream::{begin, Ends};
 use crate::net::wire::{read, send, Challenge, Hello, GREETS};
 use crate::net::{refused_connections, AdminAsk, Client};
 
@@ -42,15 +43,19 @@ impl Serves for InMemory {
     }
 }
 
-struct Crowded {
-    address: String,
+pub(super) struct Crowded {
+    pub address: String,
     clients: Clients,
     _gone: DropGuard,
 }
 
 /// A keeper that takes so many connections, those that still greet among them.
 async fn with_room(connections: usize) -> Crowded {
-    let secret = Secret::new(SECRET);
+    with_secret(SECRET, connections).await
+}
+
+pub(super) async fn with_secret(secret: &str, connections: usize) -> Crowded {
+    let secret = Secret::new(secret);
     let listener = listen("127.0.0.1:0", &secret).await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let clients: Clients = Arc::new(watch::Sender::new(0));
@@ -92,7 +97,7 @@ impl Crowded {
     }
 }
 
-fn refused(why: &str) -> u64 {
+pub(super) fn refused(why: &str) -> u64 {
     let counts = refused_connections();
     counts.into_iter().find(|(name, _)| *name == why).unwrap().1
 }
@@ -170,7 +175,10 @@ async fn a_program_of_another_time_hears_what_to_update() {
     let crowded = with_room(8).await;
     let before = refused("version");
     let stream = TcpStream::connect(&crowded.address).await.unwrap();
-    let (mut from, mut to) = stream.into_split();
+    let ends = begin(stream, &Secret::new(SECRET)).await.unwrap();
+    let Ends {
+        mut from, mut to, ..
+    } = ends;
     let hello = Hello {
         newest: 99,
         oldest: 98,

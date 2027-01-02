@@ -6,11 +6,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::invocation::SavedOn;
 use rustvello_proto::identifiers::{InvocationId, TaskLanguage};
 use serde::{Deserialize, Serialize};
 
 use crate::body::Files;
-use crate::call::{Call, Job, Local};
+use crate::call::{Call, Job, Kind, Local};
 use crate::calls::status::{takes_back, NotStarted};
 use crate::keeper::FolderStore;
 use crate::net::{Place, Secret};
@@ -65,6 +66,15 @@ pub trait Door: Send + Sync {
     }
 }
 
+/// The answer to a call, as it came from another process.
+#[derive(Debug)]
+pub struct Heard {
+    /// See [`crate::call::to_wire`].
+    pub answer: Vec<u8>,
+    /// See [`Job::on_memory`].
+    pub on_memory: bool,
+}
+
 /// The way of a client in another process.
 #[async_trait]
 pub trait Remote: Send + Sync {
@@ -76,7 +86,12 @@ pub trait Remote: Send + Sync {
         name: &'static str,
         writes: bool,
         call: Vec<u8>,
-    ) -> RustvelloResult<Vec<u8>>;
+    ) -> RustvelloResult<Heard>;
+
+    /// A submit got its answer, and this is what it said ([`Job::on_memory`]).
+    fn submitted(&self, on_memory: bool) {
+        let _ = on_memory;
+    }
 
     fn store_id(&self) -> Arc<str>;
     fn work_seen(&self) -> u64;
@@ -167,15 +182,37 @@ impl Link {
     }
 
     pub(crate) async fn call<C: Call>(&self, call: C) -> RustvelloResult<C::Answer> {
-        self.send(Some(Arc::clone(&self.app)), call).await
+        let (answer, _) = self.send(Some(Arc::clone(&self.app)), call).await?;
+        Ok(answer)
     }
 
     /// A call about the store itself, not one app.
     pub(crate) async fn store_call<C: Call>(&self, call: C) -> RustvelloResult<C::Answer> {
-        self.send(None, call).await
+        let (answer, _) = self.send(None, call).await?;
+        Ok(answer)
     }
 
-    async fn send<C: Call>(&self, app: Option<Arc<str>>, call: C) -> RustvelloResult<C::Answer> {
+    /// A call that is a [`Kind::Submit`], and what its answer stands on: see
+    /// [`Job::on_memory`]. `None`: this store has no disk, so it can say nothing of one.
+    pub(crate) async fn submit<C: Call>(
+        &self,
+        call: C,
+    ) -> RustvelloResult<(C::Answer, Option<SavedOn>)> {
+        let (answer, on_memory) = self.send(Some(Arc::clone(&self.app)), call).await?;
+        let saved_on = if on_memory {
+            SavedOn::Memory
+        } else {
+            SavedOn::Disk
+        };
+        Ok((answer, (!self.is_memory()).then_some(saved_on)))
+    }
+
+    /// The answer, and for a submit whether it stands on memory.
+    async fn send<C: Call>(
+        &self,
+        app: Option<Arc<str>>,
+        call: C,
+    ) -> RustvelloResult<(C::Answer, bool)> {
         match &self.to {
             To::Here(door) => {
                 let back = takes_back(&call);
@@ -188,13 +225,17 @@ impl Link {
                 let reply = reply.map_err(|_| {
                     RustvelloError::connection_err("the store has stopped".to_owned())
                 })??;
-                reply.resolve(&*door.files())
+                let (reply, on_memory) = reply.ground();
+                Ok((reply.resolve(&*door.files())?, on_memory))
             }
             To::There(remote) => {
-                let writes = C::KIND != crate::call::Kind::Read;
+                let writes = C::KIND != Kind::Read;
                 let bytes = crate::call::to_wire(&call)?;
-                let answer = remote.call(app.as_deref(), C::NAME, writes, bytes).await?;
-                crate::call::from_wire(&answer)
+                let heard = remote.call(app.as_deref(), C::NAME, writes, bytes).await?;
+                if C::KIND == Kind::Submit {
+                    remote.submitted(heard.on_memory);
+                }
+                Ok((crate::call::from_wire(&heard.answer)?, heard.on_memory))
             }
         }
     }

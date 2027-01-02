@@ -25,7 +25,7 @@ use crate::call::{from_wire, to_wire, RequestId};
 use crate::calls::status::{is_start, not_started, AnyStart};
 use crate::keeper::clock::steady;
 use crate::keeper::hex;
-use crate::link::{Remote, Wants};
+use crate::link::{Heard, Remote, Wants};
 
 /// A client of keepers. All fields have a usual value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +76,8 @@ const LARGE: usize = 1 << 20;
 const REPEATED: Duration = Duration::from_secs(1_800);
 /// The pauses between two tries to say that a run was not started.
 const NOT_STARTED: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+/// The log says at most this often that answers stand on memory.
+const SAID_AGAIN: Duration = Duration::from_secs(60);
 
 /// One store, reached over the network.
 pub struct Client {
@@ -87,8 +89,33 @@ pub struct Client {
     /// Which copy gets the next read.
     turn: AtomicUsize,
     chance: Chance,
+    footing: Mutex<Footing>,
     /// For the work that goes on after a call.
     me: std::sync::Weak<Self>,
+}
+
+/// What the log of this process said last about the answers to its submits.
+#[derive(Default)]
+struct Footing {
+    on_memory: bool,
+    /// Not before this time it says "on memory" again.
+    again: Option<Instant>,
+}
+
+impl Footing {
+    /// Whether this answer is worth a line: the first one of its kind, and not for each
+    /// turn of a disk that comes and goes.
+    fn is_news(&mut self, on_memory: bool, now: Instant) -> bool {
+        let too_soon = on_memory && self.again.is_some_and(|again| now < again);
+        if on_memory == self.on_memory || too_soon {
+            return false;
+        }
+        self.on_memory = on_memory;
+        if on_memory {
+            self.again = Some(now + SAID_AGAIN);
+        }
+        true
+    }
 }
 
 /// Numbers the changing requests, so that the store knows a repeat, and knows
@@ -283,6 +310,7 @@ impl Client {
             work: AtomicU64::new(0),
             turn: AtomicUsize::new(0),
             chance: Chance::new(requests.client),
+            footing: Mutex::default(),
             requests,
             me: std::sync::Weak::new(),
         };
@@ -404,7 +432,7 @@ impl Client {
         address: String,
         question: impl FnOnce(u64) -> Ask,
         body: Bytes,
-    ) -> Tried<Vec<u8>> {
+    ) -> Tried<Heard> {
         let conn = match self.ways.conn(&address, body.len() > LARGE).await {
             Ok(conn) => conn,
             Err(why) => return why.into(),
@@ -417,7 +445,15 @@ impl Client {
         };
         match question.next().await {
             None => gone(&address),
-            Some((tell, body)) => told(tell, &body).unwrap_or_else(|| Tried::Answer(body.to_vec())),
+            Some((tell, body)) => {
+                let on_memory = matches!(tell, Tell::Answer { memory: true, .. });
+                told(tell, &body).unwrap_or_else(|| {
+                    Tried::Answer(Heard {
+                        answer: body.to_vec(),
+                        on_memory,
+                    })
+                })
+            }
         }
     }
 
@@ -508,7 +544,7 @@ impl Client {
         name: &str,
         request: Option<RequestId>,
         call: Bytes,
-    ) -> RustvelloResult<Vec<u8>> {
+    ) -> RustvelloResult<Heard> {
         let copy = request.is_none() && self.settings.read_copies;
         let first = steady();
         self.repeat(deadline, copy, name, |address| {
@@ -540,7 +576,7 @@ impl Client {
         name: &'static str,
         request: OpenRequest<'_>,
         call: Bytes,
-    ) -> RustvelloResult<Vec<u8>> {
+    ) -> RustvelloResult<Heard> {
         let id = request.id;
         let unsure = Unsure {
             me: std::sync::Weak::clone(&self.me),
@@ -671,7 +707,7 @@ impl Remote for Client {
         name: &'static str,
         writes: bool,
         call: Vec<u8>,
-    ) -> RustvelloResult<Vec<u8>> {
+    ) -> RustvelloResult<Heard> {
         let (began, call) = (Instant::now(), Bytes::from(call));
         let answer = if is_start(name) {
             self.start(app, name, self.requests.open(), call).await
@@ -683,6 +719,22 @@ impl Remote for Client {
         };
         tracing::trace!(name, micros = began.elapsed().as_micros(), "a call");
         answer
+    }
+
+    fn submitted(&self, on_memory: bool) {
+        let mut footing = self.footing.lock().unwrap_or_else(PoisonError::into_inner);
+        if !footing.is_news(on_memory, Instant::now()) {
+            return;
+        }
+        drop(footing);
+        if on_memory {
+            tracing::warn!(
+                "the store takes submits while the disk of a keeper is slow or away: they stand \
+                 on the memory of its machine. `rustvello celler status` says which one"
+            );
+        } else {
+            tracing::info!("submits stand on the disks of the store again");
+        }
     }
 
     fn store_id(&self) -> Arc<str> {
@@ -752,6 +804,26 @@ impl Remote for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_says_once_a_minute_at_most_that_submits_stand_on_memory() {
+        let (mut footing, begin) = (Footing::default(), Instant::now());
+        let steps = [
+            (0, false, false),
+            (1, true, true),
+            (2, true, false),
+            (3, false, true),
+            (4, false, false),
+            // It comes and goes.
+            (5, true, false),
+            (6, false, false),
+            (61, true, true),
+        ];
+        for (second, on_memory, is_news) in steps {
+            let now = begin + Duration::from_secs(second);
+            assert_eq!(footing.is_news(on_memory, now), is_news, "second {second}");
+        }
+    }
 
     /// Fails if a laptop that slept sends a change again that the store has forgotten: it
     /// would be made twice.

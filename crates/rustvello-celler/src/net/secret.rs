@@ -1,4 +1,6 @@
-//! The shared secret: each side proves that it knows it, and nobody sends it.
+//! The shared secret: each side proves that it knows it, and nobody sends it. Whoever
+//! knows it can read and change everything. Somebody in the middle sees one proof, and can
+//! try a list of short secrets on it: only a long random one is safe from that.
 
 use sha2::{Digest, Sha256};
 
@@ -35,8 +37,8 @@ impl Secret {
         self.0.is_empty()
     }
 
-    /// The proof of one side: over both random numbers, its part in the talk and
-    /// who it says it is.
+    /// The proof of one side: over both random numbers, its part in the talk, who it
+    /// says it is, and what only the two ends of this connection know.
     pub(crate) fn proof(&self, parts: &[&[u8]]) -> [u8; 32] {
         let mut message = Vec::new();
         for part in parts {

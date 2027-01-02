@@ -15,7 +15,6 @@ use rustvello_core::error::{RustvelloError, RustvelloResult};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{BufReader, BufWriter};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -26,9 +25,10 @@ use super::handed::{Hand, Handed};
 pub(crate) use super::room::Clients;
 use super::room::{Present, Strangers, Why, REFUSED, STRANGERS};
 use super::secret::{nonce, same, Secret};
+use super::stream::{accept, is_tls, Ends, Incoming, Outgoing};
 use super::wire::{
-    read, send, Ask, Challenge, Hello, Proof, Ready, Talk, Tell, Versions, Welcome, Who, WireKind,
-    GREETS, LARGEST, LARGEST_CALL, LONGEST_WAIT, PIECE,
+    read, send, some, Ask, Challenge, Hello, Proof, Ready, Talk, Tell, Versions, Welcome, Who,
+    WireKind, GREETS, LARGEST, LARGEST_CALL, LONGEST_WAIT, PIECE,
 };
 use super::{AdminAsk, FileInfo, FolderInfo};
 use crate::call::{from_wire, to_wire, Entry, Kind, Local, Reply, RequestId};
@@ -249,11 +249,8 @@ impl Server {
         gone: CancellationToken,
     ) {
         let _ = stream.set_nodelay(true);
-        let (from, to) = stream.into_split();
-        let mut from = BufReader::with_capacity(BUFFER, from);
-        let mut to = BufWriter::with_capacity(BUFFER, to);
         let greeted = tokio::select! {
-            greeted = tokio::time::timeout(PATIENCE, self.greet(&mut from, &mut to)) => greeted,
+            greeted = tokio::time::timeout(PATIENCE, self.greet(stream)) => greeted,
             () = gone.cancelled() => Ok(Ok(None)),
         };
         self.strangers.is_known(stranger);
@@ -261,6 +258,8 @@ impl Server {
             return;
         };
         let Greeted {
+            from,
+            to,
             who,
             keeper,
             protocol,
@@ -298,14 +297,27 @@ impl Server {
     }
 
     /// `None`: refused, and the other side was told why.
-    async fn greet(
-        &self,
-        from: &mut BufReader<OwnedReadHalf>,
-        to: &mut BufWriter<OwnedWriteHalf>,
-    ) -> RustvelloResult<Option<Greeted>> {
-        let Some((hello, _)) = read::<Hello>(from, GREETS, PATIENCE).await? else {
+    async fn greet(&self, stream: TcpStream) -> RustvelloResult<Option<Greeted>> {
+        let is_tls = some(PATIENCE, is_tls(&stream)).await?;
+        let Ends { from, to, bound } = if is_tls {
+            some(PATIENCE, accept(stream)).await?
+        } else {
+            Ends::clear(stream)
+        };
+        let mut from = BufReader::with_capacity(BUFFER, from);
+        let mut to = BufWriter::with_capacity(BUFFER, to);
+        let Some((hello, _)) = read::<Hello>(&mut from, GREETS, PATIENCE).await? else {
             return Ok(None);
         };
+        // Whoever has a secret begins with TLS. The other way round the proof fails below.
+        if !is_tls && !self.secret.is_none() {
+            if REFUSED.count(Why::Secret) {
+                tracing::warn!("a connection without a secret was refused");
+            }
+            let why = "this store has a secret, and you gave none".to_owned();
+            send(&mut to, &Challenge::Refused(why)).await?;
+            return Ok(None);
+        }
         let theirs = Versions {
             oldest: hello.oldest,
             newest: hello.newest,
@@ -317,7 +329,7 @@ impl Server {
                     // The other side may be a keeper that nobody looks at.
                     tracing::warn!(who = ?hello.who, "a connection was refused: {why}");
                 }
-                send(to, &Challenge::Refused(why)).await?;
+                send(&mut to, &Challenge::Refused(why)).await?;
                 return Ok(None);
             }
         };
@@ -326,18 +338,21 @@ impl Server {
             protocol,
             nonce: mine,
         };
-        send(to, &go).await?;
-        let Some((Proof(proof), _)) = read::<Proof>(from, GREETS, PATIENCE).await? else {
+        send(&mut to, &go).await?;
+        let Some((Proof(proof), _)) = read::<Proof>(&mut from, GREETS, PATIENCE).await? else {
             return Ok(None);
         };
         let who = crate::row::encode(&hello.who);
-        let right = self.secret.proof(&[b"client", &hello.nonce, &mine, &who]);
-        if !same(&proof, &right) {
+        let proves = |side: &[u8]| {
+            self.secret
+                .proof(&[side, &hello.nonce, &mine, &who, &bound])
+        };
+        if !same(&proof, &proves(b"client")) {
             if REFUSED.count(Why::Secret) {
                 tracing::warn!("a connection with a wrong secret was refused");
             }
             let why = "the secret is not the one of this store".to_owned();
-            send(to, &Welcome::Refused(why)).await?;
+            send(&mut to, &Welcome::Refused(why)).await?;
             return Ok(None);
         }
         // Other keepers always get in: they bring the copies and the votes.
@@ -352,7 +367,7 @@ impl Server {
                              this process (ulimit -n), or use fewer worker processes"
                         );
                     }
-                    send(to, &Welcome::Full(why)).await?;
+                    send(&mut to, &Welcome::Full(why)).await?;
                     return Ok(None);
                 }
                 present
@@ -361,12 +376,14 @@ impl Server {
         };
         let keeper = self.served.keeper();
         let welcome = Welcome::Ready {
-            proof: self.secret.proof(&[b"keeper", &hello.nonce, &mine, &who]),
+            proof: proves(b"keeper"),
             store: self.served.store(),
             keeper,
         };
-        send(to, &welcome).await?;
+        send(&mut to, &welcome).await?;
         Ok(Some(Greeted {
+            from,
+            to,
             who: hello.who,
             keeper,
             protocol,
@@ -377,6 +394,8 @@ impl Server {
 
 /// A connection that got in.
 struct Greeted {
+    from: BufReader<Incoming>,
+    to: BufWriter<Outgoing>,
     who: Who,
     /// The id that it was told.
     keeper: KeeperId,
@@ -424,8 +443,7 @@ impl Out {
     async fn done<T: Serialize>(&self, no: u64, done: RustvelloResult<T>) {
         match done.and_then(|answer| to_wire(&answer)) {
             Ok(answer) => {
-                let tell = Tell::Answer { no, age_ms: None };
-                self.tell(tell, Bytes::from(answer)).await;
+                self.tell(answer_to(no), Bytes::from(answer)).await;
             }
             Err(error) => self.failed(no, &error).await,
         }
@@ -438,6 +456,15 @@ impl Out {
             Turn::Here { .. } => return,
         };
         self.tell(tell, Bytes::new()).await;
+    }
+}
+
+/// The answer to a question that is no call.
+fn answer_to(no: u64) -> Tell {
+    Tell::Answer {
+        no,
+        age_ms: None,
+        memory: false,
     }
 }
 
@@ -509,7 +536,7 @@ impl Drop for Session {
 }
 
 impl Session {
-    async fn run(mut self, mut from: BufReader<OwnedReadHalf>) {
+    async fn run(mut self, mut from: BufReader<Incoming>) {
         let most = match &self.who {
             Who::Client => LARGEST_CALL,
             Who::Keeper { id, address, reads } => {
@@ -654,7 +681,7 @@ impl Session {
                         Some(seat) => seat.answer(body).await,
                         None => no_seat(),
                     };
-                    out.tell(Tell::Answer { no, age_ms: None }, said).await;
+                    out.tell(answer_to(no), said).await;
                 });
             }
             Ask::Say => {
@@ -743,13 +770,20 @@ impl Session {
         let server = Arc::clone(&self.server);
         self.spawn(async move {
             let _held = (open, memory);
-            let answer = match answer.await {
-                Err(_) => Err(ask_again("the store has stopped")),
-                Ok(Err(error)) => Err(error),
-                Ok(Ok(Reply::Now(answer))) => Ok(answer),
-                Ok(Ok(Reply::Ready(encode))) => encode(),
+            let (reply, on_memory) = match answer.await {
+                Err(_) => (Err(ask_again("the store has stopped")), false),
+                Ok(Err(error)) => (Err(error), false),
+                Ok(Ok(reply)) => {
+                    let (reply, on_memory) = reply.ground();
+                    (Ok(reply), on_memory)
+                }
+            };
+            let answer = match reply {
+                Err(error) => Err(error),
+                Ok(Reply::Now(answer)) => Ok(answer),
+                Ok(Reply::Ready(encode)) => encode(),
                 // It reads files: a slow disk must not hold up the network.
-                Ok(Ok(later)) => {
+                Ok(later) => {
                     let read = blocking(move || later.resolve(&*door.files())).await;
                     read.and_then(|answer| answer)
                 }
@@ -759,7 +793,11 @@ impl Session {
                     // It may have waited at the gate.
                     let waited = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let age_ms = age_ms.map(|age| age.saturating_add(waited));
-                    let tell = Tell::Answer { no, age_ms };
+                    let tell = Tell::Answer {
+                        no,
+                        age_ms,
+                        memory: on_memory,
+                    };
                     out.tell(tell, Bytes::from(answer)).await;
                 }
                 Err(error) if is_bad_read(&error) => {

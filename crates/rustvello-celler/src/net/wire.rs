@@ -246,10 +246,12 @@ pub(crate) enum Ask {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum Tell {
     Pong,
-    /// The body is the answer of the call. A copy says how old its state may be.
+    /// The body is the answer of the call. A copy says how old its state may be. Only
+    /// the answer to a submit says `memory`: see [`crate::call::Job::on_memory`].
     Answer {
         no: u64,
         age_ms: Option<u64>,
+        memory: bool,
     },
     /// The body is a [`super::errors::WireError`].
     Failed {
@@ -649,13 +651,21 @@ mod tests {
         ]);
         check(&[
             (Tell::Pong, "00"),
-            (Tell::Answer { no, age_ms: None }, "01 07 00"),
+            (
+                Tell::Answer {
+                    no,
+                    age_ms: None,
+                    memory: false,
+                },
+                "01 07 00 00",
+            ),
             (
                 Tell::Answer {
                     no,
                     age_ms: Some(1),
+                    memory: true,
                 },
-                "01 07 01 01",
+                "01 07 01 01 01",
             ),
             (Tell::Failed { no }, "02 07"),
             (Tell::Again { no, why: text() }, "03 07 02 6162"),
