@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from rustvello import App, ConfigurationError
+from rustvello import App, ConfigurationError, InvocationId
 
 
 def _app(folder, **arguments):
@@ -26,6 +26,37 @@ def test_a_worker_with_threads_runs_a_task(tmp_path, url):
         assert add(1, 2).result(timeout=20) == 3
     finally:
         app.stop()
+
+
+def _submit_in_every_way(app):
+    @app.task
+    def total(x: int, y: int) -> int:
+        return x + y
+
+    one = total(1, 2)
+    return [
+        one,
+        total.submit_with_id(InvocationId(), x=1, y=2),
+        *total.submit_many([{"x": 1, "y": 2}, {"x": 3, "y": 4}]),
+    ], one.then(total, y=1)
+
+
+def test_a_run_says_what_it_was_saved_on(tmp_path):
+    # Without a refuge a slow moment of this machine is not "memory".
+    app, _ = _app(tmp_path / "tasks.celler", celler_settings={"refuge": False})
+    runs, step = _submit_in_every_way(app)
+    assert [run.saved_on for run in runs] == ["disk"] * 4
+    assert step.saved_on is None  # no submit
+    with pytest.raises(AttributeError):
+        runs[0].saved_on = "memory"
+
+
+def test_other_stores_do_not_say_what_a_run_was_saved_on(tmp_path):
+    sqlite = App(app_id="saved", backend="sqlite", db_path=str(tmp_path / "tasks.db"))
+    in_memory, _ = _app("memory:")
+    for app in (sqlite, in_memory):
+        runs, step = _submit_in_every_way(app)
+        assert [run.saved_on for run in [*runs, step]] == [None] * 5
 
 
 def test_submissions_and_finishes_are_one_step(tmp_path):

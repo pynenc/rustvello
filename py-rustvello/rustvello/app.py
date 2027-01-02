@@ -69,7 +69,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from contextlib import contextmanager, suppress
 from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeVar
 
 from rustvello.backends import create_backends as _create_backends
 from rustvello.mock import _NOT_GIVEN, FinishedRun, TaskMock
@@ -609,6 +609,22 @@ class Invocation:
         if self._finished is not None:
             return self._finished.status
         return self._app._engine.get_status(self._invocation_id)
+
+    @property
+    def saved_on(self) -> Literal["disk", "memory"] | None:
+        """What the store had this run on when it answered: ``"disk"``, ``"memory"`` or ``None``.
+
+        Celler goes on while a disk is slow or away, and says ``"memory"`` then: the run
+        outlives a crash of the process, not the loss of the machine. It does not change
+        later on this object; ``rustvello celler status`` and the store page of the monitor
+        say what is true now.
+
+        ``None``: the backend does not tell, or this object does not come from a submit, as
+        a step of :meth:`then`.
+        """
+        if self._finished is not None:
+            return None  # dev mode: no store has it
+        return self._invocation_id.saved_on
 
     def then(self, *steps: "Step", into: str | None = None, **arguments: Any) -> "Invocation":
         """Run a task with the result of this run, once it has succeeded. No worker waits.

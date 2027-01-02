@@ -39,6 +39,8 @@ pub enum Reply<A> {
     /// Only for reads and [`Call::soft`] calls: the answer of a change is stored for
     /// a repeat.
     Later(Later<A>),
+    /// This one, and it stands on memory: see [`Job::on_memory`].
+    OnMemory(Box<Self>),
 }
 
 impl<A> From<A> for Reply<A> {
@@ -57,6 +59,15 @@ impl<A> Reply<A> {
             Self::Now(answer) => Ok(answer),
             Self::Ready(rest) => rest(),
             Self::Later(rest) => rest(files),
+            Self::OnMemory(reply) => reply.resolve(files),
+        }
+    }
+
+    /// The answer, and whether it stands on memory.
+    pub fn ground(self) -> (Self, bool) {
+        match self {
+            Self::OnMemory(reply) => (*reply, true),
+            reply => (reply, false),
         }
     }
 }
@@ -269,6 +280,9 @@ pub trait Job: Send {
     fn error(&self) -> Option<&RustvelloError> {
         None
     }
+    /// Said of a submit right before [`Self::finish`]: a place that has to have it has it
+    /// in memory only. Who submitted hears that.
+    fn on_memory(&mut self) {}
     /// The door is open: the answer leaves. When nobody hears it: what has to be done
     /// then ([`Tx::if_unheard`]).
     fn finish(self: Box<Self>) -> Option<Box<dyn Job>>;
@@ -316,6 +330,12 @@ impl<A> Answer<A> {
 
     fn error(&self) -> Option<&RustvelloError> {
         self.reply.as_ref().and_then(|reply| reply.as_ref().err())
+    }
+
+    /// See [`Job::on_memory`].
+    fn on_memory(&mut self) {
+        let reply = self.reply.take();
+        self.reply = reply.map(|reply| reply.map(|answer| Reply::OnMemory(Box::new(answer))));
     }
 
     /// See [`Job::finish`].
@@ -426,6 +446,9 @@ impl<C: Call> Job for Local<C> {
     fn error(&self) -> Option<&RustvelloError> {
         self.answer.error()
     }
+    fn on_memory(&mut self) {
+        self.answer.on_memory();
+    }
     fn finish(self: Box<Self>) -> Option<Box<dyn Job>> {
         self.answer.leave(C::NAME, self.app)
     }
@@ -514,6 +537,9 @@ impl<C: Call> Job for Wire<C> {
     fn error(&self) -> Option<&RustvelloError> {
         self.answer.error()
     }
+    fn on_memory(&mut self) {
+        self.answer.on_memory();
+    }
     fn finish(self: Box<Self>) -> Option<Box<dyn Job>> {
         self.answer.leave(C::NAME, self.app)
     }
@@ -551,6 +577,8 @@ pub struct Entry {
     pub name: &'static str,
     pub kind: Kind,
     start: StartFn,
+    #[cfg(test)]
+    pub(crate) shapes: crate::calls::shapes::OfCall,
 }
 
 type StartFn = fn(
@@ -569,6 +597,8 @@ impl Entry {
             name: C::NAME,
             kind: C::KIND,
             start: start::<C>,
+            #[cfg(test)]
+            shapes: crate::calls::shapes::of_call::<C>,
         }
     }
 

@@ -50,7 +50,7 @@ impl PyRustvello {
                 .block_on(app.create_join(runs, specs, as_list, policy))
                 .map_err(to_py_err)
         })?;
-        Ok(PyInvocationId { inner: last })
+        Ok(last.into())
     }
 
     /// Complete open joins whose members are all final; returns how many

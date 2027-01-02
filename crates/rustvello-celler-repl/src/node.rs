@@ -1163,6 +1163,23 @@ impl Node {
         self.ground
     }
 
+    /// Whether one of the other places that every frame needs stands on memory, by its
+    /// last word. What such a place has confirmed is not on all disks. One that started
+    /// again may have lost what it had in memory: that counts until the record says what
+    /// it stands on now.
+    pub fn others_on_memory(&self) -> bool {
+        // As in `accept`: one that is on its way to the list has to confirm too.
+        let coming = self.adding().map(|place| place.id);
+        let others = self.reign.iter().flat_map(|reign| &reign.others);
+        others
+            .filter(|(id, other)| other.listed || coming == Some(**id))
+            .any(|(_, other)| {
+                let (now, mark) = (&other.ground, &other.place.ground);
+                let started_again = now.life != mark.life && (mark.memory || mark.lost);
+                now.memory || now.lost || started_again
+            })
+    }
+
     /// Whether a newer epoch in [`Output::Facts`] may be noted in memory only: the
     /// record tells a process that comes back without it that it was there.
     pub fn epoch_may_be_in_memory(&self) -> bool {

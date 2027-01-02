@@ -1,9 +1,10 @@
 //! Where answers wait until the frame they could have seen is accepted (rule 11).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use rustvello_celler_log::refuge::Refuge;
 use rustvello_celler_log::LogError;
 use rustvello_core::error::{InfraErrorKind, RustvelloError};
 
@@ -62,6 +63,10 @@ pub(crate) struct Gate {
     answered: AtomicU64,
     /// How long they waited here.
     pub accept: Stage,
+    /// Where the log of this keeper goes on while its disk is away.
+    refuge: Option<Arc<Refuge>>,
+    /// See [`Gate::others_on_memory`].
+    others: AtomicBool,
     now: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -73,8 +78,15 @@ impl Gate {
             until: AtomicU64::new(u64::MAX),
             answered: AtomicU64::new(0),
             accept: Stage::default(),
+            refuge: None,
+            others: AtomicBool::new(false),
             now,
         }
+    }
+
+    /// For a folder whose disk has this refuge.
+    pub fn with_refuge(self, refuge: Option<Arc<Refuge>>) -> Self {
+        Self { refuge, ..self }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -170,6 +182,22 @@ impl Gate {
         self.answered.load(Ordering::Relaxed)
     }
 
+    /// Whether one of the other places that confirm every frame stands on memory. Told
+    /// before [`Self::accepted`] of a frame that such a place has confirmed.
+    pub fn others_on_memory(&self, some: bool) {
+        self.others.store(some, Ordering::Release);
+    }
+
+    /// What the answers that leave now stand on. The rule: on memory, if any place whose
+    /// confirmation a frame needs has the end of its log in memory only, this keeper or
+    /// another one, and also when the frame is on the disks of all the others. Else on
+    /// disk, and that is never wrong: a place that stands on its disk has everything
+    /// there that it ever confirmed, also what it had in memory at first.
+    fn is_on_memory(&self) -> bool {
+        let here = self.refuge.as_ref();
+        here.is_some_and(|refuge| refuge.stands() != 0) || self.others.load(Ordering::Acquire)
+    }
+
     /// Calls for the state thread, because nobody heard an answer.
     pub fn unheard(&self) -> Vec<Box<dyn Job>> {
         std::mem::take(&mut self.lock().unheard)
@@ -179,6 +207,9 @@ impl Gate {
         let mut leave = Vec::new();
         let mut late = Vec::new();
         let mut ready = Ready::default();
+        // The lock is held, so the frames that are accepted now count in it. And before the
+        // look at the time: who gives up the role says so first, and then forgets the others.
+        let on_memory = self.is_on_memory();
         // A process that was frozen looks at the clock before it answers.
         let now = (self.now)();
         if !inner.hold && now < self.until.load(Ordering::Acquire) {
@@ -217,8 +248,11 @@ impl Gate {
         self.answered
             .fetch_add(leave.len() as u64, Ordering::Relaxed);
         let mut unheard = Vec::new();
-        for Decided { job, at } in leave {
+        for Decided { mut job, at } in leave {
             self.accept.took(now.saturating_sub(at));
+            if on_memory && job.kind() == Kind::Submit {
+                job.on_memory();
+            }
             unheard.extend(job.finish());
         }
         if !unheard.is_empty() {
@@ -302,8 +336,6 @@ pub(crate) fn fail(jobs: impl IntoIterator<Item = Box<dyn Job>>, why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::tx::Tx;
 
@@ -315,6 +347,7 @@ mod tests {
         kind: Kind,
         again: bool,
         left: Left,
+        on_memory: Arc<Mutex<Vec<&'static str>>>,
         /// Nobody hears its answer: this is done then.
         unheard: Option<Box<dyn Job>>,
     }
@@ -335,6 +368,9 @@ mod tests {
         fn fail(&mut self, error: RustvelloError) {
             self.again = is_ask_again(&error);
         }
+        fn on_memory(&mut self) {
+            self.on_memory.lock().unwrap().push(self.name);
+        }
         fn finish(self: Box<Self>) -> Option<Box<dyn Job>> {
             self.left.lock().unwrap().push((self.name, self.again));
             self.unheard
@@ -347,6 +383,8 @@ mod tests {
         clock: Arc<AtomicU64>,
         generation: u64,
         left: Left,
+        /// The answers that said that they stand on memory.
+        on_memory: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl Bench {
@@ -359,6 +397,7 @@ mod tests {
                 gate,
                 clock,
                 left: Left::default(),
+                on_memory: Arc::default(),
             }
         }
 
@@ -368,6 +407,7 @@ mod tests {
                 kind,
                 again: false,
                 left: Arc::clone(&self.left),
+                on_memory: Arc::clone(&self.on_memory),
                 unheard: None,
             })
         }
@@ -429,6 +469,26 @@ mod tests {
         assert_eq!(bench.left(), [("submit", true)], "its place is free again");
         bench.gate.hold_submits(false);
         assert_eq!(bench.left(), [("later", false)]);
+    }
+
+    /// Fails if the answer to a submit says "disk" while a place has it in memory only, or
+    /// "memory" for ever after.
+    #[test]
+    fn a_submit_says_memory_as_long_as_a_place_stands_on_it() {
+        let bench = Bench::new();
+        let said = || std::mem::take(&mut *bench.on_memory.lock().unwrap());
+        bench.add(1, bench.job("read", Kind::Read));
+        bench.add(1, bench.job("first", Kind::Submit));
+        bench.gate.others_on_memory(true);
+        bench.gate.accepted(1);
+        assert_eq!(said(), ["first"]);
+        // One that waited for a second copy until the disk was back.
+        bench.gate.hold_submits(true);
+        bench.add(1, bench.job("held", Kind::Submit));
+        bench.gate.others_on_memory(false);
+        bench.gate.hold_submits(false);
+        assert_eq!(bench.left().len(), 3);
+        assert!(said().is_empty());
     }
 
     #[test]

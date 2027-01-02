@@ -525,7 +525,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             backend: CELLER,
             no_lost_run: g(
                 Guaranteed,
-                "the status and the queue change in one step, which is on the disk before it is answered; the store is stopped at every disk call, and a keeper and its workers are killed at random in the same run while submits go on",
+                "the status and the queue change in one step, which is on the disk before it is answered, or in the memory of the machine while the disk does not answer (see durability); the store is stopped at every disk call, and a keeper and its workers are killed at random in the same run while submits go on",
                 &[
                     "crates/rustvello-celler/tests/store/crash.rs::no_step_of_a_run_is_lost_or_half_done",
                     "crates/rustvello-celler/tests/keepers/kill.rs::a_store_in_a_folder_keeps_what_it_answered_when_its_process_is_killed",
@@ -563,8 +563,9 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
             durability: g(
                 Guaranteed,
-                "an answered change is synced to the one disk of the store; when that disk is lost, everything is lost; shown with a simulated disk and with killed processes, not yet by cutting the power of a machine",
+                "an answered change is synced to the one disk of the store; while that disk is slow or away it is in the memory of the machine only, which `saved_on` of the submitted run and the status say; when that disk is lost, everything is lost; shown with a simulated disk and with killed processes, not yet by cutting the power of a machine",
                 &[
+                    "crates/rustvello-celler/tests/store/saved_on.rs::a_submit_says_memory_while_the_disk_hangs",
                     "crates/rustvello-celler/tests/store/crash.rs::a_payload_that_a_row_names_is_there",
                     "crates/rustvello-celler/tests/keepers/kill.rs::a_store_in_a_folder_keeps_what_it_answered_when_its_process_is_killed",
                 ],

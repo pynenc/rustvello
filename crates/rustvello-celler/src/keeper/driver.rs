@@ -376,7 +376,8 @@ fn open_in(member: &Arc<Member>, layout: &Layout) -> RustvelloResult<Driver> {
     let files = Arc::new(StoreFiles::new(reader, settings.store.cache_bytes));
     let shared = Arc::new(Shared::of(&settings.store, refuge));
     shared.may_sweep.store(false, Ordering::Release);
-    let gate = Arc::new(Gate::new(Box::new(steady)));
+    let gate = Gate::new(Box::new(steady)).with_refuge(shared.refuge.clone());
+    let gate = Arc::new(gate);
     gate.answers_until(0);
     let (to_state, from_state) = channel();
     let (to_events, events) = channel();
@@ -707,6 +708,10 @@ impl Driver {
         if until < self.until {
             self.set_until(until);
         }
+        // After that, because a keeper that gave up the role knows nothing of the others
+        // any more. Before the answers leave that a place on memory has just confirmed.
+        let gate = &self.life.gate;
+        gate.others_on_memory(self.node.others_on_memory());
         self.know_places();
         let over = self.node.is_over();
         let mut written = true;

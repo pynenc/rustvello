@@ -24,6 +24,43 @@ use crate::waiting::current_wait_handle;
 /// The first pause of [`InvocationHandle::wait`] between two looks.
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
 
+/// What a store had a run on when it said that the run is submitted:
+/// [`InvocationHandle::saved_on`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SavedOn {
+    /// On the disk of every place of the store: it outlives a power cut of all machines.
+    Disk,
+    /// The disk of at least one place was slow or away, and the run is in the memory of
+    /// that machine. It outlives the end of every process of the store, but it may be
+    /// lost when the machine loses its power before its disk has everything.
+    Memory,
+}
+
+impl SavedOn {
+    /// `"disk"` or `"memory"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disk => "disk",
+            Self::Memory => "memory",
+        }
+    }
+}
+
+impl std::fmt::Display for SavedOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A run that was submitted, without the types of its task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submitted {
+    pub invocation_id: InvocationId,
+    /// See [`InvocationHandle::saved_on`].
+    pub saved_on: Option<SavedOn>,
+}
+
 /// Handle to a submitted invocation with typed result access.
 ///
 /// Mirrors pynenc's `BaseInvocation` hierarchy. Provides:
@@ -44,6 +81,7 @@ const FIRST_PAUSE: Duration = Duration::from_millis(50);
 pub struct InvocationHandle<R: DeserializeOwned = String> {
     invocation_id: InvocationId,
     source: Source,
+    saved_on: Option<SavedOn>,
     _result_type: PhantomData<R>,
 }
 
@@ -77,8 +115,14 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
                 state_backend,
                 payloads,
             }),
+            saved_on: None,
             _result_type: PhantomData,
         }
+    }
+
+    /// The handle that a submit returns: see [`Self::saved_on`].
+    pub fn with_saved_on(self, saved_on: Option<SavedOn>) -> Self {
+        Self { saved_on, ..self }
     }
 
     /// A handle to a run that has ended and that no backend knows, as in
@@ -87,6 +131,7 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
         Self {
             invocation_id,
             source: Source::Finished(outcome),
+            saved_on: None,
             _result_type: PhantomData,
         }
     }
@@ -94,6 +139,16 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
     /// Get the invocation's unique identifier.
     pub fn invocation_id(&self) -> &InvocationId {
         &self.invocation_id
+    }
+
+    /// What the store had this run on when it answered the submit. Celler goes on while a disk
+    /// is slow or away, and says [`SavedOn::Memory`] then.
+    ///
+    /// It does not change later on this handle: what is true now is in `rustvello
+    /// celler status` and on the store page of the monitor. `None`: the backend does not
+    /// tell, or this handle does not come from a submit, as that of a step of `then`.
+    pub fn saved_on(&self) -> Option<SavedOn> {
+        self.saved_on
     }
 
     /// Get the current status of this invocation. A step of `then` or
@@ -126,6 +181,7 @@ impl<R: DeserializeOwned> InvocationHandle<R> {
         InvocationHandle {
             invocation_id: self.invocation_id,
             source: self.source,
+            saved_on: self.saved_on,
             _result_type: PhantomData,
         }
     }
@@ -387,6 +443,14 @@ impl<R: DeserializeOwned> Invocation<R> {
         match self {
             Self::Sync(s) => s.invocation_id(),
             Self::Distributed(d) => d.invocation_id(),
+        }
+    }
+
+    /// See [`InvocationHandle::saved_on`]. `None` for a run in synchronous dev mode.
+    pub fn saved_on(&self) -> Option<SavedOn> {
+        match self {
+            Self::Sync(_) => None,
+            Self::Distributed(d) => d.saved_on(),
         }
     }
 

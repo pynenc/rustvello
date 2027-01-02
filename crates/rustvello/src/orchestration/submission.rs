@@ -4,6 +4,7 @@ use rustvello_core::context::{
     get_or_create_runner_context, with_invocation_context, RunnerContext,
 };
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::invocation::Submitted;
 use rustvello_core::observability::{
     capture_w3c_trace_context, is_valid_w3c_trace_context, TaskAttemptContext, TaskLifecycleEvent,
     TraceContextCarrier, WorkerTelemetryContext,
@@ -58,7 +59,7 @@ impl Orchestrator {
         task_catalog: &TaskCatalog,
         call: CallDTO,
         explicit_trace_context: Option<TraceContextCarrier>,
-    ) -> RustvelloResult<InvocationId> {
+    ) -> RustvelloResult<Submitted> {
         self.submit_with_id(app_config, task_catalog, call, explicit_trace_context, None)
             .await
     }
@@ -70,7 +71,7 @@ impl Orchestrator {
         call: CallDTO,
         explicit_trace_context: Option<TraceContextCarrier>,
         requested_id: Option<InvocationId>,
-    ) -> RustvelloResult<InvocationId> {
+    ) -> RustvelloResult<Submitted> {
         if requested_id.is_some() {
             self.require_crash_consistent_publication()?;
         }
@@ -95,7 +96,7 @@ impl Orchestrator {
         slot: StepSlot,
         call: CallDTO,
         explicit_trace_context: Option<TraceContextCarrier>,
-    ) -> RustvelloResult<InvocationId> {
+    ) -> RustvelloResult<Submitted> {
         if !task_catalog.contains(&call.task_id) {
             return Err(RustvelloError::TaskNotRegistered {
                 task_id: call.task_id,
@@ -113,7 +114,12 @@ impl Orchestrator {
                 .get_invocation_status(&child.invocation_id)
                 .await
             {
-                Ok(_) => return Ok(child.invocation_id),
+                Ok(_) => {
+                    return Ok(Submitted {
+                        invocation_id: child.invocation_id,
+                        saved_on: None,
+                    });
+                }
                 Err(RustvelloError::InvocationNotFound { .. }) => {}
                 Err(error) => return Err(error),
             }
@@ -135,7 +141,7 @@ impl Orchestrator {
         call: CallDTO,
         explicit_trace_context: Option<TraceContextCarrier>,
         requested_id: Option<InvocationId>,
-    ) -> RustvelloResult<InvocationId> {
+    ) -> RustvelloResult<Submitted> {
         let publication = self.publication()?;
         let submission = self
             .prepare_submission(
@@ -147,16 +153,19 @@ impl Orchestrator {
             )
             .await?;
         let invocation_id = submission.records.invocation.invocation_id.clone();
-        let created = if let Some(publication) = publication {
-            publication.submit(submission.records.clone()).await?
+        let (created, saved_on) = if let Some(publication) = publication {
+            publication.submit_saved(submission.records.clone()).await?
         } else {
             self.write_submission(&submission).await?;
-            true
+            (true, None)
         };
         if created {
             self.report_submitted(app_config, vec![submission]).await;
         }
-        Ok(invocation_id)
+        Ok(Submitted {
+            invocation_id,
+            saved_on,
+        })
     }
 
     /// Submit many calls, in order. Each block (see [`block_len`]) is one transaction
@@ -167,14 +176,14 @@ impl Orchestrator {
         task_catalog: &TaskCatalog,
         calls: Vec<CallDTO>,
         explicit_trace_context: Option<TraceContextCarrier>,
-    ) -> RustvelloResult<Vec<InvocationId>> {
+    ) -> RustvelloResult<Vec<Submitted>> {
         let total = calls.len();
         let mut submitted = Vec::with_capacity(total);
         let mut calls = calls.into_iter();
         while !calls.as_slice().is_empty() {
             let len = block_len(calls.as_slice().iter().map(arguments_size));
             let block: Vec<CallDTO> = calls.by_ref().take(len).collect();
-            let ids = self
+            let runs = self
                 .submit_block(
                     app_config,
                     task_catalog,
@@ -193,7 +202,7 @@ impl Orchestrator {
                         },
                     }
                 })?;
-            submitted.extend(ids);
+            submitted.extend(runs);
         }
         Ok(submitted)
     }
@@ -205,15 +214,15 @@ impl Orchestrator {
         task_catalog: &TaskCatalog,
         calls: Vec<CallDTO>,
         trace_context: Option<&TraceContextCarrier>,
-    ) -> Result<Vec<InvocationId>, (usize, RustvelloError)> {
+    ) -> Result<Vec<Submitted>, (usize, RustvelloError)> {
         let publication = self
             .publication()
             .map_err(|error| (0, error))?
             .filter(|publication| publication.submits_blocks_atomically());
         let Some(publication) = publication else {
-            let mut ids = Vec::with_capacity(calls.len());
+            let mut runs = Vec::with_capacity(calls.len());
             for call in calls {
-                let id = self
+                let run = self
                     .submit_with_trace_context(
                         app_config,
                         task_catalog,
@@ -221,10 +230,10 @@ impl Orchestrator {
                         trace_context.cloned(),
                     )
                     .await
-                    .map_err(|error| (ids.len(), error))?;
-                ids.push(id);
+                    .map_err(|error| (runs.len(), error))?;
+                runs.push(run);
             }
-            return Ok(ids);
+            return Ok(runs);
         };
         let mut submissions = Vec::with_capacity(calls.len());
         for call in calls {
@@ -240,16 +249,19 @@ impl Orchestrator {
                 .map_err(|error| (0, error))?,
             );
         }
-        publication
-            .submit_block(submissions.iter().map(|s| s.records.clone()).collect())
+        let (_, saved_on) = publication
+            .submit_block_saved(submissions.iter().map(|s| s.records.clone()).collect())
             .await
             .map_err(|error| (0, error))?;
-        let ids = submissions
+        let runs = submissions
             .iter()
-            .map(|s| s.records.invocation.invocation_id.clone())
+            .map(|s| Submitted {
+                invocation_id: s.records.invocation.invocation_id.clone(),
+                saved_on,
+            })
             .collect();
         self.report_submitted(app_config, submissions).await;
-        Ok(ids)
+        Ok(runs)
     }
 
     /// Everything one submission writes, resolved from the caller's context.

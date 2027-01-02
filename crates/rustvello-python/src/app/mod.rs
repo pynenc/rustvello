@@ -255,17 +255,18 @@ impl PyRustvello {
         let args = SerializedArguments::from_inline(kwargs.unwrap_or_default());
 
         let app = self.inner.get();
-        let inv_id = py.detach(|| {
+        let run = py.detach(|| {
             shared_runtime()?
-                .block_on(app.submit_with_trace_context(
+                .block_on(app.submit_saved(
                     &task_id,
                     args,
                     trace_carrier(traceparent, tracestate),
+                    None,
                 ))
                 .map_err(to_py_err)
         })?;
 
-        Ok(PyInvocationId { inner: inv_id })
+        Ok(run.into())
     }
 
     /// Submit a task by fully qualified language/module/name identity.
@@ -289,30 +290,18 @@ impl PyRustvello {
 
         let app = self.inner.get();
         let requested_id = invocation_id.map(|id| id.inner.clone());
-        let inv_id = py.detach(|| {
+        let run = py.detach(|| {
             shared_runtime()?
-                .block_on(async {
-                    if let Some(id) = requested_id {
-                        return app
-                            .submit_with_id(
-                                id,
-                                &task_id,
-                                args,
-                                trace_carrier(traceparent, tracestate),
-                            )
-                            .await;
-                    }
-                    app.submit_with_trace_context(
-                        &task_id,
-                        args,
-                        trace_carrier(traceparent, tracestate),
-                    )
-                    .await
-                })
+                .block_on(app.submit_saved(
+                    &task_id,
+                    args,
+                    trace_carrier(traceparent, tracestate),
+                    requested_id,
+                ))
                 .map_err(to_py_err)
         })?;
 
-        Ok(PyInvocationId { inner: inv_id })
+        Ok(run.into())
     }
 
     /// Submit a child task as a saved step; see `RustvelloApp::submit_step`.
@@ -334,7 +323,7 @@ impl PyRustvello {
         let task_id = parse_task_id(language, module, name)?;
         let slot = slot.take()?;
         let app = self.inner.get();
-        let inner = py.detach(|| {
+        let run = py.detach(|| {
             shared_runtime()?
                 .block_on(app.submit_step_with_trace_context(
                     &root.inner,
@@ -345,7 +334,7 @@ impl PyRustvello {
                 ))
                 .map_err(to_py_err)
         })?;
-        Ok(PyInvocationId { inner })
+        Ok(run.into())
     }
 
     /// Submit one task many times, in order; see `RustvelloApp::submit_many`.
@@ -368,19 +357,16 @@ impl PyRustvello {
             .map(SerializedArguments::from_inline)
             .collect();
         let app = self.inner.get();
-        let ids = py.detach(|| {
+        let runs = py.detach(|| {
             shared_runtime()?
-                .block_on(app.submit_many_with_trace_context(
+                .block_on(app.submit_many_saved(
                     &task_id,
                     args,
                     trace_carrier(traceparent, tracestate),
                 ))
                 .map_err(to_py_err)
         })?;
-        Ok(ids
-            .into_iter()
-            .map(|inner| PyInvocationId { inner })
-            .collect())
+        Ok(runs.into_iter().map(PyInvocationId::from).collect())
     }
 
     /// Mark one invocation as waiting for another invocation.

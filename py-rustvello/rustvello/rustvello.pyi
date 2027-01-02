@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextvars import Token
-from typing import Any
+from typing import Any, Literal
 
 # One page of a list, and the place to pass as ``after`` for the next one: ``None`` says that
 # this was the last. A page has 1 to 1,000 lines, whatever ``limit`` says. The lines are ids or
@@ -95,6 +95,12 @@ class InvocationId:
     @staticmethod
     def from_key(task_id: str, key: str) -> InvocationId:
         """Deterministic id for an idempotency ``key`` of ``task_id`` (``"python::module.name"``)."""
+    @property
+    def saved_on(self) -> Literal["disk", "memory"] | None:
+        """What the store had saved the run on when it answered the submit; see ``Invocation.saved_on``.
+
+        ``None`` for an id that no submit returned.
+        """
     def __str__(self) -> str: ...
     def __repr__(self) -> str: ...
 

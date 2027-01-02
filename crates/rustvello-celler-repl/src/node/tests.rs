@@ -1375,6 +1375,36 @@ fn a_word_on_memory_counts_when_the_referee_has_it() {
     assert_eq!(of_two.ground, ground);
     let out = bench.wrote(9);
     assert!(out.contains(&Output::Accepted { position }), "{out:?}");
+    // Who submitted hears that, until the disk of this place has everything.
+    assert!(bench.node.others_on_memory());
+    let on_disk = Ground {
+        turn: 2,
+        memory: false,
+        ..ground
+    };
+    word_on(&mut bench, 2, next.end(), on_disk);
+    assert!(!bench.node.others_on_memory());
+}
+
+/// A place that confirmed from its memory starts again and says "disk". Nobody knows yet
+/// whether it still has what it confirmed.
+#[test]
+fn a_place_that_starts_again_counts_as_memory_until_the_record_knows_it() {
+    let first = frame(1, End::default(), 1);
+    let mut bench = writer_with_a_copy(&first);
+    let end = bench.node.log.written();
+    word_on(&mut bench, 2, end, on_memory(7, 1));
+    bench.wait(50);
+    bench.wrote(9);
+    assert!(bench.node.others_on_memory());
+    let again = Ground {
+        life: 8,
+        turn: 0,
+        memory: false,
+        lost: false,
+    };
+    word_on(&mut bench, 2, end, again);
+    assert!(bench.node.others_on_memory());
 }
 
 #[test]

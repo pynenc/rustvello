@@ -1,5 +1,6 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use rustvello_core::invocation::{SavedOn, Submitted};
 
 use crate::utils::parse_task_id;
 
@@ -53,15 +54,33 @@ impl PyTaskId {
 #[derive(Clone)]
 pub struct PyInvocationId {
     pub inner: rustvello_proto::identifiers::InvocationId,
+    /// Only the id that a submit returns has it.
+    pub saved_on: Option<SavedOn>,
+}
+
+impl From<rustvello_proto::identifiers::InvocationId> for PyInvocationId {
+    fn from(inner: rustvello_proto::identifiers::InvocationId) -> Self {
+        Self {
+            inner,
+            saved_on: None,
+        }
+    }
+}
+
+impl From<Submitted> for PyInvocationId {
+    fn from(run: Submitted) -> Self {
+        Self {
+            inner: run.invocation_id,
+            saved_on: run.saved_on,
+        }
+    }
 }
 
 #[pymethods]
 impl PyInvocationId {
     #[new]
     fn new() -> Self {
-        Self {
-            inner: rustvello_proto::identifiers::InvocationId::new(),
-        }
+        rustvello_proto::identifiers::InvocationId::new().into()
     }
 
     #[staticmethod]
@@ -69,9 +88,7 @@ impl PyInvocationId {
         uuid::Uuid::parse_str(&id).map_err(|e| {
             PyValueError::new_err(format!("invalid invocation_id (expected UUID): {e}"))
         })?;
-        Ok(Self {
-            inner: rustvello_proto::identifiers::InvocationId::from_string(id),
-        })
+        Ok(rustvello_proto::identifiers::InvocationId::from_string(id).into())
     }
 
     /// Deterministic id for an idempotency ``key`` submitted to ``task_id``.
@@ -83,9 +100,14 @@ impl PyInvocationId {
         let task_id: rustvello_proto::identifiers::TaskId = task_id
             .parse()
             .map_err(|e| PyValueError::new_err(format!("invalid task_id {task_id:?}: {e}")))?;
-        Ok(Self {
-            inner: rustvello_proto::identifiers::InvocationId::from_key(&task_id, key),
-        })
+        Ok(rustvello_proto::identifiers::InvocationId::from_key(&task_id, key).into())
+    }
+
+    /// What the store had saved the run on when it accepted it; see
+    /// ``Invocation.saved_on``. ``None`` for an id that no submit returned.
+    #[getter]
+    fn saved_on(&self) -> Option<&'static str> {
+        self.saved_on.map(SavedOn::as_str)
     }
 
     fn __str__(&self) -> String {

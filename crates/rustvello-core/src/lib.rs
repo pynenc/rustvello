@@ -61,7 +61,7 @@ pub mod prelude {
     };
     pub use crate::error::{Retry, RustvelloError, RustvelloResult};
     pub use crate::gauges::{measure_app_gauges, AppGauges, QueueGauges};
-    pub use crate::invocation::{Invocation, InvocationHandle, SyncInvocation};
+    pub use crate::invocation::{Invocation, InvocationHandle, SavedOn, SyncInvocation};
     pub use crate::observability::{
         capture_w3c_trace_context, extract_w3c_trace_context, is_valid_w3c_trace_context,
         AsyncExportConfig, AsyncExportStats, BoundedAsyncEmitter, CompositeEmitter, EventEmitter,
