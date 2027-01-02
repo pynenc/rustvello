@@ -26,6 +26,8 @@ mod seeds;
 
 #[cfg(feature = "sqlite")]
 mod durable_retry_kill;
+#[cfg(all(unix, feature = "mem"))]
+mod early_stop;
 #[cfg(feature = "sqlite")]
 mod idempotency_kill;
 #[cfg(any(feature = "sqlite-fault-injection", feature = "celler-fault-injection"))]

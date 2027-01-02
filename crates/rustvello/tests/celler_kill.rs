@@ -20,7 +20,7 @@
 //! Runs in `make test-fault`. The long runs are part of `make test-celler-long`:
 //! `CELLER_KILLS=200 cargo test --release -p rustvello --features
 //! celler-fault-injection --test celler_kill -- --ignored`.
-#![cfg(feature = "celler-fault-injection")]
+#![cfg(all(unix, feature = "celler-fault-injection"))]
 
 // The same processes as in the kill tests of the store alone.
 #[allow(dead_code)]
@@ -55,6 +55,7 @@ use rustvello_core::page::{PageSize, RunFilter};
 use rustvello_test_suite::whole::{WholeControl, WholeState};
 use seeds::{seeds, Playing};
 use tokio::runtime::Runtime;
+use tokio::signal::unix::{signal, SignalKind};
 
 /// What the processes are told, as variables of their environment.
 const FOLDER: &str = "CELLER_KILL_ALL_FOLDER";
@@ -257,9 +258,16 @@ async fn celler_kill_worker() {
     let mut crowd = tokio::task::JoinSet::new();
     for _ in 0..setting(CROWD).unwrap_or(1) {
         let address = address.clone();
+        let mut stop = signal(SignalKind::terminate()).unwrap();
         // Each with its own connections, like a process of its own.
         crowd.spawn(async move {
-            let runner = app(&address).await.into_runner();
+            // A process of its own would die of the signal before it has a runner. Here
+            // the others listen, and this one has to hear it itself.
+            let app = tokio::select! {
+                app = app(&address) => app,
+                _ = stop.recv() => return,
+            };
+            let runner = app.into_runner();
             let runner = runner.with_num_workers(SLOTS).with_idle_sleep(20);
             runner.run().await.unwrap();
         });

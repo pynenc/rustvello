@@ -119,6 +119,11 @@ impl Process {
         Self { child, what }
     }
 
+    /// Nobody waited for it yet, so the number is its own.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Whether it has ended by itself.
     pub fn has_ended(&mut self) -> bool {
         self.child.try_wait().unwrap().is_some()

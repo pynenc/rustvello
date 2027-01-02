@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +31,19 @@ async fn once(work: impl Future<Output = ()>) -> bool {
 }
 
 impl PersistentTokioRunner {
+    /// Listens to the signals from its first moment. A runner can wait long for its store
+    /// before it begins, and a signal that nobody listens to is lost when it is the first
+    /// process of a container, or when another runner of this process listens already.
     pub(super) async fn run_impl(&self) -> RustvelloResult<()> {
+        tokio::select! {
+            biased;
+            never = self.stop_on_signal() => match never {},
+            // Boxed: it is large, and each wrapper around it would hold it twice.
+            ended = Box::pin(self.run_until_stopped()) => ended,
+        }
+    }
+
+    async fn run_until_stopped(&self) -> RustvelloResult<()> {
         tracing::info!(
             "PersistentTokioRunner starting with {} workers (app_id={}, pid={})",
             self.num_workers,
@@ -58,7 +71,14 @@ impl PersistentTokioRunner {
         };
         checked?;
         // Worker processes start now, so a wrong import_path stops the runner here.
-        self.executor.start().await?;
+        let started = self.control_plane.unless_stopped(self.executor.start());
+        let Some(started) = started.await else {
+            self.control_plane
+                .leave(std::slice::from_ref(&self.runner_id))
+                .await;
+            return Ok(());
+        };
+        started?;
 
         // Create the main runner context for hierarchy
         let main_ctx = RunnerContext::new_with_runtime(
@@ -124,9 +144,10 @@ impl PersistentTokioRunner {
             );
         }
 
-        self.manage_until_stopped().await;
-
-        self.control_plane.request_shutdown();
+        // Boxed, as above.
+        self.control_plane
+            .unless_stopped(Box::pin(self.management_loop()))
+            .await;
         self.control_plane.give_up_turns(&self.runner_id).await;
 
         let mut gone = vec![self.runner_id.clone()];
@@ -280,18 +301,8 @@ impl PersistentTokioRunner {
         self.lookout.wait(rest).await
     }
 
-    /// Recovery, triggers and purge until the runner is told to stop, by a signal of the
-    /// operating system or by a call. The signals are heard while those wait for a store.
-    pub(super) async fn manage_until_stopped(&self) {
-        tokio::select! {
-            // Boxed: it is large, and each wrapper around it would hold it twice.
-            _ = self.control_plane.unless_stopped(Box::pin(self.management_loop())) => {}
-            () = self.stop_on_signal() => {}
-        }
-    }
-
     /// Never returns: the drain after the request ends the runner.
-    async fn stop_on_signal(&self) {
+    async fn stop_on_signal(&self) -> Infallible {
         let interrupt = async {
             if tokio::signal::ctrl_c().await.is_err() {
                 std::future::pending::<()>().await;
