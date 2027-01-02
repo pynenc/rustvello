@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use chrono::Utc;
 use rustvello_core::broker::{Broker, MAX_WAITED_IDS};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 use tokio::time::Instant;
@@ -61,6 +62,45 @@ pub async fn test_forget_invocation(broker: &dyn Broker) {
     let next = retrieve_when_due(broker, "default", Some(&task)).await;
     assert_eq!(next, Some(witness));
     assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
+}
+
+/// What a tool needs that copies a store: where each run is queued, in which order, and
+/// until when it waits.
+///
+/// Not part of the suite macros: a broker may keep the default, which cannot tell.
+pub async fn test_queued_runs(broker: &dyn Broker) {
+    let task = test_task_id("queued");
+    let mut ids = Vec::new();
+    for (queue, priority) in [("default", 0.0), ("media", -2.5), ("default", 7.0)] {
+        let id = InvocationId::new();
+        broker
+            .route_invocation_with_options(&id, Some(&task), queue, priority)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let before = Utc::now();
+    ids.push(route_later(broker, &task, "default", 1.5, HOUR).await);
+    // One that no queue has is left out.
+    ids.push(InvocationId::new());
+
+    let mut runs = broker.queued_runs(&ids).await.unwrap().unwrap();
+    runs.sort_by(|left, right| left.place.cmp(&right.place));
+    let found: Vec<_> = runs
+        .iter()
+        .map(|run| (&run.invocation_id, run.queue.as_str(), run.priority))
+        .collect();
+    let expected = [
+        (&ids[0], "default", 0.0),
+        (&ids[1], "media", -2.5),
+        (&ids[2], "default", 7.0),
+        (&ids[3], "default", 1.5),
+    ];
+    assert_eq!(found, expected);
+    assert!(runs[..3].iter().all(|run| run.due.is_none()), "{runs:?}");
+    let wait = (runs[3].due.unwrap() - before).num_seconds();
+    assert!((3_500..=3_700).contains(&wait), "{wait} s");
+    assert_eq!(broker.queued_runs(&[]).await.unwrap(), Some(Vec::new()));
 }
 
 /// Logical queues are isolated and priorities apply only within one queue.

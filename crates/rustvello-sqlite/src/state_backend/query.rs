@@ -13,7 +13,7 @@ use rustvello_proto::invocation::{InvocationDTO, WorkflowIdentity};
 use rustvello_proto::payload::Payload;
 
 use crate::db::{blocking, lock_err, parse_task, sql_err};
-use crate::page::{distinct, get, get_time, next_values, Place, Query};
+use crate::page::{distinct, get, get_time, limit, next_values, Place, Query};
 use crate::runs;
 
 use super::SqliteStateBackend;
@@ -202,6 +202,35 @@ impl StateBackendQuery for SqliteStateBackend {
                 )
                 .ok();
             result.as_deref().map(super::decode_payload).transpose()
+        })
+        .await
+    }
+
+    async fn list_workflow_data(
+        &self,
+        workflow_id: &InvocationId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<String, String>> {
+        let db = Arc::clone(&self.db);
+        let (workflow_id, after) = (workflow_id.clone(), after.map(str::to_owned));
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let mut keys = conn
+                .prepare_cached(
+                    "SELECT data_key FROM workflow_data
+                     WHERE workflow_id = ?1 AND (?2 IS NULL OR data_key > ?2)
+                     ORDER BY data_key LIMIT ?3",
+                )
+                .map_err(sql_err)?;
+            let keys = keys
+                .query_map(
+                    rusqlite::params![workflow_id.as_str(), after, limit(size.and_one())],
+                    |row| row.get(0),
+                )
+                .and_then(Iterator::collect)
+                .map_err(sql_err)?;
+            Ok(Page::of(keys, size, String::clone))
         })
         .await
     }

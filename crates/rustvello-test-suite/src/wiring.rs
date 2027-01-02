@@ -7,6 +7,7 @@ use std::path::Path;
 
 const NO_PUBLICATION: &str = "it has no publication; the engine writes one thing after the other";
 const IN_ITS_PUBLICATION: &str = "it has only a publication, which does this in one transaction";
+const NOT_A_SOURCE: &str = "no tool copies the runs of an app out of it into another store";
 const ONLY_A_BROKER: &str = "it is a queue beside another backend";
 
 /// They are no backends: their tests use only the whole lists of [`crate::whole`].
@@ -28,6 +29,8 @@ const EXCEPTIONS: &[(&str, &[&str], &str)] = &[
         &["isolation_suite"],
         "each value is a store of its own, without application ids",
     ),
+    ("mem", &["test_queued_runs"], NOT_A_SOURCE),
+    ("celler", &["test_queued_runs"], NOT_A_SOURCE),
     (
         "mongo3",
         &[
@@ -89,7 +92,11 @@ const EXCEPTIONS: &[(&str, &[&str], &str)] = &[
     ),
     (
         "rabbitmq",
-        &["waited_delivery_suite", "test_forget_invocation"],
+        &[
+            "waited_delivery_suite",
+            "test_forget_invocation",
+            "test_queued_runs",
+        ],
         "it cannot pick one message out of a queue",
     ),
 ];

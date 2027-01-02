@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
@@ -73,6 +74,19 @@ impl Delivery {
         self.run = Some(Box::new(run));
         self
     }
+}
+
+/// A run in a queue, as a tool needs it that copies a store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedRun {
+    pub invocation_id: InvocationId,
+    /// Of two runs in one queue with one priority, the one with the smaller text is
+    /// handed out first.
+    pub place: String,
+    pub queue: String,
+    pub priority: f64,
+    /// `None`: a worker may take it now.
+    pub due: Option<DateTime<Utc>>,
 }
 
 /// The work that a worker can take.
@@ -197,6 +211,17 @@ pub trait Broker: Send + Sync {
         Ok(())
     }
 
+    /// The worker that got the entry `entry` does not take the run: it is due again at
+    /// once, in its old place. Called right after the delivery, also when the backends
+    /// publish in one transaction.
+    ///
+    /// An entry that is no longer there is not an error. The default does nothing: the
+    /// run comes again when its time as in [`Self::settle`] is over.
+    async fn give_back(&self, invocation_id: &InvocationId, entry: i64) -> RustvelloResult<()> {
+        let _ = (invocation_id, entry);
+        Ok(())
+    }
+
     /// Whether [`Self::deliver_waited`] works. When `false` (a broker that cannot
     /// pick one entry), a run somebody waits for is taken by its id past the
     /// queue, and only while no worker has started it.
@@ -248,6 +273,35 @@ pub trait Broker: Send + Sync {
             backend: self.backend_name().to_owned(),
             method: "next_delivery".to_owned(),
         })
+    }
+
+    /// Whether one [`Self::next_deliveries`] for many runs costs the store less than a
+    /// [`Self::next_delivery`] for each. The slots of a process that look at the same time
+    /// then share one question.
+    ///
+    /// Only for a broker that keeps what it hands out and does [`Self::give_back`]: a slot
+    /// can be gone when the answer comes.
+    fn delivers_many(&self) -> bool {
+        false
+    }
+
+    /// The next runs, at most `most`, in the order in which as many calls of
+    /// [`Self::next_delivery`] would hand them out, and each by its rules.
+    ///
+    /// An empty answer says that there is nothing now. One with fewer than `most` does
+    /// not: a broker may limit what it hands out at once, and the caller asks again. The
+    /// default hands out one.
+    async fn next_deliveries(
+        &self,
+        language: TaskLanguage,
+        queues: &[String],
+        most: usize,
+    ) -> RustvelloResult<Vec<Delivery>> {
+        if most == 0 {
+            return Ok(Vec::new());
+        }
+        let next = self.next_delivery(language, queues).await?;
+        Ok(next.into_iter().collect())
     }
 
     /// Count invocations in the selected logical queues.
@@ -369,6 +423,14 @@ pub trait Broker: Send + Sync {
 
     /// Count queued invocations, optionally filtered by task.
     async fn count_invocations(&self, task_id: Option<&TaskId>) -> RustvelloResult<usize>;
+
+    /// Those of `ids`, at most [`MAX_BATCH_IDS`](crate::page::MAX_BATCH_IDS), that are in
+    /// a queue, in any order. For a tool that copies a store. `None`, the default, says
+    /// that this broker cannot tell.
+    async fn queued_runs(&self, ids: &[InvocationId]) -> RustvelloResult<Option<Vec<QueuedRun>>> {
+        let _ = ids;
+        Ok(None)
+    }
 
     /// Drop the queue entries of an invocation that a worker took without them,
     /// because somebody waits for it. An entry left behind would start a later

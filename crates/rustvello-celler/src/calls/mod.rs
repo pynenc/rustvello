@@ -32,6 +32,8 @@ pub(crate) mod workers;
 #[cfg(test)]
 mod pages_tests;
 #[cfg(test)]
+pub(crate) mod shapes;
+#[cfg(test)]
 mod waits_tests;
 
 use crate::call::Entry;

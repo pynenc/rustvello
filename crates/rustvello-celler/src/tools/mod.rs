@@ -1,12 +1,13 @@
 //! Tools for the files of a store, and for the hand of a person on a running one.
 //!
 //! The offline tools read a folder through [`Stopped`]: they take no lock and
-//! change nothing. Only [`backup`] and [`restore`] write, into a new folder, and
-//! [`repair`] puts good files in the place of damaged ones.
+//! change nothing. Only [`backup`], [`restore`] and [`import`] write, into a new folder,
+//! and [`repair`] puts good files in the place of damaged ones.
 
 pub mod backup;
 pub mod bisect;
 pub mod export;
+pub mod import;
 pub mod live;
 pub mod repair;
 pub mod restore;
@@ -21,6 +22,7 @@ pub(crate) mod made;
 pub use backup::backup;
 pub use bisect::bisect;
 pub use export::export;
+pub use import::import;
 pub use repair::repair;
 pub use restore::{position_at, restore};
 pub use rows::when;

@@ -28,7 +28,7 @@ use super::runs::{CellerStateBackend, ROWS};
 use super::shared::{flow_data, run_dto_of, save_flow_data, save_flow_run};
 use crate::call::{Entry, Reply};
 use crate::cold::merge::{row_in, List, Submit};
-use crate::cold::ColdView;
+use crate::cold::{ColdRun, ColdView};
 use crate::id::{time, Id, Sym};
 use crate::rows::state::AppInfo;
 use crate::rows::{FlowData, FlowRun, Run, Stat};
@@ -44,6 +44,7 @@ pub(crate) const CALLS: &[Entry] = &[
     Entry::of::<CountFlowRuns>(),
     Entry::of::<SetFlowData>(),
     Entry::of::<GetFlowData>(),
+    Entry::of::<ListFlowData>(),
     Entry::of::<SaveAppInfo>(),
     Entry::of::<GetAppInfos>(),
 ];
@@ -305,6 +306,35 @@ fn get_data(call: &GetFlowData, tx: &mut Tx<'_>) -> RustvelloResult<Reply<Option
 }
 
 crate::call! {
+    /// The names of the saved values, in the order of their bytes.
+    Read ListFlowData { flow: Id, after: Option<String>, size: PageSize } -> Page<String, String>
+        = list_data
+}
+
+fn list_data(call: &ListFlowData, tx: &mut Tx<'_>) -> RustvelloResult<Reply<Page<String, String>>> {
+    let (flow, size) = (call.flow.clone(), call.size);
+    let first = Arc::from(call.after.as_deref().unwrap_or_default());
+    let after = call.after.clone();
+    let behind = move |name: &str| after.as_deref().is_none_or(|after| name > after);
+    let live: BTreeSet<String> = tx
+        .app()
+        .range::<FlowData>((flow.clone(), first)..)
+        .take_while(|row| row.flow == flow)
+        .filter(|row| behind(&row.name))
+        .map(|row| row.name.to_string())
+        .take(size.and_one())
+        .collect();
+    Ok(cold::later(tx, &flow, move |run, _| {
+        let mut names = live;
+        let saved = run.map(ColdRun::all::<FlowData>).unwrap_or_default();
+        let saved = saved.into_iter().map(|row| row.name.to_string());
+        names.extend(saved.filter(|name| behind(name)));
+        let names = names.into_iter().take(size.and_one()).collect();
+        Ok(Page::of(names, size, String::clone))
+    }))
+}
+
+crate::call! {
     Write SaveAppInfo { app: String, json: String } -> () = save_app_info
 }
 
@@ -438,6 +468,21 @@ impl StateBackendQuery for CellerStateBackend {
                 name: key.to_owned(),
                 value: value.clone(),
                 guard: Some((guard.0.to_owned(), guard.1.clone())),
+            })
+            .await
+    }
+
+    async fn list_workflow_data(
+        &self,
+        workflow_id: &InvocationId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<String, String>> {
+        self.link
+            .call(ListFlowData {
+                flow: workflow_id.into(),
+                after: after.map(str::to_owned),
+                size,
             })
             .await
     }

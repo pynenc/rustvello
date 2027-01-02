@@ -280,6 +280,58 @@ fn celler_export_makes_a_database_that_the_sqlite_commands_read() {
     export().assert().code(1);
 }
 
+#[test]
+fn celler_import_brings_the_runs_of_a_database_into_a_new_store() {
+    let store = store();
+    let (database, new) = (store.path("copy.db"), store.path("new.celler"));
+    let folder = store.folder();
+    celler(&["export", &folder, "--sqlite", &database, "--app-id", "shop"])
+        .assert()
+        .success();
+    let import = |from: &str| {
+        let mut import = celler(&["import", &new, "--app-id", "shop"]);
+        import.env("RUSTVELLO_IMPORT_FROM", from);
+        import
+    };
+    // An exported file has no queue, so it does not say how urgent a run is.
+    import(&database)
+        .assert()
+        .code(1)
+        .stderr(contains("--priority"));
+    let mut with_priority = import(&database);
+    with_priority.args(["--priority", "*=0"]);
+    with_priority.assert().success().stdout(
+        contains("2 runs of the app shop")
+            .and(contains("1 runs wait in their queues"))
+            .and(contains(format!("celler_url=\"auto:{new}\""))),
+    );
+    on_shop("status", &[&store.done], &new)
+        .assert()
+        .success()
+        .stdout(contains("SUCCESS").and(contains("42")));
+    on_shop("list", &["--status", "REGISTERED"], &new)
+        .assert()
+        .success()
+        .stdout(contains(&store.queued));
+    celler(&["verify", &new]).assert().success();
+
+    // Nothing is written over what is there.
+    import(&database)
+        .assert()
+        .code(1)
+        .stderr(contains("not an empty folder"));
+    for address in ["amqp://shop:hidden@mq", "host=db password=hidden"] {
+        import(address)
+            .assert()
+            .code(1)
+            .stderr(contains("hidden").not().and(contains("mongodb://")));
+    }
+    import(&store.path("other.db"))
+        .assert()
+        .code(1)
+        .stderr(contains("no file"));
+}
+
 /// `rustvello celler serve` on a free port.
 #[cfg(unix)]
 struct Served {

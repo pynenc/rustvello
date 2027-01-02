@@ -110,6 +110,36 @@ pub(super) fn is_free(new: &Path) -> RustvelloResult<()> {
     Ok(())
 }
 
+/// Whether a folder that was made beside `new` can take its place at the end. To be asked
+/// before the work of filling it.
+pub(super) fn can_move_to(new: &Path) -> RustvelloResult<()> {
+    let inside = || new.join("tasks.celler").display().to_string();
+    if new.is_symlink() {
+        return Err(refused(format!(
+            "{} is a link: name the folder behind it, or a new one inside, like {}",
+            new.display(),
+            inside()
+        )));
+    }
+    #[cfg(unix)]
+    if let Ok(there) = std::fs::metadata(new) {
+        use std::os::unix::fs::MetadataExt;
+        let parent = new
+            .join("..")
+            .metadata()
+            .map_err(|error| unwritten(&error))?;
+        if there.dev() != parent.dev() {
+            return Err(refused(format!(
+                "{} is a disk of its own, and the store is made beside its place: name a new \
+                 folder inside, like {}",
+                new.display(),
+                inside()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Copy everything up to `position` into the folder `new`, as the same store or as
 /// another one with the id `store`. How many frames and files it has.
 pub(super) fn copy_to(

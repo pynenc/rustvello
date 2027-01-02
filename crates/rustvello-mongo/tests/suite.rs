@@ -171,6 +171,13 @@ mod broker_suite {
         let (_c, broker) = make_broker().await;
         rustvello_test_suite::broker::test_forget_invocation(&broker).await;
     }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn suite_broker_queued_runs() {
+        let (_c, broker) = make_broker().await;
+        rustvello_test_suite::broker::test_queued_runs(&broker).await;
+    }
 }
 
 mod waited_delivery_suite {

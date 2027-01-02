@@ -306,6 +306,13 @@ mod purge_suite {
 mod broker_suite {
     use super::*;
     rustvello_test_suite::async_broker_suite!(make_broker());
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn suite_broker_queued_runs() {
+        let (_c, broker) = make_broker().await;
+        rustvello_test_suite::broker::test_queued_runs(&broker).await;
+    }
 }
 
 mod orchestrator_suite {

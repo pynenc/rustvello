@@ -14,7 +14,7 @@ TEST_FEATURES = --features rustvello/sqlite-fault-injection,rustvello/celler-fau
 
 # The tests that need a server, with one set of features for all of them, so the
 # targets share their dependencies. `-p` with the backends comes behind it.
-SERVER_TESTS = cargo test --no-fail-fast --features rustvello/sqlite,rustvello/rabbitmq,rustvello/mongodb3,rustvello/postgres-fault-injection,rustvello/mongodb-fault-injection,rustvello/redis-fault-injection -p rustvello
+SERVER_TESTS = cargo test --no-fail-fast --features rustvello/sqlite,rustvello/celler,rustvello/rabbitmq,rustvello/mongodb3,rustvello/postgres-fault-injection,rustvello/mongodb-fault-injection,rustvello/redis-fault-injection -p rustvello
 
 # Coverage makes the tests slower: CI passes `COVERAGE=` where nobody reads it.
 COVERAGE = --cov --cov-config=pyproject.toml --cov-report=xml
@@ -57,7 +57,7 @@ test-python: develop ## Build the extension, then run the Python tests in parall
 	@$(PYTHON_TESTS)
 
 .PHONY: test-mixed-versions
-test-mixed-versions: ## Run a 0.15.0 worker (from PyPI) beside the installed extension
+test-mixed-versions: ## Run workers of 0.15.0 and of the last release (from PyPI) beside the installed extension
 	@echo "🚀 Testing Python: an older worker on the same queue"
 	@RUSTVELLO_TEST_MIXED_VERSIONS=1 uv run python -m pytest py-rustvello/tests/test_mixed_versions.py
 

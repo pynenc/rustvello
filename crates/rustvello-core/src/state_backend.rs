@@ -455,6 +455,15 @@ pub trait StateBackendQuery: Send + Sync {
         key: &str,
     ) -> RustvelloResult<Option<Payload>>;
 
+    /// The keys of a workflow's data, in the order of their bytes. For a tool that
+    /// copies a store: the engine asks for what it saved by its key.
+    async fn list_workflow_data(
+        &self,
+        workflow_id: &InvocationId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<String, String>>;
+
     /// [`Self::set_workflow_data`], only while the workflow's `guard` key still
     /// holds the given value. Returns whether it was written.
     ///

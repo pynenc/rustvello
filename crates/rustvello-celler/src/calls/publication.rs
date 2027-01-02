@@ -10,6 +10,7 @@ use chrono::DateTime;
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::execution::IDENTITY_KEY;
 use rustvello_core::history_note::HistoryNote;
+use rustvello_core::invocation::SavedOn;
 use rustvello_core::observability::allocate_execution_trace_context;
 use rustvello_core::orchestrator::{claim_refused, require_not_started, MAX_WAKES_PER_KEY};
 use rustvello_core::publication::{
@@ -19,7 +20,7 @@ use rustvello_core::publication::{
 use rustvello_core::rate::{RateRequest, RatedClaim};
 use rustvello_core::suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
-use rustvello_proto::invocation::{ExecutionAttemptIdentity, TraceContextCarrier};
+use rustvello_proto::invocation::{ExecutionAttemptIdentity, InvocationDTO, TraceContextCarrier};
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,9 @@ use crate::calls::status::{draw, holds, next, note, save, status_of, Start};
 use crate::id::{time, Id, Sym};
 use crate::rows::queue::{lang, Entry, Prio, Shown};
 use crate::rows::work::{pairs, whole, Parked, Place, Worker};
-use crate::rows::{Fault, FlowData, FlowRun, Hist, NameKind, Outcome, Run, RunnerInfo, Stat};
+use crate::rows::{
+    CallKey, Fault, FlowData, FlowRun, Hist, NameKind, Outcome, Run, RunnerInfo, Stat,
+};
 use crate::state::{task_text, App};
 use crate::tx::Tx;
 use crate::Link;
@@ -178,6 +181,17 @@ fn submit(call: &Submit, tx: &mut Tx<'_>) -> RustvelloResult<Vec<bool>> {
     Ok(created)
 }
 
+/// The submission of a run that came from another database, where nothing tells the hash
+/// of its own. Stored with these runs, so it never changes.
+pub(crate) const IMPORTED: u128 = 0;
+
+/// Whether an imported run is the one that is submitted again. Its lineage is its parent.
+fn is_again(app: &App, stored: &Run, run: &InvocationDTO) -> bool {
+    app.task_sym(&run.task_id) == Some(stored.task)
+        && stored.call == CallKey::new(stored.task, &run.call_id)
+        && stored.parent == run.parent_invocation_id.as_ref().map(Id::from)
+}
+
 fn submit_one(
     tx: &mut Tx<'_>,
     submission: &SubmissionPublication,
@@ -204,6 +218,7 @@ fn submit_one(
                 "submission ID belongs to a legacy invocation; use a fresh ID",
             )),
             Some(_) if !has_status => Err(removed()),
+            Some(IMPORTED) if is_again(tx.app(), &stored, run) => Ok(false),
             Some(first) if first != hash => Err(configuration(
                 "submission ID already accepted with different content or lineage",
             )),
@@ -1002,8 +1017,16 @@ impl RuntimePublication for CellerPublication {
     }
 
     async fn submit(&self, submission: SubmissionPublication) -> RustvelloResult<bool> {
-        let created = self.submit_block(vec![submission]).await?;
-        Ok(created.first().copied().unwrap_or(false))
+        let (is_new, _) = self.submit_saved(submission).await?;
+        Ok(is_new)
+    }
+
+    async fn submit_saved(
+        &self,
+        submission: SubmissionPublication,
+    ) -> RustvelloResult<(bool, Option<SavedOn>)> {
+        let (created, saved_on) = self.submit_block_saved(vec![submission]).await?;
+        Ok((created.first().copied().unwrap_or(false), saved_on))
     }
 
     fn submits_blocks_atomically(&self) -> bool {
@@ -1014,14 +1037,22 @@ impl RuntimePublication for CellerPublication {
         &self,
         submissions: Vec<SubmissionPublication>,
     ) -> RustvelloResult<Vec<bool>> {
+        let (created, _) = self.submit_block_saved(submissions).await?;
+        Ok(created)
+    }
+
+    async fn submit_block_saved(
+        &self,
+        submissions: Vec<SubmissionPublication>,
+    ) -> RustvelloResult<(Vec<bool>, Option<SavedOn>)> {
         if submissions.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let runs = submissions
             .into_iter()
             .map(|submission| (submission_hash(&submission), Private(submission)))
             .collect();
-        self.link.call(Submit { runs }).await
+        self.link.submit(Submit { runs }).await
     }
 
     async fn change(

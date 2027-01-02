@@ -583,6 +583,11 @@ macro_rules! state_backend {
             count_runs_of_type(workflow_type: &TaskId, most: u64) -> Count;
             set_workflow_data(workflow_id: &InvocationId, key: &str, value: &Payload) -> ();
             get_workflow_data(workflow_id: &InvocationId, key: &str) -> Option<Payload>;
+            list_workflow_data(
+                workflow_id: &InvocationId,
+                after: Option<&str>,
+                size: PageSize
+            ) -> Page<String, String>;
             set_workflow_data_if(
                 workflow_id: &InvocationId,
                 guard: (&str, &Payload),

@@ -2,8 +2,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::DateTime;
 
-use rustvello_core::broker::{validate_routing, Broker, DeliveredRun, Delivery, DEFAULT_QUEUE};
+use rustvello_core::broker::{
+    validate_routing, Broker, DeliveredRun, Delivery, QueuedRun, DEFAULT_QUEUE,
+};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
@@ -337,6 +340,20 @@ for n = 1, #found, 2 do
 end
 if #found < 2 * LOOKS then return nil end
 return {0, found[#found], found[#found - 1]}
+"#;
+
+/// Body of [`Broker::queued_runs`]. ARGV: prefix, then the runs. Returns of each that has an
+/// entry its number among them, and the entry; a due time only if it is delayed.
+const ENTRIES_LUA: &str = r#"
+local found = {}
+for n = 2, #ARGV do
+    local entry = find_entry(ARGV[1], ARGV[n])
+    if entry then
+        table.insert(found, {n - 1, entry_number(entry.member), entry.queue,
+            tostring(entry.priority), entry.due or false})
+    end
+end
+return found
 "#;
 
 /// Body of [`Broker::next_delivery`]. ARGV: prefix, language, the lease (ms),
@@ -837,6 +854,30 @@ impl Broker for RedisBroker {
     ) -> RustvelloResult<Option<InvocationId>> {
         self.retrieve_invocation_for_language_from_queue(language, DEFAULT_QUEUE)
             .await
+    }
+
+    async fn queued_runs(&self, ids: &[InvocationId]) -> RustvelloResult<Option<Vec<QueuedRun>>> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| broker_script(ENTRIES_LUA));
+        let names: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+        let mut conn = self.pool.conn().await?;
+        let found: Vec<(usize, String, String, f64, Option<i64>)> = SCRIPT
+            .arg(self.pool.prefix())
+            .arg(names)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        let runs = found.into_iter().map(|(at, number, queue, priority, due)| {
+            // The older entry has the larger number.
+            let number: i64 = number.parse().unwrap_or_default();
+            QueuedRun {
+                invocation_id: ids[at - 1].clone(),
+                place: format!("{:020}", i64::MAX - number),
+                queue,
+                priority,
+                due: due.and_then(DateTime::from_timestamp_millis),
+            }
+        });
+        Ok(Some(runs.collect()))
     }
 
     async fn count_invocations_in_queues(

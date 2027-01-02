@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use rustvello_core::error::TaskError;
-use rustvello_core::page::Count;
+use rustvello_core::page::{Count, PageSize};
 use rustvello_core::state_backend::{StateBackend, StoredRunnerContext};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
@@ -332,6 +332,47 @@ pub async fn test_workflow_data(sb: &dyn StateBackend) {
     assert_eq!(read(&first, "missing").await, None);
 }
 
+/// The keys of one workflow come in pages, in the order of their bytes.
+pub async fn test_workflow_data_keys(sb: &dyn StateBackend) {
+    let flow = InvocationId::new();
+    // One whose id begins like this one.
+    let longer = InvocationId::from_string(format!("{flow}:step"));
+    for (id, key) in [
+        (&flow, "step:2"),
+        (&flow, "signal:Zebra"),
+        (&longer, "1"),
+        (&flow, "step:10"),
+        (&flow, "signal:apple"),
+        (&flow, "é"),
+    ] {
+        sb.set_workflow_data(id, key, &Payload::inline("1"))
+            .await
+            .unwrap();
+    }
+    let mut pages = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let size = PageSize::new(2);
+        let page = sb.list_workflow_data(&flow, after.as_deref(), size).await;
+        let page = page.unwrap();
+        pages.push(page.items);
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    let expected = [
+        vec!["signal:Zebra", "signal:apple"],
+        vec!["step:10", "step:2"],
+        vec!["é"],
+    ];
+    assert_eq!(pages, expected);
+    let none = sb
+        .list_workflow_data(&InvocationId::new(), None, PageSize::MAX)
+        .await;
+    assert!(none.unwrap().items.is_empty());
+}
+
 fn run_id(name: &str) -> InvocationId {
     InvocationId::from_string(name)
 }
@@ -526,6 +567,7 @@ macro_rules! __state_backend_tests {
             suite_sb_retry_carry: $crate::state_backend::test_retry_carry(&sb),
             suite_sb_stored_payload_references_round_trip: $crate::state_backend::test_stored_payload_references_round_trip(&sb),
             suite_sb_workflow_data: $crate::state_backend::test_workflow_data(&sb),
+            suite_sb_workflow_data_keys: $crate::state_backend::test_workflow_data_keys(&sb),
             suite_sb_workflow_runs_by_type: $crate::state_backend::test_workflow_runs_by_type(&sb),
             suite_sb_workflow_members: $crate::state_backend::test_workflow_members(&sb),
             suite_sb_app_infos: $crate::state_backend::test_app_infos(&sb),

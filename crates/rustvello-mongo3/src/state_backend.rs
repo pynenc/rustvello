@@ -925,6 +925,37 @@ impl StateBackendQuery for Mongo3StateBackend {
         }
     }
 
+    async fn list_workflow_data(
+        &self,
+        workflow_id: &InvocationId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<String, String>> {
+        // The `_id` begins with the workflow, and `;` is the character behind `:`. So does
+        // the one of a workflow whose id goes on with a `:`.
+        let whole = |key: &str| workflow_data_id(workflow_id, key);
+        let end = format!("{};", workflow_id.as_str());
+        let keys = Lines {
+            collection: WF_DATA_COL,
+            filter: doc! {
+                "_id": { "$gt": whole(after.unwrap_or_default()), "$lt": end },
+                "workflow_id": workflow_id.as_str(),
+            },
+            index: indexes::by_id(),
+            sort: indexes::by_id(),
+            fields: indexes::by_id(),
+            most: size.and_one(),
+            ..Lines::default()
+        };
+        let keys = keys.read(&self.pool).await?;
+        let prefix = whole("").len();
+        let keys = keys
+            .iter()
+            .filter_map(|data| Some(data.get_str("_id").ok()?.get(prefix..)?.to_owned()))
+            .collect();
+        Ok(Page::of(keys, size, String::clone))
+    }
+
     async fn store_app_info(&self, app_id: &str, info_json: &str) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(APP_INFOS_COL);

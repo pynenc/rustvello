@@ -3,9 +3,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::DateTime;
 use rusqlite::{params, OptionalExtension, Transaction};
 
-use rustvello_core::broker::{validate_routing, Broker, DeliveredRun, Delivery, DEFAULT_QUEUE};
+use rustvello_core::broker::{
+    validate_routing, Broker, DeliveredRun, Delivery, QueuedRun, DEFAULT_QUEUE,
+};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::rate::RATE_QUEUE;
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
@@ -410,6 +413,35 @@ impl Broker for SqliteBroker {
                 }))
             })
             .await
+    }
+
+    async fn queued_runs(&self, ids: &[InvocationId]) -> RustvelloResult<Option<Vec<QueuedRun>>> {
+        let db = Arc::clone(&self.db);
+        let ids = id_list(ids)?;
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let mut entries = conn
+                .prepare_cached(
+                    "SELECT invocation_id, id, queue_name, priority, hidden_until FROM broker_queue
+                     WHERE invocation_id IN (SELECT value FROM json_each(?1)) AND queue_name <> ?2",
+                )
+                .map_err(sql_err)?;
+            let runs = entries
+                .query_map(params![ids, RATE_QUEUE], |row| {
+                    let due: Option<i64> = row.get(4)?;
+                    Ok(QueuedRun {
+                        invocation_id: InvocationId::from_string(row.get::<_, String>(0)?),
+                        place: format!("{:020}", row.get::<_, i64>(1)?),
+                        queue: row.get(2)?,
+                        priority: row.get(3)?,
+                        due: due.and_then(DateTime::from_timestamp_millis),
+                    })
+                })
+                .and_then(Iterator::collect)
+                .map_err(sql_err)?;
+            Ok(Some(runs))
+        })
+        .await
     }
 
     async fn ping(&self) -> RustvelloResult<()> {

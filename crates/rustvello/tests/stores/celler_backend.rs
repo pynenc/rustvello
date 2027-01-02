@@ -59,6 +59,42 @@ async fn a_folder_keeps_the_result_for_the_next_app() {
     assert_eq!(result.as_inline(), Some("3"));
 }
 
+/// Every way to submit gives a handle that tells, and a store in memory says nothing.
+#[tokio::test]
+async fn a_handle_says_what_its_run_was_saved_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("tasks.celler");
+    let mut options = OpenOptions::default();
+    // Else a slow moment of this machine would be "memory", and rightly so.
+    options.store.refuge = false;
+    for (url, saved_on) in [
+        (folder.to_str().unwrap(), Some(SavedOn::Disk)),
+        ("memory:", None),
+    ] {
+        let app = Rustvello::builder()
+            .app_id("celler-saved")
+            .auto_discover_tasks()
+            .celler_with_options(url, "celler-saved", options.clone())
+            .build()
+            .await
+            .unwrap();
+        let task = CellerAddTask::new();
+        let params = || CellerAddParams { x: 1, y: 2 };
+        let one = app.submit_call(&task, params()).await.unwrap();
+        assert_eq!(one.saved_on(), saved_on, "{url}");
+        assert_eq!(one.typed::<i64>().saved_on(), saved_on, "{url}");
+        let call = app.call(&task, params()).await.unwrap();
+        assert_eq!(call.saved_on(), saved_on, "{url}");
+        let id = InvocationId::new();
+        let named = app.submit_call_with_id(id, &task, params(), None).await;
+        assert_eq!(named.unwrap().saved_on(), saved_on, "{url}");
+        let many = vec![params(), params(), params()];
+        for run in app.submit_many_calls(&task, many).await.unwrap() {
+            assert_eq!(run.saved_on(), saved_on, "{url}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn two_apps_of_one_folder_do_not_see_each_other() {
     let dir = tempfile::tempdir().unwrap();

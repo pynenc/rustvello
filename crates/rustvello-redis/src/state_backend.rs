@@ -588,6 +588,28 @@ impl StateBackendQuery for RedisStateBackend {
         decode_payload(text)
     }
 
+    async fn list_workflow_data(
+        &self,
+        workflow_id: &InvocationId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<String, String>> {
+        let mut conn = self.pool.conn().await?;
+        let keys: Vec<String> = conn
+            // short: what one workflow saved, and only the names.
+            .hkeys(self.key(&format!("wf_data:{workflow_id}")))
+            .await
+            .map_err(redis_err)?;
+        let after = after.map(str::to_owned);
+        Ok(Page::pick(
+            keys,
+            after.as_ref(),
+            size,
+            Order::OldestFirst,
+            String::clone,
+        ))
+    }
+
     async fn store_app_info(&self, app_id: &str, info_json: &str) -> RustvelloResult<()> {
         let mut conn = self.pool.conn().await?;
         conn.hset::<_, _, _, ()>(self.key("app_infos"), app_id, info_json)

@@ -618,6 +618,25 @@ impl StateBackendQuery for MemStateBackend {
             .and_then(|m| m.get(key).cloned()))
     }
 
+    async fn list_workflow_data(
+        &self,
+        workflow_id: &InvocationId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<String, String>> {
+        let state = self.state.lock().await;
+        let data = state.workflow_data.get(workflow_id.as_str());
+        let keys = data.into_iter().flatten().map(|(key, _)| key.clone());
+        let after = after.map(str::to_owned);
+        Ok(Page::pick(
+            keys,
+            after.as_ref(),
+            size,
+            Order::OldestFirst,
+            String::clone,
+        ))
+    }
+
     async fn store_app_info(&self, app_id: &str, info_json: &str) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
         state

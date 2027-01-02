@@ -478,6 +478,14 @@ mod tests {
                 .get(&workflow_id.as_str().to_string())
                 .and_then(|m| m.get(key).cloned()))
         }
+        async fn list_workflow_data(
+            &self,
+            _workflow_id: &InvocationId,
+            _after: Option<&str>,
+            _size: PageSize,
+        ) -> RustvelloResult<Page<String, String>> {
+            unimplemented!("no test of workflows asks this")
+        }
         async fn store_workflow_run(
             &self,
             _workflow: &rustvello_proto::invocation::WorkflowIdentity,

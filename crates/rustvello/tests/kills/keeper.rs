@@ -14,6 +14,7 @@ const FOLDER: &str = "KILLS_KEEPER";
 /// Files of that folder: where the keeper listens, and that it has to stop.
 const ADDRESS: &str = "address";
 const STOP: &str = "stop";
+pub const STORE: &str = "tasks.celler";
 
 pub struct Keeper {
     process: Process,
@@ -24,7 +25,11 @@ pub struct Keeper {
 impl Keeper {
     /// The keeper, on a free port. Returns when it listens.
     pub async fn start() -> Self {
-        let folder = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap()).await
+    }
+
+    /// With the store `tasks.celler` in this folder, if it has one.
+    pub async fn start_in(folder: TempDir) -> Self {
         let mut process = Process::start(child!(keeper_child).env(FOLDER, folder.path()));
         let address = folder.path().join(ADDRESS);
         process.reaches(&address, "its address").await;
@@ -50,7 +55,7 @@ async fn keeper_child() {
     };
     let folder = PathBuf::from(folder);
     let keeper = Server::start(KeeperSettings {
-        folder: folder.join("tasks.celler"),
+        folder: folder.join(STORE),
         listen: "127.0.0.1:0".into(),
         store: StoreSettings {
             nightly_hour: None,

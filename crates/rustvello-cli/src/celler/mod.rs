@@ -3,6 +3,7 @@
 
 mod export;
 mod files;
+mod import;
 mod keepers;
 mod live;
 mod manifests;
@@ -40,6 +41,13 @@ pub(crate) enum Command {
 
     #[command(flatten)]
     Files(files::Command),
+
+    /// Move the runs of an app from another database into a new store
+    ///
+    /// Stop the app first. The old store is only read. When something cannot come along,
+    /// such as a run that a worker has right now, nothing is copied and the answer says
+    /// what it is and how many.
+    Import(import::Import),
 }
 
 pub(crate) async fn run(command: Command) -> i32 {
@@ -49,6 +57,7 @@ pub(crate) async fn run(command: Command) -> i32 {
         Command::Manifests(asked) => manifests::run(&asked),
         Command::Live(command) => live::run(command).await,
         Command::Files(command) => files::run(command).await,
+        Command::Import(asked) => import::run(asked).await,
     };
     done.unwrap_or_else(|error| {
         eprintln!("Error: {error}");

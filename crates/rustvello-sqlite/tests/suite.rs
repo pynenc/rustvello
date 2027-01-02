@@ -11,6 +11,11 @@ mod broker_suite {
     use super::*;
     use rustvello_sqlite::broker::SqliteBroker;
     rustvello_test_suite::broker_suite!(SqliteBroker::new(make_db()));
+
+    #[tokio::test]
+    async fn suite_broker_queued_runs() {
+        rustvello_test_suite::broker::test_queued_runs(&SqliteBroker::new(make_db())).await;
+    }
 }
 
 mod waited_delivery_suite {

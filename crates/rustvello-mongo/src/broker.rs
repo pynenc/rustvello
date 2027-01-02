@@ -2,13 +2,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use mongodb::bson::oid::ObjectId;
 use mongodb::bson::{doc, Bson, DateTime, Document};
 use mongodb::options::{FindOneAndDeleteOptions, FindOneAndUpdateOptions, Hint};
 
-use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
+use rustvello_core::broker::{validate_routing, Broker, Delivery, QueuedRun, DEFAULT_QUEUE};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::failpoints::grace;
 use rustvello_core::publication::PublicationDomain;
+use rustvello_core::rate::RATE_QUEUE;
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
 use crate::connection::{mongo_err, MongoPool};
@@ -399,6 +401,35 @@ impl Broker for MongoBroker {
     ) -> RustvelloResult<Option<InvocationId>> {
         self.retrieve_invocation_for_language_from_queue(language, DEFAULT_QUEUE)
             .await
+    }
+
+    async fn queued_runs(&self, ids: &[InvocationId]) -> RustvelloResult<Option<Vec<QueuedRun>>> {
+        let ids: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+        let entries = Lines {
+            collection: QUEUE_COL,
+            filter: doc! { "invocation_id": { "$in": ids }, "queue_name": { "$ne": RATE_QUEUE } },
+            index: of_invocation(),
+            most: usize::MAX,
+            ..Lines::default()
+        };
+        let mut runs = Vec::new();
+        for entry in entries.read(&self.pool).await? {
+            let place = entry.get_object_id("_id").map(ObjectId::to_hex);
+            let due = entry.get_datetime("not_before").ok().copied();
+            runs.push(QueuedRun {
+                invocation_id: Self::invocation_id(&entry)?,
+                place: place.unwrap_or_default(),
+                queue: entry
+                    .get_str("queue_name")
+                    .unwrap_or(DEFAULT_QUEUE)
+                    .to_owned(),
+                priority: entry.get_f64("priority").unwrap_or_default(),
+                due: due.filter(|due| *due != due_at_once()).and_then(|due| {
+                    chrono::DateTime::from_timestamp_millis(due.timestamp_millis())
+                }),
+            });
+        }
+        Ok(Some(runs))
     }
 
     async fn count_invocations_in_queues(
