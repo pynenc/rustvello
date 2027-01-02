@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::{poll_fn, Future};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::task::Poll;
@@ -155,11 +156,15 @@ pub async fn import(
         ..StoreSettings::default()
     };
     let store = FolderStore::open(&folder, settings)?;
-    let mut coming = Coming::new(source, options, tell, &store, app);
-    let brought = coming.all(&counts).await;
-    let done = coming.done;
-    // First its files are closed.
+    let (brought, done) = {
+        let mut coming = Coming::new(source, options, tell, &store, app);
+        (coming.all(&counts).await, coming.done)
+    };
     let closed = store.close();
+    // Its readers have files open until nobody has it any more, and Windows moves no
+    // folder with an open file in it.
+    debug_assert_eq!(Arc::strong_count(&store), 1);
+    drop(store);
     brought?;
     closed?;
 
@@ -176,7 +181,7 @@ pub async fn import(
         Ok(())
     };
     moved
-        .and_then(|()| std::fs::rename(&folder, new))
+        .and_then(|()| move_to(&folder, new))
         .map_err(|error| {
             refused(format!(
                 "the store cannot move to {}: {error}",
@@ -184,6 +189,24 @@ pub async fn import(
             ))
         })?;
     Ok(done)
+}
+
+/// On Windows a virus scanner has each new file open for a moment, and then the folder
+/// does not move.
+fn move_to(folder: &Path, new: &Path) -> std::io::Result<()> {
+    let began = Instant::now();
+    loop {
+        match std::fs::rename(folder, new) {
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == ErrorKind::PermissionDenied
+                    && began.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            moved => return moved,
+        }
+    }
 }
 
 async fn counted(control: &dyn InvocationControlBackend) -> RustvelloResult<Counts> {
