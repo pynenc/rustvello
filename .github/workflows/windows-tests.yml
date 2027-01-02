@@ -1,0 +1,71 @@
+# The tests of the Celler store on Windows, where the wheel has it too. Files that are
+# open cannot be renamed or removed there, and the clock, the disk calls and the shared
+# memory are others. The rest of the tests runs on Linux (main.yml) and macOS
+# (mac-tests.yml).
+name: Windows tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# As in main.yml: the names of the caches contain these.
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  CARGO_TERM_COLOR: always
+  RUSTUP_MAX_RETRIES: 10
+
+jobs:
+  choose:
+    name: Choose what to run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      text_only: ${{ steps.jobs.outputs.text_only }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Choose the jobs
+        id: jobs
+        uses: ./.github/actions/choose-jobs
+
+  celler:
+    name: Celler tests (windows-latest)
+    runs-on: windows-latest
+    needs: choose
+    if: needs.choose.outputs.text_only != 'true'
+    timeout-minutes: 60
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-celler
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: The log and its folder
+        run: cargo test --no-fail-fast -p rustvello-celler-log
+
+      - name: What the keepers agree on
+        if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p rustvello-celler-repl
+
+      - name: The store
+        if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p rustvello-celler

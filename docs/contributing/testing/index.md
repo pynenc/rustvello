@@ -112,6 +112,7 @@ Rustvello organizes tests into these categories:
 | Every pull request | `main.yml`: lint, `make test-rust`, the Python tests on every version, docs, README examples, 30 s of fuzzing |
 | ... of only text   | Of these: lint of the text, docs, links, README examples and the Python tests that read the docs              |
 | ... on macOS       | `mac-tests.yml`: the Rust tests without failpoints and the Python tests on the newest version                 |
+| ... on Windows     | `windows-tests.yml`: the tests of the three Celler crates, without failpoints                                 |
 | ... for a backend  | `backend-and-stress.yml`: the target of that backend; of all four when core or the runner changes             |
 | ... for the macros | `make test-compile-fail`                                                                                      |
 | Every night        | `make test-celler-long` with new seeds                                                                        |
