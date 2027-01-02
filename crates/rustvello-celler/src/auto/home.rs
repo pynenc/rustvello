@@ -237,9 +237,10 @@ pub(super) fn cut(log: &Path) -> io::Result<()> {
         return Ok(());
     }
     let end = end_of(log, 0, LOG_KEPT)?;
-    let mut file = std::fs::OpenOptions::new().append(true).open(log)?;
-    file.set_len(0)?;
-    file.write_all(&end)
+    // Who may only append cannot cut a file on Windows.
+    let options = std::fs::OpenOptions::new;
+    options().write(true).truncate(true).open(log)?;
+    options().append(true).open(log)?.write_all(&end)
 }
 
 /// One that listens on all addresses is reached at the one of the machine itself.

@@ -461,7 +461,10 @@ async fn a_copy_that_was_killed_leaves_the_list_long_before_a_silent_one() {
         nightly_hour: None,
         ..StoreSettings::default()
     });
-    group.times = [500, 25_000, 60_000];
+    // Windows takes two seconds to say that nobody is there, and a keeper waits half of
+    // the first time for it.
+    let limit = if cfg!(windows) { 5_000 } else { 500 };
+    group.times = [limit, 25_000, 60_000];
     for n in 0..3 {
         group.add().await;
         group.until_listed(n + 1).await;

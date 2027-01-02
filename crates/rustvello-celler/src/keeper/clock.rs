@@ -65,11 +65,14 @@ pub(crate) fn steady() -> u64 {
     seconds * 1_000_000 + u64::try_from(now.tv_nsec).unwrap_or_default() / 1_000
 }
 
+/// The first time is a day, as of a machine that runs for a day: a time some minutes ago
+/// must be there too, and 0 says that there was none.
 #[cfg(not(unix))]
 pub(crate) fn steady() -> u64 {
+    const FIRST: u64 = 86_400_000_000;
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
-    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+    u64::try_from(start.elapsed().as_micros()).map_or(u64::MAX, |passed| FIRST + passed)
 }
 
 /// What the clocks outside this machine say.

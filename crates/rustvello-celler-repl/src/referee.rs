@@ -272,8 +272,16 @@ impl FileReferee {
         Ok(Some((number, Version(version.to_owned()), record)))
     }
 
+    #[cfg(unix)]
     fn sync_folder(&self) -> std::io::Result<()> {
         File::open(self.folder())?.sync_all()
+    }
+
+    /// A folder cannot be synced here; the system keeps its names in a journal.
+    #[cfg(not(unix))]
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)] // as on the other systems
+    fn sync_folder(&self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

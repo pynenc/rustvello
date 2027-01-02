@@ -1067,7 +1067,9 @@ fn readers_beside_changes(steps: u32) {
                 let fine = |error: &LogError| {
                     matches!(error, LogError::NotFound(_) | LogError::Refused(_))
                 };
-                while !stop.load(Ordering::Relaxed) {
+                loop {
+                    // Once more after the last change: a thread may come to it only then.
+                    let was_last = stop.load(Ordering::Relaxed);
                     let from = reader.first() + random.below(6);
                     for frame in reader.frames(from).take(30) {
                         match frame {
@@ -1085,8 +1087,10 @@ fn readers_beside_changes(steps: u32) {
                     if let Err(e) = reader.end_at(position) {
                         assert!(fine(&e), "end at {position}: {e}");
                     }
+                    if was_last {
+                        break seen;
+                    }
                 }
-                seen
             })
         })
         .collect();
