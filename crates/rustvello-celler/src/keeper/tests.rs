@@ -923,7 +923,9 @@ async fn a_repeat_of_an_accepted_submit_gets_its_answer_from_a_full_store() {
         async move {
             match answer.await.unwrap()? {
                 Reply::Now(answer) => from_wire::<u64>(&answer),
-                Reply::Ready(_) | Reply::Later(_) => panic!("it changes something"),
+                Reply::Ready(_) | Reply::Later(_) | Reply::OnMemory(_) => {
+                    panic!("it changes something")
+                }
             }
         }
     };

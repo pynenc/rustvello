@@ -252,7 +252,7 @@ impl KubernetesReferee {
 
     /// Change `object`, which still has the version it was read with.
     fn put(&self, mut object: Value, record: &Record) -> Result<Version, RefereeError> {
-        let text = record_text(record)?;
+        let text = record.encode()?;
         match object.get_mut("data").and_then(Value::as_object_mut) {
             Some(data) => {
                 data.insert(KEY.into(), Value::String(text));
@@ -315,7 +315,7 @@ impl Referee for KubernetesReferee {
                     "name": self.settings.name,
                     "namespace": self.settings.namespace,
                 },
-                "data": { KEY: record_text(record)? },
+                "data": { KEY: record.encode()? },
             });
             let answer = self.ask(Method::POST, &self.all_url(), Some(&object));
             // An account that may only change this one ConfigMap hears "no" here,
@@ -395,17 +395,13 @@ fn version_of(object: &Value) -> Option<Version> {
 fn record_of(object: &Value) -> Result<Option<Record>, RefereeError> {
     match &object["data"][KEY] {
         Value::Null => Ok(None),
-        Value::String(text) => serde_json::from_str(text)
+        Value::String(text) => Record::decode(text.as_bytes())
             .map(Some)
             .map_err(|error| away("the ConfigMap holds a record that cannot be read", &error)),
         _ => Err(RefereeError::Away(
             "the ConfigMap holds a record that is no text".into(),
         )),
     }
-}
-
-fn record_text(record: &Record) -> Result<String, RefereeError> {
-    serde_json::to_string(record).map_err(|error| away("the record cannot be written", &error))
 }
 
 fn away(what: &str, error: &dyn std::error::Error) -> RefereeError {

@@ -35,6 +35,20 @@ pub(crate) fn free_permille() -> Option<u16> {
     both.filter_map(|memory| memory.free_permille()).min()
 }
 
+/// Ask the C library to give the system what it holds and nobody uses. After a peak of many
+/// small pieces that is half of all memory of the process. It takes about 0.1 s, and who
+/// needs memory meanwhile may wait for a part of that. On other systems there is no such
+/// call, or the system takes what it needs.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub(crate) fn give_back() {
+    // SAFETY: any thread may call it at any time.
+    unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn give_back() {}
+
 /// In bytes.
 #[derive(Debug, PartialEq, Eq)]
 struct Memory {

@@ -199,7 +199,7 @@ impl FolderStore {
             let clocks = Arc::clone(&clocks);
             Box::new(move || clocks().steady)
         };
-        let gate = Arc::new(Gate::new(now));
+        let gate = Arc::new(Gate::new(now).with_refuge(shared.refuge.clone()));
         gate.accepted(loaded.end.position);
         let (to_state, from_state) = channel();
         let (to_log, from_log_side) = channel();

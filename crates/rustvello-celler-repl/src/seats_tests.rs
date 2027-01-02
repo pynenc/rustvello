@@ -30,6 +30,109 @@ const CLIENTS: usize = 3;
 /// The end of a question that nobody heard of again.
 const NEVER: u64 = u64::MAX;
 
+/// Seats of two versions talk to the same keepers while a store is updated, and a seat
+/// has to read the votes that an older version wrote.
+#[test]
+fn what_a_seat_keeps_and_says_has_the_same_bytes_for_ever() {
+    fn hex(value: &impl Serialize) -> String {
+        let bytes = postcard::to_allocvec(value).unwrap();
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+    let (ones, twos) = ("01".repeat(16), "02".repeat(16));
+    let (group, tokens) = ([1; 16], vec![[2; 16]]);
+    let ballot = Ballot {
+        count: 300,
+        by: [2; 16],
+    };
+    let value = Value {
+        number: 7,
+        made: ballot,
+        record: b"ab".to_vec(),
+    };
+    let vote = Vote {
+        ballot,
+        value: value.clone(),
+    };
+    let asks = [
+        (SeatAsk::Look, "00".to_owned()),
+        (
+            SeatAsk::Note {
+                group,
+                tokens: tokens.clone(),
+            },
+            format!("01 {ones} 01 {twos}"),
+        ),
+        (
+            SeatAsk::Prepare { group, ballot },
+            format!("02 {ones} ac02 {twos}"),
+        ),
+        (
+            SeatAsk::Accept {
+                group,
+                ballot,
+                value,
+            },
+            format!("03 {ones} ac02 {twos} 07 ac02 {twos} 02 6162"),
+        ),
+    ];
+    let seats = Seats::parse("a:1,b:1,c:1").unwrap();
+    for (ask, bytes) in asks {
+        let letter = Letter {
+            seats: seats.clone(),
+            to: 2,
+            ask,
+        };
+        let bytes = format!("03 03 613a31 03 623a31 03 633a31 02 {bytes}");
+        assert_eq!(hex(&letter), bytes.replace(' ', ""), "{letter:?}");
+    }
+    let open = Stage::Open {
+        group,
+        promised: ballot,
+        vote: Some(vote.clone()),
+    };
+    let voted = format!("01 ac02 {twos} 07 ac02 {twos} 02 6162");
+    let stages = [
+        (Stage::New, "00".to_owned()),
+        (
+            Stage::Noted { group, tokens },
+            format!("01 {ones} 01 {twos}"),
+        ),
+        (open.clone(), format!("02 {ones} ac02 {twos} {voted}")),
+    ];
+    for (stage, bytes) in stages {
+        let here = SeatAnswer::Here {
+            token: [1; 16],
+            stage: stage.clone(),
+        };
+        let said = format!("00 {ones} {bytes}");
+        assert_eq!(hex(&here), said.replace(' ', ""), "{here:?}");
+        let paper = Paper {
+            seats: seats.clone(),
+            token: [1; 16],
+            stage,
+        };
+        let kept = format!("03 03 613a31 03 623a31 03 633a31 {ones} {bytes}");
+        assert_eq!(hex(&paper), kept.replace(' ', ""), "{paper:?}");
+    }
+    for (answer, bytes) in [
+        (
+            SeatAnswer::Promised {
+                ballot,
+                vote: Some(vote),
+            },
+            format!("01 ac02 {twos} {voted}"),
+        ),
+        (SeatAnswer::Accepted { ballot }, format!("02 ac02 {twos}")),
+        (
+            SeatAnswer::Refused { promised: ballot },
+            format!("03 ac02 {twos}"),
+        ),
+    ] {
+        assert_eq!(hex(&answer), bytes.replace(' ', ""), "{answer:?}");
+    }
+    assert_eq!(FIRST_LINE, "celler seat 1", "the version of the file");
+}
+
 fn folder() -> PathBuf {
     PathBuf::from("/keeper/seat")
 }

@@ -1,6 +1,6 @@
 //! What a keeper does for itself in its own second, without a runner and without other
 //! keepers: it slows submits before its memory is full, makes its cache small on a full
-//! machine, and writes a snapshot in a quiet time.
+//! machine, gives memory back after a peak, and writes a snapshot in a quiet time.
 //!
 //! No clock and no store here: a table can test it.
 
@@ -22,6 +22,9 @@ const LEAST_PART: u32 = 10;
 const TIGHT: u16 = 100;
 const ROOMY: u16 = 250;
 const SMALL_CACHE: u64 = 8 << 20;
+
+/// After a peak: the live state is at most half of what it was, and this much smaller.
+const PEAK: u64 = 64 << 20;
 
 /// Calls per second that count as few.
 const FEW_CALLS: u64 = 50;
@@ -56,6 +59,8 @@ pub(crate) struct Does {
     pub pace: Option<u32>,
     /// The size of the cache; `None`: as in the settings.
     pub cache: Option<u64>,
+    /// The system gets the memory that a peak has left.
+    pub give_back: bool,
     pub snapshot: bool,
 }
 
@@ -81,6 +86,8 @@ pub(crate) struct Own {
     looked: Option<Looked>,
     slowed: Option<Slowed>,
     is_cache_small: bool,
+    /// The largest live state since memory was given back.
+    most_bytes: u64,
 }
 
 impl Own {
@@ -106,9 +113,16 @@ impl Own {
         if let Some(free) = seen.free_permille {
             self.is_cache_small = free < TIGHT || (self.is_cache_small && free <= ROOMY);
         }
+        self.most_bytes = self.most_bytes.max(seen.memory_bytes);
+        let gone = self.most_bytes - seen.memory_bytes;
+        let give_back = gone >= PEAK && gone >= seen.memory_bytes;
+        if give_back {
+            self.most_bytes = seen.memory_bytes;
+        }
         Some(Does {
             pace: self.slowed.map(|slowed| slowed.per_second),
             cache: self.is_cache_small.then_some(SMALL_CACHE),
+            give_back,
             snapshot: seen.has_disk
                 && seen.snapshot_log_bytes > 0
                 && over(seen.log_bytes, seen.snapshot_log_bytes, SOON)
@@ -231,6 +245,20 @@ mod tests {
             world.look().cache.is_some()
         });
         assert_eq!(is_small, [false, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn memory_is_given_back_once_after_each_peak() {
+        let mut world = World::new();
+        let gives = [100, 400, 210, 200, 190, 10, 60, 5].map(|mebibytes| {
+            world.seen.memory_bytes = mebibytes * MIB;
+            world.look().give_back
+        });
+        // The last peak was too small to be worth it.
+        assert_eq!(
+            gives,
+            [false, false, false, true, false, true, false, false]
+        );
     }
 
     #[test]

@@ -38,6 +38,8 @@ const PUT_STAYS: u64 = 3_600_000_000;
 const PUTS: usize = 10_000;
 /// Marks a whole frame in the cache, beside single texts by their offset.
 const WHOLE: u32 = u32::MAX;
+/// What an entry of the cache takes beside its text, about.
+const ENTRY: usize = 128;
 
 /// How many connections a keeper may take at once, so that its files still find a
 /// handle. The first call asks the system for as many handles as it gives.
@@ -60,6 +62,7 @@ struct Memory {
     /// The texts of frames that may not be in the log yet.
     pinned: BTreeMap<u64, Bytes>,
     cache: LruCache<(u64, u32), Bytes>,
+    /// What the entries of the cache take.
     held: usize,
     limit: usize,
     /// The limit of the settings.
@@ -88,9 +91,11 @@ impl Memory {
         if bytes.is_empty() || bytes.len() > self.limit / 4 {
             return;
         }
-        self.held += bytes.len();
+        // A part of a frame would hold all of it, and most of a frame is no text.
+        let bytes = Bytes::copy_from_slice(&bytes);
+        self.held += bytes.len() + ENTRY;
         if let Some(old) = self.cache.put(key, bytes) {
-            self.held -= old.len();
+            self.held -= old.len() + ENTRY;
         }
         self.shrink();
     }
@@ -100,7 +105,7 @@ impl Memory {
             let Some((_, old)) = self.cache.pop_lru() else {
                 break;
             };
-            self.held -= old.len();
+            self.held -= old.len() + ENTRY;
         }
     }
 }
@@ -252,7 +257,7 @@ impl StoreFiles {
             .collect();
         for key in gone {
             if let Some(old) = memory.cache.pop(&key) {
-                memory.held -= old.len();
+                memory.held -= old.len() + ENTRY;
             }
         }
     }
@@ -565,6 +570,28 @@ mod tests {
         assert!(filters > 0 && files.memory() > filters);
         (1..=6).for_each(|no| files.drop_table(&no.to_string()));
         assert_eq!(files.memory(), 0);
+    }
+
+    /// Fails if a short text keeps its long frame in memory, or if very many short ones take
+    /// far more than the cache may have.
+    #[test]
+    fn the_cache_takes_no_more_than_it_may() {
+        let disk = SimDisk::new(1);
+        let options = Options::default();
+        let (folder, _) = Folder::open(disk.boot(), Path::new("/store"), options).unwrap();
+        let files = StoreFiles::new(folder.reader(), 1 << 20);
+        let frame = Bytes::from(vec![7; 64 << 10]);
+        let text = frame.slice(..10);
+        for position in 1..=20_000 {
+            files.pin(position, text.clone());
+            files.unpin(position);
+        }
+        let memory = lock(&files.memory);
+        let (_, newest) = memory.cache.peek_mru().unwrap();
+        assert_eq!(newest, &text);
+        assert_ne!(newest.as_ptr(), text.as_ptr(), "a part of the frame");
+        assert_eq!(memory.cache.len(), (1 << 20) / (10 + ENTRY));
+        assert!(memory.held <= 1 << 20);
     }
 
     #[test]

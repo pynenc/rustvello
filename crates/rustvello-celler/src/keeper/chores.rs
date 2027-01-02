@@ -562,6 +562,13 @@ impl Chores {
                 "the cache has another size now"
             );
         }
+        if does.give_back {
+            let give = || {
+                machine::give_back();
+                Ok(())
+            };
+            d.chores.elsewhere(give, |_, _| ());
+        }
         // One that is on its way counts, and one that failed waits for its time.
         if does.snapshot && !d.chores.writing && now >= d.chores.not_before {
             tracing::info!(log = seen.log_bytes, "a quiet time: a snapshot is made now");

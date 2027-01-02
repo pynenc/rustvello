@@ -66,6 +66,19 @@ pub struct Record {
     pub forced: bool,
 }
 
+impl Record {
+    /// As every referee stores it. With the names of its fields, so that a later version
+    /// can add one, and a person can read it.
+    pub(crate) fn encode(&self) -> Result<String, RefereeError> {
+        serde_json::to_string(self)
+            .map_err(|error| RefereeError::Away(format!("cannot write the record: {error}")))
+    }
+
+    pub(crate) fn decode(text: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(text)
+    }
+}
+
 /// Names one version of the record, as the referee gives it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Version(pub String);
@@ -267,8 +280,7 @@ impl FileReferee {
         if sum != checksum(body) {
             return Err(damaged("the checksum is wrong"));
         }
-        let record =
-            postcard::from_bytes(body).map_err(|_| damaged("the record is not readable"))?;
+        let record = Record::decode(body).map_err(|_| damaged("the record is not readable"))?;
         Ok(Some((number, Version(version.to_owned()), record)))
     }
 
@@ -303,8 +315,7 @@ impl Referee for FileReferee {
     }
 
     fn write(&self, expect: Option<&Version>, record: &Record) -> Result<Version, RefereeError> {
-        let body = postcard::to_allocvec(record)
-            .map_err(|error| RefereeError::Away(format!("cannot write the record: {error}")))?;
+        let body = record.encode()?;
         let _lock = self.lock()?;
         let now = self.load()?;
         if now.as_ref().map(|(_, version, _)| version) != expect {
@@ -317,13 +328,13 @@ impl Referee for FileReferee {
                 self.path.display()
             ))
         })?;
-        let version = format!("{number}-{}", checksum(&body));
+        let version = format!("{number}-{}", checksum(body.as_bytes()));
         // The lock makes the name safe to use again after a crash.
         let new = self.beside(".new");
         let write = || {
             let mut file = File::create(&new)?;
             file.write_all(format!("{FIRST_LINE}{version}\n").as_bytes())?;
-            file.write_all(&body)?;
+            file.write_all(body.as_bytes())?;
             file.sync_all()
         };
         write().map_err(|error| self.away(&error))?;
@@ -359,6 +370,37 @@ mod tests {
             notes: Vec::new(),
             forced: false,
         }
+    }
+
+    /// Keepers of two versions read the same record while a store is updated. A new field
+    /// needs a default, and no other one may change.
+    #[test]
+    fn a_record_has_the_same_text_for_ever() {
+        let mut all = record(7);
+        all.list[0].ground = Ground {
+            life: 9,
+            turn: 1,
+            memory: true,
+            lost: false,
+        };
+        all.notes = vec!["a person".to_owned()];
+        all.forced = true;
+        let (ones, twos) = (["1"; 16].join(","), ["2"; 16].join(","));
+        let place = format!(r#""id":[{twos}],"kind":"keeper","address":"keeper-1:7000""#);
+        let ground = r#""life":9,"turn":1,"memory":true,"lost":false"#;
+        let text = |more: &str, ground: &str| {
+            format!(
+                r#"{{"store":[{ones}],"format":1,"epoch":7,"writer":[{twos}],"limit_ms":5000,"list":[{{{place}{ground}}}],"epochs":[[7,1]],"notes":["a person"]{more}}}"#
+            )
+        };
+        let whole = text(r#","forced":true"#, &format!(r#","ground":{{{ground}}}"#));
+        assert_eq!(all.encode().unwrap(), whole);
+        assert_eq!(Record::decode(whole.as_bytes()).unwrap(), all);
+        // Of another version: one field that nobody knows here, and two are missing.
+        let other = text(r#","new":1"#, "");
+        all.list[0].ground = Ground::default();
+        all.forced = false;
+        assert_eq!(Record::decode(other.as_bytes()).unwrap(), all);
     }
 
     /// What every referee has to do.

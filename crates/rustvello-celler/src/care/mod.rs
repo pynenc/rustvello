@@ -1,7 +1,7 @@
 //! Care for a store.
 //!
 //! What a keeper does for itself, without anybody:
-//! - `own`: slower submits, a small cache, a snapshot in a quiet time;
+//! - `own`: slower submits, a small cache, memory given back, a snapshot in a quiet time;
 //! - `pace`: how submits are slowed, at the writer;
 //! - `past`: which old files stay, and which go when the disk is nearly full;
 //! - `machine`: how much memory a keeper may have, and how much is free.

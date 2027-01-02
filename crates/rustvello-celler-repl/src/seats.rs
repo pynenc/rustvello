@@ -1218,18 +1218,16 @@ impl<T: SeatTransport> Referee for SeatsReferee<T> {
         let Some(value) = self.run(Want::Read)? else {
             return Ok(None);
         };
-        let record = postcard::from_bytes(&value.record).map_err(|error| {
+        let record = Record::decode(&value.record).map_err(|error| {
             RefereeError::Away(format!("the record at the seats is not readable: {error}"))
         })?;
         Ok(Some((value.version(), record)))
     }
 
     fn write(&self, expect: Option<&Version>, record: &Record) -> Result<Version, RefereeError> {
-        let record = postcard::to_allocvec(record)
-            .map_err(|error| RefereeError::Away(format!("cannot write the record: {error}")))?;
         let want = Want::Write {
             expect: expect.cloned(),
-            record,
+            record: record.encode()?.into_bytes(),
         };
         let written = self.run(want)?.map(|value| value.version());
         written.ok_or_else(|| RefereeError::Unclear("the seats settled no record".to_owned()))

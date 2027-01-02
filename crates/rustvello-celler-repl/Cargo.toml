@@ -15,8 +15,8 @@ categories.workspace = true
 [features]
 default = []
 # A referee record in Kubernetes, and one in a bucket.
-kubernetes = ["dep:reqwest", "dep:serde_json"]
-bucket = ["dep:object_store", "dep:tokio", "dep:futures-util", "dep:serde_json"]
+kubernetes = ["dep:reqwest"]
+bucket = ["dep:object_store", "dep:tokio", "dep:futures-util"]
 
 [dependencies]
 bytes = { workspace = true }
@@ -31,7 +31,7 @@ xxhash-rust = { workspace = true }
 futures-util = { workspace = true, optional = true }
 object_store = { version = "0.12", default-features = false, features = ["aws", "gcp", "azure"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json"], optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]

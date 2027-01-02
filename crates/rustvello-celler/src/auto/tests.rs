@@ -167,6 +167,21 @@ fn only_a_keeper_that_an_older_program_started_gives_way() {
         };
         assert_eq!(there.gives_way(), gives_way, "{there:?}");
     }
+    // Programs of other versions read it. A new field needs a default, and no other one
+    // may change.
+    let there = Announce {
+        address: "127.0.0.1:5".into(),
+        pid: 1,
+        folder: "/srv/tasks".into(),
+        build: old.clone(),
+        started_by: None,
+    };
+    let text = format!(
+        r#"{{"address":"127.0.0.1:5","pid":1,"folder":"/srv/tasks","build":{{"version":"{}","format":{}}},"started_by":null}}"#,
+        old.version, old.format
+    );
+    assert_eq!(serde_json::to_string(&there).unwrap(), text);
+    assert_eq!(serde_json::from_str::<Announce>(&text).unwrap(), there);
     // What a keeper wrote that did not say its version yet.
     let text = r#"{"address": "127.0.0.1:5", "pid": 1, "folder": "/srv/tasks"}"#;
     let there: Announce = serde_json::from_str(text).unwrap();
