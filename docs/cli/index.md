@@ -212,6 +212,7 @@ lost. The note is recorded, also that of `finalize`. Keepers on several machines
 | `log show <FOLDER> [--from <P>] [--to <P>]`       | The changes from one position to another                                                                                         |
 | `dump <FOLDER> [--app-id <ID>]`                   | All rows as lines of JSON                                                                                                        |
 | `export <FOLDER> --sqlite <FILE> [--app-id <ID>]` | Copies the runs of one app into a new SQLite database. Queues, limits, joins and triggers are not copied                         |
+| `import <NEW FOLDER> --from <STORE>`              | Brings the runs of one app (`--app-id`) from SQLite, PostgreSQL, Redis or MongoDB into a new store                               |
 | `backup <STORE> <NEW FOLDER>`                     | Copies a store into a new folder, also while it runs, and checks the copy                                                        |
 | `restore <FOLDER> <NEW FOLDER> --to <P>`          | Makes a new store as it was after position `P`, or with `--at <TIME>` as it was at that time, for example `2026-12-31T18:30:00Z` |
 | `repair <FOLDER> --from <FOLDER>`                 | Replaces damaged and missing files with those of another keeper or a copy                                                        |
@@ -221,6 +222,19 @@ lost. The note is recorded, also that of `finalize`. Keepers on several machines
 `export` adds the app to the name of the file, as the SQLite backend does: `--sqlite copy.db
 --app-id shop` makes `copy_shop.db`, which `rustvello list --db-path copy.db --app-id shop`
 reads. It never writes into a file that is there.
+
+`import` takes a SQLite database as `--db-path` names it, or an address, from `--from` or from the
+environment variable `RUSTVELLO_IMPORT_FROM`. Stop the app first. It never changes the old store, and
+it copies nothing when something cannot come along. Options:
+
+- `--finished-only` takes only finished runs.
+- `--restart-running` queues the runs that a worker had again.
+- `--priority <PATTERN=NUMBER>` gives queued runs their priority when their queue is in RabbitMQ,
+  which does not show it. It can be repeated, and the highest one that fits counts.
+- `--mongo-db <NAME>` is the `mongo_db` of the app, `--mongo3` says that it has `backend="mongo3"`.
+
+Redis is read only without TLS (encryption of the connection): `rediss://` is refused. See
+[Moving an app to Celler](../celler.md#moving-an-app-to-celler).
 
 `restore` never changes the old folder. The new one is a store of its own with a new id, so programs
 that know the old store refuse it until they are started again. See

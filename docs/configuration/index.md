@@ -237,7 +237,9 @@ fn capture_payment(order_id: String) {
 
 Declare broker and runner queues in `AppConfig`. An empty `runner_queues` list
 means every broker queue. `ordered` always checks queues in declaration order
-and can starve later queues; `round_robin` and `random` distribute queue checks.
+and can starve later queues; `round_robin` and `random` distribute queue checks. With PostgreSQL the
+slots that are free at the same moment share one check, so they can all get runs of one queue, and the
+next check begins with another one.
 
 Broker priority rules use shell-style task-ID patterns. Matching rules override
 the concrete task priority, and the highest matching rule wins. Environment

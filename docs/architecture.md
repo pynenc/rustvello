@@ -293,6 +293,9 @@ pub trait Broker: Send + Sync {
     async fn next_delivery(
         &self, language: TaskLanguage, queues: &[String]
     ) -> RustvelloResult<Option<Delivery>>;                  // works when picks_next()
+    async fn next_deliveries(
+        &self, language: TaskLanguage, queues: &[String], most: usize
+    ) -> RustvelloResult<Vec<Delivery>>;                     // shared by slots when delivers_many()
     async fn wait_for_work(
         &self, wants: &WorkWants<'_>, cancel: &CancellationToken
     ) -> bool;                                               // ends by itself when tells_of_work()
@@ -303,6 +306,9 @@ pub trait Broker: Send + Sync {
 - **`next_delivery`** is one question for the next run: one that somebody waits for, else the first of
   the queues. Where the store has the run too, the answer brings it along with its call and its
   number of retries. SQLite, PostgreSQL, Redis, Celler and memory have it.
+- **`next_deliveries`** is the same question for many runs. PostgreSQL answers it with one statement
+  and one commit, so the slots of a process that are free at the same time share one question
+  (`orchestration/fetching.rs`). A run that no slot took in the end goes back with `give_back`.
 - **`wait_for_work`** is told what the worker looks for. Memory and Celler end it when such work comes;
   with the others one of the worker's idle slots asks again after `idle_sleep_ms`, for all of them
   (`runner/lookout.rs`).

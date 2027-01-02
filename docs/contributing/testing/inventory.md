@@ -68,13 +68,13 @@ The programs of `crates/rustvello/tests` and what belongs in which:
 
 ## Other Integration Tests
 
-| Crate                  | File                     | Focus                                                                                                 |
-| ---------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------- |
-| `rustvello-test-suite` | `src/wiring.rs`          | Completeness guarantee                                                                                |
-| `rustvello-monitoring` | `pages/`                 | Every page and button over HTTP                                                                       |
-| `rustvello-cli`        | `cli/`                   | CLI argument parsing, commands on a Celler store                                                      |
-| `rustvello-proto`      | `proptest_roundtrips.rs` | Property-based serde tests                                                                            |
-| `rustvello-celler`     | `store/`, `keepers/`     | Contracts, random comparison with SQLite, crashes at every disk call; process kills, disks in trouble |
+| Crate                  | File                     | Focus                                                                                                |
+| ---------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `rustvello-test-suite` | `src/wiring.rs`          | Completeness guarantee                                                                               |
+| `rustvello-monitoring` | `pages/`                 | Every page and button over HTTP                                                                      |
+| `rustvello-cli`        | `cli/`                   | CLI argument parsing, commands on a Celler store                                                     |
+| `rustvello-proto`      | `proptest_roundtrips.rs` | Property-based serde tests                                                                           |
+| `rustvello-celler`     | `store/`, `keepers/`     | Contracts, random comparison with SQLite, crashes at every disk call, an old store; kills, bad disks |
 
 ## Known Limits
 

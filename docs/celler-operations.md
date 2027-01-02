@@ -58,8 +58,10 @@ metrics_listen = "0.0.0.0:9717"
 | `/readyz`  | 200 when the keeper takes part: as the writer that serves, or as a copy on the list. Otherwise 503, with the role and the state lines as text                                                                                        |
 
 ```{warning}
-These answers need **no secret** and are not encrypted. They show numbers, the addresses of the
-keepers and the state lines, and change nothing. Keep the port inside the private network.
+These answers need **no secret** and are not encrypted, unlike the
+[connections of workers and keepers](celler.md#with-keepers-that-you-run). They show numbers, the
+addresses of the keepers and the state lines, and change nothing. Keep the port inside the private
+network.
 ```
 
 | Metric                                                             | What it says                                                                                                                      |
@@ -72,7 +74,7 @@ keepers and the state lines, and change nothing. Keep the port inside the privat
 | `celler_copy_behind_frames{keeper}`                                | Frames (groups of changes) that a copy lacks: told by the writer for the others, by a copy for itself                             |
 | `celler_canary_seconds`, `celler_canary_last_success_age_seconds`  | A small write that the writer makes every 10 seconds: how long the last one took, and how long ago one worked. Only on the writer |
 | `celler_clients`                                                   | Clients with a connection                                                                                                         |
-| `celler_connections_refused_total{why}`                            | Connections that did not get in: `full`, `secret`, `version`, `slow`, or `files` (no file handle was left)                        |
+| `celler_connections_refused_total{why}`                            | Connections that did not get in: `full`, `secret` (a wrong one or none), `version`, `slow`, or `files` (no file handle was left)  |
 | `celler_status_age_seconds`                                        | How old the numbers of the store in this answer may be                                                                            |
 | `celler_accepted_position`                                         | Number of the last frame that every place has                                                                                     |
 | `celler_memory_bytes`, `celler_memory_budget_bytes`                | Memory of what is not finished, and `memory_bytes`                                                                                |
@@ -135,9 +137,9 @@ rustvello celler manifests --name shop --namespace shop --image example.org/rust
 It has three keepers, each on a machine of its own and none on a control machine, with a disk,
 probes, limits, memory to go on in while a disk is away, 60 seconds to stop, an account that may
 change one ConfigMap (the referee), and a budget so that work on the machines stops one keeper at a
-time. The secret is not in it: the first lines say how to make it. Workers get one address for all
-keepers, `celler://shop-celler:7717`: a client asks every address behind a name until it finds the
-writer.
+time. The secret is not in it: the first lines say how to make a long random one. With it all
+connections of workers and keepers are encrypted. Workers get one address for all keepers,
+`celler://shop-celler:7717`: a client asks every address behind a name until it finds the writer.
 
 | Option                  | Default | What it does                                          |
 | ----------------------- | ------- | ----------------------------------------------------- |
@@ -199,6 +201,7 @@ a `celler://` address as `--db-path`. `list` shows 50 runs at a time. The other 
 | `log show <folder>`                | Every change, one after the other                                                               |
 | `dump <folder>`                    | All rows as lines of JSON                                                                       |
 | `export <folder> --sqlite <file>`  | The runs of one app in a SQLite database, for questions in SQL                                  |
+| `import <new> --from <old store>`  | Moves an app from another database into a new store: [how](celler.md#moving-an-app-to-celler)   |
 | `backup <store> <new>`             | A copy of a store in a new folder, also while it runs, and a check of it                        |
 | `restore <folder> <new> --to <p>`  | A new store as it was after position `p`, or with `--at <time>` at that time                    |
 | `repair <folder> --from <folder>`  | Replaces damaged and missing files with those of another keeper or a copy                       |

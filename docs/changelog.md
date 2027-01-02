@@ -20,9 +20,15 @@ workers first. See [Storage and permissions](storage-and-permissions.md).
   - With two or three keepers another one goes on when one is lost. When a disk is slow or away, a
     keeper works on in the shared memory of its machine and says so.
   - With the address `auto:<folder>` the first process starts the keeper and nothing has to be set up.
+  - With a secret, the connections between workers and keepers are encrypted (TLS 1.3), without
+    certificates.
   - `rustvello celler backup` and `restore` copy a store while it runs, and go back to a moment.
+  - `rustvello celler import` moves the runs of an app from SQLite, PostgreSQL, Redis or MongoDB into a
+    new store.
   - `rustvello celler status`, the page **Store** of the monitor, `/metrics` of each keeper and
     OpenTelemetry say what the answers stand on, what happened, and what to do.
+  - The program that submits is told too: `saved_on` of a run is `"disk"`, or `"memory"` while a disk
+    is slow or away. With the other backends it is `None`.
   - Its time comes from the clocks of all its keepers: one wrong clock does not move or stop it.
   - It forgets: joins, events and trigger runs that are over go by age and by a share of the memory.
   - Keepers on several machines, `peers:` as the referee and `auto:` with `?join=` are experimental.
@@ -82,6 +88,12 @@ workers first. See [Storage and permissions](storage-and-permissions.md).
   slot of a worker asks for all of them; until now each slot did, so an idle worker with 50 slots
   asked 50 times as often as one with a single slot. The default of `with_idle_sleep` in Rust is now
   50 ms, as in Python, and a pause above 100 ms is no longer cut to 100 ms.
+- **With PostgreSQL the free slots of a worker share one question for their next runs**, in one
+  commit. Until now each slot asked on its own, and the more workers there were, the more of them
+  met at the first entries of a queue. With `round_robin` or `random` the queues take turns by
+  question now, not by run.
+- **The end of a run waits twice for PostgreSQL**, not twelve times, unless the run holds a place of
+  a concurrency limit or stands in the line of a rate limit.
 - **Waiting for a result asks far less.** `result()`, `result_async()` and `wait_results()` in
   Python, and `InvocationHandle::wait` in Rust, are told by the store when the run ends.
   `poll_interval` is now the longest time between two looks. `result_async()` holds a thread only
@@ -112,6 +124,9 @@ workers first. See [Storage and permissions](storage-and-permissions.md).
   entries wait, are delayed or are for another language. A concurrency limit by arguments counts only
   runs with exactly the same arguments. The first process that connects moves the stored runs: see
   [Storage and permissions](storage-and-permissions.md).
+- A backend of your own (Rust) needs the method `list_workflow_data`, which names what a workflow
+  saved. A broker can implement `queued_runs`, so that its runs can move to Celler with their place in
+  the queue.
 - `EventEmitter::on_queue_depth` (Rust), which nothing ever called, is now `on_app_gauges`. A sink
   that uses it also returns `true` from `wants_app_gauges`.
 
@@ -129,6 +144,9 @@ workers first. See [Storage and permissions](storage-and-permissions.md).
 - **SQLite with several processes**: waking the runs that waited for another run, and taking the
   triggers of a task away, could fail with "database is locked" when another process wrote at the same
   moment.
+- **A worker that is told to stop while it starts hears it.** It listened only once it had begun to
+  work. As the first process of a container it missed a signal that came before, for example while its
+  database was away, and ran until it was killed.
 - **A worker that is told to stop ends in time when its database does not answer.** It heard the
   signal only between two calls to the database, so it could go on for minutes, and Kubernetes
   killed it. Now an idle worker ends after about 5 seconds and a busy one gives the last results

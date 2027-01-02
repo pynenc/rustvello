@@ -206,8 +206,10 @@ Optional and new, see [Celler](celler.md). One folder (`celler_url`) holds every
 or more apps: `list.a` and `list.b`, `log-*` files, and `snapshot-*`, `payload-*` and `cold-*`
 files. Leave them all where they are. The process that opens the folder needs read and write
 access to it and holds it alone (`LOCK`). With a keeper, the apps need only the address and the
-secret. `purge()` deletes the app's rows. The settings are in
-[Operating Celler](celler-operations.md#settings), and copies in [Backups](celler.md#backups).
+secret. Whoever knows the secret can read and change everything, and with it all connections to the
+keepers are encrypted (TLS 1.3); the files of the folder are not. `purge()` deletes the app's rows. The
+settings are in [Operating Celler](celler-operations.md#settings), and copies in
+[Backups](celler.md#backups).
 
 ## RabbitMQ (`broker="rabbitmq"`)
 

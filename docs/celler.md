@@ -93,7 +93,8 @@ store. The keepers agree among themselves who writes. For that more than half of
 there: use three.
 
 - **They need a secret**, because other machines reach them: `celler_secret`, or the environment
-  variable `RUSTVELLO_CELLER_SECRET`, the same everywhere. Without it the start is refused.
+  variable `RUSTVELLO_CELLER_SECRET`, the same everywhere. Without it the start is refused. It also
+  encrypts what they say: take a long random one.
 - **Which machine is this?** Its host name and its addresses are compared with the names. When that
   is not enough, `celler_settings={"auto_name": "keeper-2.example.org"}` says it. The log says what
   was decided.
@@ -172,8 +173,15 @@ let app = Rustvello::builder()
 ```
 ````
 
-Both sides prove that they know the secret; it is never sent. The connection itself is
-**not encrypted**: use it inside a private network or a tunnel.
+With a secret, all that workers and keepers say to each other, and keepers among themselves, is
+**encrypted** with TLS 1.3 (Transport Layer Security). You need no certificates: both sides prove that
+they know the secret, and it is never sent. Without a secret a keeper listens on its own machine only,
+and nothing is encrypted there.
+
+- **Whoever knows the secret can read and change everything** in the store.
+- **Use a long random one**, for example from `openssl rand -hex 32`. Somebody who gets between a worker
+  and a keeper can try short ones until one fits.
+- The port for [probes and metrics](celler-operations.md#watching-a-keeper) is not encrypted.
 
 A keeper that gets SIGTERM finishes what it has begun, hands over to another keeper if there
 is one, and ends. While no keeper answers, the apps wait and try again, for 30 seconds in the
@@ -332,6 +340,25 @@ An answer says that a change is kept. What that stands on at each moment:
 | Only in the memory of several machines       | All these machines go down before a disk is back                              |
 | Only in the memory of one machine            | **That machine goes down** before the disk is back. A killed process does not |
 
+**The program that submits is told**, so it can keep a copy of what must not be lost:
+
+```python
+order = place_order(basket_id)
+if order.saved_on == "memory":
+    keep_a_copy(basket_id, order.id)
+```
+
+- `"disk"`: every keeper on the list has the run on its disk. `"memory"`: at least one of them has it
+  only in memory. In a batch it is the same for all runs of one block.
+- It says what was true when the store answered the submit, and does not change later. What is true now
+  is in `rustvello celler status` and on the store page of the monitor. A worker or an app also logs a
+  warning when the first answer stands on memory, and a line when they stand on disks again.
+- It is `None` for the other backends, for a store in `memory:`, and for what is no submit: a step of
+  `then`, and a saved step that a workflow finds again.
+- In Rust: `handle.saved_on()`, an `Option<SavedOn>`.
+
+What else to know:
+
 - A process or machine that was paused does not take its disk for a slow one when it wakes up.
 - The status says `IN MEMORY`, the store page of the monitor shows the time in stripes, and the
   risk goes up. Nothing of this is silent.
@@ -365,6 +392,7 @@ Each keeper does this alone, also when no worker runs:
 - It **slows new submits** before its memory is full. What is queued goes on, and no submit waits
   longer than 10 seconds for this. The status says `SLOWED`.
 - It makes its **cache smaller** while the machine has little free memory.
+- It **gives memory back** to the system after a peak of work (on Linux with glibc).
 - It uses a quiet time for a **snapshot**, so that the next start is short.
 - On a **nearly full disk** it lets the oldest log go before its time. `status` says how far back
   `restore` can still go.
@@ -480,6 +508,52 @@ others with empty folders, which they fill from the first one:
 rustvello celler start --from /data/new --note "back to Thursday" --config keeper.toml
 ```
 
+## Moving an app to Celler
+
+`rustvello celler import` brings the runs of an app from the store that it has now into a new one:
+
+1. **Stop the app**: all its workers, and every program that submits runs.
+2. **Import its runs** into a new folder:
+
+   ```bash
+   rustvello celler import ./tasks.celler --app-id shop --from ./tasks.db
+   ```
+
+   `--from` is a SQLite database as `--db-path` names it, or an address: `postgres://..`,
+   `redis://..` or `mongodb://..`. Put an address with a password into the environment variable
+   `RUSTVELLO_IMPORT_FROM` instead. When the queue is in RabbitMQ, name the MongoDB database: the
+   runs are there.
+
+3. **Change one line** of the app, for example to `backend="celler"` with
+   `celler_url="auto:./tasks.celler"`.
+4. **Start it.**
+
+No run in the old store changes, so you can go back to it. Like any start of this version, the import
+adds tables and columns there that are missing. The new folder appears when everything is in it and was
+checked. An import that fails or is stopped leaves none. Only after a kill a folder
+`.celler-import-..` can be left beside it: delete it.
+
+**What comes along:** the runs with their arguments, results, errors, history, retries and parents,
+workflows with their saved steps and the signals that came early, large values, and the records of the
+workers. Queued runs keep their queue, their priority and their order, and a delayed one its time. A
+run that is submitted again with the same key, or by a workflow that goes on, is the one that came
+along.
+
+**What does not** is counted first. When there is any of this, the import says how many, and copies
+nothing:
+
+- **Runs that a worker has**, also those that wait for the result of another run. With
+  `--restart-running` they are queued again, as after the loss of a worker. So they may start twice.
+- **Joins that are not finished, runs in the line of a rate limit, and triggers that fired and have
+  not submitted their run.** Start the old app again until it has done them.
+- **Queued runs whose queue is in RabbitMQ.** The database does not show their priority. Say
+  `--priority '*=0'` when no task has one, else for example `--priority 'python::billing.*=5'`.
+
+`--finished-only` takes the finished runs and leaves all others where they are.
+
+Triggers are not copied: the app registers them again when it starts. Past events and the list of past
+trigger runs stay in the old store.
+
 ## Limits
 
 - **What is not finished lives in memory.** Queued and running work has to fit into
@@ -511,7 +585,7 @@ rustvello celler start --from /data/new --note "back to Thursday" --config keepe
 - **A keeper takes as many connections as its limit for open files allows** (`ulimit -n`; it raises
   the soft limit by itself). A worker process has one or two, and one more for large values. When
   the keeper is full, new clients hear "too many connections, limit N" and try again.
-- **No way in or out yet**, except the tool [`export`](celler-operations.md#tools): runs cannot be
-  moved from a database to Celler or back.
+- **The way back is for finished runs.** [`export`](celler-operations.md#tools) copies the runs of an
+  app into a SQLite database, but not their places in the queues.
 - **Queue and state together.** With the queue in RabbitMQ and the rest in Celler, a
   submission is two writes, as with every backend next to RabbitMQ.

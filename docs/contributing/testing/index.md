@@ -143,4 +143,40 @@ test fails when it is stale or when a guaranteed cell names a test that does
 not exist. Regenerate it with
 `RUSTVELLO_WRITE_GUARANTEES=1 cargo test -p rustvello-core --lib guarantees`.
 
+## What may change after the first release
+
+A Celler store outlives the program that wrote it, and in an update the workers and keepers of two
+versions work together. So four things are held by tests. When one of these fails, change the code,
+not what the test holds. The paths are in `crates/rustvello-celler`.
+
+- **Rows**, what is on the disk. The bytes stay. Any change is a new format, in the steps at the top
+  of `src/rows/mod.rs`, and the new program still reads the old one. Held by `src/rows/pinned.rs`,
+  `src/rows/pinned/files.rs` and `tests/store/old.rs`, which opens a whole store of version 1.
+- **Messages**, the head of each one. The bytes stay. A new message goes at the end of its enum, with
+  its version in `Head::since`; one between keepers also needs a new number in `KEEPERS`. Held by
+  `each_message_has_the_same_bytes_for_ever` in `src/net/wire.rs`, and in `src/message.rs` of
+  `crates/rustvello-celler-repl`.
+- **Bodies**, the arguments and answers of the calls, sent with the names of their fields. A new field
+  has `#[serde(default)]` or is an `Option`. What is there keeps its name and its type, used or not.
+  A new variant of an enum may never reach an older program, which cannot read it. Held by
+  `src/calls/shapes.rs`, which compares the code with `src/calls/shapes/v1.txt`.
+- **Records**, what a group of keepers agrees on, and the note by which the programs of a machine find
+  its keeper: JSON, where a new field needs a default. What a seat keeps and says: the bytes stay. Held
+  by `a_record_has_the_same_text_for_ever` and
+  `what_a_seat_keeps_and_says_has_the_same_bytes_for_ever` in `crates/rustvello-celler-repl`, and in
+  `src/auto/tests.rs`.
+
+A field or a call may go only when no version that is still allowed knows it (`CLIENTS` and `KEEPERS`
+in `src/net/wire.rs`). Then change `v1.txt` by hand.
+
+New calls and types are fine. This adds them to the file:
+
+```bash
+CELLER_WRITE_SHAPES=1 cargo test -p rustvello-celler --lib shapes
+```
+
+The old store in `tests/old/v1` is never written again after the first release.
+`make test-mixed-versions` runs a worker of the last release with a keeper of this one, and the
+other way round.
+
 See {doc}`architecture` for the design rationale, {doc}`backend-testing` for writing backend tests, and {doc}`advanced` for property tests, fuzzing, and benchmarks.
