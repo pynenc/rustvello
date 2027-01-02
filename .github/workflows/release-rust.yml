@@ -10,6 +10,13 @@ permissions:
   contents: write
   id-token: write
 
+# As in main.yml: the names of the caches contain these.
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  CARGO_TERM_COLOR: always
+  RUSTUP_MAX_RETRIES: 10
+
 jobs:
   check-version:
     name: Check Version
@@ -58,16 +65,16 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Build Rust API docs (docs.rs compat)
         run: cargo doc --workspace --all-features --no-deps --exclude py-rustvello
 
   verify-tests:
     name: Verify tests pass
-    # The system, Python version and command of "Rust tests" in main.yml, so its
-    # cache of compiled dependencies fits.
+    # The system, Python version and packages of "Rust tests" in main.yml, so its
+    # cache of compiled dependencies fits. Without failpoints: the code that is published.
     runs-on: ubuntu-24.04
     needs: check-version
     if: needs.check-version.outputs.is_release == 'true' || github.event_name == 'workflow_dispatch'
@@ -80,8 +87,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -106,8 +113,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up the Rust of rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --no-self-update
 
       - name: Publish crates to crates.io
         env:
@@ -168,6 +175,10 @@ jobs:
           publish rustvello-mongo
           publish rustvello-mongo3
           publish rustvello-rabbitmq
+          # in this order; rustvello-celler dev-depends on the SQLite backend
+          publish rustvello-celler-log
+          publish rustvello-celler-repl
+          publish rustvello-celler
 
           # Layer 3: depends on core + backends
           publish rustvello

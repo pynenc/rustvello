@@ -1,6 +1,0 @@
-error: unknown task attribute: `frobnicate`.
-       Valid attributes: max_retries, module, concurrency, key_arguments, retry_for_errors, parallel_batch_size, blocking, queue, priority, retry_delay_ms, retry_max_delay_ms, retry_backoff, retry_jitter, timeout_ms, retry_on_timeout, timeout_grace_ms, max_recoveries, on_concurrency_limit, rate_limit, rate_limit_by, rate_limit_burst
- --> tests/compile_fail/unknown_attribute.rs:1:19
-  |
-1 | #[rustvello::task(frobnicate = true)]
-  |                   ^^^^^^^^^^

@@ -3,6 +3,10 @@ use pyo3::wrap_pyfunction;
 
 use rustvello_python::app::PyRustvello;
 use rustvello_python::broker::PyMemBroker;
+use rustvello_python::celler::{
+    run_celler_keeper, PyCellerBroker, PyCellerClientDataStore, PyCellerOrchestrator,
+    PyCellerStateBackend, PyCellerStore, PyCellerTriggerStore,
+};
 use rustvello_python::client_data_store::PyMemClientDataStore;
 use rustvello_python::config::{PyAppConfig, PyTaskConfig};
 use rustvello_python::error::register_exceptions;
@@ -113,6 +117,15 @@ fn rustvello(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyMongo3StateBackend>()?;
     m.add_class::<PyMongo3TriggerStore>()?;
     m.add_class::<PyMongo3ClientDataStore>()?;
+
+    // Backend components — Celler (optional, new)
+    m.add_class::<PyCellerStore>()?;
+    m.add_class::<PyCellerBroker>()?;
+    m.add_class::<PyCellerOrchestrator>()?;
+    m.add_class::<PyCellerStateBackend>()?;
+    m.add_class::<PyCellerTriggerStore>()?;
+    m.add_class::<PyCellerClientDataStore>()?;
+    m.add_function(wrap_pyfunction!(run_celler_keeper, m)?)?;
 
     // Backend components — RabbitMQ (broker only)
     m.add_class::<PyRabbitmqBroker>()?;

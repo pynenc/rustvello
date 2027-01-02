@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::orchestrator::OrchestratorBlocking;
+use rustvello_core::page::{Order, Page, PageSize};
 use rustvello_proto::identifiers::InvocationId;
 
 use super::MemOrchestrator;
@@ -37,28 +38,31 @@ impl OrchestratorBlocking for MemOrchestrator {
         Ok(())
     }
 
-    async fn get_waiters(&self, waited_on: &InvocationId) -> RustvelloResult<Vec<InvocationId>> {
+    async fn has_waiters(&self, waited_on: &InvocationId) -> RustvelloResult<bool> {
         let state = self.state.lock().await;
-        Ok(state
-            .waiters
-            .get(waited_on.as_str())
-            .map(|ids| {
-                ids.iter()
-                    .map(|id| InvocationId::from_string(Arc::clone(id)))
-                    .collect()
-            })
-            .unwrap_or_default())
+        // No set in there is empty.
+        Ok(state.waiters.contains_key(waited_on.as_str()))
     }
 
-    async fn release_waiters(
+    async fn list_waiters(
         &self,
-        completed: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let mut state = self.state.lock().await;
-        Ok(state
-            .release_waiters(completed.as_str())
+        waited_on: &InvocationId,
+        after: Option<&InvocationId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationId, InvocationId>> {
+        let state = self.state.lock().await;
+        let waiters = state
+            .waiters
+            .get(waited_on.as_str())
             .into_iter()
-            .map(InvocationId::from_string)
-            .collect())
+            .flatten()
+            .map(|id| InvocationId::from_string(Arc::clone(id)));
+        let id = InvocationId::clone;
+        Ok(Page::pick(waiters, after, size, Order::OldestFirst, id))
+    }
+
+    async fn clear_waiters(&self, completed: &InvocationId) -> RustvelloResult<()> {
+        self.state.lock().await.release_waiters(completed.as_str());
+        Ok(())
     }
 }

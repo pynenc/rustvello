@@ -20,6 +20,13 @@ from rustvello.rustvello import (
     RetryError,
     RunnerError,
     RunnerNotExecutableError,
+    RustCellerBroker,
+    RustCellerClientDataStore,
+    RustCellerOrchestrator,
+    RustCellerStateBackend,
+    # Celler (optional)
+    RustCellerStore,
+    RustCellerTriggerStore,
     RustMemBroker,
     RustMemClientDataStore,
     RustMemOrchestrator,
@@ -219,6 +226,13 @@ __all__ = [
     "RustMongo3StateBackend",
     "RustMongo3TriggerStore",
     "RustMongo3ClientDataStore",
+    # Celler backend (optional)
+    "RustCellerStore",
+    "RustCellerBroker",
+    "RustCellerOrchestrator",
+    "RustCellerStateBackend",
+    "RustCellerTriggerStore",
+    "RustCellerClientDataStore",
     # RabbitMQ backend
     "RustRabbitmqBroker",
 ]

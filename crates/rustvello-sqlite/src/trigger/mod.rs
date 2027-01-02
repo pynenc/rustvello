@@ -1,9 +1,7 @@
 //! SQLite trigger store implementation.
 
+mod lists;
 mod store;
-
-#[cfg(test)]
-mod tests;
 
 use std::sync::Arc;
 

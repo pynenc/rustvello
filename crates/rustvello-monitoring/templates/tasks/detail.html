@@ -24,7 +24,7 @@
   <div class="vw">
     <div class="tk-parts">
       <section class="cd">
-        <h2>Recent runs <span class="q">{{ stored_count }} stored, whenever they ran</span></h2>
+        <h2>Recent runs {% if let Some(total) = pagination.total %}<span class="q">{{ total }} stored, whenever they ran</span>{% endif %}</h2>
         {% if stored.is_empty() %}
         <p class="empty">No stored run of this task on this page. <a href="{{ list_url }}">See the other tasks</a></p>
         {% else %}
@@ -49,9 +49,7 @@
           </table>
         </div>
         {% endif %}
-        {% if previous_url.is_some() || next_url.is_some() %}
-        <div class="vw-foot"><span class="q n">Page {{ page }} of the stored runs</span>{% if let Some(url) = previous_url %}<a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %}<a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
-        {% endif %}
+        {% include "components/pager.html" %}
       </section>
       <div class="tk-about">
         <section class="cd">

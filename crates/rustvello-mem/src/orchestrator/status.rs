@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -7,6 +8,7 @@ use tracing::instrument;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_core::orchestrator::{require_not_started, OrchestratorStatus};
+use rustvello_core::page::RunCursor;
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::InvocationDTO;
@@ -71,8 +73,23 @@ impl MemOrchestrator {
                 }
             }
         }
+        drop(state);
+        if status.is_terminal() {
+            self.ended.notify_waiters();
+        }
 
         Ok(new_record)
+    }
+
+    /// An unknown run has ended too: nobody will ever change it.
+    async fn any_ended(&self, ids: &[InvocationId]) -> bool {
+        let state = self.state.lock().await;
+        ids.iter().any(|id| {
+            state
+                .status_records
+                .get(id.as_str())
+                .is_none_or(|record| record.status.is_terminal())
+        })
     }
 }
 
@@ -114,9 +131,16 @@ impl OrchestratorStatus for MemOrchestrator {
             InvocationStatusRecord::new(InvocationStatus::Registered, runner_id.cloned());
 
         let mut state = self.state.lock().await;
-        state
+        let submitted = RunCursor::new(dto.created_at, invocation_id.clone());
+        let before = state
             .invocations
             .insert(Arc::from(invocation_id.as_str()), dto);
+        if let Some(before) = before {
+            // Registered again: it has one place in the order, the new one.
+            let place = RunCursor::new(before.created_at, invocation_id.clone());
+            state.by_submit.remove(&place);
+        }
+        state.by_submit.insert(submitted);
         state
             .status_records
             .insert(Arc::from(invocation_id.as_str()), status_record.clone());
@@ -161,6 +185,8 @@ impl OrchestratorStatus for MemOrchestrator {
         let inv_key = invocation_id.as_str();
         // PURGE RECORDS (control, in-memory): every per-invocation record below.
         if let Some(dto) = state.invocations.remove(inv_key) {
+            let place = RunCursor::new(dto.created_at, invocation_id.clone());
+            state.by_submit.remove(&place);
             let task_key = dto.task_id.to_string();
             if let Some(set) = state.task_invocations.get_mut(&task_key) {
                 set.remove(inv_key);
@@ -196,6 +222,8 @@ impl OrchestratorStatus for MemOrchestrator {
         state.intents.remove(inv_key);
         // The schedule entry goes last.
         state.unschedule_purge(inv_key);
+        drop(state);
+        self.ended.notify_waiters();
         Ok(())
     }
 
@@ -236,6 +264,22 @@ impl OrchestratorStatus for MemOrchestrator {
             true,
         )
         .await
+    }
+
+    async fn wait_for_end(&self, ids: &[InvocationId], at_most: Duration) -> RustvelloResult<()> {
+        let wait = async {
+            loop {
+                // Listen first, then look: no end falls between the two.
+                let ended = self.ended.notified();
+                if self.any_ended(ids).await {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        // A hint: that the time is over is no error.
+        let _ = tokio::time::timeout(at_most, wait).await;
+        Ok(())
     }
 
     fn backend_name(&self) -> &'static str {
@@ -286,6 +330,7 @@ impl OrchestratorStatus for MemOrchestrator {
     async fn purge(&self) -> RustvelloResult<()> {
         let mut state = self.state.lock().await;
         state.invocations.clear();
+        state.by_submit.clear();
         state.status_records.clear();
         state.task_invocations.clear();
         state.call_invocations.clear();
@@ -298,10 +343,12 @@ impl OrchestratorStatus for MemOrchestrator {
         state.rates = RateLines::default();
         state.intents.clear();
         state.retries.clear();
-        // Intentionally keep heartbeats — runners are still alive
+        // Intentionally keep heartbeats and turns — runners are still alive
         // Intentionally keep atomic_timeline — monitoring history, capped at 200 entries
         state.auto_purge_queue.clear();
         state.auto_purge_by_time.clear();
+        drop(state);
+        self.ended.notify_waiters();
         Ok(())
     }
 

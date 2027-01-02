@@ -1,6 +1,6 @@
 use rustvello_core::call::{params_to_serialized_arguments, Call};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::invocation::{Invocation, InvocationHandle};
+use rustvello_core::invocation::{Invocation, InvocationHandle, Submitted};
 use rustvello_core::steps::StepSlot;
 use rustvello_core::suspension::SignalOutcome;
 use rustvello_core::task::{ForeignTask, Task};
@@ -9,8 +9,17 @@ use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::invocation::TraceContextCarrier;
 use rustvello_proto::status::InvocationStatus;
+use serde::de::DeserializeOwned;
 
 use super::RustvelloApp;
+
+/// A run in synchronous dev mode: no store has it.
+fn inline(invocation_id: InvocationId) -> Submitted {
+    Submitted {
+        invocation_id,
+        saved_on: None,
+    }
+}
 
 impl RustvelloApp {
     /// Fail when the broker cannot work with the other backends, for example
@@ -33,18 +42,9 @@ impl RustvelloApp {
         args: SerializedArguments,
         trace_context: Option<TraceContextCarrier>,
     ) -> RustvelloResult<InvocationId> {
-        if self.config.dev_mode_force_sync {
-            return self.run_inline(invocation_id, task_id, args).await;
-        }
-        self.orchestrator
-            .submit_with_id(
-                &self.config,
-                &self.task_catalog,
-                CallDTO::new(task_id.clone(), args),
-                trace_context,
-                Some(invocation_id),
-            )
-            .await
+        let id = Some(invocation_id);
+        let run = self.submit_saved(task_id, args, trace_context, id).await?;
+        Ok(run.invocation_id)
     }
 
     /// Submit a task for distributed execution.
@@ -67,15 +67,34 @@ impl RustvelloApp {
         args: SerializedArguments,
         trace_context: Option<TraceContextCarrier>,
     ) -> RustvelloResult<InvocationId> {
+        let run = self
+            .submit_saved(task_id, args, trace_context, None)
+            .await?;
+        Ok(run.invocation_id)
+    }
+
+    /// Untyped submission for language bindings, which also says what the run was saved
+    /// on ([`InvocationHandle::saved_on`]): [`submit_with_id`](Self::submit_with_id) when
+    /// there is an id, else
+    /// [`submit_with_trace_context`](Self::submit_with_trace_context).
+    pub async fn submit_saved(
+        &self,
+        task_id: &TaskId,
+        args: SerializedArguments,
+        trace_context: Option<TraceContextCarrier>,
+        invocation_id: Option<InvocationId>,
+    ) -> RustvelloResult<Submitted> {
         if self.config.dev_mode_force_sync {
-            return self.run_inline(InvocationId::new(), task_id, args).await;
+            let id = invocation_id.unwrap_or_default();
+            return self.run_inline(id, task_id, args).await.map(inline);
         }
         self.orchestrator
-            .submit_with_trace_context(
+            .submit_with_id(
                 &self.config,
                 &self.task_catalog,
                 CallDTO::new(task_id.clone(), args),
                 trace_context,
+                invocation_id,
             )
             .await
     }
@@ -104,12 +123,25 @@ impl RustvelloApp {
         args: Vec<SerializedArguments>,
         trace_context: Option<TraceContextCarrier>,
     ) -> RustvelloResult<Vec<InvocationId>> {
+        let runs = self.submit_many_saved(task_id, args, trace_context).await?;
+        Ok(runs.into_iter().map(|run| run.invocation_id).collect())
+    }
+
+    /// [`submit_many_with_trace_context`](Self::submit_many_with_trace_context), which
+    /// also says what each run was saved on, as [`submit_saved`](Self::submit_saved).
+    pub async fn submit_many_saved(
+        &self,
+        task_id: &TaskId,
+        args: Vec<SerializedArguments>,
+        trace_context: Option<TraceContextCarrier>,
+    ) -> RustvelloResult<Vec<Submitted>> {
         if self.config.dev_mode_force_sync {
-            let mut ids = Vec::with_capacity(args.len());
+            let mut runs = Vec::with_capacity(args.len());
             for args in args {
-                ids.push(self.run_inline(InvocationId::new(), task_id, args).await?);
+                let id = self.run_inline(InvocationId::new(), task_id, args).await?;
+                runs.push(inline(id));
             }
-            return Ok(ids);
+            return Ok(runs);
         }
         let calls = args
             .into_iter()
@@ -249,9 +281,16 @@ impl RustvelloApp {
         }
 
         let call = Call::new(task, params).to_dto()?;
-        let invocation_id = self.submit(task_id, call.serialized_arguments).await?;
+        let run = self
+            .submit_saved(task_id, call.serialized_arguments, None, None)
+            .await?;
 
-        Ok(self.handle(invocation_id))
+        Ok(self.handle_to(run))
+    }
+
+    /// The handle to a run that was just submitted.
+    fn handle_to<R: DeserializeOwned>(&self, run: Submitted) -> InvocationHandle<R> {
+        self.handle(run.invocation_id).with_saved_on(run.saved_on)
     }
 
     /// Typed [`submit_many`](Self::submit_many): one handle per item, in order.
@@ -264,8 +303,8 @@ impl RustvelloApp {
             .iter()
             .map(params_to_serialized_arguments)
             .collect::<RustvelloResult<Vec<_>>>()?;
-        let ids = self.submit_many(task.task_id(), args).await?;
-        Ok(ids.into_iter().map(|id| self.handle(id)).collect())
+        let runs = self.submit_many_saved(task.task_id(), args, None).await?;
+        Ok(runs.into_iter().map(|run| self.handle_to(run)).collect())
     }
 
     /// Typed, idempotent durable submission with an explicit original trace carrier.
@@ -277,15 +316,15 @@ impl RustvelloApp {
         trace_context: Option<TraceContextCarrier>,
     ) -> RustvelloResult<InvocationHandle<T::Result>> {
         let call = Call::new(task, params).to_dto()?;
-        let id = self
-            .submit_with_id(
-                invocation_id,
+        let run = self
+            .submit_saved(
                 &call.task_id,
                 call.serialized_arguments,
                 trace_context,
+                Some(invocation_id),
             )
             .await?;
-        Ok(self.handle(id))
+        Ok(self.handle_to(run))
     }
 
     /// Submit a child task as the saved step `name` of the running workflow.
@@ -306,7 +345,7 @@ impl RustvelloApp {
         let call = Call::new(task, params).to_dto();
         async move {
             let call = call?;
-            let id = self
+            let run = self
                 .submit_step_with_trace_context(
                     root,
                     slot?,
@@ -315,7 +354,7 @@ impl RustvelloApp {
                     None,
                 )
                 .await?;
-            Ok(self.handle(id))
+            Ok(self.handle_to(run))
         }
     }
 
@@ -328,9 +367,10 @@ impl RustvelloApp {
         task_id: &TaskId,
         args: SerializedArguments,
         trace_context: Option<TraceContextCarrier>,
-    ) -> RustvelloResult<InvocationId> {
+    ) -> RustvelloResult<Submitted> {
         if self.config.dev_mode_force_sync {
-            return self.run_inline(InvocationId::new(), task_id, args).await;
+            let id = InvocationId::new();
+            return self.run_inline(id, task_id, args).await.map(inline);
         }
         self.orchestrator
             .submit_step(
@@ -381,9 +421,9 @@ impl RustvelloApp {
             return Err(RustvelloError::TaskNotRegistered { task_id });
         }
         let args = params_to_serialized_arguments(&params)?;
-        let invocation_id = self.submit(&task_id, args).await?;
+        let run = self.submit_saved(&task_id, args, None, None).await?;
 
-        Ok(self.handle(invocation_id))
+        Ok(self.handle_to(run))
     }
 
     /// Execute a typed task synchronously (dev mode).

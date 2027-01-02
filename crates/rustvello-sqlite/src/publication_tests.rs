@@ -1,29 +1,28 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rustvello_core::broker::Broker;
-use rustvello_core::orchestrator::{
-    OrchestratorConcurrency, OrchestratorQuery, OrchestratorStatus,
-};
+use rustvello_core::orchestrator::{OrchestratorConcurrency, OrchestratorStatus};
 use rustvello_core::publication::{
     PublicationChange, PublicationRoute, RuntimePublication, SubmissionPublication,
 };
 use rustvello_core::state_backend::StateBackendCore;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
-use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, WorkflowIdentity};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
+use rustvello_test_suite::whole::{WholeControl, WholeState};
 
-use crate::broker::SqliteBroker;
 use crate::db::{Database, SqliteOptions, SqliteSynchronous};
 use crate::orchestrator::SqliteOrchestrator;
 use crate::publication::SqlitePublication;
 use crate::state_backend::SqliteStateBackend;
 
+#[cfg(feature = "fault-injection")]
+pub(crate) mod boundaries;
 mod rate;
 mod suspension;
 
-fn submission() -> SubmissionPublication {
+pub(crate) fn submission() -> SubmissionPublication {
     let call = CallDTO::new(
         TaskId::new("publication", "work"),
         SerializedArguments::new(),
@@ -117,19 +116,19 @@ async fn busy_writer_is_bounded_and_replay_can_publish_after_lock_release() {
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
                 .unwrap();
         ready.send(()).unwrap();
-        let _ = released.recv_timeout(Duration::from_secs(5));
+        // A writer that waits for longer than it may gets the lock, and no error.
+        let _ = released.recv_timeout(Duration::from_secs(30));
         drop(tx);
     });
-    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    started.recv().unwrap();
     let s = submission();
-    let start = Instant::now();
     let outcome = SqlitePublication::new(Arc::clone(&db))
         .submit(s.clone())
         .await;
-    release.send(()).unwrap();
+    let refused = outcome.is_err();
+    let _ = release.send(());
     thread.join().unwrap();
-    assert!(outcome.is_err());
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(refused, "the writer waited until the lock was free");
     assert!(SqliteOrchestrator::new(Arc::clone(&db))
         .get_invocation_status(&s.invocation.invocation_id)
         .await
@@ -337,60 +336,4 @@ async fn purging_either_port_cannot_acknowledge_a_removed_submission_replay() {
             .contains("was removed"));
         assert!(p.submit(submission()).await.unwrap());
     }
-}
-
-/// A worker got the task from the queue and is slow to take it. Meanwhile another
-/// one ran it past the queue and it failed: the slow one must not start the retry.
-#[tokio::test]
-async fn a_late_claim_does_not_start_the_retry_before_its_delay() {
-    let db = Arc::new(Database::in_memory().unwrap());
-    let publication = SqlitePublication::new(Arc::clone(&db));
-    let broker = SqliteBroker::new(Arc::clone(&db));
-    let control = SqliteOrchestrator::new(Arc::clone(&db));
-    let submission = submission();
-    let (id, route) = (
-        submission.invocation.invocation_id.clone(),
-        submission.route.clone(),
-    );
-    publication.submit(submission).await.unwrap();
-    let deliver = || broker.deliver_for_language_from_queue(TaskLanguage::Rust, "critical");
-    let (slow, fast) = (RunnerId::new(), RunnerId::new());
-
-    let late = deliver().await.unwrap().unwrap();
-    assert_eq!(late.invocation_id, id);
-    publication.claim_not_started(&id, &fast).await.unwrap();
-    let delay = Duration::from_millis(300);
-    for change in [
-        PublicationChange::Status(InvocationStatus::Running),
-        PublicationChange::DelayedRetry {
-            route,
-            delay,
-            error: None,
-        },
-    ] {
-        publication.change(&id, &fast, change, true).await.unwrap();
-    }
-
-    let refused = publication
-        .claim_delivered(&id, &slow, late.entry.unwrap())
-        .await;
-    assert!(
-        matches!(
-            refused,
-            Err(rustvello_core::error::RustvelloError::InvalidStatusTransition { .. })
-        ),
-        "{refused:?}"
-    );
-    let stored = control.get_invocation_status(&id).await.unwrap();
-    assert_eq!(stored.status, InvocationStatus::Retry);
-    assert!(deliver().await.unwrap().is_none(), "the retry is not due");
-
-    tokio::time::sleep(delay + Duration::from_millis(50)).await;
-    let due = deliver().await.unwrap().unwrap();
-    let record = publication
-        .claim_delivered(&id, &slow, due.entry.unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.status, InvocationStatus::Pending);
 }

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use rustvello_monitoring::health::health_report;
+use rustvello_monitoring::health::full_health_report;
 use rustvello_monitoring::{serve_with_options, AppInstance, MonitorOptions};
 use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::TaskId;
@@ -41,7 +41,7 @@ impl PyMonitorServer {
         format!("http://{}", self.address)
     }
 
-    /// Whether purge, rerun and cancel are refused.
+    /// Whether purge and rerun are refused.
     #[getter]
     fn read_only(&self) -> bool {
         self.read_only
@@ -116,6 +116,7 @@ fn build_instance(
 #[pyo3(signature = (app_id, broker, orchestrator, state_backend, client_data_store=None, trigger=None, task_ids=vec![], host="127.0.0.1", port=8000, log_level="info", config=None, read_only=false, check_backends=true, task_configs=vec![]))]
 #[allow(clippy::too_many_arguments)]
 pub fn start_monitor(
+    py: Python<'_>,
     app_id: &str,
     broker: &Bound<'_, PyAny>,
     orchestrator: &Bound<'_, PyAny>,
@@ -158,19 +159,21 @@ pub fn start_monitor(
     apps.insert(app_id.to_owned(), instance);
     let selected = app_id.to_owned();
     let runtime = shared_runtime()?;
-    if check_backends {
+    let listener = py.detach(|| {
+        if check_backends {
+            runtime
+                .block_on(rustvello_monitoring::check_backends(&apps, &selected))
+                .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
+        }
+        // Bind before returning: bind errors raise here, requests made right after
+        // this call are accepted, and port 0 reports the port actually chosen.
         runtime
-            .block_on(rustvello_monitoring::check_backends(&apps, &selected))
-            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
-    }
+            .block_on(tokio::net::TcpListener::bind(bind))
+            .map_err(|error| {
+                pyo3::exceptions::PyOSError::new_err(format!("cannot bind {bind}: {error}"))
+            })
+    })?;
     let read_only = read_only || rustvello_monitoring::read_only_from_env();
-    // Bind before returning: bind errors raise here, requests made right after
-    // this call are accepted, and port 0 reports the port actually chosen.
-    let listener = runtime
-        .block_on(tokio::net::TcpListener::bind(bind))
-        .map_err(|error| {
-            pyo3::exceptions::PyOSError::new_err(format!("cannot bind {bind}: {error}"))
-        })?;
     let address = listener.local_addr().unwrap_or(bind);
     let options = MonitorOptions {
         read_only,
@@ -216,8 +219,9 @@ pub fn backend_health(
         HashMap::new(),
         config,
     )?;
-    let report =
-        py.detach(|| shared_runtime().map(|runtime| runtime.block_on(health_report(&instance))))?;
+    let report = py.detach(|| {
+        shared_runtime().map(|runtime| runtime.block_on(full_health_report(&instance)))
+    })?;
     serde_json::to_string(&report).map_err(|error| {
         pyo3::exceptions::PyRuntimeError::new_err(format!("serialize health report: {error}"))
     })

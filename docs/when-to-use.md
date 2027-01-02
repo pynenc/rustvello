@@ -44,16 +44,17 @@ something else.
 | Every guarantee on Redis, RabbitMQ or a MongoDB without a replica set                            | Rustvello on SQLite, PostgreSQL or a MongoDB replica set | No accepted run is lost there either, but some other guarantees are best effort ([guarantee matrix](guarantees.md)).                                                                                                                                                 |
 | Very high throughput with proven numbers at scale                                                | Measure first                                            | The [benchmark](benchmarks.md) runs at modest scale on one machine. It does not establish behaviour at thousands of tasks per second.                                                                                                                                |
 | Languages other than Python and Rust                                                             | Temporal (many SDKs), a broker with many clients         | Rustvello runs Python and Rust tasks only.                                                                                                                                                                                                                           |
-| Sub-millisecond dispatch latency                                                                 | An in-process queue or a message broker                  | Idle workers poll the database every `idle_sleep_ms` (at most 100 ms on SQLite and PostgreSQL; the Python worker defaults to 50 ms), which adds up to that much latency on an idle system.                                                                           |
+| Sub-millisecond dispatch latency                                                                 | An in-process queue or a message broker                  | An idle worker polls the database every `idle_sleep_ms` (50 ms by default), which adds up to that much latency on an idle system. Memory and Celler tell a worker of new work at once.                                                                               |
 
 ## Deciding between SQLite and PostgreSQL
 
-| Situation                                                   | Backend                                             |
-| ----------------------------------------------------------- | --------------------------------------------------- |
-| One host (a VM, one container with a volume, a desktop app) | SQLite, file database, `synchronous=FULL`           |
-| Several worker hosts, or managed database operations wanted | PostgreSQL                                          |
-| Tests and local development                                 | Memory backend or `dev_mode_force_sync`             |
-| Redis, MongoDB or RabbitMQ already mandated                 | Possible, with the best-effort levels in the matrix |
+| Situation                                                   | Backend                                                           |
+| ----------------------------------------------------------- | ----------------------------------------------------------------- |
+| One host (a VM, one container with a volume, a desktop app) | SQLite, file database, `synchronous=FULL`                         |
+| Several worker hosts, or managed database operations wanted | PostgreSQL                                                        |
+| Tests and local development                                 | Memory backend or `dev_mode_force_sync`                           |
+| Redis, MongoDB or RabbitMQ already mandated                 | Possible, with the best-effort levels in the matrix               |
+| A store without a server, for a trial                       | [Celler](celler.md): optional and new, not yet used in production |
 
 ## What "evaluated" means today
 

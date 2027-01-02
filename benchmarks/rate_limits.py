@@ -138,7 +138,7 @@ def worker() -> Iterator[None]:
 def starts_per_second(app: Any, task: Any, calls: list[Mapping[str, Any]]) -> float:
     runs = task.submit_many(calls)
     with worker():
-        times = sorted(app.wait_results(runs, timeout=300, poll_interval=0.2))
+        times = sorted(app.wait_results(runs, timeout=300))
     return (len(times) - 1) / (times[-1] - times[0])
 
 

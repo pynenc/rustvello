@@ -44,7 +44,7 @@
     {% if !monitoring_available %}
     <p class="empty">This app keeps no events that the monitor can read: it has no trigger store, or the store did not answer. <a href="/settings">See the settings</a></p>
     {% else if events.is_empty() %}
-    <p class="empty">{% if has_filter %}No stored event fits these filters. <a href="{{ all_url }}">Show every event</a>{% else %}No event is stored. An event appears here when your code sends one. <a href="/tasks">See the tasks</a>{% endif %}</p>
+    <p class="empty">{% if let Some(words) = stopped %}{{ words }}{% else if has_filter %}No stored event fits these filters. <a href="{{ all_url }}">Show every event</a>{% else %}No event is stored. An event appears here when your code sends one. <a href="/tasks">See the tasks</a>{% endif %}</p>
     {% else %}
     <div class="tw">
       <table class="t evt-table">
@@ -70,7 +70,7 @@
         </tbody>
       </table>
     </div>
-    <p class="qu-more n">{{ page_words }}</p>
+    <p class="qu-more n">{{ page_words }}{% if let Some(words) = stopped %}. {{ words }}{% endif %}</p>
     {% endif %}
     {% include "components/pager.html" %}
   </section>

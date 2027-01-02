@@ -59,7 +59,7 @@
             </div>
           </details>
           <nav class="rn-tabs" aria-label="State">
-            {% for tab in tabs %}<a href="{{ tab.url }}"{% if tab.on %} class="on" aria-current="true"{% endif %}>{% if let Some(class) = tab.class %}<span class="st {{ class }}"><i></i>{{ tab.word }}</span>{% else %}{% if tab.recovered %}<span aria-hidden="true">↻</span> {% endif %}{{ tab.word }}{% endif %} <span class="q n">{{ tab.count }}</span></a>{% endfor %}
+            {% for tab in tabs %}<a href="{{ tab.url }}"{% if tab.on %} class="on" aria-current="true"{% endif %}>{% if let Some(class) = tab.class %}<span class="st {{ class }}"><i></i>{{ tab.word }}</span>{% else %}{% if tab.recovered %}<span aria-hidden="true">↻</span> {% endif %}{{ tab.word }}{% endif %}{% if !tab.count.is_empty() %} <span class="q n">{{ tab.count }}</span>{% endif %}</a>{% endfor %}
           </nav>
           <details class="mn right">
             <summary class="bt" title="The order of the runs">{{ order_words }}</summary>
@@ -116,7 +116,7 @@
             </tbody>
           </table>
         </div>
-        <div class="rn-foot"><span class="q n">{{ page_words }}</span><span class="q rn-keys">Click a run to open it here; <kbd>↑</kbd> <kbd>↓</kbd> go to the next one</span><span class="sp"></span>{% if let Some(url) = previous_url %} <a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %} <a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}</div>
+        <div class="rn-foot"><span class="q n">{{ page_words }}</span><span class="q rn-keys">Click a run to open it here; <kbd>↑</kbd> <kbd>↓</kbd> go to the next one</span><span class="sp"></span>{% if let Some(url) = previous_url %} <a class="bt" href="{{ url }}" rel="prev">Previous page</a>{% endif %}{% if let Some(url) = next_url %} <a class="bt" href="{{ url }}" rel="next">Next page</a>{% endif %}{% if let Some(url) = newest_url %} <a class="bt" href="{{ url }}" rel="first">Newest</a>{% endif %}{% if let Some(url) = older_url %} <a class="bt" href="{{ url }}" rel="next" title="Runs submitted before these, whenever they ran">Older</a>{% endif %}</div>
         {% endif %}
       </section>
     </div>

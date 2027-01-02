@@ -305,9 +305,8 @@ impl PyTaskRunnerBuilder {
         Ok(slf)
     }
 
-    /// Set the idle sleep interval in milliseconds.
-    ///
-    /// Controls how long the runner sleeps when no work is available.
+    /// Set how long an idle worker waits before it asks the queue again, in
+    /// milliseconds. Only for a queue that cannot tell of new work.
     fn with_idle_sleep(mut slf: PyRefMut<'_, Self>, ms: u64) -> PyRefMut<'_, Self> {
         slf.idle_sleep_ms = Some(ms);
         slf
@@ -346,7 +345,6 @@ impl PyTaskRunnerBuilder {
         key_arguments = vec![],
         max_retries = 0,
         retry_for_errors = vec![],
-        parallel_batch_size = 100,
         is_workflow_task = false,
         queue = "default",
         priority = 0.0,
@@ -375,7 +373,6 @@ impl PyTaskRunnerBuilder {
         key_arguments: Vec<String>,
         max_retries: u32,
         retry_for_errors: Vec<String>,
-        parallel_batch_size: usize,
         is_workflow_task: bool,
         queue: &str,
         priority: f64,
@@ -420,7 +417,6 @@ impl PyTaskRunnerBuilder {
         config.key_arguments = key_arguments;
         config.max_retries = max_retries;
         config.retry_for_errors = retry_for_errors;
-        config.parallel_batch_size = parallel_batch_size;
         config.is_workflow_task = is_workflow_task;
         config.queue = queue.to_owned();
         config.priority = priority;

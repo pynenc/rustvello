@@ -12,7 +12,7 @@
     <details class="mn right">
       <summary class="bt">More</summary>
       <div>
-        <form method="post" action="/broker/purge" onsubmit="return confirm('Purge all queues? Every run that waits in them is taken out, and no worker gets it.')">
+        <form method="post" action="/broker/purge?app={{ app_id|urlencode_strict }}" onsubmit="return confirm('Purge all queues? Every run that waits in them is taken out, and no worker gets it.')">
           <span class="q">Takes every waiting run out of all queues.</span>
           <button class="bt qu-purge" type="submit">Purge all queues…</button>
         </form>

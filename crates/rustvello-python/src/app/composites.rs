@@ -6,7 +6,6 @@
 
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::TaskId;
@@ -46,11 +45,10 @@ impl PyRustvello {
         let inv_status = crate::orchestrator::parse_status(status)?;
         let args = arguments.unwrap_or_default();
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let record = py.detach(|| {
             crate::runtime::shared_runtime()?
                 .block_on(async {
-                    let app = app.lock().await;
                     let args = crate::payloads::context_arguments(
                         args,
                         app.payloads().config().inline_threshold,
@@ -103,13 +101,10 @@ impl PyRustvello {
             inv_pairs.push((inv_dto, call_dto));
         }
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.register_invocations(&inv_pairs, &runner).await
-                })
+                .block_on(app.register_invocations(&inv_pairs, &runner))
                 .map_err(to_py_err)
         })
     }
@@ -137,11 +132,10 @@ impl PyRustvello {
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         let args = arguments.unwrap_or_default();
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         py.detach(|| {
             crate::runtime::shared_runtime()?
                 .block_on(async {
-                    let app = app.lock().await;
                     let args = crate::payloads::context_arguments(
                         args,
                         app.payloads().config().inline_threshold,
@@ -177,11 +171,10 @@ impl PyRustvello {
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         let args = arguments.unwrap_or_default();
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         py.detach(|| {
             crate::runtime::shared_runtime()?
                 .block_on(async {
-                    let app = app.lock().await;
                     let args = crate::payloads::context_arguments(
                         args,
                         app.payloads().config().inline_threshold,
@@ -221,11 +214,10 @@ impl PyRustvello {
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         let args = arguments.unwrap_or_default();
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         py.detach(|| {
             crate::runtime::shared_runtime()?
                 .block_on(async {
-                    let app = app.lock().await;
                     let args = crate::payloads::context_arguments(
                         args,
                         app.payloads().config().inline_threshold,
@@ -249,14 +241,10 @@ impl PyRustvello {
     ) -> PyResult<Vec<String>> {
         let runner = rustvello_proto::identifiers::RunnerId::from(runner_id.to_owned());
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let inv_ids = py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.get_invocations_to_run(max_num_invocations, &runner)
-                        .await
-                })
+                .block_on(app.get_invocations_to_run(max_num_invocations, &runner))
                 .map_err(to_py_err)
         })?;
 
@@ -312,21 +300,17 @@ impl PyRustvello {
 
         let reg_cc = crate::orchestrator::parse_cc_type(registration_cc)?;
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let result = py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.route_call(
-                        &inv_id,
-                        &call_dto,
-                        cc_sa.as_ref(),
-                        reg_cc,
-                        index_cc,
-                        &runner,
-                    )
-                    .await
-                })
+                .block_on(app.route_call(
+                    &inv_id,
+                    &call_dto,
+                    cc_sa.as_ref(),
+                    reg_cc,
+                    index_cc,
+                    &runner,
+                ))
                 .map_err(to_py_err)
         })?;
 
@@ -361,13 +345,10 @@ impl PyRustvello {
             .map(rustvello_proto::identifiers::InvocationId::from)
             .collect();
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.reroute_invocations(&inv_ids, &runner).await
-                })
+                .block_on(app.reroute_invocations(&inv_ids, &runner))
                 .map_err(to_py_err)
         })
     }
@@ -379,47 +360,32 @@ impl PyRustvello {
     fn trigger_loop_iteration(&self, py: Python<'_>, runner_id: &str) -> PyResult<Vec<String>> {
         let runner = rustvello_proto::identifiers::RunnerId::from(runner_id.to_owned());
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let ids = py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.trigger_loop_iteration(&runner).await
-                })
+                .block_on(app.trigger_loop_iteration(&runner))
                 .map_err(to_py_err)
         })?;
 
         Ok(ids.into_iter().map(|id| id.to_string()).collect())
     }
 
-    /// Execute one atomic service check: coordination + triggers + recording.
+    /// One round of the atomic service: the triggers, a look after the store, and a
+    /// record of both. Call it every `atomic_service_check_interval_minutes`.
     ///
-    /// Returns `None` if this runner is not authorized to run now,
-    /// or a list of invocation ID strings created by triggers.
-    #[pyo3(signature = (runner_id, service_interval_minutes, spread_margin_minutes, runner_timeout_seconds))]
+    /// Returns `None` if another process has the turn, else the ids of the runs that the
+    /// triggers started.
     fn check_atomic_services(
         &self,
         py: Python<'_>,
         runner_id: &str,
-        service_interval_minutes: f64,
-        spread_margin_minutes: f64,
-        runner_timeout_seconds: f64,
     ) -> PyResult<Option<Vec<String>>> {
         let runner = rustvello_proto::identifiers::RunnerId::from(runner_id.to_owned());
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let result = py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.check_atomic_services(
-                        &runner,
-                        service_interval_minutes,
-                        spread_margin_minutes,
-                        runner_timeout_seconds,
-                    )
-                    .await
-                })
+                .block_on(app.check_atomic_services(&runner))
                 .map_err(to_py_err)
         })?;
 
@@ -445,14 +411,10 @@ impl PyRustvello {
         let runner = rustvello_proto::identifiers::RunnerId::from(runner_id.to_owned());
         let inv_status = crate::orchestrator::parse_status(status)?;
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         let record = py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.set_invocation_status(&inv_id, inv_status, &runner)
-                        .await
-                })
+                .block_on(app.set_invocation_status(&inv_id, inv_status, &runner))
                 .map_err(to_py_err)
         })?;
 
@@ -476,13 +438,10 @@ impl PyRustvello {
         let inv_id = rustvello_proto::identifiers::InvocationId::from(invocation_id.to_owned());
         let runner = rustvello_proto::identifiers::RunnerId::from(runner_id.to_owned());
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.set_invocation_result(&inv_id, result, &runner).await
-                })
+                .block_on(app.set_invocation_result(&inv_id, result, &runner))
                 .map_err(to_py_err)
         })
     }
@@ -500,14 +459,10 @@ impl PyRustvello {
         let inv_id = rustvello_proto::identifiers::InvocationId::from(invocation_id.to_owned());
         let runner = rustvello_proto::identifiers::RunnerId::from(runner_id.to_owned());
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.set_invocation_exception(&inv_id, error_type, error_message, &runner)
-                        .await
-                })
+                .block_on(app.set_invocation_exception(&inv_id, error_type, error_message, &runner))
                 .map_err(to_py_err)
         })
     }
@@ -523,13 +478,10 @@ impl PyRustvello {
         let inv_id = rustvello_proto::identifiers::InvocationId::from(invocation_id.to_owned());
         let runner = rustvello_proto::identifiers::RunnerId::from(runner_id.to_owned());
 
-        let app = Arc::clone(&self.inner);
+        let app = self.inner.get();
         py.detach(|| {
             crate::runtime::shared_runtime()?
-                .block_on(async {
-                    let app = app.lock().await;
-                    app.set_invocation_retry(&inv_id, &runner).await
-                })
+                .block_on(app.set_invocation_retry(&inv_id, &runner))
                 .map_err(to_py_err)
         })
     }

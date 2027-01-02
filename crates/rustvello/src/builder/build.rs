@@ -133,6 +133,14 @@ impl RustvelloBuilder {
             )));
         }
 
+        // Celler for the queue only.
+        #[cfg(feature = "celler")]
+        if let Some(config) = &self.celler_broker_config {
+            self.broker = Some(Arc::new(rustvello_celler::CellerBroker::new(
+                open_celler(config).await?,
+            )));
+        }
+
         let broker = self.resolve_broker()?;
         let orchestrator = self.resolve_orchestrator()?;
         let state_backend = self.resolve_state_backend()?;
@@ -178,17 +186,36 @@ impl RustvelloBuilder {
     async fn resolve_preset(&self) -> RustvelloResult<Option<ResolvedBackends>> {
         let preset = match self.backend_preset {
             Some(ref p) => p,
+            // Without any backend this is `.memory()`, triggers included.
+            #[cfg(feature = "mem")]
+            None if self.broker.is_none()
+                && self.orchestrator.is_none()
+                && self.state_backend.is_none() =>
+            {
+                &super::BackendPreset::Memory
+            }
             None => return Ok(None),
         };
         match preset {
             #[cfg(feature = "mem")]
-            super::BackendPreset::Memory => Ok(Some(ResolvedBackends {
-                broker: Arc::new(rustvello_mem::broker::MemBroker::new()),
-                orchestrator: Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new()),
-                state_backend: Arc::new(rustvello_mem::state_backend::MemStateBackend::new()),
-                payload_store: Arc::new(rustvello_mem::payload_store::MemPayloadStore::new()),
-                trigger_store: Arc::new(rustvello_mem::trigger::MemTriggerStore::new()),
-            })),
+            super::BackendPreset::Memory => {
+                let control = rustvello_mem::orchestrator::MemOrchestrator::new();
+                let runs = rustvello_mem::state_backend::MemStateBackend::new();
+                // The queue looks into these two only if the app uses both of them.
+                let uses_both = self.orchestrator.is_none() && self.state_backend.is_none();
+                let broker = if uses_both {
+                    rustvello_mem::broker::MemBroker::beside(&control, &runs)
+                } else {
+                    rustvello_mem::broker::MemBroker::new()
+                };
+                Ok(Some(ResolvedBackends {
+                    broker: Arc::new(broker),
+                    orchestrator: Arc::new(control),
+                    state_backend: Arc::new(runs),
+                    payload_store: Arc::new(rustvello_mem::payload_store::MemPayloadStore::new()),
+                    trigger_store: Arc::new(rustvello_mem::trigger::MemTriggerStore::new()),
+                }))
+            }
             #[cfg(feature = "sqlite")]
             super::BackendPreset::Sqlite {
                 path,
@@ -385,6 +412,21 @@ impl RustvelloBuilder {
                     )),
                 }))
             }
+            #[cfg(feature = "celler")]
+            super::BackendPreset::Celler(config) => {
+                let link = open_celler(config).await?;
+                Ok(Some(ResolvedBackends {
+                    broker: Arc::new(rustvello_celler::CellerBroker::new(link.clone())),
+                    orchestrator: Arc::new(rustvello_celler::CellerOrchestrator::new(link.clone())),
+                    state_backend: Arc::new(rustvello_celler::CellerStateBackend::new(
+                        link.clone(),
+                    )),
+                    payload_store: Arc::new(rustvello_celler::CellerPayloadStore::new(
+                        link.clone(),
+                    )),
+                    trigger_store: Arc::new(rustvello_celler::CellerTriggerStore::new(link)),
+                }))
+            }
         }
     }
 
@@ -451,6 +493,11 @@ impl RustvelloBuilder {
             message: "no payload store configured and no default backend feature enabled".into(),
         })
     }
+}
+
+#[cfg(feature = "celler")]
+async fn open_celler(config: &super::CellerConfig) -> RustvelloResult<rustvello_celler::Link> {
+    rustvello_celler::open(&config.url, &config.app_id, config.options.clone()).await
 }
 
 fn validate_queue_config(config: &AppConfig) -> RustvelloResult<()> {

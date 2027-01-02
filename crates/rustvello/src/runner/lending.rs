@@ -26,7 +26,7 @@
 //!   its heartbeats stop, and recovery takes its run;
 //! - it panics or fails: it goes on as a new worker with a new id.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use rustvello_core::context::RunnerContext;
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::observability::{EventEmitter, WorkerLifecycleEvent, WorkerTelemetryContext};
+use rustvello_core::page::MAX_BATCH_IDS;
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_core::waiting::WaitHandle;
 use rustvello_proto::call::SerializedArguments;
@@ -48,6 +49,7 @@ use tracing::Instrument;
 use super::control_plane::{RegisteredWorker, RunnerControlPlane, WorkerStates};
 use super::executor::TaskExecutor;
 use super::executor_common::{execute_invocation_common, ExecutionDeps};
+use super::timers::uneven;
 use crate::orchestration::Candidate;
 use crate::task_config::concurrency_arguments;
 
@@ -59,8 +61,6 @@ const IDLE_MIN: Duration = Duration::from_millis(50);
 const IDLE_MAX: Duration = Duration::from_millis(500);
 /// Time without progress after which the slot looks for a limit it waits on itself.
 const STUCK_AFTER: Duration = Duration::from_secs(5);
-/// Runs whose status is read with one statement.
-const STATUS_BLOCK: usize = 500;
 
 const DEFAULT_MAX_LENT: usize = 256;
 /// Lent slots per process of a pool: each is one more interpreter.
@@ -128,11 +128,14 @@ impl Lender {
         })
     }
 
-    /// Report the end of the lent workers. Call it when no slot is lent any more.
-    pub(crate) fn close(&self) {
-        for id in self.take_free_ids() {
-            self.emit_stopped(&self.context(id));
+    /// Report the end of the lent workers, and return who they were. Call it when no
+    /// slot is lent any more.
+    pub(crate) fn close(&self) -> Vec<RunnerId> {
+        let ids = self.take_free_ids();
+        for id in &ids {
+            self.emit_stopped(&self.context(id.clone()));
         }
+        ids
     }
 
     fn take_free_ids(&self) -> Vec<RunnerId> {
@@ -359,9 +362,7 @@ impl Slot {
                 Ok(()) => return,
                 Err(error) => {
                     tracing::warn!(%error, "lent slot failed; going on as a new worker");
-                    failures = (failures + 1).min(6);
-                    self.pause(Duration::from_millis((50u64 << failures).min(5_000)))
-                        .await;
+                    self.pause_after_failure(&mut failures).await;
                 }
             }
         }
@@ -405,7 +406,16 @@ impl Slot {
                 last_progress = Instant::now();
             }
             // Never cancelled half-way: a claimed run has to be executed.
-            if let Some(candidate) = self.claim(look_further).await? {
+            let claimed = match self.claim(look_further).await {
+                Ok(claimed) => claimed,
+                Err(error) => {
+                    // It has no run yet, so it stays the same worker.
+                    tracing::warn!(%error, "lent slot could not ask for work; it tries again");
+                    self.pause_after_failure(failures).await;
+                    continue;
+                }
+            };
+            if let Some(candidate) = claimed {
                 execute_invocation_common(
                     &self.deps,
                     &candidate,
@@ -435,6 +445,12 @@ impl Slot {
         Ok(())
     }
 
+    async fn pause_after_failure(&self, failures: &mut u32) {
+        *failures = (*failures + 1).min(6);
+        let full = Duration::from_millis((50u64 << *failures).min(5_000));
+        self.pause(uneven(full)).await;
+    }
+
     async fn pause(&self, time: Duration) {
         tokio::select! {
             () = self.ended.cancelled() => {}
@@ -447,7 +463,7 @@ impl Slot {
         let own = self.body.waits.targets();
         let (targets, only_these) = if look_further {
             let mut targets = self.body.chain_targets();
-            let statuses = self.statuses_of(&targets).await?;
+            let statuses = self.deps.lifecycle.statuses_of(&targets).await?;
             // The body sees at its next poll that all it waits for has ended;
             // work taken until then would only make the chain longer.
             let ended = |id| {
@@ -486,17 +502,6 @@ impl Slot {
             .await
     }
 
-    async fn statuses_of(
-        &self,
-        runs: &[InvocationId],
-    ) -> RustvelloResult<HashMap<InvocationId, InvocationStatus>> {
-        let mut statuses = HashMap::with_capacity(runs.len());
-        for block in runs.chunks(STATUS_BLOCK) {
-            statuses.extend(self.deps.lifecycle.get_invocation_statuses(block).await?);
-        }
-        Ok(statuses)
-    }
-
     async fn warn_about_own_limit(&self) {
         match self.run_blocked_by_chain().await {
             Ok(Some(blocked)) => tracing::warn!(
@@ -517,7 +522,7 @@ impl Slot {
     /// belongs to this body or to one that waits for it.
     async fn run_blocked_by_chain(&self) -> RustvelloResult<Option<BlockedRun>> {
         let mut own = self.body.waits.targets();
-        own.truncate(STATUS_BLOCK);
+        own.truncate(MAX_BATCH_IDS);
         let statuses = self.deps.lifecycle.get_invocation_statuses(&own).await?;
         let Some((run, _)) = statuses
             .into_iter()
@@ -694,6 +699,7 @@ mod tests {
             app_config: control_plane.config.clone(),
             worker_states: None,
             lender: Some(Arc::clone(&lender)),
+            stopping: control_plane.stopping(),
         });
         let submit = async |argument: &str| {
             let mut arguments = SerializedArguments::new();

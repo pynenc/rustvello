@@ -12,8 +12,9 @@
 //! See `rustvello-mem` for in-memory implementations (testing),
 //! `rustvello-sqlite` for SQLite (single-host production),
 //! `rustvello-redis` for Redis, `rustvello-postgres` for PostgreSQL,
-//! `rustvello-mongo` / `rustvello-mongo3` for MongoDB, and
-//! `rustvello-rabbitmq` for RabbitMQ.
+//! `rustvello-mongo` / `rustvello-mongo3` for MongoDB,
+//! `rustvello-rabbitmq` for RabbitMQ, and `rustvello-celler` for the optional
+//! store of our own.
 
 pub mod broker;
 pub mod call;
@@ -21,15 +22,20 @@ pub mod context;
 pub mod error;
 pub mod execution;
 pub mod failpoints;
+pub mod gauges;
 pub mod guarantees;
 pub mod history_note;
 pub mod invocation;
 pub mod join;
+#[cfg(test)]
+mod list_rule;
 pub mod logging;
 pub mod middleware;
 pub mod observability;
 pub mod orchestrator;
+pub mod page;
 pub mod payload;
+pub mod prometheus;
 pub mod publication;
 pub mod purge;
 pub mod queue_intent;
@@ -39,6 +45,7 @@ pub mod runner;
 pub mod serializer;
 pub mod state_backend;
 pub mod steps;
+pub mod store_story;
 pub mod suspension;
 pub mod task;
 pub mod trigger;
@@ -53,7 +60,8 @@ pub mod prelude {
         InvocationContext, RunnerContext,
     };
     pub use crate::error::{Retry, RustvelloError, RustvelloResult};
-    pub use crate::invocation::{Invocation, InvocationHandle, SyncInvocation};
+    pub use crate::gauges::{measure_app_gauges, AppGauges, QueueGauges};
+    pub use crate::invocation::{Invocation, InvocationHandle, SavedOn, SyncInvocation};
     pub use crate::observability::{
         capture_w3c_trace_context, extract_w3c_trace_context, is_valid_w3c_trace_context,
         AsyncExportConfig, AsyncExportStats, BoundedAsyncEmitter, CompositeEmitter, EventEmitter,

@@ -12,7 +12,7 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use super::{
     deserialize_record, serialize_record, Mongo3Orchestrator, CC_COL, HEARTBEAT_COL, INTENTS_COL,
-    PARKED_COL, PLACES_COL, STATUS_COL, WAITERS_COL,
+    PARKED_COL, PLACES_COL, STATUS_COL, TURNS_COL, WAITERS_COL,
 };
 use crate::connection::testing;
 use crate::fence;
@@ -53,6 +53,7 @@ fn collection_names_are_distinct() {
         PARKED_COL,
         PLACES_COL,
         INTENTS_COL,
+        TURNS_COL,
     ];
     for (i, a) in cols.iter().enumerate() {
         for (j, b) in cols.iter().enumerate() {

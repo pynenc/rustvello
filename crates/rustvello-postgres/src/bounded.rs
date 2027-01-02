@@ -30,14 +30,19 @@ async fn bounded<T>(
         Ok(Err(error)) => {
             poisoned.store(true, Ordering::Relaxed);
             // Server details can contain SQL parameters, credentials or task results.
-            Err(RustvelloError::state_backend(format!(
-                "Postgres operation failed (SQLSTATE {})",
-                error.code().map_or("connection", |code| code.code())
-            )))
+            Err(match error.code() {
+                Some(code) => RustvelloError::state_backend(format!(
+                    "Postgres operation failed (SQLSTATE {})",
+                    code.code()
+                )),
+                None => RustvelloError::connection_err(
+                    "Postgres operation failed (SQLSTATE connection)",
+                ),
+            })
         }
         Err(_) => {
             poisoned.store(true, Ordering::Relaxed);
-            Err(RustvelloError::state_backend(
+            Err(RustvelloError::timeout_err(
                 "Postgres operation deadline exceeded; write outcome may be unknown",
             ))
         }

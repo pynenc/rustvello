@@ -18,9 +18,14 @@ backend. A broker-only component such as RabbitMQ has no trigger store.
 4. The atomic service publishes every pending run (planned invocation, no
    `triggered_invocation_id`), including runs claimed by a process that died
    before publishing. The invocation id is derived from the run id
-   (`trigger_run_invocation_id`), so a repeated publication is a no-op.
+   (`trigger_run_invocation_id`), so a repeated publication is a no-op. It goes past
+   runs of tasks that this worker does not know, and a warning in the log names these
+   tasks and how many runs wait. They start when a worker that has the task runs.
 5. `complete_trigger_run` links the run and its event records to that
    invocation, which removes the run from the outbox.
+
+Of a condition that waits for the other half of an `And` trigger, or for any trigger, the
+maintenance keeps the 500 first ones.
 
 A crash between any two steps is repaired by the next trigger iteration: each
 firing produces exactly one logical invocation. Records written before 0.6.0
@@ -57,9 +62,12 @@ trigger submission have queryable evidence after a process restart.
 
 Implementations store the serialized records plus native indexes for event
 code, emitter, time, produced invocation, event-to-run, and source-to-run
-relationships. Queries support time bounds and limits; event queries also
-filter by code or emitter, while run queries filter by event, source
-invocation, or produced invocation.
+relationships. Queries answer in pages, the newest first, and support time
+bounds; event queries also filter by code, by emitter, and by whether the event
+was matched or triggered a run, while run queries filter by event, source
+invocation, or produced invocation. Events and trigger runs are removed with the
+[retention](../configuration/index.md#retention-of-finished-invocations), after
+7 days at the earliest.
 
 ## Dashboard
 

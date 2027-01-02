@@ -8,10 +8,14 @@
 //!
 //! # Browser debugging
 //!
-//! Set `KEEP_ALIVE = true` in your test module, or set
-//! `KEEP_ALIVE=1` / `RUSTVELLO_MONITOR_KEEP_ALIVE=1`, to keep the server
-//! running after tests complete. Open the printed URL in your browser and
-//! press Ctrl-C when done.
+//! Set `KEEP_ALIVE=1` or `RUSTVELLO_MONITOR_KEEP_ALIVE=1` to keep the server
+//! running after a test. Open the printed URL in your browser and press Ctrl-C
+//! when done.
+
+#[allow(dead_code)]
+pub mod counted;
+#[allow(dead_code)]
+pub mod store;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -39,6 +43,10 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 pub struct TestServer {
     /// Base URL of the running server, e.g. `http://127.0.0.1:12345`.
     pub url: String,
+    /// The app that its pages show.
+    pub app_id: String,
+    /// One client for the test: to build one takes longer than most pages.
+    client: reqwest::Client,
     /// Send on this channel to trigger server shutdown.
     shutdown_tx: tokio::sync::oneshot::Sender<()>,
     /// Join handle for the server task.
@@ -46,18 +54,39 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    /// Create an HTTP client pre-configured with the correct `Origin` header
-    /// so that POST requests pass the CSRF middleware.
+    /// The HTTP client, with the correct `Origin` header so that POST requests pass
+    /// the CSRF middleware.
     pub fn client(&self) -> reqwest::Client {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::ORIGIN,
-            self.url.parse().expect("valid origin header"),
-        );
-        reqwest::Client::builder()
-            .default_headers(headers)
-            .build()
-            .expect("reqwest client")
+        self.client.clone()
+    }
+
+    /// The status and the body of a page.
+    pub async fn get(&self, path: &str) -> (u16, String) {
+        let request = self.client.get(format!("{}{path}", self.url));
+        let response = request.send().await.expect("request");
+        let status = response.status().as_u16();
+        (status, response.text().await.expect("body"))
+    }
+
+    /// The body of a page that has to be there.
+    pub async fn page(&self, path: &str) -> String {
+        let (status, body) = self.get(path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
+    /// The JSON of an address that has to be there.
+    pub async fn json(&self, path: &str) -> serde_json::Value {
+        serde_json::from_str(&self.page(path).await).expect("JSON")
+    }
+
+    /// The end of a test: with `KEEP_ALIVE=1` the pages stay up for a browser.
+    pub async fn finish(self) {
+        if should_keep_alive(false) {
+            self.keep_alive_until_ctrlc().await;
+        } else {
+            self.shutdown().await;
+        }
     }
 
     /// Shut down the server and wait for cleanup.
@@ -176,6 +205,14 @@ pub async fn seed_invocations(app: &RustvelloApp, count: usize) -> RustvelloResu
     Ok(ids)
 }
 
+/// The address of the next page, as the foot of a list links to it.
+pub fn next_page(body: &str) -> Option<String> {
+    let mut tags = body.split("<a ").filter_map(|part| part.split('>').next());
+    let link = tags.find(|tag| tag.contains("rel=\"next\""))?;
+    let href = link.split("href=\"").nth(1)?.split('"').next()?;
+    Some(href.replace("&#38;", "&").replace("&amp;", "&"))
+}
+
 /// Initialise `tracing_subscriber` once (subsequent calls are no-ops).
 ///
 /// Uses the unified `RustvelloFormatter` via `init_logging` so that test
@@ -208,32 +245,8 @@ pub async fn start_test_server_on(
     listener: tokio::net::TcpListener,
 ) -> TestServer {
     init_tracing();
-    let registry = setup.app.task_registry();
-    let task_configs = setup
-        .task_ids
-        .iter()
-        .filter_map(|id| Some((id.clone(), registry.get_dyn(id)?.config().clone())))
-        .collect();
-    let instance = AppInstance {
-        task_configs,
-        app_id: setup.config.app_id.clone(),
-        config: setup.config.clone(),
-        broker: setup.broker,
-        orchestrator: setup.orchestrator,
-        state_backend: setup.state_backend,
-        trigger_store: Some(setup.trigger_store),
-        payloads: setup.payloads,
-        task_ids: setup.task_ids,
-    };
-
-    let app_id = instance.app_id.clone();
-    let mut apps = HashMap::new();
-    apps.insert(app_id.clone(), instance);
-
-    let state = rustvello_monitoring::state::AppState::new(apps, &app_id)
-        .expect("state creation")
-        .with_read_only(read_only);
-    let router = rustvello_monitoring::server::build_router(state);
+    let app_id = setup.config.app_id.clone();
+    let router = router_of(vec![setup], read_only);
 
     let addr: SocketAddr = listener.local_addr().expect("local addr");
 
@@ -250,27 +263,100 @@ pub async fn start_test_server_on(
 
     let url = format!("http://127.0.0.1:{}", addr.port());
 
-    // Wait for server to be ready
-    let client = reqwest::Client::new();
-    for attempt in 0..20 {
-        match client.get(format!("{url}/health")).send().await {
-            Ok(resp) if resp.status().is_success() => break,
-            _ => {
-                if attempt == 19 {
-                    panic!("monitoring server failed to start at {url}");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        }
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ORIGIN,
+        url.parse().expect("valid origin header"),
+    );
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("reqwest client");
+
+    // Any answer will do: a test may start it with a backend that fails.
+    let began = std::time::Instant::now();
+    while let Err(error) = client.get(format!("{url}/health")).send().await {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(60),
+            "monitoring server failed to start at {url}: {error}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
     eprintln!("✅ Monitoring server started at: {url}");
 
     TestServer {
         url,
+        app_id,
+        client,
         shutdown_tx,
         server_handle,
     }
+}
+
+/// The pages of some apps without a server, for tests with `start_paused`: while an
+/// answer is on its way over a network, their clock would run ahead.
+pub struct InProcess(axum::Router);
+
+impl InProcess {
+    /// The first app is the one that the pages show.
+    pub fn new(setups: Vec<TestAppSetup>) -> Self {
+        Self(router_of(setups, false))
+    }
+
+    /// The status and the body of a page, and how long it took by the clock of the test.
+    pub async fn get(&self, path: &str) -> (u16, String, std::time::Duration) {
+        let began = tokio::time::Instant::now();
+        let (status, _, body) = self.send(axum::http::Request::get(path)).await;
+        (status, body, began.elapsed())
+    }
+
+    /// The same for a request with headers: the status, the headers and the body.
+    pub async fn send(
+        &self,
+        request: axum::http::request::Builder,
+    ) -> (u16, axum::http::HeaderMap, String) {
+        let request = request.body(axum::body::Body::empty()).expect("a request");
+        let answer = tower::ServiceExt::oneshot(self.0.clone(), request);
+        let (head, body) = answer.await.expect("a router always answers").into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX);
+        let body = body.await.expect("the body").to_vec();
+        let body = String::from_utf8(body).expect("a text");
+        (head.status.as_u16(), head.headers, body)
+    }
+}
+
+fn instance_of(setup: TestAppSetup) -> AppInstance {
+    let registry = setup.app.task_registry();
+    let task_configs = setup
+        .task_ids
+        .iter()
+        .filter_map(|id| Some((id.clone(), registry.get_dyn(id)?.config().clone())))
+        .collect();
+    AppInstance {
+        task_configs,
+        app_id: setup.config.app_id.clone(),
+        config: setup.config.clone(),
+        broker: setup.broker,
+        orchestrator: setup.orchestrator,
+        state_backend: setup.state_backend,
+        trigger_store: Some(setup.trigger_store),
+        payloads: setup.payloads,
+        task_ids: setup.task_ids,
+    }
+}
+
+/// The first app is the one that the pages show.
+fn router_of(setups: Vec<TestAppSetup>, read_only: bool) -> axum::Router {
+    let app_id = setups[0].config.app_id.clone();
+    let apps: HashMap<String, AppInstance> = setups
+        .into_iter()
+        .map(|setup| (setup.config.app_id.clone(), instance_of(setup)))
+        .collect();
+    let state = rustvello_monitoring::state::AppState::new(apps, &app_id)
+        .expect("state creation")
+        .with_read_only(read_only);
+    rustvello_monitoring::server::build_router(state)
 }
 
 /// Check whether the test should keep the server alive for debugging.
@@ -285,7 +371,7 @@ pub fn should_keep_alive(module_keep_alive: bool) -> bool {
         .any(|key| is_truthy(&std::env::var(key).unwrap_or_default()))
 }
 
-fn is_truthy(value: &str) -> bool {
+pub fn is_truthy(value: &str) -> bool {
     matches!(
         value.trim().to_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
@@ -703,23 +789,4 @@ pub async fn seed_hierarchical_invocations(
     }
 
     Ok((grandparent_ids, parent_ids, child_ids))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_truthy;
-
-    #[test]
-    fn keep_alive_truthy_values_are_recognized() {
-        for value in ["1", "true", "TRUE", "yes", "on", " on "] {
-            assert!(is_truthy(value), "{value:?} should enable keep-alive");
-        }
-    }
-
-    #[test]
-    fn keep_alive_falsey_values_are_ignored() {
-        for value in ["", "0", "false", "no", "off", "maybe"] {
-            assert!(!is_truthy(value), "{value:?} should not enable keep-alive");
-        }
-    }
 }

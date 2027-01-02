@@ -19,9 +19,16 @@
 
 pub mod broker;
 mod connection;
+#[cfg(test)]
+#[path = "../tests/common/databases.rs"]
+mod databases;
 mod fence;
+mod indexes;
 mod join;
 pub mod orchestrator;
+mod page;
+#[cfg(test)]
+mod page_tests;
 pub mod payload_store;
 pub mod state_backend;
 pub mod trigger;

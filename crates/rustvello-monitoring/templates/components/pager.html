@@ -1,9 +1,8 @@
-{# The foot of a list with more than one page. Needs `pagination`, `pagination_path`
-   and a `pagination_query` that is not empty. #}
-{% if pagination.has_prev || pagination.has_next %}
+{# The foot of a list with more than one page. Needs `pagination: PaginationView`. #}
+{% if pagination.first.is_some() || pagination.next.is_some() %}
 <nav class="wf-foot" aria-label="Pages of this list">
-  <span class="q n">{% if let Some(total) = pagination.total_count %}{{ total }} in all, {% endif %}page {{ pagination.page }}{% if let Some(pages) = pagination.total_pages %} of {{ pages }}{% endif %}</span>
-  {% if pagination.has_prev %}<a class="bt" href="{{ pagination_path }}?{{ pagination_query }}&amp;page={{ pagination.page - 1 }}" rel="prev">Previous page</a>{% endif %}
-  {% if pagination.has_next %}<a class="bt" href="{{ pagination_path }}?{{ pagination_query }}&amp;page={{ pagination.page + 1 }}" rel="next">Next page</a>{% endif %}
+  {% if let Some(total) = pagination.total %}<span class="q n">{{ total }} in all</span>{% endif %}
+  {% if let Some(url) = pagination.first %}<a class="bt" href="{{ url }}" rel="first">{{ pagination.first_words }}</a>{% endif %}
+  {% if let Some(url) = pagination.next %}<a class="bt" href="{{ url }}" rel="next">{{ pagination.next_words }}</a>{% endif %}
 </nav>
 {% endif %}

@@ -50,11 +50,9 @@ fn key_prefixes_are_distinct() {
     let orch = RedisOrchestrator::new(test_pool());
     let prefixes = [
         &orch.status_prefix,
-        &orch.task_inv_prefix,
-        &orch.call_inv_prefix,
         &orch.waiters_prefix,
         &orch.cc_prefix,
-        &orch.heartbeat_prefix,
+        &orch.retries_prefix,
     ];
     for (i, a) in prefixes.iter().enumerate() {
         for (j, b) in prefixes.iter().enumerate() {

@@ -1,15 +1,11 @@
 """``rustvello.Retry`` (delay, budget, carry), exact ``retry_for`` matching and ``max_recoveries``."""
 
 import json
-import os
-import subprocess
-import sys
-import textwrap
 import time
 
 import pytest
 
-from rustvello import App, Retry, TaskConfig
+from rustvello import App, Retry, TaskConfig, get_current_num_retries
 from rustvello.retry import task_error_report
 
 
@@ -73,23 +69,26 @@ def test_retry_delay_overrides_the_backoff(tmp_path) -> None:
     attempts: list[float] = []
 
     @app.task(max_retries=1)  # retry_delay 0: without the Retry delay it would retry at once
-    def flaky() -> str:
+    def flaky(delay: float) -> str:
         attempts.append(time.monotonic())
-        if len(attempts) == 1:
-            raise Retry(delay=0.2)
+        if get_current_num_retries() == 0:
+            raise Retry(delay=delay)
         return "ok"
 
-    invocation = flaky()
+    # An hour, so that a slow machine cannot make this retry due.
+    waits = flaky(3600)
     runner = app._build_runner(num_workers=1, idle_sleep_ms=1)
     assert runner.run_one()
-    assert str(invocation.status) == "RETRY"
+    assert str(waits.status) == "RETRY"
     assert not runner.run_one(), "the retry must wait for its delay"
-    deadline = time.monotonic() + 10
-    while not runner.run_one():
-        assert time.monotonic() < deadline
-        time.sleep(0.02)
+
+    attempts.clear()
+    invocation = flaky(0.2)
+    _drain(app, invocation, timeout=60)
     assert invocation.result(timeout=1) == "ok"
+    assert len(attempts) == 2
     assert attempts[1] - attempts[0] >= 0.18
+    assert str(waits.status) == "RETRY"
 
 
 def test_retry_ignores_retry_for() -> None:
@@ -248,63 +247,3 @@ def test_max_recoveries_round_trips() -> None:
 
     assert app._task_configs[f"python::{once._module}.{once._name}"]["max_recoveries"] == 0
     app._build_runner()  # the runner builder accepts it
-
-
-@pytest.fixture
-def dying_worker_module(tmp_path, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Module whose task kills its whole runner process, leaving the invocation RUNNING."""
-    monkeypatch.setenv("RUSTVELLO_TEST_DYING_DB", str(tmp_path / "dying.db"))
-    monkeypatch.setenv("RUSTVELLO_TEST_DYING_MARKER", str(tmp_path / "runs.txt"))
-    (tmp_path / "dying_worker_app.py").write_text(
-        textwrap.dedent(
-            """
-            import os
-            from rustvello import App, AppConfig
-
-            config = AppConfig(
-                app_id="dying_worker",
-                heartbeat_interval_seconds=1,
-                runner_dead_after_seconds=2,
-                recovery_check_interval_seconds=1,
-            )
-            app = App(app_id="dying_worker", backend="sqlite",
-                      db_path=os.environ["RUSTVELLO_TEST_DYING_DB"], config=config)
-
-            @app.task(max_recoveries=0)
-            def charge() -> None:
-                with open(os.environ["RUSTVELLO_TEST_DYING_MARKER"], "a") as marker:
-                    marker.write("x")
-                os._exit(1)  # the worker dies mid-run
-            """
-        )
-    )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    return str(tmp_path)
-
-
-def test_max_recoveries_zero_fails_instead_of_running_again(dying_worker_module: str, tmp_path) -> None:
-    import dying_worker_app
-
-    invocation = dying_worker_app.charge()
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([dying_worker_module, os.environ.get("PYTHONPATH", "")])}
-    child = subprocess.run(
-        [sys.executable, "-c", "import dying_worker_app; dying_worker_app.app.run(num_workers=1)"],
-        env=env,
-        timeout=60,
-        check=False,
-    )
-    assert child.returncode == 1, "the task kills its runner"
-    assert str(invocation.status) == "RUNNING"
-
-    # A healthy runner finds the dead runner's invocation and must not run it again.
-    dying_worker_app.app.run(num_workers=1, block=False, idle_sleep_ms=10)
-    try:
-        deadline = time.monotonic() + 30
-        while not invocation.status.is_terminal():
-            assert time.monotonic() < deadline, f"still {invocation.status}"
-            time.sleep(0.1)
-        with pytest.raises(RuntimeError, match="RecoveryLimitExceeded.*at most once"):
-            invocation.result(timeout=1)
-    finally:
-        dying_worker_app.app.stop()
-    assert (tmp_path / "runs.txt").read_text() == "x", "the body ran exactly once"

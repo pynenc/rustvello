@@ -1,6 +1,7 @@
 //! PostgreSQL database wrapper with connection pooling and schema initialization.
 
 use crate::bounded::Client;
+use crate::orchestrator::places;
 use deadpool_postgres::{Hook, HookError, Pool};
 #[cfg(feature = "tls")]
 use std::fmt;
@@ -15,6 +16,8 @@ use tokio::time::{timeout_at, Instant};
 use tokio_postgres::{error::SqlState, NoTls};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_proto::identifiers::TaskId;
+use rustvello_proto::status::{InvocationStatus, ALL_STATUSES};
 
 /// Format a `tokio_postgres::Error` with full `DbError` details when available.
 ///
@@ -31,10 +34,14 @@ fn configuration(message: &str) -> RustvelloError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostgresOptions {
     pub max_pool_size: usize,
+    /// The longest that one operation may take, for the caller and for the server. A
+    /// server with a slow disk still does useful work after some seconds: a limit that
+    /// is too short throws it away and asks for the same again.
     pub operation_timeout_ms: u64,
     pub delivery_lease_ms: u64,
-    /// New submissions are refused when this many entries are queued. The limit
-    /// is approximate: each process counts the queue at most once a second, so
+    /// New submissions are refused when this many entries are queued and due. Runs that
+    /// sleep or wait for the time of their retry do not count. The limit is
+    /// approximate: each process counts the queue at most once a second, so
     /// it can be passed by what other submitters add in that time. Work already
     /// accepted (retries, recoveries, woken runs) is never refused.
     pub max_queue_rows: u32,
@@ -172,7 +179,7 @@ impl Default for PostgresOptions {
     fn default() -> Self {
         Self {
             max_pool_size: 4,
-            operation_timeout_ms: 5_000,
+            operation_timeout_ms: 30_000,
             delivery_lease_ms: 60_000,
             max_queue_rows: 100_000,
             max_payload_bytes: 1_048_576,
@@ -223,6 +230,10 @@ pub struct Database {
     /// which several apps may share. Our own pools set them once per connection.
     checkout_settings: Option<SessionSettings>,
 }
+
+/// The longest that opening a schema may take. An older one with many rows gets its new
+/// indexes then, and the other workers wait for the one that makes them.
+const SCHEMA_TIME: Duration = Duration::from_secs(600);
 
 /// How often a process counts the queue to enforce `max_queue_rows`.
 const ADMISSION_REFRESH: Duration = Duration::from_secs(1);
@@ -493,16 +504,27 @@ impl Database {
         let client = timeout_at(deadline, self.pool.get())
             .await
             .map_err(|_| {
-                RustvelloError::state_backend("Postgres pool/connection deadline exceeded")
+                RustvelloError::timeout_err(format!(
+                    "Postgres connection timed out after {} ms: the server does not answer, or \
+                     every connection of the pool is in use",
+                    self.options.operation_timeout_ms
+                ))
             })?
-            .map_err(|_| {
-                RustvelloError::state_backend("Postgres connection/authentication failed")
+            .map_err(|error| {
+                let cause = crate::refused::cause(&error);
+                RustvelloError::connection_err(format!("Postgres connection failed: {cause}"))
             })?;
         let client = Client::new(client, deadline);
         if let Some(settings) = &self.checkout_settings {
             client.apply(settings).await?;
         }
         Ok(client)
+    }
+
+    /// Whether the server answers.
+    pub(crate) async fn ping(&self) -> RustvelloResult<()> {
+        self.conn().await?.query_one("SELECT 1", &[]).await?;
+        Ok(())
     }
 
     async fn initialize_schema(&self) -> RustvelloResult<()> {
@@ -512,7 +534,14 @@ impl Database {
         if durable != "on" {
             return Err(configuration("Postgres runtime requires server fsync=on"));
         }
-        let client = connection.transaction().await?;
+        let mut client = connection.transaction().await?;
+        client.extend_deadline(SCHEMA_TIME);
+        let limit = SCHEMA_TIME.as_millis();
+        client
+            .batch_execute(&format!(
+                "SET LOCAL statement_timeout={limit}; SET LOCAL lock_timeout={limit}"
+            ))
+            .await?;
         client
             .query_one(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
@@ -588,10 +617,6 @@ impl Database {
                 priority DOUBLE PRECISION NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
-            CREATE INDEX IF NOT EXISTS idx_broker_queue_route
-                ON broker_queue(queue_name, priority DESC, id ASC);
-            CREATE INDEX IF NOT EXISTS idx_broker_queue_task
-                ON broker_queue(queue_name, task_id, priority DESC, id ASC);
 
             -- Invocations
             CREATE TABLE IF NOT EXISTS invocations (
@@ -608,18 +633,6 @@ impl Database {
                 traceparent TEXT,
                 tracestate TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_invocations_task
-                ON invocations(task_id);
-            CREATE INDEX IF NOT EXISTS idx_invocations_call
-                ON invocations(call_id);
-            CREATE INDEX IF NOT EXISTS idx_invocations_status
-                ON invocations(status);
-            CREATE INDEX IF NOT EXISTS idx_invocations_workflow
-                ON invocations(workflow_id);
-            CREATE INDEX IF NOT EXISTS idx_invocations_workflow_page
-                ON invocations(workflow_id, invocation_id);
-            CREATE INDEX IF NOT EXISTS idx_invocations_parent
-                ON invocations(parent_invocation_id);
 
             -- Calls (arguments)
             CREATE TABLE IF NOT EXISTS calls (
@@ -651,8 +664,6 @@ impl Database {
                 timestamp TIMESTAMPTZ NOT NULL,
                 message TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_history_invocation
-                ON history(invocation_id);
 
             -- Status records (current status with runner ownership)
             CREATE TABLE IF NOT EXISTS status_records (
@@ -668,8 +679,6 @@ impl Database {
                 waited_on_id TEXT NOT NULL,
                 PRIMARY KEY (waiter_id, waited_on_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_waiting_for_waited_on
-                ON waiting_for(waited_on_id);
 
             -- Concurrency control: per-argument-pair index
             CREATE TABLE IF NOT EXISTS cc_arg_pairs (
@@ -679,8 +688,6 @@ impl Database {
                 arg_value TEXT NOT NULL,
                 PRIMARY KEY (invocation_id, arg_key, arg_value)
             );
-            CREATE INDEX IF NOT EXISTS idx_cc_arg_lookup
-                ON cc_arg_pairs(task_id, arg_key, arg_value);
 
             -- Runs parked by their concurrency limit (on_concurrency_limit = wait)
             CREATE TABLE IF NOT EXISTS parked_invocations (
@@ -691,8 +698,6 @@ impl Database {
                 parked_at TIMESTAMPTZ NOT NULL,
                 record_json TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_parked_order
-                ON parked_invocations(task_id, cc_key, parked_at, seq);
 
             -- Payload store: manifests, chunks and holders of large values
             CREATE TABLE IF NOT EXISTS payloads (
@@ -735,8 +740,6 @@ impl Database {
                 start_time TIMESTAMPTZ NOT NULL,
                 end_time TIMESTAMPTZ NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_atomic_service_timeline_start
-                ON atomic_service_timeline(start_time DESC, id DESC);
 
             -- Invocation retry counts
             CREATE TABLE IF NOT EXISTS retries (
@@ -785,8 +788,6 @@ impl Database {
                 condition_id TEXT NOT NULL,
                 context_json TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_trg_vc_condition
-                ON trg_valid_conditions(condition_id);
 
             -- Source task → condition mapping (for fast lookup)
             CREATE TABLE IF NOT EXISTS trg_source_task_conditions (
@@ -823,18 +824,12 @@ impl Database {
                 emitted_by_invocation_id TEXT,
                 event_json TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_trg_events_code_time
-                ON trg_events(event_code, event_timestamp DESC);
-            CREATE INDEX IF NOT EXISTS idx_trg_events_emitter
-                ON trg_events(emitted_by_invocation_id, event_timestamp DESC);
             CREATE TABLE IF NOT EXISTS trg_trigger_runs (
                 trigger_run_id TEXT PRIMARY KEY,
                 claimed_at TIMESTAMPTZ NOT NULL,
                 triggered_invocation_id TEXT,
                 run_json TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_trg_runs_claimed
-                ON trg_trigger_runs(claimed_at DESC);
             CREATE INDEX IF NOT EXISTS idx_trg_runs_triggered_invocation
                 ON trg_trigger_runs(triggered_invocation_id);
             CREATE TABLE IF NOT EXISTS trg_trigger_run_events (
@@ -859,10 +854,6 @@ impl Database {
                 parent_workflow_id TEXT,
                 depth INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_workflow_runs_type
-                ON workflow_runs(workflow_type);
-            CREATE INDEX IF NOT EXISTS idx_workflow_runs_page
-                ON workflow_runs(workflow_type, workflow_id);
 
             -- Workflow key-value data store
             CREATE TABLE IF NOT EXISTS workflow_data (
@@ -878,15 +869,7 @@ impl Database {
                 info_json TEXT NOT NULL
             );
 
-            -- Workflow sub-invocation tracking
-            CREATE TABLE IF NOT EXISTS workflow_sub_invocations (
-                workflow_id TEXT NOT NULL,
-                sub_invocation_id TEXT NOT NULL,
-                PRIMARY KEY (workflow_id, sub_invocation_id)
-            );
             -- Purge lookups by invocation
-            CREATE INDEX IF NOT EXISTS idx_wf_sub_inv_sub
-                ON workflow_sub_invocations(sub_invocation_id);
             CREATE INDEX IF NOT EXISTS idx_broker_queue_invocation
                 ON broker_queue(invocation_id);
 
@@ -903,8 +886,6 @@ impl Database {
                 parent_runner_id TEXT,
                 parent_runner_cls TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_runner_contexts_parent
-                ON runner_contexts(parent_runner_id);
 
             -- Add history_timestamp for time-range queries
             ALTER TABLE history ADD COLUMN IF NOT EXISTS history_timestamp TIMESTAMPTZ;
@@ -920,8 +901,6 @@ impl Database {
             -- Consumed conditions stay for a while, so that a report repeated after a
             -- crash changes nothing (NULL: not consumed yet).
             ALTER TABLE trg_valid_conditions ADD COLUMN IF NOT EXISTS consumed_at TIMESTAMPTZ;
-            CREATE INDEX IF NOT EXISTS idx_trg_vc_open
-                ON trg_valid_conditions(valid_condition_id) WHERE consumed_at IS NULL;
             CREATE INDEX IF NOT EXISTS idx_trg_vc_consumed
                 ON trg_valid_conditions(consumed_at) WHERE consumed_at IS NOT NULL;
             -- What a status change has to report to the triggers, noted before it.
@@ -932,8 +911,6 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_trg_report_notes_at
                 ON trg_report_notes(noted_at, note_id);
-            CREATE INDEX IF NOT EXISTS idx_trg_runs_pending ON trg_trigger_runs(claimed_at)
-                WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS submission_publications (
                 invocation_id TEXT PRIMARY KEY, identity_json TEXT NOT NULL
             );
@@ -942,6 +919,9 @@ impl Database {
                 version INTEGER NOT NULL, lease_ms BIGINT NOT NULL,
                 max_queue_rows BIGINT NOT NULL, max_payload_bytes BIGINT NOT NULL
             );
+            -- Whether any entry names a runner, before its context is forgotten.
+            -- `idx_history_attempts` begins with the runner too, but has only the entries
+            -- of its attempts: both are needed.
             CREATE INDEX IF NOT EXISTS idx_history_runner
                 ON history(runner_id);
             -- Rate limits, see orchestrator/rate.rs. Times are microseconds since
@@ -998,6 +978,8 @@ impl Database {
             .batch_execute(crate::join::JOIN_DDL)
             .await
             .map_err(pg_err)?;
+        client.batch_execute(crate::schema::LATER).await?;
+        places::name_all(client).await?;
         client
             .execute(
                 "INSERT INTO rustvello_schema_version (version) VALUES ($1)
@@ -1010,15 +992,40 @@ impl Database {
 }
 
 /// Version of the DDL batch in `apply_schema_ddl`; bump it whenever that batch changes.
-const SCHEMA_DDL_VERSION: i32 = 6;
+pub(crate) const SCHEMA_DDL_VERSION: i32 = 7;
 
 pub(crate) fn pg_err(e: RustvelloError) -> RustvelloError {
     e
 }
 
-pub(crate) fn parse_status(s: &str) -> RustvelloResult<rustvello_proto::status::InvocationStatus> {
-    s.parse::<rustvello_proto::status::InvocationStatus>()
+pub(crate) fn parse_status(s: &str) -> RustvelloResult<InvocationStatus> {
+    s.parse::<InvocationStatus>()
         .map_err(RustvelloError::state_backend)
+}
+
+pub(crate) fn parse_task(s: &str) -> RustvelloResult<TaskId> {
+    s.parse::<TaskId>()
+        .map_err(|e| RustvelloError::state_backend(format!("invalid task_id in database: {e}")))
+}
+
+/// Statuses as the parameter of `= ANY(..)`.
+pub(crate) fn names<'a>(statuses: impl IntoIterator<Item = &'a InvocationStatus>) -> Vec<String> {
+    statuses.into_iter().map(ToString::to_string).collect()
+}
+
+/// The statuses of a run that has ended.
+pub(crate) fn ended() -> Vec<String> {
+    names(ALL_STATUSES.iter().filter(|status| status.is_terminal()))
+}
+
+/// The statuses in which a worker has the run.
+pub(crate) fn held() -> Vec<String> {
+    let nobody_has = |status: &InvocationStatus| {
+        status.is_terminal()
+            || status.is_available_for_run()
+            || *status == InvocationStatus::ConcurrencyControlled
+    };
+    names(ALL_STATUSES.iter().filter(|status| !nobody_has(status)))
 }
 
 #[cfg(all(test, feature = "tls"))]

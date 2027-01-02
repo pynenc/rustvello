@@ -9,12 +9,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use rustvello_core::history_note::HistoryNote;
+use rustvello_core::page::Count;
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::{ArgumentPrintMode, TaskConfig};
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
-use super::table::{cut, percent};
+use super::table::{cut, next_attempt, percent, tries};
 use super::task_stats::by_task;
 use super::words::{self, seconds_between};
 use super::{
@@ -22,6 +23,7 @@ use super::{
     PRESETS,
 };
 use crate::util::time_range::parse_time_range;
+use crate::view::count_words;
 
 /// Failed runs whose error is read, the newest first.
 pub const READ_FAILURES: usize = 100;
@@ -56,6 +58,21 @@ pub const WAITING_STATUSES: &[InvocationStatus] = &[
 ];
 pub const RUNNING_STATUSES: &[InvocationStatus] =
     &[InvocationStatus::Running, InvocationStatus::Pending];
+
+/// The runs in one of `wanted`, from the counts of each status.
+pub fn count_of(counts: &[(InvocationStatus, Count)], wanted: &[InvocationStatus]) -> Count {
+    let found: Vec<Count> = counts
+        .iter()
+        .filter(|(status, _)| wanted.contains(status))
+        .map(|(_, count)| *count)
+        .collect();
+    let sum: u64 = found.iter().copied().map(Count::number).sum();
+    if found.iter().any(|count| matches!(count, Count::AtLeast(_))) {
+        Count::AtLeast(sum)
+    } else {
+        Count::Exact(sum)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // What the page reads besides the window
@@ -114,9 +131,10 @@ pub struct Facts {
     pub rates: HashMap<(String, String), RateLine>,
     /// By task id, for tasks whose runs wait for a place.
     pub configs: HashMap<String, TaskConfig>,
-    /// Counted by the store when the window does not hold all open runs.
-    pub waiting_total: Option<usize>,
-    pub running_total: Option<usize>,
+    /// Counted by the store, no further than 10,000, when the window does not hold all
+    /// open runs.
+    pub waiting_total: Option<Count>,
+    pub running_total: Option<Count>,
 }
 
 /// The arguments in the way the app wants them printed.
@@ -376,7 +394,7 @@ fn notes(window: &RunWindow, facts: &Facts) -> Vec<String> {
     let mut notes = Vec::new();
     if let Some(at) = window.cut_at {
         notes.push(format!(
-            "This time range has too many entries for one page: only what happened after {} is counted.",
+            "This time range has too many entries for one page. The numbers are complete from {}; there is more before.",
             words::clock(at, window.as_of())
         ));
     }
@@ -387,7 +405,7 @@ fn notes(window: &RunWindow, facts: &Facts) -> Vec<String> {
             "The numbers of waiting and running runs count only those that were read."
         };
         notes.push(format!(
-            "{} open now and not read for this page. {totals}",
+            "At least {} open now and not read for this page. {totals}",
             words::count(window.more_open, "more run is", "more runs are"),
         ));
     }
@@ -674,12 +692,13 @@ fn waiting_tile(window: &RunWindow, facts: &Facts, range: &str) -> Tile {
 }
 
 /// How many are waiting or running, and whether the window holds all of them.
-fn open_total(window: &RunWindow, counted: Option<usize>, read: usize) -> (String, bool) {
+fn open_total(window: &RunWindow, counted: Option<Count>, read: usize) -> (String, bool) {
     if window.more_open == 0 {
         return (read.to_string(), true);
     }
     match counted {
-        Some(all) => (all.max(read).to_string(), all <= read),
+        Some(Count::Exact(all)) if all <= read as u64 => (read.to_string(), true),
+        Some(all) => (count_words(all), false),
         None => (format!("at least {read}"), false),
     }
 }
@@ -1115,12 +1134,12 @@ fn attempts_words(run: &Run, kind: &str) -> String {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(": "))
         })
         .count();
-    let which = if same + 1 == run.attempts {
+    let which = if same + 1 == run.attempts && run.gap.is_none() {
         "in all"
     } else {
         "after"
     };
-    format!(", {which} {} attempts", run.attempts)
+    format!(", {which} {} attempts", tries(run))
 }
 
 /// What several messages have in common: the whole text, or its first and last
@@ -1396,9 +1415,9 @@ fn goes_on(window: &RunWindow, facts: &Facts, group: &WaitGroup<'_>) -> (String,
                 _ => None,
             });
             match (group.runs.as_slice(), moments(&starts, now)) {
-                ([run], Some(when)) => format!("attempt {} {when}", run.attempts + 1),
+                ([run], Some(when)) => format!("{} {when}", next_attempt(run)),
                 ([run], None) => {
-                    format!("attempt {} when a worker takes it", run.attempts + 1)
+                    format!("{} when a worker takes it", next_attempt(run))
                 }
                 (_, Some(when)) => when,
                 (_, None) => "when a worker takes them".to_owned(),
@@ -1788,6 +1807,19 @@ mod tests {
     use super::super::{RunIdentity, Slot};
     use super::*;
 
+    #[test]
+    fn a_sum_with_an_open_end_has_one_too() {
+        let counts = [
+            (S::Running, Count::Exact(3)),
+            (S::Pending, Count::Exact(4)),
+            (S::Success, Count::AtLeast(10_000)),
+        ];
+        assert_eq!(count_of(&counts, RUNNING_STATUSES), Count::Exact(7));
+        assert_eq!(count_of(&counts, &[S::Failed]), Count::Exact(0));
+        let some = [S::Success, S::Running];
+        assert_eq!(count_of(&counts, &some), Count::AtLeast(10_003));
+    }
+
     /// The end of the window: 12:15:00.
     const NOW: i64 = 900_000;
 
@@ -1821,6 +1853,7 @@ mod tests {
                 rate_wait: rate_wait.as_ref(),
                 last_seen: &last_seen,
                 dead_after: 16,
+                gap: None,
             },
         );
         let identity = RunIdentity {
@@ -1833,6 +1866,7 @@ mod tests {
             id.to_owned(),
             std::sync::Arc::new(identity),
             history,
+            None,
             segments,
             rate_wait,
         )
@@ -2396,15 +2430,15 @@ mod tests {
         let page = overview(&window, &Facts::default());
         assert_eq!(page.tiles[3].value, "at least 1");
         let facts = Facts {
-            waiting_total: Some(501),
-            running_total: Some(0),
+            waiting_total: Some(Count::Exact(501)),
+            running_total: Some(Count::Exact(0)),
             ..Facts::default()
         };
         let page = overview(&window, &facts);
         assert_eq!(page.tiles[3].value, "501");
         assert_eq!(page.waits.head, "501 runs, 1 of them read here, 1 reason");
         assert!(
-            page.notes[0].starts_with("500 more runs are open now"),
+            page.notes[0].starts_with("At least 500 more runs are open now"),
             "{}",
             page.notes[0]
         );

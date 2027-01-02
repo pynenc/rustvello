@@ -10,6 +10,55 @@ use rustvello_core::reconnectable::Reconnectable;
 
 static NEXT_DOMAIN: AtomicU64 = AtomicU64::new(1);
 
+/// Which keys hold what. A store with another layout is refused: see [`CHECK_FORMAT`].
+const FORMAT: &str = "3";
+
+/// Keys that a store of the first layout, which did not say its number, has as soon
+/// as somebody used it.
+const KEYS_BEFORE_FORMATS: [&str; 8] = [
+    "state:history_ts",
+    "state:app_infos",
+    "state:wf_types",
+    "state:joins_open",
+    "broker:sequence",
+    "orch:atomic_timeline",
+    "trg:cron_ids",
+    "trg:run_pending",
+];
+
+/// ARGV: prefix, [`FORMAT`], then [`KEYS_BEFORE_FORMATS`]. Returns the layout of the
+/// store, empty for the first one. A new store gets the one of this version.
+///
+/// Refusing an old store is simpler than building its lists again: that would have to
+/// go on in slices while workers of both versions change the same runs.
+const CHECK_FORMAT: &str = r"
+local p, format = ARGV[1], ARGV[2]
+local found = redis.call('GET', p .. 'format')
+if found then return found end
+for n = 3, #ARGV do
+    if redis.call('EXISTS', p .. ARGV[n]) == 1 then return '' end
+end
+redis.call('SET', p .. 'format', format)
+return format
+";
+
+/// Why a store with the layout `found` cannot be used, and what to do.
+fn refuse_format(prefix: &str, found: &str) -> RustvelloError {
+    let message = if found.is_empty() {
+        format!(
+            "Redis has runs under {prefix}* that an older Rustvello wrote, and this version \
+             keeps its lists in another way. Let the old workers finish their runs and stop \
+             them, then delete the keys {prefix}* or use another app id"
+        )
+    } else {
+        format!(
+            "the keys {prefix}* in Redis have layout {found}, and this Rustvello knows only \
+             layout {FORMAT}. Use the version that wrote them, or another app id"
+        )
+    };
+    RustvelloError::Configuration { message }
+}
+
 /// Bounded Redis runtime policy shared by every Rustvello Redis port.
 #[derive(Clone, Debug)]
 pub struct RedisOptions {
@@ -213,6 +262,13 @@ impl RedisPool {
             }
             *guard = None;
         }
+        let connection = self.connect().await?;
+        *guard = Some((connection.clone(), std::time::Instant::now()));
+        Ok(connection)
+    }
+
+    /// Open a connection, and refuse a store that this version cannot read.
+    async fn connect(&self) -> RustvelloResult<MultiplexedConnection> {
         let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(Duration::from_millis(
                 self.options.connection_timeout_ms,
@@ -220,13 +276,22 @@ impl RedisPool {
             .set_response_timeout(Some(Duration::from_millis(
                 self.options.operation_timeout_ms,
             )));
-        let c = self
+        let mut connection = self
             .client
             .get_multiplexed_async_connection_with_config(&config)
             .await
             .map_err(|e| RustvelloError::state_backend(format!("Redis connect: {}", e)))?;
-        *guard = Some((c.clone(), std::time::Instant::now()));
-        Ok(c)
+        let found: String = redis::Script::new(CHECK_FORMAT)
+            .arg(&self.prefix)
+            .arg(FORMAT)
+            .arg(&KEYS_BEFORE_FORMATS)
+            .invoke_async(&mut connection)
+            .await
+            .map_err(redis_err)?;
+        if found != FORMAT {
+            return Err(refuse_format(&self.prefix, &found));
+        }
+        Ok(connection)
     }
 }
 
@@ -250,48 +315,57 @@ impl Reconnectable for RedisPool {
         let mut guard = self.conn.lock().await;
         // Drop old connection
         *guard = None;
-        let config = AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(Duration::from_millis(
-                self.options.connection_timeout_ms,
-            )))
-            .set_response_timeout(Some(Duration::from_millis(
-                self.options.operation_timeout_ms,
-            )));
-        let c = self
-            .client
-            .get_multiplexed_async_connection_with_config(&config)
-            .await
-            .map_err(|e| RustvelloError::state_backend(format!("Redis reconnect: {}", e)))?;
-        *guard = Some((c, std::time::Instant::now()));
+        let connection = self.connect().await?;
+        *guard = Some((connection, std::time::Instant::now()));
         Ok(())
     }
 }
 
-/// Scan Redis keys matching a pattern using cursor-based SCAN.
-/// Unlike KEYS, SCAN does not block the server for the entire keyspace.
-pub(crate) async fn scan_keys(
+/// Keys that one step of [`delete_all`] asks for.
+const PURGE_STEP: usize = 500;
+
+/// Delete every key that begins with `prefix`, in steps. It reads all keys of the
+/// server, so only a purge does it; everything else has a list to read.
+pub(crate) async fn delete_all(
     conn: &mut MultiplexedConnection,
-    pattern: &str,
-) -> RustvelloResult<Vec<String>> {
+    prefix: &str,
+) -> RustvelloResult<()> {
+    let pattern = format!("{}*", escape_glob(prefix));
     let mut cursor: u64 = 0;
-    let mut keys = Vec::new();
     loop {
-        let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
             .arg(cursor)
             .arg("MATCH")
-            .arg(pattern)
+            .arg(&pattern)
             .arg("COUNT")
-            .arg(100)
+            .arg(PURGE_STEP)
             .query_async(conn)
             .await
             .map_err(redis_err)?;
-        keys.extend(batch);
-        cursor = next_cursor;
-        if cursor == 0 {
-            break;
+        if !keys.is_empty() {
+            redis::cmd("UNLINK")
+                .arg(&keys)
+                .query_async::<()>(conn)
+                .await
+                .map_err(redis_err)?;
         }
+        if next == 0 {
+            return Ok(());
+        }
+        cursor = next;
     }
-    Ok(keys)
+}
+
+/// A text as a pattern that fits only itself: an app id may have a `*`.
+fn escape_glob(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for letter in text.chars() {
+        if matches!(letter, '*' | '?' | '[' | ']' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(letter);
+    }
+    escaped
 }
 
 /// Make aws-lc-rs rustls' process default before the redis crate builds a TLS
@@ -326,6 +400,23 @@ mod tests {
             "expected Configuration, got {:?}",
             err
         );
+    }
+
+    /// The names of an app must not reach the keys of another one in a purge.
+    #[test]
+    fn a_pattern_fits_only_the_text_itself() {
+        assert_eq!(escape_glob("rustvello:shop:orch:"), "rustvello:shop:orch:");
+        assert_eq!(escape_glob(r"a*b?[c]\"), r"a\*b\?\[c\]\\");
+    }
+
+    #[test]
+    fn an_old_store_is_refused_with_what_to_do() {
+        for (found, wanted) in [("", "older Rustvello"), ("2", "layout 2")] {
+            let text = refuse_format("rustvello:shop:", found).to_string();
+            assert!(text.contains(wanted), "{text}");
+            assert!(text.contains("rustvello:shop:*"), "{text}");
+            assert!(text.contains("another app id"), "{text}");
+        }
     }
 
     #[test]

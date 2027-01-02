@@ -12,7 +12,7 @@
 //! index ([`JoinRecord::index_keys`]): an id alone tells that a run is a step
 //! that has not started, and what it waits for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -284,7 +284,10 @@ impl JoinRecord {
 
     /// Whether every member has been seen in a final status.
     pub fn all_finished(&self) -> bool {
-        self.members.iter().all(|m| self.finished.contains(m))
+        // A list is searched once per member otherwise, and a join may have
+        // tens of thousands of them.
+        let finished: HashSet<&InvocationId> = self.finished.iter().collect();
+        self.members.iter().all(|m| finished.contains(m))
     }
 
     /// Record a member as finished; returns whether this changed anything.
@@ -294,26 +297,17 @@ impl JoinRecord {
         if !self.members.contains(member) || self.finished.contains(member) {
             return false;
         }
-        self.finished.push(member.clone());
-        self.order_finished();
+        let mut finished = std::mem::take(&mut self.finished);
+        finished.push(member.clone());
+        self.set_finished(finished);
         true
     }
 
     /// Replace the finished set, keeping only members, in member order.
     pub fn set_finished(&mut self, finished: impl IntoIterator<Item = InvocationId>) {
-        let seen: Vec<InvocationId> = finished.into_iter().collect();
-        self.finished = self
-            .members
-            .iter()
-            .filter(|m| seen.contains(m))
-            .cloned()
-            .collect();
-        self.finished.dedup();
-    }
-
-    fn order_finished(&mut self) {
-        let seen = std::mem::take(&mut self.finished);
-        self.set_finished(seen);
+        let mut seen: HashSet<InvocationId> = finished.into_iter().collect();
+        // `take` leaves a member out that the list names a second time.
+        self.finished = self.members.iter().filter_map(|m| seen.take(m)).collect();
     }
 
     /// Whether a process may claim the completion now.
@@ -391,6 +385,42 @@ mod tests {
         assert!(!join.all_finished());
         assert!(join.mark_finished(&a));
         assert_eq!(join.finished, vec![a, b]);
+        assert!(join.all_finished());
+    }
+
+    #[test]
+    fn a_join_of_many_members_is_checked_quickly() {
+        let members: Vec<InvocationId> = (0..20_000).map(|_| InvocationId::new()).collect();
+        let mut join = JoinRecord::new(
+            JoinId::new(),
+            members.clone(),
+            step(),
+            JoinFailurePolicy::Fail,
+            Vec::new(),
+        );
+        // Last member first: the worst case for a search from the front.
+        let before = std::time::Instant::now();
+        join.set_finished(members.iter().rev().cloned());
+        assert!(join.all_finished());
+        let took = before.elapsed();
+        assert_eq!(join.finished, members);
+        // A list inside a list needs seconds for this.
+        assert!(took.as_millis() < 500, "took {took:?}");
+    }
+
+    #[test]
+    fn a_member_named_twice_finishes_once() {
+        let (a, b) = (InvocationId::new(), InvocationId::new());
+        let mut join = JoinRecord::new(
+            JoinId::new(),
+            vec![a.clone(), b.clone(), a.clone()],
+            step(),
+            JoinFailurePolicy::Fail,
+            Vec::new(),
+        );
+        assert!(join.mark_finished(&b));
+        assert!(join.mark_finished(&a));
+        assert_eq!(join.finished, [a, b]);
         assert!(join.all_finished());
     }
 

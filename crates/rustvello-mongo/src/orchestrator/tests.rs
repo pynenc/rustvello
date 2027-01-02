@@ -17,15 +17,17 @@ use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage}
 use rustvello_proto::invocation::InvocationDTO;
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus, InvocationStatusRecord};
+use rustvello_test_suite::whole::WholeState;
 
 use super::concurrency::place_of;
 use super::{
     deserialize_record, serialize_record, MongoOrchestrator, ADMISSION_COL, CC_COL, HEARTBEAT_COL,
-    INTENTS_COL, PARKED_COL, STATUS_COL, WAITERS_COL,
+    INTENTS_COL, PARKED_COL, STATUS_COL, TURNS_COL, WAITERS_COL,
 };
 use crate::broker::{MongoBroker, QUEUE_COL};
 use crate::connection::{testing, MongoPool};
 use crate::fence;
+use crate::page::date;
 use crate::state_backend::{
     result_fields, sweep_unused_calls, workflow_data_id, MongoStateBackend, CALL_COL, HISTORY_COL,
     INV_COL, RESULT_COL, WF_DATA_COL,
@@ -64,6 +66,7 @@ fn collection_names_are_distinct() {
         ADMISSION_COL,
         PARKED_COL,
         INTENTS_COL,
+        TURNS_COL,
         MongoOrchestrator::RETRIES_COL,
     ];
     for (i, a) in cols.iter().enumerate() {
@@ -370,6 +373,12 @@ async fn recovery_writes_what_a_killed_claim_left_out() {
     app.collection(HISTORY_COL)
         .await
         .delete_one(doc! { "_id": written })
+        .await
+        .unwrap();
+    let submitted = date(Utc::now() - TimeDelta::minutes(10));
+    app.collection(HISTORY_COL)
+        .await
+        .update_many(doc! {}, doc! { "$set": { "written": submitted } })
         .await
         .unwrap();
     app.broker

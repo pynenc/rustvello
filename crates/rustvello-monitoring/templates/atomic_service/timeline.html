@@ -1,12 +1,12 @@
 {% extends "base.html" %}
 {% block title %}Atomic service · Rustvello{% endblock %}
 {% block content %}
-<div class="dn" id="atomic-service"{% if pages.page == 1 %} data-refresh="5"{% endif %}>
+<div class="dn" id="atomic-service"{% if pagination.first.is_none() %} data-refresh="5"{% endif %}>
   <div class="hd">
     <h1>Atomic service</h1>
     <span class="f">One worker at a time does the shared work: it starts what triggers ask for and deletes old runs.</span>
     <span class="sp"></span>
-    {% if pages.page == 1 %}<span class="q">updates every 5 s</span>{% endif %}
+    {% if pagination.first.is_none() %}<span class="q">updates every 5 s</span>{% endif %}
     <a class="bt" href="/runners">Workers</a>
   </div>
 
@@ -42,14 +42,14 @@
             <td class="r n" title="{{ round.start_title }}">{{ round.start }}</td>
             <td class="r n" title="{{ round.end_title }}">{{ round.end }}</td>
             <td class="r n">{{ round.took }}</td>
-            <td><div class="sys-took"><div class="trk atomic-run-track"><i class="b-run" style="left:0;width:{{ round.width }}%"></i></div>{% if round.overlaps %}<span class="st s-pend" title="Another worker had a round at the same time"><i></i>Not alone</span>{% endif %}</div></td>
+            <td><div class="sys-took"><div class="trk atomic-run-track"><i class="b-run" style="left:0;width:{{ round.width }}%"></i></div>{% if let Some(first) = round.care.first() %}<span class="sv-did" title="{% for did in round.care %}{{ did }}{% if !loop.last %}; {% endif %}{% endfor %}"><b aria-hidden="true">∗</b> {{ first }}{% if round.care.len() > 1 %} <span class="q">and {{ round.care.len() - 1 }} more</span>{% endif %}</span>{% endif %}{% if round.overlaps %}<span class="st s-pend" title="Another worker had a round at the same time"><i></i>Not alone</span>{% endif %}</div></td>
             <td><a href="{{ round.detail_url }}" title="What this round did">Details</a> <a href="{{ round.timeline_url }}" title="This moment on the timeline">Timeline</a></td>
           </tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
-    {% include "runners/partials/pages.html" %}
+    {% include "components/pager.html" %}
     {% endif %}
   </section>
 

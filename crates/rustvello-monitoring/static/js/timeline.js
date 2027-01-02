@@ -6,9 +6,16 @@
 
   var OPEN_KEY = "rustvello.timeline.waiting";
   var LINES_KEY = "rustvello.timeline.lines";
+  var STORE_KEY = "rustvello.timeline.store";
   // The time before zooming, for "Reset".
   var BEFORE_KEY = "rustvello.timeline.before";
   var RANGE_KEYS = ["time_range", "start_date", "end_date"];
+  // What can be open in the panel: its name in the address, and its page.
+  var THINGS = {
+    run: ["open", "/invocations/"],
+    event: ["event", "/events/"],
+    keeper: ["keeper", "/store/keepers/"],
+  };
   // Less than this is a click with an unsteady hand.
   var DRAG_PX = 4;
   // With more runs the lines of all of them hide the bars: only the run that is
@@ -97,6 +104,8 @@
     var from = Date.parse(box.dataset.timelineStart);
     var to = Date.parse(box.dataset.timelineEnd);
     var panel = document.getElementById("run-panel");
+    // Only with a store that keeps a diary.
+    var storeRows = document.getElementById("timeline-store");
 
     // --- Places and times ---------------------------------------------------
 
@@ -270,7 +279,11 @@
       if (last === "Click to zoom in") {
         hint = "click to zoom in";
         words.pop();
-      } else if (node.dataset.invocationId || node.dataset.eventId) {
+      } else if (
+        node.dataset.invocationId ||
+        node.dataset.eventId ||
+        node.closest("[data-keeper]")
+      ) {
         hint = "click for details";
       }
       var lines = words.slice(1);
@@ -971,28 +984,40 @@
 
     var asked = 0;
 
-    // The address names it: `open` is a run, `event` an event.
+    // The address names it: `open` is a run, `event` an event, `keeper` a keeper.
     function openThing() {
       var given = here().searchParams;
-      if (given.get("open")) return { kind: "run", id: given.get("open") };
-      if (given.get("event")) return { kind: "event", id: given.get("event") };
-      return null;
+      var kind = Object.keys(THINGS).find(function (kind) {
+        return given.get(THINGS[kind][0]);
+      });
+      return kind ? { kind: kind, id: given.get(THINGS[kind][0]) } : null;
     }
     function name(url, thing) {
-      url.searchParams.delete("open");
-      url.searchParams.delete("event");
-      if (thing)
-        url.searchParams.set(thing.kind === "run" ? "open" : "event", thing.id);
+      Object.keys(THINGS).forEach(function (kind) {
+        url.searchParams.delete(THINGS[kind][0]);
+      });
+      if (thing) url.searchParams.set(THINGS[thing.kind][0], thing.id);
       return url;
     }
     function pageOf(thing) {
-      return (
-        (thing.kind === "run" ? "/invocations/" : "/events/") +
-        encodeURIComponent(thing.id)
-      );
+      return THINGS[thing.kind][1] + encodeURIComponent(thing.id);
+    }
+    function panelOf(thing) {
+      if (thing.kind !== "keeper") return pageOf(thing) + "/panel";
+      // What a keeper was depends on the time that is shown.
+      var time = new URLSearchParams({
+        time_range: "custom",
+        start_date: written(from),
+        end_date: written(to),
+      });
+      return pageOf(thing) + "/panel?" + time;
     }
     function nodesOf(thing) {
       if (thing.kind === "run") return barsOf(thing.id);
+      if (thing.kind === "keeper")
+        return Array.from(
+          box.querySelectorAll('[data-keeper="' + CSS.escape(thing.id) + '"]'),
+        );
       return Array.from(
         box.querySelectorAll('[data-event-id="' + CSS.escape(thing.id) + '"]'),
       );
@@ -1052,6 +1077,7 @@
       var number = ++asked;
       quietUntil = Date.now() + 700;
       hideTip();
+      if (thing.kind === "keeper" && storeRows) storeRows.open = true;
       markOpen(thing);
       if (panel.hidden) {
         say(thing, "Reading the " + thing.kind + ".");
@@ -1060,7 +1086,7 @@
       panel.setAttribute("aria-busy", "true");
       panel.setAttribute("aria-label", "The open " + thing.kind);
       try {
-        var html = await read(pageOf(thing) + "/panel", true);
+        var html = await read(panelOf(thing), true);
         if (number !== asked) return;
         panel.innerHTML = html;
         panel.scrollTop = 0;
@@ -1157,6 +1183,12 @@
     }
     box.addEventListener("click", function (event) {
       if (event.defaultPrevented || !plain(event)) return;
+      var keeper = event.target.closest("[data-keeper]");
+      if (keeper) {
+        event.preventDefault();
+        open("keeper", keeper.dataset.keeper);
+        return;
+      }
       var goal = aim(event);
       if (!goal) return;
       if (goal.node) {
@@ -1302,7 +1334,7 @@
       if (!thing || !event.target.closest(".tlp")) return;
       var field = document.createElement("input");
       field.type = "hidden";
-      field.name = thing.kind === "run" ? "open" : "event";
+      field.name = THINGS[thing.kind][0];
       field.value = thing.id;
       event.target.appendChild(field);
     });
@@ -1638,8 +1670,14 @@
       if (done) event.preventDefault();
     });
 
-    // --- The waiting rows stay as they were left ----------------------------
+    // --- The rows of the store and the waiting rows stay as they were left ------
 
+    if (storeRows) {
+      storeRows.open = stored(STORE_KEY) !== "0";
+      storeRows.addEventListener("toggle", function () {
+        store(STORE_KEY, storeRows.open ? "1" : "0");
+      });
+    }
     var waiting = document.getElementById("timeline-waiting");
     if (waiting) {
       waiting.open = stored(OPEN_KEY) === "1";

@@ -1,16 +1,17 @@
 //! Atomic task publication on MongoDB servers that have transactions.
 //!
-//! **Taking a run is no transaction.** One update of its status document decides
+//! **Taking a run alone is no transaction.** One update of its status document decides
 //! who gets it; then the queue entry is removed and the history written. A worker
 //! killed in between leaves a `Pending` run: recovery queues it again and writes
 //! the missing history entry, and a queue entry left behind is refused because of
 //! the status. So a dead worker never blocks another run here.
 //!
-//! **Everything else is one transaction.** It writes the status document first
-//! ([`lock`]) and then only documents of that run, never one that other runs
-//! share: MongoDB keeps the transaction of a killed worker open for a while, and
-//! what it wrote stays blocked. The place under a concurrency limit is shared, so
-//! it is given back after the commit.
+//! **Everything else is one transaction**, also to take a run and begin it at once
+//! ([`begin_delivered`]): that waits once for the disk instead of five times. It writes
+//! the status document first ([`lock`]) and then only documents of that run, never one
+//! that other runs share: MongoDB keeps the transaction of a killed worker open for a
+//! while, and what it wrote stays blocked. The place under a concurrency limit is
+//! shared, so it is given back after the commit.
 //!
 //! The line of a rate limit is shared too. A claim spends the start before it takes
 //! the run ([`rate::decide`]), and whatever leaves a line is counted, and the next
@@ -44,14 +45,15 @@ use rustvello_proto::invocation::{
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{status_record_transition, InvocationStatus, InvocationStatusRecord};
 
-use crate::broker::{due_at_once, DELIVERY_FIELD, QUEUE_COL};
+use crate::broker::{due_at_once, language_of, DELIVERY_FIELD, QUEUE_COL};
 use crate::connection::{is_duplicate_key, mongo_err, MongoPool};
 use crate::failpoints::boundary;
 use crate::orchestrator::{
     concurrency, deserialize_record, parking,
     rate::{self, Leaving, Runs, LINE, RATED},
-    serialize_record, MongoOrchestrator, AUTO_PURGE_COL, STATUS_COL,
+    serialize_record, MongoOrchestrator, ARGUMENTS, AUTO_PURGE_COL, STATUS_COL,
 };
+use crate::page::date;
 use crate::state_backend::{
     error_fields, history_document, payload_field, result_fields, workflow_data_fields,
     workflow_data_id, ERROR_COL, HISTORY_COL, RESULT_COL, WF_DATA_COL,
@@ -96,6 +98,7 @@ pub(crate) fn status_fields(record: &InvocationStatusRecord) -> RustvelloResult<
         "record": serialize_record(record)?,
         "status_name": record.status.to_string(),
         "runner_id": record.runner_id.as_ref().map(ToString::to_string),
+        "since": date(record.timestamp),
     })
 }
 
@@ -109,6 +112,7 @@ pub(crate) fn queue_entry(
         "_id": ObjectId::new(),
         "invocation_id": id.as_str(),
         "task_id": task,
+        "language": language_of(task),
         "queue_name": &route.queue,
         "priority": route.priority,
         "not_before": not_before.unwrap_or_else(due_at_once),
@@ -253,10 +257,16 @@ async fn transition(
     let mut record = status_record_transition(Some(old), status, Some(runner))
         .map_err(|e| status_machine_error_to_rustvello(e, id, old.status))?;
     record.timestamp = at;
+    let mut gone = doc! { RATED: "" };
+    let queued_again = [InvocationStatus::Retry, InvocationStatus::Rerouted];
+    if status.is_terminal() || queued_again.contains(&status) {
+        // The attempt is over, and its index has only runs that count for a limit.
+        gone.insert(ARGUMENTS, "");
+    }
     db.collection::<Document>(STATUS_COL)
         .update_one(
             doc! { "_id": id.as_str() },
-            doc! { "$set": status_fields(&record)?, "$unset": { RATED: "" } },
+            doc! { "$set": status_fields(&record)?, "$unset": gone },
         )
         .session(&mut *session)
         .await?;
@@ -396,6 +406,7 @@ fn pending_update(
         ] },
         "status_name": record.status.to_string(),
         "runner_id": { "$literal": runner.as_str() },
+        "since": "$$NOW",
         PENDING_HISTORY: history,
         "n": next_count("n"),
     } })
@@ -644,6 +655,7 @@ struct Changed {
 fn operation(change: &PublicationChange) -> String {
     match change {
         PublicationChange::Recover { .. } => "recover".into(),
+        PublicationChange::GiveUp { .. } => "give_up".into(),
         PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => "retry".into(),
         PublicationChange::Suspend(_) => "suspend".into(),
         PublicationChange::Reroute(_) => "reroute".into(),
@@ -661,7 +673,9 @@ fn new_status(change: &PublicationChange) -> InvocationStatus {
         | PublicationChange::DelayedRetry { .. }
         | PublicationChange::Suspend(_) => InvocationStatus::Retry,
         PublicationChange::Success(_) => InvocationStatus::Success,
-        PublicationChange::Failure(_) => InvocationStatus::Failed,
+        PublicationChange::Failure(_) | PublicationChange::GiveUp { .. } => {
+            InvocationStatus::Failed
+        }
         PublicationChange::Park(_) => InvocationStatus::ConcurrencyControlled,
         PublicationChange::Reroute(_) | PublicationChange::Recover { .. } => {
             InvocationStatus::Rerouted
@@ -679,7 +693,8 @@ fn new_route(change: &PublicationChange) -> Option<&PublicationRoute> {
         PublicationChange::Status(_)
         | PublicationChange::Park(_)
         | PublicationChange::Success(_)
-        | PublicationChange::Failure(_) => None,
+        | PublicationChange::Failure(_)
+        | PublicationChange::GiveUp { .. } => None,
     }
 }
 
@@ -688,21 +703,17 @@ impl Change {
         boundary(&format!("{}.{step}", self.operation), self.id.as_str()).await
     }
 
-    /// The body of the transaction. `None`: a recovery that is not due.
+    /// The body of the transaction. `None`: the run is not lost any more.
     async fn apply(&self, session: &mut ClientSession) -> Result<Option<Changed>, TxError> {
         let (db, id, runner) = (&self.db, &self.id, &self.runner);
         let mut locked = lock(db, session, id).await?;
         let was = locked.record.status;
         let mut leaving = Leaving::new(locked.rated);
         let status = new_status(&self.change);
-        if let PublicationChange::Recover {
-            status: recovery,
-            stale_after_seconds,
-            ..
-        } = &self.change
-        {
+        let recovery = self.change.recovery();
+        if let Some((recovery, stale_after_seconds)) = recovery {
             if !self
-                .is_stale(session, &locked, *recovery, *stale_after_seconds)
+                .is_stale(session, &locked, recovery, stale_after_seconds)
                 .await?
             {
                 return Ok(None);
@@ -712,17 +723,14 @@ impl Change {
         if was == InvocationStatus::Pending && status != InvocationStatus::Running {
             self.add_missing_history(session, &locked).await?;
         }
-        if let PublicationChange::Recover {
-            status: recovery, ..
-        } = &self.change
-        {
+        if let Some((recovery, _)) = recovery {
             locked.record = transition(
                 db,
                 session,
                 id,
                 runner,
                 &locked.record,
-                *recovery,
+                recovery,
                 locked.at,
                 None,
             )
@@ -883,7 +891,7 @@ impl Change {
                 self.boundary("payload").await?;
                 Ok(None)
             }
-            PublicationChange::Failure(error) => {
+            PublicationChange::Failure(error) | PublicationChange::GiveUp { error, .. } => {
                 upsert(db, session, ERROR_COL, id, error_fields(error)?).await?;
                 self.boundary("payload").await?;
                 Ok(None)
@@ -1005,6 +1013,58 @@ async fn new_identity(
     if !lock(db, session, id).await?.is_run_by(runner) {
         return Err(invalid("execution identity requires current Running ownership").into());
     }
+    let identity = next_identity(db, session, id, retries, incoming).await?;
+    boundary("execution.before_commit", id.as_str()).await?;
+    Ok(identity)
+}
+
+/// Take a delivered run and begin it. Nobody sees `Pending`: only its history entry is
+/// written.
+async fn begin_delivered(
+    db: &Database,
+    session: &mut ClientSession,
+    id: &InvocationId,
+    runner: &RunnerId,
+    entry: i64,
+    retries: u32,
+    incoming: &TraceContextCarrier,
+) -> Result<(InvocationStatusRecord, ExecutionAttemptIdentity, Leaving), TxError> {
+    let locked = lock(db, session, id).await?;
+    let old = &locked.record;
+    if old.status == InvocationStatus::Retry {
+        db.collection::<Document>(QUEUE_COL)
+            .find_one(delivered_entry(id, entry))
+            .projection(doc! { "_id": 1 })
+            .session(&mut *session)
+            .await?
+            .ok_or_else(|| claim_refused(id, old.status))?;
+    }
+    let mut pending = pending_record(id, runner, old)?;
+    pending.timestamp = locked.at;
+    let mut leaving = Leaving::new(locked.rated);
+    remove_entries(db, session, id, &mut leaving).await?;
+    db.collection::<Document>(HISTORY_COL)
+        .insert_one(history_entry(id, &pending, runner, None)?)
+        .session(&mut *session)
+        .await?;
+    // The history is sorted by time.
+    let at = locked.at + TimeDelta::microseconds(1);
+    let running = InvocationStatus::Running;
+    let record = transition(db, session, id, runner, &pending, running, at, None).await?;
+    boundary("claim_and_begin.status_history", id.as_str()).await?;
+    let identity = next_identity(db, session, id, retries, incoming).await?;
+    boundary("claim_and_begin.before_commit", id.as_str()).await?;
+    Ok((record, identity, leaving))
+}
+
+/// The number and the trace of the attempt that starts in this transaction.
+async fn next_identity(
+    db: &Database,
+    session: &mut ClientSession,
+    id: &InvocationId,
+    retries: u32,
+    incoming: &TraceContextCarrier,
+) -> Result<ExecutionAttemptIdentity, TxError> {
     let key = workflow_data_id(id, IDENTITY_KEY);
     let previous = db
         .collection::<Document>(WF_DATA_COL)
@@ -1027,7 +1087,6 @@ async fn new_identity(
     );
     let fields = workflow_data_fields(id, IDENTITY_KEY, &value)?;
     upsert(db, session, WF_DATA_COL, &key, fields).await?;
-    boundary("execution.before_commit", id.as_str()).await?;
     Ok(identity)
 }
 
@@ -1081,6 +1140,26 @@ impl RuntimePublication for MongoPublication {
         entry: i64,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
         self.claim(id, runner, Offer::Entry(entry)).await.map(Some)
+    }
+
+    async fn claim_and_begin(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: i64,
+        retries: u32,
+        incoming: &TraceContextCarrier,
+    ) -> RustvelloResult<Option<(InvocationStatusRecord, ExecutionAttemptIdentity)>> {
+        boundary("claim_and_begin.before_begin", id.as_str()).await?;
+        let db = self.pool.db().await?;
+        let (run, owner, trace) = (id.clone(), runner.clone(), incoming.clone());
+        let (record, identity, leaving) = transaction::run(&self.pool, async move |session| {
+            begin_delivered(&db, session, &run, &owner, entry, retries, &trace).await
+        })
+        .await?;
+        boundary("claim_and_begin.after_commit", id.as_str()).await?;
+        leaving.settle(&self.pool, Runs::Queue).await;
+        Ok(Some((record, identity)))
     }
 
     fn limits_rates(&self) -> bool {

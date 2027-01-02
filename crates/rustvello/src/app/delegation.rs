@@ -298,26 +298,17 @@ impl RustvelloApp {
             .await
     }
 
-    /// Execute one atomic service check: coordination + triggers + recording.
+    /// One round of the atomic service: the triggers, a look after the store, and a
+    /// record of both. Call it every `atomic_service_check_interval_minutes`.
     ///
-    /// Returns `None` if this runner is not authorized to run now,
-    /// `Some(created_ids)` if it ran the trigger loop.
+    /// Returns `None` if another process has the turn, `Some(created_ids)` if this one
+    /// ran the trigger loop.
     pub async fn check_atomic_services(
         &self,
         runner_id: &RunnerId,
-        service_interval_minutes: f64,
-        spread_margin_minutes: f64,
-        runner_timeout_seconds: f64,
     ) -> RustvelloResult<Option<Vec<InvocationId>>> {
         self.orchestrator
-            .run_atomic_services(
-                &self.config,
-                &self.task_catalog,
-                runner_id,
-                service_interval_minutes,
-                spread_margin_minutes,
-                runner_timeout_seconds,
-            )
+            .check_atomic_services(runner_id, &self.config, &self.task_catalog)
             .await
     }
 }

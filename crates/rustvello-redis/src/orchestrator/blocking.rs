@@ -1,103 +1,103 @@
 //! Who waits for whom, kept three ways, each changed in one script:
 //!
-//! - `orch:waiters:<id>`: set of the runs that wait for a run. The end of a run
-//!   deletes it;
+//! - `orch:waiters:<id>`: the runs that wait for a run, a sorted set by id. The end of a
+//!   run deletes it;
 //! - `orch:waiting_for:<id>`: set of the runs a run waits for, so that all its
 //!   waits are cleared without a search;
 //! - `orch:waited_for`: every run waited for, a sorted set in the order of the ids.
+//!   While it is queued, its entry is also in `broker:waited:<queue>\x1f<language>`.
 //!
 //! The first one counts: an entry of the others without it is out of date, and is
 //! removed when it is read.
+
+use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use redis::AsyncCommands;
 
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::orchestrator::{OrchestratorBlocking, MAX_WAITING_BLOCK};
+use rustvello_core::page::{Page, PageSize};
 use rustvello_proto::identifiers::InvocationId;
 use rustvello_proto::status::InvocationStatus;
 
 use super::{prefixed_key, RedisOrchestrator};
+use crate::broker::broker_script;
 use crate::connection::redis_err;
+use crate::lists::names;
 
 /// ARGV: prefix, the waiting run, the runs it waits for.
 const SET_WAITING: &str = r#"
 local p, waiter = ARGV[1], ARGV[2]
 for n = 3, #ARGV do
-    redis.call('SADD', p .. 'orch:waiters:' .. ARGV[n], waiter)
+    redis.call('ZADD', p .. 'orch:waiters:' .. ARGV[n], 0, waiter)
     redis.call('SADD', p .. 'orch:waiting_for:' .. waiter, ARGV[n])
-    redis.call('ZADD', p .. 'orch:waited_for', 0, ARGV[n])
+    mark_waited(p, ARGV[n])
 end
 "#;
 
-/// ARGV: prefix, the run that waits no more.
+/// ARGV: prefix, the run that waits no more, how many of its waits one call clears.
+/// Returns how many it cleared.
 const CLEAR_WAITING: &str = r#"
 local p, waiter = ARGV[1], ARGV[2]
-local waits = p .. 'orch:waiting_for:' .. waiter
-for _, id in ipairs(redis.call('SMEMBERS', waits)) do
+local waits = redis.call('SPOP', p .. 'orch:waiting_for:' .. waiter, ARGV[3])
+for _, id in ipairs(waits) do
     local waiters = p .. 'orch:waiters:' .. id
-    redis.call('SREM', waiters, waiter)
-    if redis.call('EXISTS', waiters) == 0 then
-        redis.call('ZREM', p .. 'orch:waited_for', id)
-    end
+    redis.call('ZREM', waiters, waiter)
+    if redis.call('EXISTS', waiters) == 0 then unmark_waited(p, id) end
 end
-redis.call('DEL', waits)
+return #waits
 "#;
 
-/// ARGV: prefix, the run that ended. Returns its waiters.
-const RELEASE_WAITERS: &str = r#"
-local p, id = ARGV[1], ARGV[2]
-local key = p .. 'orch:waiters:' .. id
-local waiters = redis.call('SMEMBERS', key)
-for _, waiter in ipairs(waiters) do
-    redis.call('SREM', p .. 'orch:waiting_for:' .. waiter, id)
-end
-redis.call('DEL', key)
-redis.call('ZREM', p .. 'orch:waited_for', id)
-return waiters
+/// ARGV: prefix, the run that ended. What its waiters wait for is put right when it is
+/// read, so this costs the same with a thousand of them.
+const CLEAR_WAITERS: &str = r#"
+redis.call('DEL', ARGV[1] .. 'orch:waiters:' .. ARGV[2])
+unmark_waited(ARGV[1], ARGV[2])
 "#;
 
-/// ARGV: prefix, limit, the statuses. Runs waited for, in one of the statuses and
-/// not waiting themselves, by id. Reads the index in steps, up to the limit. A run
-/// in the line of a rate limit ([`super::rate`]) leaves the index until it leaves
-/// the line, so that the next polls do not read it again.
+/// ARGV: prefix, limit, the bound that the ids begin at, the statuses. Runs waited for, in
+/// one of the statuses and not waiting themselves, by id. Returns them, then the bound to
+/// go on with, or an empty text if there are no more. A run in the line of a rate limit
+/// ([`super::rate`]) leaves the index until it leaves the line, so that the next polls do
+/// not read it again.
 const WAITED_FOR: &str = r#"
-local p, limit = ARGV[1], tonumber(ARGV[2])
-local index = p .. 'orch:waited_for'
-local wanted = {}
-for n = 3, #ARGV do wanted[ARGV[n]] = true end
+local p, limit, begin = ARGV[1], tonumber(ARGV[2]), ARGV[3]
+local index, wanted, found, looks = p .. 'orch:waited_for', {}, {}, 0
+for n = 4, #ARGV do wanted[ARGV[n]] = true end
 
+-- Whether a run waits for another one. It forgets those that ended; nil if they were too
+-- many for one script, and then the next one goes on with the same run.
 local function waits(id)
     local key = p .. 'orch:waiting_for:' .. id
-    for _, other in ipairs(redis.call('SMEMBERS', key)) do
-        if redis.call('SISMEMBER', p .. 'orch:waiters:' .. other, id) == 1 then return true end
+    while looks < LOOKS do
+        looks = looks + 1
+        local other = redis.call('SRANDMEMBER', key)
+        if not other then return false end
+        if redis.call('ZSCORE', p .. 'orch:waiters:' .. other, id) then return true end
         redis.call('SREM', key, other)
     end
-    return false
+    return nil
 end
 
-local found, start, step = {}, 0, 256
-while #found < limit do
-    local ids = redis.call('ZRANGE', index, start, start + step - 1)
-    if #ids == 0 then break end
-    start = start + #ids
-    for _, id in ipairs(ids) do
-        if #found >= limit then break end
-        local record = redis.call('GET', p .. 'orch:status:' .. id)
-        if redis.call('EXISTS', p .. 'orch:waiters:' .. id) == 0 then
+local ids = redis.call('ZRANGEBYLEX', index, begin, '+', 'LIMIT', 0, LOOKS)
+for _, id in ipairs(ids) do
+    local record = redis.call('GET', p .. 'orch:status:' .. id)
+    if redis.call('EXISTS', p .. 'orch:waiters:' .. id) == 0 then
+        redis.call('ZREM', index, id)
+    elseif record and wanted[cjson.decode(record).status] then
+        local is_waiting = waits(id)
+        if is_waiting == nil then return {found, begin} end
+        if not is_waiting and redis.call('HEXISTS', p .. 'rate:runs', id) == 1 then
             redis.call('ZREM', index, id)
-            start = start - 1
-        elseif record and wanted[cjson.decode(record).status] and not waits(id) then
-            if redis.call('HEXISTS', p .. 'rate:runs', id) == 1 then
-                redis.call('ZREM', index, id)
-                start = start - 1
-            else
-                table.insert(found, id)
-            end
+        elseif not is_waiting then
+            table.insert(found, id)
         end
     end
+    begin = '(' .. id
+    if #found >= limit then return {found, begin} end
 end
-return found
+return {found, #ids == LOOKS and begin or ''}
 "#;
 
 impl RedisOrchestrator {
@@ -108,18 +108,25 @@ impl RedisOrchestrator {
         statuses: &[InvocationStatus],
         limit: usize,
     ) -> RustvelloResult<Vec<InvocationId>> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| broker_script(WAITED_FOR));
         // As in a stored status record.
         let statuses: Vec<String> = statuses.iter().map(|s| format!("{s:?}")).collect();
-        let script = redis::Script::new(WAITED_FOR);
+        let mut found = Vec::new();
+        let mut begin = "-".to_owned();
         let mut conn = self.pool.conn().await?;
-        let ids: Vec<String> = script
-            .arg(self.pool.prefix())
-            .arg(limit)
-            .arg(statuses)
-            .invoke_async(&mut conn)
-            .await
-            .map_err(redis_err)?;
-        Ok(ids.into_iter().map(InvocationId::from_string).collect())
+        while found.len() < limit && !begin.is_empty() {
+            let (ids, next): (Vec<String>, String) = SCRIPT
+                .arg(self.pool.prefix())
+                .arg(limit - found.len())
+                .arg(begin)
+                .arg(&statuses)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            found.extend(ids.into_iter().map(InvocationId::from_string));
+            begin = next;
+        }
+        Ok(found)
     }
 }
 
@@ -142,11 +149,11 @@ impl OrchestratorBlocking for RedisOrchestrator {
         if waited_on.is_empty() {
             return Ok(());
         }
-        let script = redis::Script::new(SET_WAITING);
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| broker_script(SET_WAITING));
         let mut conn = self.pool.conn().await?;
         for block in waited_on.chunks(MAX_WAITING_BLOCK) {
             let ids: Vec<&str> = block.iter().map(InvocationId::as_str).collect();
-            script
+            SCRIPT
                 .arg(self.pool.prefix())
                 .arg(waiter.as_str())
                 .arg(ids)
@@ -158,38 +165,52 @@ impl OrchestratorBlocking for RedisOrchestrator {
     }
 
     async fn clear_waiting(&self, waiter: &InvocationId) -> RustvelloResult<()> {
-        let script = redis::Script::new(CLEAR_WAITING);
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| broker_script(CLEAR_WAITING));
         let mut conn = self.pool.conn().await?;
-        script
-            .arg(self.pool.prefix())
-            .arg(waiter.as_str())
-            .invoke_async::<()>(&mut conn)
+        loop {
+            let cleared: usize = SCRIPT
+                .arg(self.pool.prefix())
+                .arg(waiter.as_str())
+                .arg(MAX_WAITING_BLOCK)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            if cleared < MAX_WAITING_BLOCK {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn has_waiters(&self, waited_on: &InvocationId) -> RustvelloResult<bool> {
+        let mut conn = self.pool.conn().await?;
+        conn.exists(prefixed_key(&self.waiters_prefix, waited_on.as_str()))
             .await
             .map_err(redis_err)
     }
 
-    async fn get_waiters(&self, waited_on: &InvocationId) -> RustvelloResult<Vec<InvocationId>> {
+    async fn list_waiters(
+        &self,
+        waited_on: &InvocationId,
+        after: Option<&InvocationId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationId, InvocationId>> {
+        let key = prefixed_key(&self.waiters_prefix, waited_on.as_str());
+        let after = after.map(InvocationId::as_str);
         let mut conn = self.pool.conn().await?;
-        let members: Vec<String> = conn
-            .smembers(prefixed_key(&self.waiters_prefix, waited_on.as_str()))
-            .await
-            .map_err(redis_err)?;
-        Ok(members.into_iter().map(InvocationId::from_string).collect())
+        let ids = names(&mut conn, &key, "", after, size.and_one()).await?;
+        let ids = ids.into_iter().map(InvocationId::from_string).collect();
+        Ok(Page::of(ids, size, InvocationId::clone))
     }
 
-    async fn release_waiters(
-        &self,
-        completed: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let script = redis::Script::new(RELEASE_WAITERS);
+    async fn clear_waiters(&self, completed: &InvocationId) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| broker_script(CLEAR_WAITERS));
         let mut conn = self.pool.conn().await?;
-        let waiters: Vec<String> = script
+        SCRIPT
             .arg(self.pool.prefix())
             .arg(completed.as_str())
-            .invoke_async(&mut conn)
+            .invoke_async::<()>(&mut conn)
             .await
-            .map_err(redis_err)?;
-        Ok(waiters.into_iter().map(InvocationId::from_string).collect())
+            .map_err(redis_err)
     }
 }
 

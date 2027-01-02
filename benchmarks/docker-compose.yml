@@ -37,7 +37,12 @@ services:
     ports:
       - "127.0.0.1:${RVBENCH_AMQP_PORT:-55673}:5672"
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      # As the server's own user: root can write the cookie first, and the server cannot read it then.
+      test:
+        [
+          "CMD-SHELL",
+          "su rabbitmq -s /bin/sh -c 'rabbitmq-diagnostics -q check_port_connectivity'",
+        ]
       start_period: 120s
       start_interval: 3s
       interval: 1h

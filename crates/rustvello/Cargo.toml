@@ -26,9 +26,12 @@ postgres = ["dep:rustvello-postgres"]
 postgres-fault-injection = ["postgres", "fault-injection", "rustvello-postgres/fault-injection"]
 redis-fault-injection = ["redis", "fault-injection", "rustvello-redis/fault-injection"]
 mongodb-fault-injection = ["mongodb", "fault-injection", "rustvello-mongo/fault-injection"]
+celler = ["dep:rustvello-celler"]
+celler-fault-injection = ["celler", "fault-injection", "rustvello-celler/fault-injection"]
+celler-trouble = ["celler", "rustvello-celler/trouble"]
 rayon = ["dep:rayon"]
 tls = ["rustvello-postgres?/tls"]
-full = ["mem", "sqlite", "redis", "mongodb", "mongodb3", "rabbitmq", "postgres", "tls"]
+full = ["mem", "sqlite", "redis", "mongodb", "mongodb3", "rabbitmq", "postgres", "tls", "celler"]
 
 [dependencies]
 cistell-core = { workspace = true }
@@ -42,8 +45,10 @@ rustvello-mongo = { workspace = true, optional = true }
 rustvello-mongo3 = { workspace = true, optional = true }
 rustvello-rabbitmq = { workspace = true, optional = true }
 rustvello-postgres = { workspace = true, optional = true }
+rustvello-celler = { workspace = true, optional = true }
 async-trait = { workspace = true }
 croner = { workspace = true }
+futures-util = { workspace = true }
 inventory = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -59,13 +64,13 @@ glob = { workspace = true }
 rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
+rustvello-test-suite = { workspace = true }
 tempfile = { workspace = true }
 chrono = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
-trybuild = { workspace = true }
 
 [[bench]]
 name = "broker_bench"

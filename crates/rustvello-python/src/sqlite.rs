@@ -26,7 +26,13 @@ impl PySqliteDatabase {
     /// The `app_id` is embedded in the filename for per-application isolation.
     #[new]
     #[pyo3(signature = (path, app_id, *, synchronous="FULL", busy_timeout_ms=5000))]
-    fn new(path: &str, app_id: &str, synchronous: &str, busy_timeout_ms: u64) -> PyResult<Self> {
+    fn new(
+        py: Python<'_>,
+        path: &str,
+        app_id: &str,
+        synchronous: &str,
+        busy_timeout_ms: u64,
+    ) -> PyResult<Self> {
         use rustvello_sqlite::db::{SqliteOptions, SqliteSynchronous};
         let synchronous = match synchronous {
             "FULL" => SqliteSynchronous::Full,
@@ -37,22 +43,22 @@ impl PySqliteDatabase {
                 ))
             }
         };
-        let db = Database::open_with_options(
-            path,
-            app_id,
-            SqliteOptions {
-                synchronous,
-                busy_timeout: std::time::Duration::from_millis(busy_timeout_ms),
-            },
-        )
-        .map_err(to_py_err)?;
+        let options = SqliteOptions {
+            synchronous,
+            busy_timeout: std::time::Duration::from_millis(busy_timeout_ms),
+        };
+        // It waits for a file that another process has locked.
+        let db = py
+            .detach(|| Database::open_with_options(path, app_id, options))
+            .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(db),
         })
     }
 
-    fn synchronization(&self) -> PyResult<(String, u32, u32)> {
-        self.inner.synchronization().map_err(to_py_err)
+    fn synchronization(&self, py: Python<'_>) -> PyResult<(String, u32, u32)> {
+        py.detach(|| self.inner.synchronization())
+            .map_err(to_py_err)
     }
 
     #[staticmethod]

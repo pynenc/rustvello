@@ -35,6 +35,7 @@ pub mod logging;
 #[cfg(feature = "monitoring")]
 pub mod monitoring;
 pub mod orchestrator;
+mod pages;
 mod payloads;
 pub mod runner;
 pub mod running;
@@ -48,6 +49,8 @@ pub mod waiting;
 pub mod workflow;
 
 // Backend-specific modules (feature-gated)
+#[cfg(feature = "celler")]
+pub mod celler;
 #[cfg(feature = "mongodb")]
 pub mod mongo;
 #[cfg(feature = "mongodb3")]

@@ -1,6 +1,6 @@
 // Record the rate limits page: a burst, the bar filling up, the line draining.
 //
-//   cargo test -p rustvello-monitoring --test monitoring_rate_limits \
+//   cargo test -p rustvello-monitoring --test pages \
 //     rate_limit_clip_fixture -- --ignored --nocapture
 //   PLAYWRIGHT_MODULE=/tmp/rustvello-browser/node_modules/playwright \
 //     node scripts/monitoring_rate_limits_clip.cjs http://127.0.0.1:PORT OUT_DIR

@@ -158,6 +158,17 @@ impl TaskId {
         Self::try_for_language(TaskLanguage::Rust, module, name)
     }
 
+    /// Create a Rust task ID from a module path as `module_path!()` gives it: the
+    /// task `add` in `shop::orders` is `rust::shop.orders.add`.
+    ///
+    /// This is the ID that `#[rustvello::task]` gives a task without `module = "…"`.
+    ///
+    /// # Panics
+    /// As [`new`](Self::new), but the path may contain `::`.
+    pub fn in_module(module_path: &str, name: impl Into<String>) -> Self {
+        Self::new(module_path.replace("::", "."), name)
+    }
+
     /// Create a task ID for a specific language.
     pub fn for_language(
         language: TaskLanguage,
@@ -405,7 +416,7 @@ impl FromStr for CallId {
 ///
 /// Each time a call is routed for execution, a new invocation is created.
 /// Multiple invocations can exist for the same call (retries, concurrent runs).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct InvocationId(Arc<str>);
 
 impl InvocationId {
@@ -487,7 +498,7 @@ impl From<&str> for InvocationId {
 }
 
 /// Identifies a runner instance processing invocations.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RunnerId(Arc<str>);
 
 impl RunnerId {

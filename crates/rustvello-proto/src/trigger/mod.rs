@@ -31,7 +31,7 @@ pub use monitoring::*;
 /// - Event: `event#{event_code}#{filter_id}`
 /// - Result: `{status_cid}_result_{result_filter_id}`
 /// - Exception: `{status_cid}_exception_{types|any}`
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ConditionId(pub(crate) String);
 
 impl ConditionId {
@@ -101,7 +101,7 @@ impl From<&str> for TriggerDefinitionId {
 }
 
 /// Unique identifier for a trigger execution run (dedup key).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TriggerRunId(String);
 
 impl TriggerRunId {

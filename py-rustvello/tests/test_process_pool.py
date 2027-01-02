@@ -3,7 +3,6 @@
 import importlib
 import os
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -35,20 +34,12 @@ def test_worker_command_targets_the_worker_module(pool_app) -> None:
     assert env["EXTRA"] == "1"
 
 
-def test_tasks_run_in_separate_interpreters(pool_app) -> None:
-    invocations = [pool_app.worker_pid(0.2) for _ in range(6)]
-    pids = pool_app.app.wait_results(invocations, timeout=60)
-    assert os.getpid() not in pids
-    assert len(set(pids)) >= 2
-
-
-def test_cpu_bound_tasks_run_in_parallel(pool_app) -> None:
-    pool_app.app.wait_results([pool_app.spin(0.05) for _ in range(3)], timeout=60)  # warm the workers
-    started = time.perf_counter()
-    pids = pool_app.app.wait_results([pool_app.spin(1.0) for _ in range(3)], timeout=60)
-    elapsed = time.perf_counter() - started
+def test_tasks_run_at_the_same_time_in_separate_interpreters(pool_app, tmp_path: Path) -> None:
+    # Each task waits for the other two, so none can end unless all three processes work at once.
+    invocations = [pool_app.meet(str(tmp_path), 3) for _ in range(3)]
+    pids = pool_app.app.wait_results(invocations, timeout=90)
     assert len(set(pids)) == 3
-    assert elapsed < 2.4, f"three 1s CPU tasks took {elapsed:.2f}s on three processes"
+    assert os.getpid() not in pids
 
 
 def test_task_errors_keep_type_and_message(pool_app) -> None:
@@ -80,7 +71,7 @@ def test_crashed_worker_is_replaced(pool_app) -> None:
     with pytest.raises(RuntimeError) as excinfo:
         pool_app.crash_process().result(timeout=60)
     assert "WorkerProcessCrashed" in str(excinfo.value)
-    assert pool_app.worker_pid(0.0).result(timeout=60) != os.getpid()
+    assert pool_app.worker_pid().result(timeout=60) != os.getpid()
 
 
 def test_retry_carry_crosses_the_worker_protocol(pool_app) -> None:

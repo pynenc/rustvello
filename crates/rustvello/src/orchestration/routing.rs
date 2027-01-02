@@ -162,10 +162,10 @@ impl Orchestrator {
         let existing = self
             .backends
             .invocation_control
-            .get_existing_invocations(&call_dto.task_id, cc_args, &[InvocationStatus::Registered])
+            .find_existing(&call_dto.task_id, cc_args, &[InvocationStatus::Registered])
             .await?;
 
-        if let Some(existing_inv_id) = existing.into_iter().next() {
+        if let Some(existing_inv_id) = existing {
             let existing_inv = self
                 .backends
                 .state_backend

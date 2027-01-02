@@ -1,18 +1,22 @@
 //! Application state shared across all request handlers.
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 
-use crate::AppInstance;
+use crate::{visitor, AppInstance};
 
 /// Shared application state accessible from Axum handlers via `State<AppState>`.
 #[derive(Clone)]
 pub struct AppState {
-    inner: Arc<RwLock<AppStateInner>>,
+    /// By id.
+    apps: Arc<BTreeMap<String, AppInstance>>,
+    /// The app of a visitor who chose none.
+    selected: Arc<str>,
     workflow_histories: Arc<std::sync::Mutex<WorkflowHistoryCache>>,
     run_cache: Arc<crate::runs::RunCache>,
+    metrics_cache: Arc<crate::routes::metrics::MetricsCache>,
     read_only: bool,
 }
 
@@ -24,19 +28,8 @@ pub(crate) struct WorkflowHistorySnapshot {
     pub truncated: bool,
 }
 
-struct AppStateInner {
-    apps: HashMap<String, AppInstance>,
-    active_app_id: String,
-}
-
-fn state_lock_err(e: impl std::fmt::Display) -> RustvelloError {
-    RustvelloError::Internal {
-        message: format!("state lock poisoned: {e}"),
-    }
-}
-
 impl AppState {
-    /// Create a new `AppState` with the given apps and initially active app.
+    /// For these apps. A visitor who did not choose another one sees `selected`.
     pub fn new(apps: HashMap<String, AppInstance>, selected: &str) -> RustvelloResult<Self> {
         if !apps.contains_key(selected) {
             return Err(RustvelloError::Configuration {
@@ -46,16 +39,15 @@ impl AppState {
         Ok(Self {
             workflow_histories: Arc::default(),
             run_cache: Arc::default(),
-            inner: Arc::new(RwLock::new(AppStateInner {
-                apps,
-                active_app_id: selected.to_owned(),
-            })),
+            metrics_cache: Arc::default(),
+            apps: Arc::new(apps.into_iter().collect()),
+            selected: selected.into(),
             read_only: false,
         })
     }
 
-    /// Refuse every request that changes data (purge, rerun, cancel) and hide
-    /// the matching buttons.
+    /// Refuse every request that changes data (purge, sweep, run again) and hide the
+    /// buttons for it.
     #[must_use]
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
@@ -69,6 +61,10 @@ impl AppState {
 
     pub(crate) fn run_cache(&self) -> &crate::runs::RunCache {
         &self.run_cache
+    }
+
+    pub(crate) fn metrics_cache(&self) -> &crate::routes::metrics::MetricsCache {
+        &self.metrics_cache
     }
 
     pub(crate) fn workflow_history(
@@ -106,40 +102,36 @@ impl AppState {
         );
     }
 
-    /// Get the currently active application instance.
+    /// The app that the visitor of this request looks at: the one that they chose, as long
+    /// as this monitor has it.
     pub fn active_app(&self) -> RustvelloResult<AppInstance> {
-        let inner = self.inner.read().map_err(state_lock_err)?;
-        inner
-            .apps
-            .get(&inner.active_app_id)
+        let id = self.active_app_id();
+        self.apps
+            .get(&id)
             .cloned()
             .ok_or_else(|| RustvelloError::Internal {
-                message: format!("active app '{}' not found", inner.active_app_id),
+                message: format!("this monitor has no app {id}"),
             })
     }
 
-    /// Get the active app ID.
-    pub fn active_app_id(&self) -> RustvelloResult<String> {
-        let inner = self.inner.read().map_err(state_lock_err)?;
-        Ok(inner.active_app_id.clone())
+    pub(crate) fn active_app_id(&self) -> String {
+        visitor::chosen()
+            .filter(|id| self.has_app(id))
+            .unwrap_or_else(|| self.selected.to_string())
     }
 
-    /// List all available app IDs.
+    pub(crate) fn has_app(&self, app_id: &str) -> bool {
+        self.apps.contains_key(app_id)
+    }
+
+    /// The ids of all apps, in their order.
     pub fn app_ids(&self) -> RustvelloResult<Vec<String>> {
-        let inner = self.inner.read().map_err(state_lock_err)?;
-        Ok(inner.apps.keys().cloned().collect())
+        Ok(self.apps.keys().cloned().collect())
     }
 
-    /// Switch to a different app by ID.
-    pub fn switch_app(&self, app_id: &str) -> RustvelloResult<()> {
-        let mut inner = self.inner.write().map_err(state_lock_err)?;
-        if !inner.apps.contains_key(app_id) {
-            return Err(RustvelloError::Configuration {
-                message: format!("app '{app_id}' not found"),
-            });
-        }
-        inner.active_app_id = app_id.to_owned();
-        Ok(())
+    /// Every app, by id.
+    pub(crate) fn apps(&self) -> impl Iterator<Item = &AppInstance> {
+        self.apps.values()
     }
 }
 
@@ -150,12 +142,11 @@ mod tests {
     #[test]
     fn workflow_cache_is_bounded_isolated_and_expires() {
         let state = AppState {
-            inner: Arc::new(RwLock::new(AppStateInner {
-                apps: HashMap::new(),
-                active_app_id: String::new(),
-            })),
+            apps: Arc::default(),
+            selected: "".into(),
             workflow_histories: Arc::default(),
             run_cache: Arc::default(),
+            metrics_cache: Arc::default(),
             read_only: false,
         };
         let snapshot = Arc::new(WorkflowHistorySnapshot {

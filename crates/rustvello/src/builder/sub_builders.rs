@@ -40,16 +40,6 @@ impl LoggingBuilder {
         self
     }
 
-    /// Set whether to use ANSI colors (None = auto-detect TTY).
-    pub fn use_colors(mut self, use_colors: Option<bool>) -> Self {
-        if let Some(b) = use_colors {
-            self.parent
-                .programmatic
-                .insert("log_use_colors", ConfigValue::Bool(b));
-        }
-        self
-    }
-
     /// Set compact context mode in logs.
     pub fn compact_context(mut self, compact: bool) -> Self {
         self.parent
@@ -64,18 +54,12 @@ impl LoggingBuilder {
         self.parent
             .programmatic
             .insert("argument_print_mode", ConfigValue::String(s.to_string()));
-        self.parent
-            .programmatic
-            .insert("print_arguments", ConfigValue::Bool(true));
         self
     }
 
     /// Hide all argument values in logs and display.
-    pub fn hide_arguments(mut self) -> Self {
-        self.parent
-            .programmatic
-            .insert("print_arguments", ConfigValue::Bool(false));
-        self
+    pub fn hide_arguments(self) -> Self {
+        self.argument_print_mode(ArgumentPrintMode::Hidden)
     }
 
     /// Set the maximum length for truncated argument display.
@@ -97,7 +81,7 @@ impl LoggingBuilder {
 // PerformanceBuilder
 // ===========================================================================
 
-/// Sub-builder for performance and scheduling settings.
+/// Sub-builder for settings about the size of the stores.
 pub struct PerformanceBuilder {
     parent: RustvelloBuilder,
 }
@@ -107,37 +91,12 @@ impl PerformanceBuilder {
         Self { parent }
     }
 
-    /// Set the TTL for cached invocation status checks (seconds, 0 = no cache).
-    pub fn cached_status_time(mut self, seconds: f64) -> Self {
-        self.parent
-            .programmatic
-            .insert("cached_status_time_seconds", ConfigValue::Float(seconds));
-        self
-    }
-
     /// Set hours after which finished invocations are purged (default 168 = 7 days; 0 keeps them).
     pub fn auto_final_invocation_purge_hours(mut self, hours: f64) -> Self {
         self.parent.programmatic.insert(
             "auto_final_invocation_purge_hours",
             ConfigValue::Float(hours),
         );
-        self
-    }
-
-    /// Set the scheduler evaluation interval in seconds.
-    pub fn scheduler_interval(mut self, seconds: u64) -> Self {
-        self.parent.programmatic.insert(
-            "scheduler_interval_seconds",
-            ConfigValue::Integer(seconds as i64),
-        );
-        self
-    }
-
-    /// Set whether the trigger scheduler is enabled.
-    pub fn enable_scheduler(mut self, enabled: bool) -> Self {
-        self.parent
-            .programmatic
-            .insert("enable_scheduler", ConfigValue::Bool(enabled));
         self
     }
 
@@ -193,30 +152,6 @@ impl ReliabilityBuilder {
             "recovery_check_interval_seconds",
             ConfigValue::Integer(seconds as i64),
         );
-        self
-    }
-
-    /// Set the cron expression for recovering pending invocations.
-    pub fn recover_pending_cron(mut self, cron: impl Into<String>) -> Self {
-        self.parent
-            .programmatic
-            .insert("recover_pending_cron", ConfigValue::String(cron.into()));
-        self
-    }
-
-    /// Set the cron expression for recovering running invocations.
-    pub fn recover_running_cron(mut self, cron: impl Into<String>) -> Self {
-        self.parent
-            .programmatic
-            .insert("recover_running_cron", ConfigValue::String(cron.into()));
-        self
-    }
-
-    /// Set whether the orchestrator uses blocking/waiting semantics.
-    pub fn blocking_control(mut self, enabled: bool) -> Self {
-        self.parent
-            .programmatic
-            .insert("blocking_control", ConfigValue::Bool(enabled));
         self
     }
 

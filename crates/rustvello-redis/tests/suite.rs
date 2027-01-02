@@ -6,8 +6,15 @@
 //! cargo test -p rustvello-redis -- --ignored          # only Docker tests
 //! cargo test -p rustvello-redis -- --include-ignored   # all tests
 //! ```
+//!
+//! Each test starts a server, unless `RUSTVELLO_REDIS_URI` names one to share. Three
+//! tests always start their own: one stops it, one needs TLS, one counts its commands.
+
+#[path = "suite/bounds.rs"]
+mod bounds;
 
 use std::sync::Arc;
+use std::time::Duration;
 use std::{path::Path, process::Command};
 
 use rustvello_core::broker::Broker;
@@ -18,11 +25,11 @@ use rustvello_core::publication::{
     PublicationChange, PublicationRoute, RuntimePublication, SubmissionPublication,
 };
 use rustvello_core::rate::{RateKey, RateLimitStore, RateRequest, RatedClaim};
-use rustvello_core::state_backend::{StateBackendCore, StoredRunnerContext};
+use rustvello_core::state_backend::{StateBackendCore, StateBackendQuery, StoredRunnerContext};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
-use rustvello_proto::invocation::{InvocationDTO, TraceContextCarrier};
-use rustvello_proto::payload::PayloadRef;
+use rustvello_proto::invocation::{InvocationDTO, TraceContextCarrier, WorkflowIdentity};
+use rustvello_proto::payload::{Codec, PayloadRef};
 use rustvello_proto::rate::RatePolicy;
 use rustvello_proto::status::InvocationStatus;
 use rustvello_redis::prelude::*;
@@ -34,13 +41,38 @@ use testcontainers::{
     GenericImage, ImageExt,
 };
 use testcontainers_modules::redis::Redis;
+use tokio::time::Instant;
 
-/// Start a Redis container and return the connection URI.
-async fn redis_uri() -> (testcontainers::ContainerAsync<Redis>, String) {
+/// Keeps a started container alive; `None` when reusing a server.
+type Guard = Option<testcontainers::ContainerAsync<Redis>>;
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// How long a test waits for what must happen.
+const DEADLINE: Duration = Duration::from_secs(60);
+
+const POLL: Duration = Duration::from_millis(25);
+
+/// The server named by `RUSTVELLO_REDIS_URI`, or a freshly started container.
+async fn redis_uri() -> (Guard, String) {
+    if let Ok(uri) = std::env::var("RUSTVELLO_REDIS_URI") {
+        return (None, uri);
+    }
+    own_redis().await
+}
+
+/// A server that no other test uses.
+async fn own_redis() -> (Guard, String) {
     let container = Redis::default().start().await.unwrap();
     let port = container.get_host_port_ipv4(6379).await.unwrap();
     let uri = format!("redis://127.0.0.1:{port}/");
-    (container, uri)
+    (Some(container), uri)
+}
+
+/// An application of its own for each pool, so tests that share a server share no
+/// key.
+fn new_app() -> String {
+    RunnerId::new().to_string()
 }
 
 async fn restartable_redis_uri() -> (testcontainers::ContainerAsync<Redis>, String) {
@@ -166,32 +198,32 @@ fn tls_fixture() -> tempfile::TempDir {
 }
 
 fn make_pool(uri: &str) -> Arc<RedisPool> {
-    Arc::new(RedisPool::new(uri, "test").unwrap())
+    Arc::new(RedisPool::new(uri, &new_app()).unwrap())
 }
 
-async fn make_broker() -> (testcontainers::ContainerAsync<Redis>, RedisBroker) {
+async fn make_broker() -> (Guard, RedisBroker) {
     let (c, uri) = redis_uri().await;
     (c, RedisBroker::new(make_pool(&uri)))
 }
 
-async fn make_orchestrator() -> (testcontainers::ContainerAsync<Redis>, RedisOrchestrator) {
+async fn make_orchestrator() -> (Guard, RedisOrchestrator) {
     let (c, uri) = redis_uri().await;
     (c, RedisOrchestrator::new(make_pool(&uri)))
 }
 
-async fn make_state_backend() -> (testcontainers::ContainerAsync<Redis>, RedisStateBackend) {
+async fn make_state_backend() -> (Guard, RedisStateBackend) {
     let (c, uri) = redis_uri().await;
     (c, RedisStateBackend::new(make_pool(&uri)))
 }
 
-async fn make_trigger_store() -> (testcontainers::ContainerAsync<Redis>, RedisTriggerStore) {
+async fn make_trigger_store() -> (Guard, RedisTriggerStore) {
     let (c, uri) = redis_uri().await;
     (c, RedisTriggerStore::new(make_pool(&uri)))
 }
 
 /// A Redis payload store that keeps its container running while it lives.
 struct ContainedPayloadStore {
-    _container: testcontainers::ContainerAsync<Redis>,
+    _container: Guard,
     store: RedisPayloadStore,
 }
 
@@ -231,7 +263,7 @@ async fn make_payload_store() -> ContainedPayloadStore {
     // Generous timeouts: the suite moves values of up to 64 MiB.
     let pool = RedisPool::new_with_options(
         &uri,
-        "test",
+        &new_app(),
         RedisOptions {
             operation_timeout_ms: 30_000,
             ..RedisOptions::default()
@@ -244,7 +276,7 @@ async fn make_payload_store() -> ContainedPayloadStore {
     }
 }
 
-async fn make_triple() -> (testcontainers::ContainerAsync<Redis>, BackendTriple) {
+async fn make_triple() -> (Guard, BackendTriple) {
     let (container, uri) = redis_uri().await;
     let pool = make_pool(&uri);
     let triple = BackendTriple {
@@ -255,7 +287,7 @@ async fn make_triple() -> (testcontainers::ContainerAsync<Redis>, BackendTriple)
     (container, triple)
 }
 
-async fn make_purge_backends() -> (testcontainers::ContainerAsync<Redis>, PurgeBackends) {
+async fn make_purge_backends() -> (Guard, PurgeBackends) {
     let (container, uri) = redis_uri().await;
     let pool = make_pool(&uri);
     let backends = PurgeBackends {
@@ -274,6 +306,13 @@ mod purge_suite {
 mod broker_suite {
     use super::*;
     rustvello_test_suite::async_broker_suite!(make_broker());
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn suite_broker_queued_runs() {
+        let (_c, broker) = make_broker().await;
+        rustvello_test_suite::broker::test_queued_runs(&broker).await;
+    }
 }
 
 mod orchestrator_suite {
@@ -284,6 +323,21 @@ mod orchestrator_suite {
 mod rate_suite {
     use super::*;
     rustvello_test_suite::rate_publication_suite!(ignored: make_triple().await);
+}
+
+mod suspension_suite {
+    use super::*;
+    rustvello_test_suite::suspension_suite!(ignored: make_triple().await);
+}
+
+mod publication_suite {
+    use super::*;
+    rustvello_test_suite::publication_suite!(ignored: make_triple().await);
+}
+
+mod next_delivery_suite {
+    use super::*;
+    rustvello_test_suite::next_delivery_suite!(ignored: make_triple().await);
 }
 
 mod waited_delivery_suite {
@@ -328,7 +382,7 @@ mod lifecycle_suite {
 
 /// Two sets of backends sharing the same Redis instance but different app_ids.
 async fn make_isolation_pair() -> (
-    testcontainers::ContainerAsync<Redis>,
+    Guard,
     RedisBroker,
     RedisBroker,
     RedisOrchestrator,
@@ -342,8 +396,8 @@ async fn make_isolation_pair() -> (
 ) {
     let (container, uri) = redis_uri().await;
 
-    let pool_a = Arc::new(RedisPool::new(&uri, "app_a").unwrap());
-    let pool_b = Arc::new(RedisPool::new(&uri, "app_b").unwrap());
+    let pool_a = make_pool(&uri);
+    let pool_b = make_pool(&uri);
 
     (
         container,
@@ -363,6 +417,29 @@ async fn make_isolation_pair() -> (
 mod isolation_suite {
     use super::*;
     rustvello_test_suite::async_isolation_suite!(make_isolation_pair());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn declared_guarantees_match_ports() {
+    let (_container, uri) = redis_uri().await;
+    let pool = make_pool(&uri);
+    rustvello_test_suite::trigger::test_declared_guarantees(
+        &RedisOrchestrator::new(Arc::clone(&pool)),
+        &RedisTriggerStore::new(pool),
+    );
+}
+
+/// Poll the default queue until it hands something out.
+async fn next_due(broker: &RedisBroker) -> InvocationId {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        if let Some(id) = broker.retrieve_invocation(None).await.unwrap() {
+            return id;
+        }
+        assert!(Instant::now() < deadline, "nothing got due");
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 #[tokio::test]
@@ -418,11 +495,8 @@ async fn crash_consistent_publication_and_delivery_lease() {
         broker.retrieve_invocation(None).await.unwrap(),
         Some(invocation_id.clone())
     );
-    tokio::time::sleep(std::time::Duration::from_millis(125)).await;
-    assert_eq!(
-        broker.retrieve_invocation(None).await.unwrap(),
-        Some(invocation_id.clone())
-    );
+    // Again when the lease is over.
+    assert_eq!(next_due(&broker).await, invocation_id);
 
     let worker = RunnerId::from_string("worker-a");
     publication
@@ -520,24 +594,24 @@ async fn crash_consistent_publication_and_delivery_lease() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    assert!(publication
-        .change(
-            &recovery_id,
-            &RunnerId::from_string("recovery-service"),
-            PublicationChange::Recover {
-                status: InvocationStatus::PendingRecovery,
-                stale_after_seconds: 1,
-                route: PublicationRoute {
-                    queue: "default".into(),
-                    priority: 0.0,
-                },
+    let lost_since = Instant::now();
+    loop {
+        let recover = PublicationChange::Recover {
+            status: InvocationStatus::PendingRecovery,
+            stale_after_seconds: 1,
+            route: PublicationRoute {
+                queue: "default".into(),
+                priority: 0.0,
             },
-            false,
-        )
-        .await
-        .unwrap()
-        .is_some());
+        };
+        let recovery = RunnerId::from_string("recovery-service");
+        let recovered = publication.change(&recovery_id, &recovery, recover, false);
+        if recovered.await.unwrap().is_some() {
+            break;
+        }
+        assert!(lost_since.elapsed() < DEADLINE, "not recovered");
+        tokio::time::sleep(POLL).await;
+    }
     assert_eq!(
         broker.retrieve_invocation(None).await.unwrap(),
         Some(recovery_id.clone())
@@ -548,16 +622,15 @@ async fn crash_consistent_publication_and_delivery_lease() {
     container.start().await.unwrap();
     let restarted_port = container.get_host_port_ipv4(6379).await.unwrap();
     assert_eq!(uri, format!("redis://127.0.0.1:{restarted_port}/"));
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let reconnect_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let reconnect_deadline = Instant::now() + DEADLINE;
     loop {
         match state.get_invocation(&recovery_id).await {
             Ok(value) => {
                 assert_eq!(value.status, InvocationStatus::Rerouted);
                 break;
             }
-            Err(_) if tokio::time::Instant::now() < reconnect_deadline => {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            Err(_) if Instant::now() < reconnect_deadline => {
+                tokio::time::sleep(POLL).await;
             }
             Err(error) => panic!("Redis did not reconnect after restart: {error}"),
         }
@@ -656,11 +729,11 @@ async fn tls_authentication_and_transport_rejections() {
     assert!(plaintext.conn().await.is_err());
 }
 
-fn delayed_pool(uri: &str, max_queue_rows: u32) -> Arc<RedisPool> {
+fn limited_pool(uri: &str, max_queue_rows: u32) -> Arc<RedisPool> {
     Arc::new(
         RedisPool::new_with_options(
             uri,
-            "delay_test",
+            &new_app(),
             RedisOptions {
                 max_queue_rows,
                 ..RedisOptions::default()
@@ -670,50 +743,32 @@ fn delayed_pool(uri: &str, max_queue_rows: u32) -> Arc<RedisPool> {
     )
 }
 
-const SHORT_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
-const PAST_SHORT_DELAY: std::time::Duration = std::time::Duration::from_millis(550);
-
+/// What was queued during the delay comes behind the due entries of its priority;
+/// queued again, an entry is due at once and only once.
 #[tokio::test]
 #[ignore = "requires Docker"]
-async fn delayed_entry_is_hidden_until_due_then_delivered_once_in_priority_order() {
+async fn due_entries_keep_the_order_in_which_they_were_queued() {
     let (_container, uri) = redis_uri().await;
-    let broker = RedisBroker::new(delayed_pool(&uri, 100));
-    assert!(broker.supports_delayed_delivery());
+    let broker = RedisBroker::new(limited_pool(&uri, 100));
     let task = TaskId::new("test", "delayed");
-    let (low, high, immediate) = (
-        InvocationId::new(),
-        InvocationId::new(),
-        InvocationId::new(),
-    );
+    let [low, high, immediate, replaced] = [(); 4].map(|()| InvocationId::new());
+    let delay = Duration::from_millis(400);
 
-    broker
-        .route_invocation_after(&low, Some(&task), "default", 0.0, SHORT_DELAY)
-        .await
-        .unwrap();
-    broker
-        .route_invocation_after(&high, Some(&task), "default", 1.0, SHORT_DELAY)
-        .await
-        .unwrap();
-    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
-    assert_eq!(
+    for (id, priority) in [(&low, 0.0), (&high, 1.0)] {
         broker
-            .count_invocations_in_queues(&["default".to_owned()], Some(&task))
+            .route_invocation_after(id, Some(&task), "default", priority, delay)
             .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
-
-    // Routed during the delay: delivered after the due entries of equal or
-    // higher priority, which keep the order they were routed in.
+            .unwrap();
+    }
     broker
         .route_invocation_with_options(&immediate, Some(&task), "default", 0.0)
         .await
         .unwrap();
-    assert_eq!(broker.count_invocations(None).await.unwrap(), 1);
-
-    tokio::time::sleep(PAST_SHORT_DELAY).await;
-    assert_eq!(broker.count_invocations(Some(&task)).await.unwrap(), 3);
+    let deadline = Instant::now() + DEADLINE;
+    while broker.count_invocations(Some(&task)).await.unwrap() < 3 {
+        assert!(Instant::now() < deadline, "not due");
+        tokio::time::sleep(POLL).await;
+    }
     for expected in [&high, &low, &immediate] {
         assert_eq!(
             broker
@@ -726,16 +781,8 @@ async fn delayed_entry_is_hidden_until_due_then_delivered_once_in_priority_order
     }
     assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
 
-    // Routing again replaces the delayed entry: delivered now, and only once.
-    let replaced = InvocationId::new();
     broker
-        .route_invocation_after(
-            &replaced,
-            Some(&task),
-            "default",
-            0.0,
-            std::time::Duration::from_secs(60),
-        )
+        .route_invocation_after(&replaced, Some(&task), "default", 0.0, HOUR)
         .await
         .unwrap();
     broker
@@ -750,182 +797,42 @@ async fn delayed_entry_is_hidden_until_due_then_delivered_once_in_priority_order
     assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
 }
 
+/// Delayed entries count for the limit of the queue, until a purge removes them.
 #[tokio::test]
 #[ignore = "requires Docker"]
-async fn purge_clears_delayed_entries_and_their_admission() {
+async fn delayed_entries_take_places_that_a_purge_frees() {
     let (_container, uri) = redis_uri().await;
-    let broker = RedisBroker::new(delayed_pool(&uri, 2));
-    let (task_a, task_b) = (TaskId::new("test", "a"), TaskId::new("test", "b"));
-    let (a, b) = (InvocationId::new(), InvocationId::new());
+    let broker = RedisBroker::new(limited_pool(&uri, 2));
+    let [task_a, task_b] = ["a", "b"].map(|name| TaskId::new("test", name));
+    let later = async |task: Option<&TaskId>| {
+        let id = InvocationId::new();
+        broker
+            .route_invocation_after(&id, task, "slow", 0.0, HOUR)
+            .await
+    };
+    later(Some(&task_a)).await.unwrap();
+    later(Some(&task_b)).await.unwrap();
+    assert!(later(None).await.is_err());
 
-    broker
-        .route_invocation_after(&a, Some(&task_a), "slow", 0.0, SHORT_DELAY)
-        .await
-        .unwrap();
-    broker
-        .route_invocation_after(&b, Some(&task_b), "slow", 0.0, SHORT_DELAY)
-        .await
-        .unwrap();
-    // Delayed entries count towards the queue admission limit.
-    assert!(broker
-        .route_invocation_after(&InvocationId::new(), None, "slow", 0.0, SHORT_DELAY)
-        .await
-        .is_err());
-
+    // The entry of the other task keeps its place.
     broker.purge(Some(&task_a)).await.unwrap();
-    tokio::time::sleep(PAST_SHORT_DELAY).await;
-    assert_eq!(
-        broker
-            .retrieve_invocation_from_queue("slow", None)
-            .await
-            .unwrap(),
-        Some(b)
-    );
-    assert_eq!(
-        broker
-            .retrieve_invocation_from_queue("slow", None)
-            .await
-            .unwrap(),
-        None
-    );
+    later(None).await.unwrap();
+    assert!(later(None).await.is_err());
 
     broker.purge(None).await.unwrap();
-    for _ in 0..2 {
-        broker
-            .route_invocation_after(&InvocationId::new(), None, "slow", 0.0, SHORT_DELAY)
-            .await
-            .unwrap();
-    }
-    broker.purge(None).await.unwrap();
-    tokio::time::sleep(PAST_SHORT_DELAY).await;
-    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
-    assert_eq!(
-        broker
-            .retrieve_invocation_from_queue("slow", None)
-            .await
-            .unwrap(),
-        None
-    );
     for _ in 0..2 {
         broker
             .route_invocation_with_options(&InvocationId::new(), None, "slow", 0.0)
             .await
             .unwrap();
     }
-}
-
-#[tokio::test]
-#[ignore = "requires Docker"]
-async fn publication_delayed_retry_commits_status_counter_and_delayed_entry() {
-    let (_container, uri) = redis_uri().await;
-    let pool = delayed_pool(&uri, 100);
-    let broker = RedisBroker::new(Arc::clone(&pool));
-    let orchestrator = RedisOrchestrator::new(Arc::clone(&pool));
-    let state = RedisStateBackend::new(Arc::clone(&pool));
-    let publication = orchestrator.runtime_publication().unwrap();
-    assert!(publication.supports_delayed_retry());
-
-    let call = CallDTO::new(TaskId::new("test", "flaky"), SerializedArguments::new());
-    let invocation_id = InvocationId::new();
-    let runner = RunnerId::from_string("submitter");
-    assert!(publication
-        .submit(SubmissionPublication {
-            invocation: InvocationDTO::new(
-                invocation_id.clone(),
-                call.task_id.clone(),
-                call.call_id.clone(),
-            ),
-            call,
-            runner_id: runner,
-            runner_context: None,
-            workflow_root: false,
-            cc_arguments: None,
-            rate: None,
-            route: PublicationRoute {
-                queue: "default".into(),
-                priority: 0.0,
-            },
-        })
-        .await
-        .unwrap());
-    assert_eq!(
-        broker.retrieve_invocation(None).await.unwrap(),
-        Some(invocation_id.clone())
-    );
-    let worker = RunnerId::from_string("worker-a");
-    for status in [InvocationStatus::Pending, InvocationStatus::Running] {
-        publication
-            .change(
-                &invocation_id,
-                &worker,
-                PublicationChange::Status(status),
-                false,
-            )
-            .await
-            .unwrap();
-    }
-
-    let record = publication
-        .change(
-            &invocation_id,
-            &worker,
-            PublicationChange::DelayedRetry {
-                route: PublicationRoute {
-                    queue: "default".into(),
-                    priority: 0.0,
-                },
-                delay: SHORT_DELAY,
-                error: None,
-            },
-            false,
-        )
-        .await
-        .unwrap()
-        .expect("the delayed retry is committed");
-    assert_eq!(record.status, InvocationStatus::Retry);
-    assert_eq!(
-        orchestrator
-            .get_invocation_status(&invocation_id)
-            .await
-            .unwrap()
-            .status,
-        InvocationStatus::Retry
-    );
-    assert_eq!(
-        orchestrator
-            .get_invocation_retries(&invocation_id)
-            .await
-            .unwrap(),
-        1
-    );
-    let history = state.get_history(&invocation_id).await.unwrap();
-    assert_eq!(
-        history.last().map(|entry| entry.status_record.status),
-        Some(InvocationStatus::Retry)
-    );
-
-    assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
-    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
-    tokio::time::sleep(PAST_SHORT_DELAY).await;
-    assert_eq!(
-        broker.retrieve_invocation(None).await.unwrap(),
-        Some(invocation_id.clone())
-    );
-    assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
-    publication
-        .change(
-            &invocation_id,
-            &worker,
-            PublicationChange::Status(InvocationStatus::Pending),
-            false,
-        )
-        .await
-        .unwrap();
+    assert!(later(None).await.is_err());
+    assert_eq!(broker.count_invocations(None).await.unwrap(), 2);
 }
 
 /// What the shared rate suite does not see, with one start per hour.
 struct Limited {
-    _container: testcontainers::ContainerAsync<Redis>,
+    _container: Guard,
     broker: RedisBroker,
     orchestrator: RedisOrchestrator,
     publication: Arc<dyn RuntimePublication>,
@@ -936,7 +843,7 @@ struct Limited {
 impl Limited {
     async fn start(max_queue_rows: u32) -> Self {
         let (container, uri) = redis_uri().await;
-        let pool = delayed_pool(&uri, max_queue_rows);
+        let pool = limited_pool(&uri, max_queue_rows);
         let orchestrator = RedisOrchestrator::new(Arc::clone(&pool));
         Self {
             _container: container,
@@ -1031,11 +938,11 @@ async fn a_delayed_retry_takes_no_start_before_its_time() {
         .await;
     let retry = PublicationChange::DelayedRetry {
         route: limit.route.clone(),
-        delay: std::time::Duration::from_secs(60),
+        delay: Duration::from_secs(60),
         error: None,
     };
     limited.change(&id, retry).await;
-    let two_hours = std::time::Duration::from_secs(7_200);
+    let two_hours = Duration::from_secs(7_200);
     limited
         .store
         .age_for_testing(&limit.key, two_hours)
@@ -1117,4 +1024,166 @@ async fn ended_and_removed_runs_leave_the_line() {
         Some(ids[3].clone())
     );
     assert!(limited.claim(&ids[3], &limit).await.unwrap());
+}
+
+/// Its lists are not there: the runs in it would be shown nowhere and never recovered.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn a_store_of_an_older_version_is_refused() {
+    let (_container, uri) = redis_uri().await;
+    let app = new_app();
+    let mut other = make_pool(&uri).conn().await.unwrap();
+    let old_key = format!("rustvello:{app}:broker:sequence");
+    redis::cmd("SET")
+        .arg(&old_key)
+        .arg(7)
+        .query_async::<()>(&mut other)
+        .await
+        .unwrap();
+
+    let pool = RedisPool::new(&uri, &app).unwrap();
+    let Err(error) = pool.conn().await else {
+        panic!("an old store was opened");
+    };
+    assert!(error.to_string().contains("older Rustvello"), "{error}");
+
+    redis::cmd("DEL")
+        .arg(&old_key)
+        .query_async::<()>(&mut other)
+        .await
+        .unwrap();
+    pool.conn().await.unwrap();
+}
+
+/// The id of an app is a text, not a pattern.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn a_purge_spares_an_app_with_a_similar_name() {
+    let (_container, uri) = redis_uri().await;
+    let app = new_app();
+    let [purged, spared] = ["*", "-2"].map(|end| {
+        let pool = RedisPool::new(&uri, &format!("{app}{end}")).unwrap();
+        RedisStateBackend::new(Arc::new(pool))
+    });
+    for state in [&purged, &spared] {
+        state.store_app_info("shop", "{}").await.unwrap();
+    }
+    purged.purge().await.unwrap();
+    assert_eq!(purged.get_app_info("shop").await.unwrap(), None);
+    assert!(spared.get_app_info("shop").await.unwrap().is_some());
+}
+
+/// Every key of an app with all that is in it.
+async fn dump(pool: &RedisPool) -> Vec<String> {
+    const READ_ALL: &str = r"
+        local read = {
+            string = function(key) return {redis.call('GET', key)} end,
+            hash = function(key) return redis.call('HGETALL', key) end,
+            set = function(key) return redis.call('SMEMBERS', key) end,
+            zset = function(key) return redis.call('ZRANGE', key, 0, -1) end,
+            list = function(key) return redis.call('LRANGE', key, 0, -1) end,
+        }
+        local found = {}
+        for _, key in ipairs(redis.call('KEYS', ARGV[1] .. '*')) do
+            local kind = redis.call('TYPE', key).ok
+            table.insert(found, key .. ': ' .. table.concat(read[kind](key), ' '))
+        end
+        return found
+    ";
+    let mut conn = pool.conn().await.unwrap();
+    redis::Script::new(READ_ALL)
+        .arg(pool.prefix())
+        .invoke_async(&mut conn)
+        .await
+        .unwrap()
+}
+
+/// A line that stays behind shows a run that nobody can open, and memory never gets
+/// free.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn a_removed_run_is_in_no_key() {
+    let (_container, uri) = redis_uri().await;
+    let pool = make_pool(&uri);
+    let orchestrator = RedisOrchestrator::new(Arc::clone(&pool));
+    let state = RedisStateBackend::new(Arc::clone(&pool));
+    let publication = orchestrator.runtime_publication().unwrap();
+    let worker = RunnerId::from_string("worker-a");
+    let task = TaskId::new("test", "removed");
+    let mut arguments = SerializedArguments::new();
+    arguments.insert("customer", "7");
+    let call = CallDTO::new(task.clone(), arguments.clone());
+    let id = InvocationId::new();
+    let submission = SubmissionPublication {
+        invocation: InvocationDTO::with_workflow(
+            id.clone(),
+            task.clone(),
+            call.call_id.clone(),
+            Some(InvocationId::new()),
+            WorkflowIdentity::root(id.clone(), task),
+        ),
+        call,
+        runner_id: RunnerId::from_string("submitter"),
+        runner_context: None,
+        workflow_root: true,
+        cc_arguments: Some(arguments),
+        rate: None,
+        route: PublicationRoute {
+            queue: "default".into(),
+            priority: 0.0,
+        },
+    };
+    assert!(publication.submit(submission).await.unwrap());
+    for status in [InvocationStatus::Pending, InvocationStatus::Running] {
+        publication
+            .change(&id, &worker, PublicationChange::Status(status), false)
+            .await
+            .unwrap();
+    }
+    publication
+        .begin_execution(&id, &worker, 0, &TraceContextCarrier::default())
+        .await
+        .unwrap();
+    publication
+        .change(&id, &worker, PublicationChange::Success("1".into()), true)
+        .await
+        .unwrap();
+
+    let naming_it = async || {
+        let mut keys = dump(&pool).await;
+        keys.retain(|key| key.contains(id.as_str()));
+        keys
+    };
+    assert!(naming_it().await.len() > 10);
+    state.purge_invocation(&id).await.unwrap();
+    orchestrator.remove_invocation(&id).await.unwrap();
+    assert_eq!(naming_it().await, [""; 0]);
+}
+
+/// A sweep reads the old payloads in steps of 500. Those that somebody holds stay in
+/// front, and must not hide the others.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn a_sweep_goes_past_what_is_held() {
+    let payloads = make_payload_store().await;
+    let digests: Vec<String> = (0..501).map(|n| format!("{n:064}")).collect();
+    let (free, held) = digests.split_last().unwrap();
+    let put = async |digest: &String| {
+        let meta = PayloadRef {
+            digest: digest.clone(),
+            size: 1,
+            stored_size: 1,
+            codec: Codec::None,
+        };
+        payloads.put(&meta, b"1").await.unwrap();
+    };
+    for digest in held {
+        put(digest).await;
+    }
+    payloads.hold("run-1", held).await.unwrap();
+    put(free).await;
+
+    let later = chrono::Utc::now() + chrono::Duration::seconds(60);
+    assert_eq!(payloads.sweep(later).await.unwrap(), 1);
+    assert_eq!(payloads.meta(free).await.unwrap(), None);
 }

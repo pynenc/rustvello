@@ -10,12 +10,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
-use rustvello_proto::invocation::InvocationDTO;
+use rustvello_proto::invocation::{ExecutionAttemptIdentity, InvocationDTO, TraceContextCarrier};
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::error::{RustvelloError, RustvelloResult, TaskError};
 use crate::history_note::HistoryNote;
+use crate::invocation::SavedOn;
 use crate::orchestrator::ParkedInvocation;
 use crate::rate::{RateRequest, RatedClaim};
 use crate::state_backend::StoredRunnerContext;
@@ -24,13 +25,13 @@ use crate::suspension::{SignalOutcome, Waiting};
 /// An identity shared only by ports backed by the same transaction manager.
 pub type PublicationDomain = Arc<str>;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PublicationRoute {
     pub queue: String,
     pub priority: f64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SubmissionPublication {
     pub invocation: InvocationDTO,
     pub call: CallDTO,
@@ -67,7 +68,7 @@ impl SubmissionPublication {
 /// [`RuntimePublication::send_signal`] must exclude each other (lock the status
 /// row first), or a signal sent meanwhile is missed. The place may be given back
 /// after the commit, as in [`RuntimePublication::change`].
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SuspendPublication {
     pub route: PublicationRoute,
     pub delay: std::time::Duration,
@@ -75,7 +76,7 @@ pub struct SuspendPublication {
     pub signal_key: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum PublicationChange {
     Status(InvocationStatus),
     /// `error` ended the attempt, as far as the caller knows it. It goes into the
@@ -107,12 +108,41 @@ pub enum PublicationChange {
         stale_after_seconds: u64,
         route: PublicationRoute,
     },
+    /// A lost run that was recovered too often ends as failed, but only if it is still
+    /// lost: the same second look as [`Self::Recover`], in the same step as the change.
+    /// `status` is the recovery status it goes through, with its history entry; then
+    /// `Failed` with `error`. A run that somebody took meanwhile stays as it is, and the
+    /// answer is `None`. All that [`Self::Failure`] does at the end of a run happens
+    /// here too, such as giving back its concurrency place.
+    GiveUp {
+        status: InvocationStatus,
+        stale_after_seconds: u64,
+        error: TaskError,
+    },
     /// The sealed result (a reference when large).
     Success(Payload),
     Failure(TaskError),
 }
 
 impl PublicationChange {
+    /// For a change of a lost run: the recovery status it goes through, and for how many
+    /// seconds the run must have been lost. The store looks at both again.
+    pub fn recovery(&self) -> Option<(InvocationStatus, u64)> {
+        match self {
+            Self::Recover {
+                status,
+                stale_after_seconds,
+                ..
+            }
+            | Self::GiveUp {
+                status,
+                stale_after_seconds,
+                ..
+            } => Some((*status, *stale_after_seconds)),
+            _ => None,
+        }
+    }
+
     /// Why the run gets its new status, for people; `None` when the status says it
     /// all, and for a wait that cannot be read.
     pub fn note(&self) -> Option<HistoryNote> {
@@ -133,6 +163,7 @@ impl PublicationChange {
             | Self::Reroute(_)
             | Self::Park(_)
             | Self::Recover { .. }
+            | Self::GiveUp { .. }
             | Self::Success(_)
             | Self::Failure(_) => None,
         }
@@ -301,13 +332,43 @@ pub trait RuntimePublication: Send + Sync {
         invocation_id: &InvocationId,
         runner_id: &RunnerId,
         retries: u32,
-        incoming: &rustvello_proto::invocation::TraceContextCarrier,
-    ) -> RustvelloResult<rustvello_proto::invocation::ExecutionAttemptIdentity>;
+        incoming: &TraceContextCarrier,
+    ) -> RustvelloResult<ExecutionAttemptIdentity>;
+
+    /// Take a delivered run of a task without limits and begin it, in one step:
+    /// [`Self::claim_delivered`], the status `Running`, and [`Self::begin_execution`].
+    /// Both history entries are written, and the queue entry is gone. `entry` counts as
+    /// in `claim_delivered`: a retry that has a newer entry is refused.
+    ///
+    /// The record is the one of `Running`. A lost race is the error
+    /// `InvalidStatusTransition`, and nothing was changed. `None`: not supported, and
+    /// nothing was done.
+    async fn claim_and_begin(
+        &self,
+        invocation_id: &InvocationId,
+        runner_id: &RunnerId,
+        entry: i64,
+        retries: u32,
+        incoming: &TraceContextCarrier,
+    ) -> RustvelloResult<Option<(InvocationStatusRecord, ExecutionAttemptIdentity)>> {
+        let _ = (invocation_id, runner_id, entry, retries, incoming);
+        Ok(None)
+    }
 
     /// Commit the entire submission, or verify an identical existing submission.
     /// Returns false on a replay; never resets an existing invocation's state.
     /// The history entry has [`SubmissionPublication::message`].
     async fn submit(&self, submission: SubmissionPublication) -> RustvelloResult<bool>;
+
+    /// [`Self::submit`], and what the run was saved on, for a store that can tell. That
+    /// is what is true when the answer leaves, also on a replay. When in doubt it is
+    /// [`SavedOn::Memory`], never [`SavedOn::Disk`].
+    async fn submit_saved(
+        &self,
+        submission: SubmissionPublication,
+    ) -> RustvelloResult<(bool, Option<SavedOn>)> {
+        Ok((self.submit(submission).await?, None))
+    }
 
     /// Whether [`Self::submit_block`] commits all its submissions or none.
     fn submits_blocks_atomically(&self) -> bool {
@@ -327,9 +388,19 @@ pub trait RuntimePublication: Send + Sync {
         Ok(created)
     }
 
+    /// [`Self::submit_block`], and what all its runs were saved on, as in
+    /// [`Self::submit_saved`].
+    async fn submit_block_saved(
+        &self,
+        submissions: Vec<SubmissionPublication>,
+    ) -> RustvelloResult<(Vec<bool>, Option<SavedOn>)> {
+        Ok((self.submit_block(submissions).await?, None))
+    }
+
     /// Commit status, history (with [`PublicationChange::message`]), retry count,
     /// payload and queue effects together.
-    /// A raced/non-stale recovery returns None without mutation.
+    /// A raced or non-stale [`PublicationChange::Recover`] or
+    /// [`PublicationChange::GiveUp`] returns `None` without mutation.
     ///
     /// For [`PublicationChange::Status`] with `Pending`, the promises of
     /// [`Self::claim_delivered`] are enough. The concurrency place is given back in

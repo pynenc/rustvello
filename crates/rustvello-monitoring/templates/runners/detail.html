@@ -88,9 +88,9 @@
   {% endif %}
 
   <section class="cd" aria-label="Runs">
-    <h2>Runs <span class="q">{{ run_total }} that it{% if !slots.is_empty() %} or its slots{% endif %} had</span></h2>
-    {% if runs.is_empty() && runs_missing == 0 %}
-    <p class="empty">It had no run{% if pages.page > 1 %} on this page{% else %} yet, or its runs were deleted{% endif %}. The <a href="/invocations">runs list</a> has the runs of all workers.</p>
+    <h2>Runs <span class="q">{{ runs_words }}</span></h2>
+    {% if !runs_failed && runs.is_empty() && runs_missing == 0 %}
+    <p class="empty">It had no run{% if pagination.first.is_some() %} on this page{% else %} yet, or its runs were deleted{% endif %}. The <a href="/invocations">runs list</a> has the runs of all workers.</p>
     {% else if !runs.is_empty() %}
     <div class="tw">
       <table class="t wk-runs">
@@ -116,7 +116,7 @@
     </div>
     {% endif %}
     {% if runs_missing > 0 %}<p class="sys-more">{{ runs_missing }} more on this page have no history any more.</p>{% endif %}
-    {% include "runners/partials/pages.html" %}
+    {% include "components/pager.html" %}
   </section>
 </div>
 {% endblock %}

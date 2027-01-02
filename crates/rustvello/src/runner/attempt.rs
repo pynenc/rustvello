@@ -144,12 +144,19 @@ where
     let timeout = limits.timeout.unwrap_or_default();
     let abandon_at = deadline.map(|at| at + limits.grace);
     let mut raised = false;
-    let mut ticker = limits.cancel_check.map(|every| {
-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker
-    });
-    tokio::pin!(attempt);
+    // Beside the body, which goes on while the store takes its time to answer.
+    let cancelled = async {
+        let Some(every) = limits.cancel_check else {
+            return std::future::pending().await;
+        };
+        loop {
+            tokio::time::sleep(every).await;
+            if is_cancelled().await {
+                return;
+            }
+        }
+    };
+    tokio::pin!(attempt, cancelled);
     loop {
         tokio::select! {
             biased;
@@ -177,21 +184,14 @@ where
                 );
                 return (Err(timeout_error(timeout)), Some(Interruption::TimedOut(timeout)));
             }
-            _ = async {
-                match ticker.as_mut() {
-                    Some(ticker) => ticker.tick().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if is_cancelled().await {
-                    tracing::info!(%invocation_id, "invocation cancelled while running; abandoning attempt");
-                    return (
-                        Err(RustvelloError::InvocationCancelled {
-                            invocation_id: invocation_id.clone(),
-                        }),
-                        Some(Interruption::Cancelled),
-                    );
-                }
+            () = &mut cancelled => {
+                tracing::info!(%invocation_id, "invocation cancelled while running; abandoning attempt");
+                return (
+                    Err(RustvelloError::InvocationCancelled {
+                        invocation_id: invocation_id.clone(),
+                    }),
+                    Some(Interruption::Cancelled),
+                );
             }
         }
     }
@@ -420,6 +420,27 @@ mod tests {
         };
         let (result, interruption) = run(body, &limits, &signal).await;
         assert_eq!(result.unwrap(), "\"stopped by the hook\"");
+        assert_eq!(interruption, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_goes_on_while_the_store_does_not_say_if_it_is_cancelled() {
+        let mut limits = limits(60_000, 0);
+        limits.cancel_check = Some(Duration::from_millis(10));
+        let signal = signal_for(&limits);
+        let body = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok("1".to_owned())
+        };
+        let (result, interruption) = supervise_with(
+            body,
+            &limits,
+            &signal,
+            std::future::pending::<bool>,
+            &InvocationId::new(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), "1");
         assert_eq!(interruption, None);
     }
 

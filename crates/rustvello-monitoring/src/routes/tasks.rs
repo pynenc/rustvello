@@ -7,28 +7,30 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::Router;
 use chrono::Utc;
-use futures_util::{stream, StreamExt};
 use rustvello_core::error::RustvelloResult;
+use rustvello_core::page::{Count, RunCursor, RunFilter, COUNT_MOST};
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 
 use crate::navigation::{MonitoringDestination, MonitoringLink, MonitoringScope, TimeWindow};
-use crate::query::PageRequest;
+use crate::query::CursorRequest;
 use crate::routes::run_list::{larger_ranges, range_words, unreadable, window_notes, Choice};
 use crate::runs::table::{PageOf, RunRow, Tab, MAX_LINES};
 use crate::runs::task_stats::{self, duration_or_nothing, option_list, TaskRow};
-use crate::runs::{self, words, RangeParams, Run, RunState, RunWindow, TimeRange};
+use crate::runs::texts::error_texts;
+use crate::runs::{self, words, RangeParams, Run, RunWindow, TimeRange};
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
+use crate::view::PaginationView;
 use crate::AppInstance;
-
-/// Reads at the same time.
-const PARALLEL: usize = 16;
 
 #[derive(serde::Deserialize, Default)]
 struct TaskQuery {
     #[serde(flatten)]
     range: RangeParams,
+    /// The page of the list of tasks.
     page: Option<usize>,
+    /// The place in the stored runs of one task after which its page begins.
+    after: Option<String>,
     limit: Option<usize>,
 }
 
@@ -240,13 +242,11 @@ struct TaskDetailTemplate {
     numbers: Option<TaskNumbers>,
     options: Option<Vec<(&'static str, String)>>,
     stored: Vec<StoredRun>,
-    stored_count: usize,
     list_url: String,
     timeline_url: String,
     invocations_url: String,
-    page: usize,
-    previous_url: Option<String>,
-    next_url: Option<String>,
+    /// Of the stored runs; it has their number too.
+    pagination: PaginationView,
 }
 
 /// A stored run, whenever it ran.
@@ -299,53 +299,72 @@ fn numbers(window: &RunWindow, task_id: &str, range: &TimeRange) -> TaskNumbers 
 
 /// One page of the stored runs of a task, how many there are in all, and what could
 /// not be read.
-#[derive(Default)]
 struct Stored {
     runs: Vec<StoredRun>,
-    count: usize,
+    count: Count,
+    /// Where the next page begins, when there is one.
+    next: Option<RunCursor>,
     problem: Option<String>,
+}
+
+impl Stored {
+    fn nothing(problem: Option<String>) -> Self {
+        Self {
+            runs: Vec::new(),
+            count: Count::Exact(0),
+            next: None,
+            problem,
+        }
+    }
 }
 
 async fn stored_runs(
     state: &AppState,
     app: &AppInstance,
     task: &TaskId,
-    page: PageRequest,
+    request: &CursorRequest<RunCursor>,
 ) -> Stored {
-    let (ids, count) = tokio::join!(
+    read_stored(state, app, task, request)
+        .await
+        .unwrap_or_else(|error| {
+            Stored::nothing(Some(format!("The stored runs could not be read: {error}")))
+        })
+}
+
+async fn read_stored(
+    state: &AppState,
+    app: &AppInstance,
+    task: &TaskId,
+    request: &CursorRequest<RunCursor>,
+) -> RustvelloResult<Stored> {
+    let filter = RunFilter::of_task(task.clone());
+    let (found, count) = tokio::try_join!(
         app.orchestrator
-            .get_invocation_ids_paginated(Some(task), None, page.limit, page.offset()),
-        app.orchestrator.count_invocations(Some(task), None),
-    );
-    let read = match (ids, count) {
-        (Ok(ids), Ok(count)) => read_stored(state, app, task, &ids)
-            .await
-            .map(|runs| (runs, ids.len(), count)),
-        (Err(error), _) | (_, Err(error)) => Err(error),
-    };
-    match read {
-        Ok((runs, asked, count)) => {
-            let missing = asked - runs.len();
-            Stored {
-                problem: (missing > 0).then(|| {
-                    format!(
-                        "{} of this page left no history, so the table does not show them.",
-                        words::count(missing, "run", "runs")
-                    )
-                }),
-                runs,
-                count,
-            }
-        }
-        Err(error) => Stored {
-            problem: Some(format!("The stored runs could not be read: {error}")),
-            ..Stored::default()
-        },
-    }
+            .list_runs(&filter, request.after.as_ref(), request.size),
+        app.orchestrator.count_runs(&filter, COUNT_MOST),
+    )?;
+    let ids: Vec<InvocationId> = found
+        .items
+        .into_iter()
+        .map(|run| run.invocation_id)
+        .collect();
+    let runs = rows_of(state, app, task, &ids).await?;
+    let missing = ids.len().saturating_sub(runs.len());
+    Ok(Stored {
+        problem: (missing > 0).then(|| {
+            format!(
+                "{} of this page left no history, so the table does not show them.",
+                words::count(missing, "run", "runs")
+            )
+        }),
+        runs,
+        count,
+        next: found.next,
+    })
 }
 
 /// The rows of `ids`, in the same order.
-async fn read_stored(
+async fn rows_of(
     state: &AppState,
     app: &AppInstance,
     task: &TaskId,
@@ -357,13 +376,7 @@ async fn read_stored(
     // Seen from now, a time of another day has its date.
     let now = Utc::now();
     window.range.end = now;
-    let failed: Vec<String> = window
-        .runs
-        .iter()
-        .filter(|run| run.state == RunState::Failed)
-        .map(|run| run.id.clone())
-        .collect();
-    let errors = read_errors(app, failed).await;
+    let errors = error_texts(app, &window.runs.iter().collect::<Vec<_>>()).await;
     let options = app.task_configs.get(task);
     let by_id: HashMap<&str, &Run> = window
         .runs
@@ -392,26 +405,6 @@ async fn read_stored(
         .collect())
 }
 
-/// The stored errors of failed runs by id, or why one could not be read.
-async fn read_errors(app: &AppInstance, ids: Vec<String>) -> HashMap<String, String> {
-    let read: Vec<_> = stream::iter(ids.into_iter().map(|id| async move {
-        let error = app
-            .state_backend
-            .get_error(&InvocationId::from(id.as_str()))
-            .await;
-        (id, error)
-    }))
-    .buffer_unordered(PARALLEL)
-    .collect()
-    .await;
-    read.into_iter()
-        .filter_map(|(id, error)| match error {
-            Ok(error) => Some((id, error?.to_string())),
-            Err(error) => Some((id, format!("The error could not be read: {error}"))),
-        })
-        .collect()
-}
-
 async fn detail(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
@@ -419,12 +412,13 @@ async fn detail(
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let range = TimeRange::parse(&query.range, Utc::now());
-    let page = PageRequest::new(query.page, query.limit.map(|limit| limit.min(MAX_LINES)));
+    let limit = query.limit.map(|limit| limit.min(MAX_LINES));
+    let request = CursorRequest::read(query.after.as_deref(), limit)?;
     let task = task_id.parse::<TaskId>().ok();
     let (window, stored) = tokio::join!(runs::load(&state, &app, &range), async {
         match &task {
-            Some(task) => stored_runs(&state, &app, task, page).await,
-            None => Stored::default(),
+            Some(task) => stored_runs(&state, &app, task, &request).await,
+            None => Stored::nothing(None),
         }
     });
 
@@ -453,13 +447,11 @@ async fn detail(
         }
     };
 
-    let page_url = |number: usize| {
-        format!(
-            "/tasks/{task_id}?{}&limit={}&page={number}",
-            range.query(),
-            page.limit
-        )
-    };
+    let address = format!(
+        "/tasks/{task_id}?{}&limit={}",
+        range.query(),
+        request.size.get()
+    );
     Ok(HtmlTemplate(TaskDetailTemplate {
         app_id: app.app_id.clone(),
         app_ids: state.app_ids().unwrap_or_default(),
@@ -477,11 +469,9 @@ async fn detail(
             .as_ref()
             .and_then(|task| app.task_configs.get(task))
             .map(|options| option_list(options, &app.config)),
-        page: page.page,
-        previous_url: (page.page > 1).then(|| page_url(page.page - 1)),
-        next_url: (page.offset() + page.limit < stored.count).then(|| page_url(page.page + 1)),
+        pagination: PaginationView::new(&address, &request, stored.next.as_ref())
+            .with_total(stored.count),
         stored: stored.runs,
-        stored_count: stored.count,
         list_url: format!("/tasks?{}", range.query()),
         timeline_url: runs_url("/invocations/timeline", &task_id, Tab::All, &range),
         invocations_url: runs_url("/invocations", &task_id, Tab::All, &range),

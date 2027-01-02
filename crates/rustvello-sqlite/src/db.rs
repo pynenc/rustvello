@@ -1,10 +1,14 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_proto::identifiers::InvocationId;
+use rustvello_proto::identifiers::TaskId;
+use rustvello_proto::status::{InvocationStatus, ALL_STATUSES};
+
+use crate::orchestrator::places;
+use crate::schema;
 
 /// Shared SQLite database connection wrapper with schema initialization.
 ///
@@ -221,6 +225,45 @@ impl Database {
         ))
     }
 
+    /// `work` on the connection, on a thread that may block.
+    pub(crate) async fn read<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Connection) -> RustvelloResult<T> + Send + 'static,
+    ) -> RustvelloResult<T> {
+        let db = Arc::clone(self);
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            work(&conn)
+        })
+        .await
+    }
+
+    /// `work` in one transaction that has the write lock from its start.
+    pub(crate) async fn write<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Transaction<'_>) -> RustvelloResult<T> + Send + 'static,
+    ) -> RustvelloResult<T> {
+        let db = Arc::clone(self);
+        blocking(move || {
+            let conn = db.conn.lock().map_err(lock_err)?;
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let done = work(&tx)?;
+            tx.commit().map_err(sql_err)?;
+            Ok(done)
+        })
+        .await
+    }
+
+    /// Whether the file answers: one read of its own list of tables.
+    pub(crate) async fn ping(self: &Arc<Self>) -> RustvelloResult<()> {
+        self.read(|conn| {
+            conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+                .map_err(sql_err)
+        })
+        .await
+    }
+
     fn initialize_schema(&self, options: &SqliteOptions) -> RustvelloResult<()> {
         let conn = self
             .conn
@@ -242,8 +285,52 @@ impl Database {
         )
         .map_err(|e| RustvelloError::state_backend(format!("PRAGMA synchronous failed: {}", e)))?;
 
-        conn.execute_batch(
-            "
+        let made_by = |conn: &Connection| -> RustvelloResult<i32> {
+            let version = conn.pragma_query_value(None, "user_version", |row| row.get(0));
+            version.map_err(sql_err)
+        };
+        if made_by(&conn)? == SCHEMA {
+            return Ok(());
+        }
+        // One transaction: processes that open a new file together wait for one flush
+        // of another one, and nobody ever sees half of the tables.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+            .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {e}")))?;
+        if made_by(&tx)? != SCHEMA {
+            create_schema(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)
+                .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)
+    }
+}
+
+/// Says in the file (`user_version`) which tables it has, so that opening it again
+/// writes nothing. It changes with every change of these source files.
+const SCHEMA: i32 = fingerprint(&[
+    include_str!("db.rs"),
+    include_str!("schema.rs"),
+    crate::state_backend::JOIN_SCHEMA,
+]);
+
+/// FNV-1a, never 0: that is what a new file says.
+const fn fingerprint(texts: &[&str]) -> i32 {
+    let (mut hash, mut text) = (0x811c_9dc5_u32, 0);
+    while text < texts.len() {
+        let (bytes, mut at) = (texts[text].as_bytes(), 0);
+        while at < bytes.len() {
+            hash = (hash ^ bytes[at] as u32).wrapping_mul(0x0100_0193);
+            at += 1;
+        }
+        text += 1;
+    }
+    (hash | 1).cast_signed()
+}
+
+/// Every table of this version, also in a file of an older one.
+fn create_schema(conn: &Connection) -> RustvelloResult<()> {
+    conn.execute_batch(
+        "
             -- Broker queue
             CREATE TABLE IF NOT EXISTS broker_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -253,12 +340,6 @@ impl Database {
                 priority REAL NOT NULL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
-            CREATE INDEX IF NOT EXISTS idx_broker_queue_created
-                ON broker_queue(created_at);
-            CREATE INDEX IF NOT EXISTS idx_broker_queue_route
-                ON broker_queue(queue_name, priority DESC, id ASC);
-            CREATE INDEX IF NOT EXISTS idx_broker_queue_task
-                ON broker_queue(queue_name, task_id, priority DESC, id ASC);
             CREATE INDEX IF NOT EXISTS idx_broker_queue_invocation
                 ON broker_queue(invocation_id);
 
@@ -289,18 +370,6 @@ impl Database {
                 traceparent TEXT,
                 tracestate TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_invocations_task
-                ON invocations(task_id);
-            CREATE INDEX IF NOT EXISTS idx_invocations_call
-                ON invocations(call_id);
-            CREATE INDEX IF NOT EXISTS idx_invocations_status
-                ON invocations(status);
-            CREATE INDEX IF NOT EXISTS idx_invocations_workflow
-                ON invocations(workflow_id);
-            CREATE INDEX IF NOT EXISTS idx_invocations_workflow_page
-                ON invocations(workflow_id, invocation_id);
-            CREATE INDEX IF NOT EXISTS idx_invocations_parent
-                ON invocations(parent_invocation_id);
 
             -- Calls (arguments)
             CREATE TABLE IF NOT EXISTS submission_publications (
@@ -356,8 +425,8 @@ impl Database {
                 waited_on_id TEXT NOT NULL,
                 PRIMARY KEY (waiter_id, waited_on_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_waiting_for_waited_on
-                ON waiting_for(waited_on_id);
+            CREATE INDEX IF NOT EXISTS idx_waiting_for_waiters
+                ON waiting_for(waited_on_id, waiter_id);
 
             -- Concurrency control: per-argument-pair index
             CREATE TABLE IF NOT EXISTS cc_arg_pairs (
@@ -367,8 +436,6 @@ impl Database {
                 arg_value TEXT NOT NULL,
                 PRIMARY KEY (invocation_id, arg_key, arg_value)
             );
-            CREATE INDEX IF NOT EXISTS idx_cc_arg_lookup
-                ON cc_arg_pairs(task_id, arg_key, arg_value);
 
             -- Runs parked by their concurrency limit (on_concurrency_limit = wait)
             CREATE TABLE IF NOT EXISTS parked_invocations (
@@ -379,8 +446,8 @@ impl Database {
                 parked_at_us INTEGER NOT NULL,
                 record_json TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_parked_order
-                ON parked_invocations(task_id, cc_key, parked_at_us, seq);
+            CREATE INDEX IF NOT EXISTS idx_parked_line
+                ON parked_invocations(task_id, cc_key, parked_at_us, invocation_id);
 
             -- Payload store: manifests, chunks and holders of large values.
             -- used_at is microseconds since the epoch.
@@ -465,8 +532,6 @@ impl Database {
                 condition_id TEXT NOT NULL,
                 context_json TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_trg_vc_condition
-                ON trg_valid_conditions(condition_id);
 
             -- Source task → condition mapping (for fast lookup)
             CREATE TABLE IF NOT EXISTS trg_source_task_conditions (
@@ -493,20 +558,16 @@ impl Database {
                 event_code TEXT NOT NULL,
                 event_timestamp TEXT NOT NULL,
                 emitted_by_invocation_id TEXT,
-                event_json TEXT NOT NULL
+                event_json TEXT NOT NULL,
+                matched INTEGER,
+                triggered INTEGER
             );
-            CREATE INDEX IF NOT EXISTS idx_trg_events_code_time
-                ON trg_events(event_code, event_timestamp DESC);
-            CREATE INDEX IF NOT EXISTS idx_trg_events_emitter
-                ON trg_events(emitted_by_invocation_id, event_timestamp DESC);
             CREATE TABLE IF NOT EXISTS trg_trigger_runs (
                 trigger_run_id TEXT PRIMARY KEY,
                 claimed_at TEXT NOT NULL,
                 triggered_invocation_id TEXT,
                 run_json TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_trg_runs_claimed
-                ON trg_trigger_runs(claimed_at DESC);
             CREATE INDEX IF NOT EXISTS idx_trg_runs_triggered_invocation
                 ON trg_trigger_runs(triggered_invocation_id);
             CREATE TABLE IF NOT EXISTS trg_trigger_run_events (
@@ -529,12 +590,9 @@ impl Database {
                 workflow_id TEXT PRIMARY KEY,
                 workflow_type TEXT NOT NULL,
                 parent_workflow_id TEXT,
-                depth INTEGER NOT NULL DEFAULT 0
+                depth INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_workflow_runs_type
-                ON workflow_runs(workflow_type);
-            CREATE INDEX IF NOT EXISTS idx_workflow_runs_page
-                ON workflow_runs(workflow_type, workflow_id);
 
             -- Workflow key-value data store
             CREATE TABLE IF NOT EXISTS workflow_data (
@@ -550,15 +608,6 @@ impl Database {
                 info_json TEXT NOT NULL
             );
 
-            -- Workflow sub-invocation tracking
-            CREATE TABLE IF NOT EXISTS workflow_sub_invocations (
-                workflow_id TEXT NOT NULL,
-                sub_invocation_id TEXT NOT NULL,
-                PRIMARY KEY (workflow_id, sub_invocation_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_wf_sub_inv_workflow
-                ON workflow_sub_invocations(workflow_id);
-
             -- Runner execution contexts
             CREATE TABLE IF NOT EXISTS runner_contexts (
                 runner_id TEXT PRIMARY KEY,
@@ -572,8 +621,6 @@ impl Database {
                 parent_runner_id TEXT,
                 parent_runner_cls TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_runner_contexts_parent
-                ON runner_contexts(parent_runner_id);
 
             -- Auto-purge schedule (finished invocations by time)
             CREATE TABLE IF NOT EXISTS auto_purge_schedule (
@@ -582,54 +629,51 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_auto_purge_schedule_at
                 ON auto_purge_schedule(scheduled_at);
-            -- Purge lookups: runner references and sub-invocation links
+            -- Purge lookups: whether any entry names a runner. `idx_history_attempts`
+            -- begins with the runner too, but has only the entries of its attempts:
+            -- both are needed.
             CREATE INDEX IF NOT EXISTS idx_history_runner
                 ON history(runner_id);
-            CREATE INDEX IF NOT EXISTS idx_wf_sub_inv_sub
-                ON workflow_sub_invocations(sub_invocation_id);
 
             -- Index for time-range queries on history (COALESCE for history_timestamp fallback)
             CREATE INDEX IF NOT EXISTS idx_history_timestamp
                 ON history(COALESCE(history_timestamp, timestamp));
             ",
-        )
-        .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
+    )
+    .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
 
-        // Migration: add event_code column for existing databases that lack it.
-        // ALTER TABLE … ADD COLUMN is a no-op if the column already exists in
-        // SQLite (returns error which we ignore).
-        let _ = conn.execute_batch("ALTER TABLE trg_conditions ADD COLUMN event_code TEXT");
-        let _ = conn.execute_batch(
-            "ALTER TABLE runner_contexts ADD COLUMN runner_language TEXT NOT NULL DEFAULT 'rust'",
-        );
-        let _ = conn.execute_batch(
-            "ALTER TABLE runner_contexts ADD COLUMN executor_kind TEXT NOT NULL DEFAULT 'tokio'",
-        );
-        // Migration: retain task-aware routing for databases created before the
-        // queue stored the task ID. Legacy rows remain global and can still be
-        // matched through the invocations table.
-        let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN task_id TEXT");
-        let _ = conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_broker_queue_task ON broker_queue(task_id, id)",
-        );
-        let _ = conn.execute_batch("ALTER TABLE invocations ADD COLUMN traceparent TEXT");
-        let _ = conn.execute_batch("ALTER TABLE invocations ADD COLUMN tracestate TEXT");
-        // Additive: existing invocation/workflow data is never reset.
-        let _ = conn.execute_batch("ALTER TABLE invocations ADD COLUMN workflow_parent_id TEXT");
-        // Trigger outbox: runs claimed since 0.6.0 record the invocation they
-        // will publish; pre-0.6 rows keep NULL and are never re-published.
-        let _ = conn
-            .execute_batch("ALTER TABLE trg_trigger_runs ADD COLUMN planned_invocation_id TEXT");
-        let _ = conn.execute_batch(
-            "ALTER TABLE trg_triggers ADD COLUMN skip_if_running INTEGER NOT NULL DEFAULT 0",
-        );
-        // Consumed conditions stay for a while, so that a report repeated after a
-        // crash changes nothing (NULL: not consumed yet).
-        let _ =
-            conn.execute_batch("ALTER TABLE trg_valid_conditions ADD COLUMN consumed_at INTEGER");
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_trg_vc_open
-                 ON trg_valid_conditions(valid_condition_id) WHERE consumed_at IS NULL;
+    // Migration: add event_code column for existing databases that lack it.
+    // ALTER TABLE … ADD COLUMN is a no-op if the column already exists in
+    // SQLite (returns error which we ignore).
+    let _ = conn.execute_batch("ALTER TABLE trg_conditions ADD COLUMN event_code TEXT");
+    let _ = conn.execute_batch(
+        "ALTER TABLE runner_contexts ADD COLUMN runner_language TEXT NOT NULL DEFAULT 'rust'",
+    );
+    let _ = conn.execute_batch(
+        "ALTER TABLE runner_contexts ADD COLUMN executor_kind TEXT NOT NULL DEFAULT 'tokio'",
+    );
+    // Migration: retain task-aware routing for databases created before the
+    // queue stored the task ID. Legacy rows remain global and can still be
+    // matched through the invocations table.
+    let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN task_id TEXT");
+    let _ = conn.execute_batch("ALTER TABLE invocations ADD COLUMN traceparent TEXT");
+    let _ = conn.execute_batch("ALTER TABLE invocations ADD COLUMN tracestate TEXT");
+    // Additive: existing invocation/workflow data is never reset.
+    let _ = conn.execute_batch("ALTER TABLE invocations ADD COLUMN workflow_parent_id TEXT");
+    // Trigger outbox: runs claimed since 0.6.0 record the invocation they
+    // will publish; pre-0.6 rows keep NULL and are never re-published.
+    let _ =
+        conn.execute_batch("ALTER TABLE trg_trigger_runs ADD COLUMN planned_invocation_id TEXT");
+    let _ = conn.execute_batch(
+        "ALTER TABLE trg_triggers ADD COLUMN skip_if_running INTEGER NOT NULL DEFAULT 0",
+    );
+    // Consumed conditions stay for a while, so that a report repeated after a
+    // crash changes nothing (NULL: not consumed yet).
+    let _ = conn.execute_batch("ALTER TABLE trg_valid_conditions ADD COLUMN consumed_at INTEGER");
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_trg_vc_pending
+                 ON trg_valid_conditions(condition_id, valid_condition_id)
+                 WHERE consumed_at IS NULL;
              CREATE INDEX IF NOT EXISTS idx_trg_vc_consumed
                  ON trg_valid_conditions(consumed_at) WHERE consumed_at IS NOT NULL;
              -- What a status change has to report to the triggers, noted before it.
@@ -641,24 +685,22 @@ impl Database {
              );
              CREATE INDEX IF NOT EXISTS idx_trg_report_notes_at
                  ON trg_report_notes(noted_at, note_id);",
-        )
+    )
+    .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
+    // Rate limits: a queue entry in the line of a key (NULL: none).
+    let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_key TEXT");
+    let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_queue TEXT");
+    let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_since INTEGER");
+    conn.execute_batch(RATE_SCHEMA)
         .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
-        // Rate limits: a queue entry in the line of a key (NULL: none).
-        let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_key TEXT");
-        let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_queue TEXT");
-        let _ = conn.execute_batch("ALTER TABLE broker_queue ADD COLUMN rate_since INTEGER");
-        conn.execute_batch(RATE_SCHEMA)
-            .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_trg_runs_pending ON trg_trigger_runs(claimed_at)
-             WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL",
-        )
+    conn.execute_batch(crate::state_backend::JOIN_SCHEMA)
         .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
-        conn.execute_batch(crate::state_backend::JOIN_SCHEMA)
-            .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
-
-        Ok(())
+    for column in schema::COLUMNS {
+        let _ = conn.execute_batch(column);
     }
+    conn.execute_batch(schema::LATER)
+        .map_err(|e| RustvelloError::state_backend(format!("schema init failed: {}", e)))?;
+    places::name_all(conn)
 }
 
 pub(crate) fn lock_err(e: impl std::fmt::Display) -> RustvelloError {
@@ -670,8 +712,8 @@ pub(crate) fn sql_err(e: rusqlite::Error) -> RustvelloError {
 }
 
 /// Ids as one parameter for `json_each`.
-pub(crate) fn id_list(ids: &[InvocationId]) -> RustvelloResult<String> {
-    let ids: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+pub(crate) fn id_list<T: AsRef<str>>(ids: &[T]) -> RustvelloResult<String> {
+    let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
     serde_json::to_string(&ids).map_err(|error| RustvelloError::Serialization {
         message: error.to_string(),
     })
@@ -693,9 +735,46 @@ where
         })?
 }
 
-pub(crate) fn parse_status(s: &str) -> RustvelloResult<rustvello_proto::status::InvocationStatus> {
-    s.parse::<rustvello_proto::status::InvocationStatus>()
+pub(crate) fn parse_status(s: &str) -> RustvelloResult<InvocationStatus> {
+    s.parse::<InvocationStatus>()
         .map_err(RustvelloError::state_backend)
+}
+
+pub(crate) fn parse_task(s: &str) -> RustvelloResult<TaskId> {
+    s.parse::<TaskId>()
+        .map_err(|e| RustvelloError::state_backend(format!("invalid task_id in database: {e}")))
+}
+
+/// Statuses as the values of an `IN (..)`.
+pub(crate) fn status_list<'a>(statuses: impl IntoIterator<Item = &'a InvocationStatus>) -> String {
+    let quoted: Vec<String> = statuses
+        .into_iter()
+        .map(|status| format!("'{status}'"))
+        .collect();
+    quoted.join(", ")
+}
+
+/// The statuses of a run that has ended, as the values of an `IN (..)`.
+pub(crate) fn ended() -> String {
+    status_list(ALL_STATUSES.iter().filter(|status| status.is_terminal()))
+}
+
+/// The statuses of a run that a runner has, as the values of an `IN (..)`.
+pub(crate) fn held() -> String {
+    let nobody_has = |status: &InvocationStatus| {
+        status.is_terminal()
+            || status.is_available_for_run()
+            || *status == InvocationStatus::ConcurrencyControlled
+    };
+    status_list(ALL_STATUSES.iter().filter(|status| !nobody_has(status)))
+}
+
+/// The moment this long before now.
+pub(crate) fn ago(time: Duration) -> chrono::DateTime<chrono::Utc> {
+    chrono::Duration::from_std(time)
+        .ok()
+        .and_then(|time| chrono::Utc::now().checked_sub_signed(time))
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
 }
 
 pub(crate) fn parse_timestamp(s: &str) -> RustvelloResult<chrono::DateTime<chrono::Utc>> {

@@ -1,7 +1,5 @@
-//! Bounded query contracts shared by HTML and machine-readable monitoring.
+//! What an address asks of a list, for pages and for JSON.
 
-mod invocations;
 mod page;
 
-pub use invocations::load_invocation_rows;
-pub use page::{Page, PageRequest, TotalCount, DEFAULT_PAGE_SIZE, PAGE_SIZES};
+pub use page::{CursorRequest, PageRequest, DEFAULT_PAGE_SIZE, PAGE_SIZES};

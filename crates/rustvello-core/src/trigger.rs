@@ -5,6 +5,7 @@
 //! trigger firing).
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -15,14 +16,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::{get_invocation_context, get_or_create_runner_context};
 use crate::error::RustvelloResult;
+use crate::page::{EventCursor, EventFilter, Page, PageSize, TriggerRunCursor, TriggerRunFilter};
 use rustvello_proto::identifiers::InvocationId;
 use rustvello_proto::identifiers::RunnerId;
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::status::InvocationStatus;
 use rustvello_proto::trigger::{
-    ConditionContext, ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
-    TriggerDefinitionId, TriggerLogic, TriggerRunId, TriggerRunParticipant, TriggerRunQuery,
-    TriggerRunRecord, ValidCondition,
+    ConditionContext, ConditionId, EventRecord, TriggerCondition, TriggerDefinitionDTO,
+    TriggerDefinitionId, TriggerLogic, TriggerRunId, TriggerRunParticipant, TriggerRunRecord,
+    ValidCondition,
 };
 
 /// How late an evaluation may fire a cron slot. Covers the evaluation period
@@ -38,8 +40,12 @@ pub const REPORT_GRACE_SECONDS: i64 = 60;
 /// condition comes minutes later, or as soon as maintenance runs again.
 pub const CONSUMED_KEPT_SECONDS: i64 = 7 * 24 * 3600;
 
-/// Claimed runs looked at for conditions they already used.
-const CLAIMED_RUN_BATCH: usize = 1000;
+/// Valid ones of one condition that are claimed in one step.
+const VALID_CONDITIONS_PAGE: usize = 500;
+
+/// Pages of each condition in one evaluation. It ends also when events come faster than
+/// they are claimed, so that the claimed runs get published.
+const MAX_EVALUATION_ROUNDS: usize = 100;
 
 /// The slot of a cron schedule that is due at `now`, if any.
 ///
@@ -163,8 +169,25 @@ pub trait TriggerStore: Send + Sync {
     /// fire again, alone or together with a newer condition of an `And` trigger.
     async fn record_valid_condition(&self, vc: &ValidCondition) -> RustvelloResult<()>;
 
-    /// Get all pending valid conditions.
-    async fn get_valid_conditions(&self) -> RustvelloResult<Vec<ValidCondition>>;
+    /// One page of the conditions that have a pending valid one, by id, each once. The
+    /// last line is the cursor.
+    async fn satisfied_conditions(
+        &self,
+        after: Option<&ConditionId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ConditionId, ConditionId>>;
+
+    /// One page of the pending valid ones of one condition, by
+    /// [`ValidCondition::valid_condition_id`]. The last id is the cursor.
+    ///
+    /// Per condition: in one list of all, the old halves of an `And` trigger that never
+    /// fires would fill the first page for ever, and no trigger would fire again.
+    async fn valid_conditions(
+        &self,
+        condition: &ConditionId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ValidCondition, String>>;
 
     /// Consume valid conditions by their IDs (after processing). The store remembers
     /// the ids for [`CONSUMED_KEPT_SECONDS`] or longer, in the same atomic step.
@@ -239,8 +262,14 @@ pub trait TriggerStore: Send + Sync {
     /// Look up one persisted event by ID.
     async fn get_event(&self, event_id: &str) -> RustvelloResult<Option<EventRecord>>;
 
-    /// Query persisted events using the supplied filters.
-    async fn get_events(&self, query: &EventQuery) -> RustvelloResult<Vec<EventRecord>>;
+    /// One page of events, the newest first. Events of the same moment: the larger id
+    /// first.
+    async fn list_events(
+        &self,
+        filter: &EventFilter,
+        after: Option<&EventCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<EventRecord, EventCursor>>;
 
     /// Persist one claimed trigger run and its participants.
     async fn store_trigger_run(&self, run: &TriggerRunRecord) -> RustvelloResult<()>;
@@ -251,11 +280,20 @@ pub trait TriggerStore: Send + Sync {
         run_id: &TriggerRunId,
     ) -> RustvelloResult<Option<TriggerRunRecord>>;
 
-    /// Query persisted trigger runs using the supplied filters.
-    async fn get_trigger_runs(
+    /// One page of trigger runs, the last claimed first. Those of the same moment: the
+    /// larger id first.
+    async fn list_trigger_runs(
         &self,
-        query: &TriggerRunQuery,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>>;
+        filter: &TriggerRunFilter,
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>>;
+
+    /// Remove events and trigger runs from before `before`, at most `limit` in all, with
+    /// the claims of these runs. Returns how many; fewer than `limit`: no more are left.
+    ///
+    /// A run that is pending stays: its invocation has still to be submitted.
+    async fn forget_events(&self, before: DateTime<Utc>, limit: usize) -> RustvelloResult<usize>;
 
     // -- Trigger outbox --
 
@@ -303,27 +341,16 @@ pub trait TriggerStore: Send + Sync {
         Ok(claimed)
     }
 
-    /// Claimed runs whose planned invocation is not attached yet, oldest first.
+    /// One page of the trigger runs that are pending ([`TriggerRunRecord::is_pending`]),
+    /// the first claimed first. Runs of the same moment: the smaller id first.
     ///
-    /// This is the trigger outbox the atomic service drains. The default scans
-    /// [`Self::get_trigger_runs`]; stores with an index override it.
-    async fn get_pending_trigger_runs(
+    /// This is the trigger outbox the atomic service drains, so the cost does not depend
+    /// on how many runs there are.
+    async fn pending_trigger_runs(
         &self,
-        limit: usize,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        let mut runs: Vec<TriggerRunRecord> = self
-            .get_trigger_runs(&TriggerRunQuery {
-                limit: Some(usize::MAX),
-                ..TriggerRunQuery::default()
-            })
-            .await?
-            .into_iter()
-            .filter(TriggerRunRecord::is_pending)
-            .collect();
-        runs.sort_by_key(|left| left.claimed_at);
-        runs.truncate(limit);
-        Ok(runs)
-    }
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>>;
 
     /// Whether [`Self::claim_trigger_runs_with_records`] commits as one atomic write.
     fn atomic_trigger_claims(&self) -> bool {
@@ -333,11 +360,11 @@ pub trait TriggerStore: Send + Sync {
     /// Purge all trigger data.
     async fn purge(&self) -> RustvelloResult<()>;
 
-    /// Get all registered conditions regardless of type.
-    ///
-    /// Every backend **must** return the complete set of stored conditions
-    /// (Cron, Status, Event, Result, Exception, Composite).
-    async fn get_all_conditions(&self) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>>;
+    /// Whether the store answers: one read by key, for health probes.
+    async fn ping(&self) -> RustvelloResult<()> {
+        let nobody = ConditionId::from("health-check");
+        self.get_condition(&nobody).await.map(drop)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +379,9 @@ pub trait TriggerStore: Send + Sync {
 #[derive(Clone)]
 pub struct TriggerManager {
     store: Arc<dyn TriggerStore>,
+    /// Held while the record of an event is read, changed and written, so that two of its
+    /// runs that are submitted together are both in it. Some events share a lock.
+    event_locks: Arc<[tokio::sync::Mutex<()>; 16]>,
 }
 
 /// A claimed trigger execution ready for invocation creation.
@@ -362,6 +392,15 @@ pub struct TriggerExecution {
     pub arguments: serde_json::Value,
     /// Deterministic invocation id for this run; see [`trigger_run_invocation_id`].
     pub invocation_id: InvocationId,
+}
+
+/// Conditions that runs used already, each with the trigger of its run.
+type UsedConditions = HashSet<(TriggerDefinitionId, String)>;
+
+/// Whether the trigger fires with something pending for each of `satisfied`.
+fn can_fire(trigger: &TriggerDefinitionDTO, satisfied: &HashSet<ConditionId>) -> bool {
+    let has = |id: &ConditionId| satisfied.contains(id);
+    trigger.logic != TriggerLogic::And || trigger.condition_ids.iter().all(has)
 }
 
 /// Namespace for invocation ids derived from trigger run ids (UUID v5).
@@ -382,7 +421,10 @@ pub fn trigger_run_invocation_id(run_id: &TriggerRunId) -> InvocationId {
 
 impl TriggerManager {
     pub fn new(store: Arc<dyn TriggerStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            event_locks: Arc::default(),
+        }
     }
 
     /// Access the underlying store (for registration passthrough).
@@ -668,61 +710,140 @@ impl TriggerManager {
     /// A claimed run stays pending until [`Self::complete_trigger_run`]
     /// attaches its invocation; the orchestrator's trigger loop publishes
     /// every pending run, including runs left behind by a crashed process.
+    ///
+    /// Of each condition it looks at one page after the other, so a flood of one
+    /// event neither fills the memory nor holds up the other triggers. What is left
+    /// after many pages comes at the next turn.
     pub async fn evaluate_trigger_runs(&self) -> RustvelloResult<Vec<TriggerExecution>> {
-        let mut valid_conditions = self.store.get_valid_conditions().await?;
-        if valid_conditions.is_empty() {
-            return Ok(vec![]);
+        let mut executions = Vec::new();
+        let mut fired = HashSet::new();
+        let mut used = None;
+        for _ in 0..MAX_EVALUATION_ROUNDS {
+            let more = self
+                .evaluate_round(&mut fired, &mut used, &mut executions)
+                .await?;
+            if !more {
+                break;
+            }
         }
-        // `And` takes the first of each condition: every evaluator the same one.
-        valid_conditions.sort_by(|a, b| a.valid_condition_id.cmp(&b.valid_condition_id));
+        Ok(executions)
+    }
 
-        // Group valid conditions by condition_id
-        let mut by_condition: HashMap<ConditionId, Vec<&ValidCondition>> = HashMap::new();
-        for vc in &valid_conditions {
-            by_condition
-                .entry(vc.condition_id.clone())
-                .or_default()
-                .push(vc);
+    /// Of the conditions that wait for the other half of an `And` trigger, or for a
+    /// trigger at all, keep a page of each and consume the rest: one half that comes
+    /// often and another that never comes would fill the store.
+    ///
+    /// No run is lost: an `And` trigger that fires takes the first one of each half and
+    /// consumes all of them. It reads a page of each half that waits, so it belongs to
+    /// the maintenance and not to each evaluation.
+    pub async fn trim_waiting_conditions(&self) -> RustvelloResult<()> {
+        let satisfied = self.all_satisfied_conditions().await?;
+        for condition in &satisfied {
+            let triggers = self.store.get_triggers_for_condition(condition).await?;
+            if triggers.iter().any(|trigger| can_fire(trigger, &satisfied)) {
+                continue;
+            }
+            let size = PageSize::new(VALID_CONDITIONS_PAGE);
+            let page = self.store.valid_conditions(condition, None, size).await?;
+            if let Some(last) = page.next {
+                self.clear_valid_after(condition, last).await?;
+            }
         }
+        Ok(())
+    }
+
+    /// The conditions that have a pending valid one. There are no more of them than
+    /// the program defines, so all their ids fit into memory.
+    async fn all_satisfied_conditions(&self) -> RustvelloResult<HashSet<ConditionId>> {
+        let mut all = HashSet::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .store
+                .satisfied_conditions(after.as_ref(), PageSize::MAX)
+                .await?;
+            all.extend(page.items);
+            after = page.next;
+            if after.is_none() {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// One page of the pending valid ones of each condition. `fired` has the `And`
+    /// triggers of this evaluation: they fire once in it, however much is pending.
+    /// `used` is read by the first round that needs it: what a dead process left does
+    /// not change during an evaluation. Returns whether another round has something to do.
+    async fn evaluate_round(
+        &self,
+        fired: &mut HashSet<TriggerDefinitionId>,
+        used: &mut Option<UsedConditions>,
+        executions: &mut Vec<TriggerExecution>,
+    ) -> RustvelloResult<bool> {
+        let satisfied = self.all_satisfied_conditions().await?;
 
         // Find all trigger definitions affected by these conditions
         let mut trigger_map: HashMap<TriggerDefinitionId, TriggerDefinitionDTO> = HashMap::new();
-        for cond_id in by_condition.keys() {
+        let mut by_condition: HashMap<ConditionId, Page<ValidCondition, String>> = HashMap::new();
+        for cond_id in &satisfied {
             let triggers = self.store.get_triggers_for_condition(cond_id).await?;
+            // One half of an `And` trigger can wait for ever: do not read it each time.
+            // Without atomic claims it may be a used one, which has to go now.
+            let wanted = triggers.iter().any(|trigger| can_fire(trigger, &satisfied))
+                || !(triggers.is_empty() || self.store.atomic_trigger_claims());
+            if !wanted {
+                continue;
+            }
+            // In the order of the ids: `And` takes the first one, every evaluator the same.
+            let page = self
+                .store
+                .valid_conditions(cond_id, None, PageSize::new(VALID_CONDITIONS_PAGE))
+                .await?;
+            by_condition.insert(cond_id.clone(), page);
             for t in triggers {
                 trigger_map.entry(t.trigger_id.clone()).or_insert(t);
             }
         }
+        // Here every valid one is a run of its own, also those of the pages to come.
+        let each_fires: HashSet<&ConditionId> = trigger_map
+            .values()
+            .filter(|trigger| trigger.logic != TriggerLogic::And)
+            .flat_map(|trigger| &trigger.condition_ids)
+            .collect();
 
         let mut candidates: Vec<(TriggerRunRecord, TriggerExecution)> = Vec::new();
         let mut consumed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let used = if trigger_map
+        // Conditions whose later pages are consumed too, with the end of their first page.
+        let mut more_consumed: HashMap<ConditionId, String> = HashMap::new();
+        // `And` last: of the runs of a batch they are then the last ones claimed, where
+        // `used_by_claimed_runs` finds them.
+        let (of_all, of_any): (Vec<_>, Vec<_>) = trigger_map
             .values()
-            .any(|trigger| trigger.logic == TriggerLogic::And)
-        {
-            self.used_by_claimed_runs().await?
-        } else {
-            HashSet::new()
-        };
+            .partition(|trigger| trigger.logic == TriggerLogic::And);
+        if used.is_none() && !of_all.is_empty() {
+            *used = Some(self.used_by_claimed_runs().await?);
+        }
+        let used = used.as_ref();
 
-        for trigger in trigger_map.values() {
+        for trigger in of_any.into_iter().chain(of_all) {
             match trigger.logic {
                 TriggerLogic::And => {
                     // Used by a run of this trigger that was cut short: consume them.
                     let is_used = |vc: &ValidCondition| {
-                        used.contains(&(trigger.trigger_id.clone(), vc.valid_condition_id.clone()))
+                        let key = (trigger.trigger_id.clone(), vc.valid_condition_id.clone());
+                        used.is_some_and(|used| used.contains(&key))
                     };
                     let first_unused = |cid: &ConditionId| {
                         by_condition
                             .get(cid)
-                            .and_then(|vcs| vcs.iter().copied().find(|vc| !is_used(vc)))
+                            .and_then(|page| page.items.iter().find(|vc| !is_used(vc)))
                     };
                     consumed.extend(
                         trigger
                             .condition_ids
                             .iter()
                             .filter_map(|cid| by_condition.get(cid))
-                            .flatten()
+                            .flat_map(|page| &page.items)
                             .filter(|vc| is_used(vc))
                             .map(|vc| vc.valid_condition_id.clone()),
                     );
@@ -732,7 +853,7 @@ impl TriggerManager {
                         .iter()
                         .all(|cid| first_unused(cid).is_some());
 
-                    if all_satisfied {
+                    if all_satisfied && fired.insert(trigger.trigger_id.clone()) {
                         // Build a run ID from all valid condition IDs (deterministic)
                         let mut vc_ids: Vec<String> = trigger
                             .condition_ids
@@ -752,16 +873,20 @@ impl TriggerManager {
                             .iter()
                             .filter_map(|cid| first_unused(cid).cloned())
                             .collect();
-                        // Every valid condition of the participating conditions is consumed.
-                        let consumed_here: Vec<String> = trigger
-                            .condition_ids
-                            .iter()
-                            .filter_map(|cid| by_condition.get(cid))
-                            .flatten()
-                            .map(|vc| vc.valid_condition_id.clone())
-                            .collect();
                         candidates.push(Self::planned_run(run_id, trigger, &selected));
-                        consumed.extend(consumed_here);
+                        // Every valid condition of the participating conditions is consumed.
+                        for cid in &trigger.condition_ids {
+                            let Some(page) = by_condition.get(cid) else {
+                                continue;
+                            };
+                            consumed
+                                .extend(page.items.iter().map(|vc| vc.valid_condition_id.clone()));
+                            if let Some(last) = &page.next {
+                                if !each_fires.contains(cid) {
+                                    more_consumed.insert(cid.clone(), last.clone());
+                                }
+                            }
+                        }
                     }
                 }
                 logic => {
@@ -774,18 +899,15 @@ impl TriggerManager {
                     }
                     // Any condition is sufficient — one invocation per valid condition
                     for cid in &trigger.condition_ids {
-                        if let Some(vcs) = by_condition.get(cid) {
-                            for vc in vcs {
+                        if let Some(page) = by_condition.get(cid) {
+                            for vc in &page.items {
                                 let run_id = TriggerRunId::from(format!(
                                     "run_{}_{}",
                                     trigger.trigger_id.as_str(),
                                     vc.valid_condition_id
                                 ));
-                                candidates.push(Self::planned_run(
-                                    run_id,
-                                    trigger,
-                                    &[(*vc).clone()],
-                                ));
+                                let only = std::slice::from_ref(vc);
+                                candidates.push(Self::planned_run(run_id, trigger, only));
                                 consumed.insert(vc.valid_condition_id.clone());
                             }
                         }
@@ -794,12 +916,21 @@ impl TriggerManager {
             }
         }
 
+        let another_round = by_condition.values().any(|page| {
+            let is_consumed = |vc: &ValidCondition| consumed.contains(&vc.valid_condition_id);
+            page.next.is_some() && page.items.iter().any(is_consumed)
+        });
         let consumed: Vec<String> = consumed.into_iter().collect();
         if candidates.is_empty() {
             if !consumed.is_empty() {
                 self.store.clear_valid_conditions(&consumed).await?;
             }
-            return Ok(Vec::new());
+            return Ok(another_round);
+        }
+        // Before the claim: after a crash here the trigger still fires with its first
+        // page. After the claim, what is left over could fire it a second time.
+        for (condition, last) in &more_consumed {
+            self.clear_valid_after(condition, last.clone()).await?;
         }
         // One claim batch: every run is claimed and recorded before any
         // condition is consumed, so a crash cannot consume a condition that a
@@ -812,26 +943,60 @@ impl TriggerManager {
             .store
             .claim_trigger_runs_with_records(&records, &consumed)
             .await?;
-        Ok(candidates
-            .into_iter()
-            .zip(claimed)
-            .filter_map(|((_, execution), claimed)| claimed.then_some(execution))
-            .collect())
+        executions.extend(
+            candidates
+                .into_iter()
+                .zip(claimed)
+                .filter_map(|((_, execution), claimed)| claimed.then_some(execution)),
+        );
+        Ok(another_round)
+    }
+
+    /// Consume the pending valid ones of `condition` whose id is larger than `last`.
+    async fn clear_valid_after(
+        &self,
+        condition: &ConditionId,
+        last: String,
+    ) -> RustvelloResult<()> {
+        let mut after = Some(last);
+        while let Some(last) = after {
+            let page = self
+                .store
+                .valid_conditions(condition, Some(&last), PageSize::MAX)
+                .await?;
+            let ids: Vec<String> = page
+                .items
+                .into_iter()
+                .map(|valid| valid.valid_condition_id)
+                .collect();
+            if !ids.is_empty() {
+                self.store.clear_valid_conditions(&ids).await?;
+            }
+            after = page.next;
+        }
+        Ok(())
     }
 
     /// The conditions that each claimed run used, where a claim and the end of its
     /// conditions are separate writes. A process can die between the two, and a
     /// condition used once must not fire an `And` trigger again with a newer one.
-    async fn used_by_claimed_runs(
-        &self,
-    ) -> RustvelloResult<HashSet<(TriggerDefinitionId, String)>> {
+    async fn used_by_claimed_runs(&self) -> RustvelloResult<UsedConditions> {
         if self.store.atomic_trigger_claims() {
             return Ok(HashSet::new());
         }
-        Ok(self
-            .store
-            .get_pending_trigger_runs(CLAIMED_RUN_BATCH)
-            .await?
+        let mut runs = self.store.pending_trigger_runs(None, PageSize::MAX).await?;
+        if runs.next.is_some() {
+            // Many wait, for example for a task that no worker has: they are older. The
+            // dead process claimed last, and nobody claimed since: every evaluation
+            // begins here.
+            let all = TriggerRunFilter::default();
+            runs = self
+                .store
+                .list_trigger_runs(&all, None, PageSize::MAX)
+                .await?;
+        }
+        Ok(runs
+            .items
             .into_iter()
             .flat_map(|run| {
                 let trigger_id = run.trigger_id;
@@ -899,7 +1064,21 @@ impl TriggerManager {
         &self,
         limit: usize,
     ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        self.store.get_pending_trigger_runs(limit).await
+        let mut runs = Vec::new();
+        let mut after = None;
+        while runs.len() < limit {
+            let size = PageSize::new(limit - runs.len());
+            let page = self
+                .store
+                .pending_trigger_runs(after.as_ref(), size)
+                .await?;
+            runs.extend(page.items);
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        Ok(runs)
     }
 
     /// Record that a claimed trigger run published nothing (`reason`), for
@@ -934,6 +1113,10 @@ impl TriggerManager {
         self.store.store_trigger_run(&run).await?;
 
         for event_id in run.event_ids() {
+            let mut hasher = std::hash::DefaultHasher::new();
+            event_id.hash(&mut hasher);
+            let lock = hasher.finish() % self.event_locks.len() as u64;
+            let _alone = self.event_locks[lock as usize].lock().await;
             if let Some(mut event) = self.store.get_event(event_id).await? {
                 if !event.triggered_invocation_ids.contains(invocation_id) {
                     event.triggered_invocation_ids.push(invocation_id.clone());

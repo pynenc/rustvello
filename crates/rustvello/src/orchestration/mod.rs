@@ -8,13 +8,21 @@
 //! The orchestrator owns operation ordering across invocation control, state,
 //! broker, trigger, and payload ports. It does not execute user task code.
 
+mod at_once;
 mod backends;
+mod care;
 #[cfg(all(test, feature = "mem"))]
 mod claim_tests;
 mod control;
 mod dispatch;
+mod fetching;
+#[cfg(all(test, feature = "mem"))]
+mod fetching_tests;
 pub(crate) mod joins;
 mod maintenance;
+#[cfg(all(test, feature = "mem"))]
+mod maintenance_tests;
+mod outbox;
 mod parking;
 mod queueing;
 #[cfg(test)]
@@ -25,15 +33,22 @@ mod retrieval;
 mod routing;
 mod submission;
 mod suspension;
+mod taking;
+#[cfg(all(test, feature = "mem"))]
+pub(crate) mod test_store;
 mod triggers;
+mod turns;
 pub(crate) mod workflow_events;
 
 pub use control::CancelOutcome;
-pub(crate) use dispatch::{queue_names_for_retrieval, Candidate};
+pub(crate) use dispatch::{queue_names_for_retrieval, served_queues, Candidate, Look};
 pub use joins::{EARLIER_RUN_FAILED, JOIN_ERROR_KEY};
+pub(crate) use retention::PurgePass;
 pub use routing::RouteCallResult;
+pub(crate) use taking::Claim;
+pub(crate) use turns::{atomic_service_round, Service};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,10 +56,10 @@ use rustvello_core::broker::Broker;
 use rustvello_core::error::{RustvelloResult, TaskError};
 use rustvello_core::history_note::HistoryNote;
 use rustvello_core::observability::{EventEmitter, NoopEmitter};
-use rustvello_core::orchestrator::{require_not_started, InvocationControlBackend};
+use rustvello_core::orchestrator::InvocationControlBackend;
+use rustvello_core::page::{Order, PageSize, MAX_BATCH_IDS};
 use rustvello_core::payload::PayloadManager;
 use rustvello_core::publication::{PublicationChange, PublicationRoute, RuntimePublication};
-use rustvello_core::rate::RatedClaim;
 use rustvello_core::state_backend::StateBackend;
 use rustvello_core::trigger::{ReportNote, TriggerManager};
 use rustvello_proto::call::CallDTO;
@@ -55,6 +70,7 @@ use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 use rustvello_proto::trigger::{ConditionContext, ExceptionContext, ResultContext, StatusContext};
 
+use crate::runner::failure_log::FailureLog;
 use crate::task_catalog::TaskCatalog;
 
 /// Concrete owner of cross-backend invocation use cases.
@@ -67,7 +83,15 @@ pub struct Orchestrator {
     backends: backends::RuntimeBackends,
     stored_runner_cache: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     waited_look: Arc<dispatch::WaitedLook>,
+    fetcher: Arc<fetching::Fetcher>,
     rate_upkeep: Arc<rate::Upkeep>,
+    parked_look: Arc<std::sync::Mutex<parking::ParkedLook>>,
+    /// Open joins that the last sweep left as they are: see `joins.rs`.
+    joins_left: Arc<std::sync::atomic::AtomicUsize>,
+    outbox: Arc<outbox::Outbox>,
+    at_once: Arc<at_once::AtOnce>,
+    care: Arc<care::Care>,
+    turn_failures: Arc<FailureLog>,
     auto_purge_delay_secs: u64,
     event_emitter: Arc<dyn EventEmitter>,
     /// Whether `event_emitter` was set, so that an event is worth a read.
@@ -189,7 +213,7 @@ impl Orchestrator {
                 return Ok(None);
             }
             return Err(rustvello_core::error::RustvelloError::Configuration {
-                message: "this backend needs its own queue: the queue, the status and the results change in one transaction, so they must be in the same database. Remove the separate broker. RabbitMQ works with the MongoDB and memory backends only".into(),
+                message: "this backend needs its own queue: the queue, the status and the results change in one transaction, so they must be in the same database. Remove the separate broker. RabbitMQ works with the MongoDB, Celler and memory backends only".into(),
             });
         }
         Ok(Some(publication))
@@ -219,19 +243,32 @@ impl Orchestrator {
         trigger_manager: Option<TriggerManager>,
         auto_purge_hours: f64,
     ) -> Self {
+        let backends = backends::RuntimeBackends::new(
+            orchestrator,
+            state_backend,
+            broker,
+            payloads,
+            trigger_manager,
+        );
+        Self::over(backends, auto_purge_hours)
+    }
+
+    fn over(backends: backends::RuntimeBackends, auto_purge_hours: f64) -> Self {
+        let room = backends.invocation_control.room_for_upkeep();
         Self {
-            backends: backends::RuntimeBackends::new(
-                orchestrator,
-                state_backend,
-                broker,
-                payloads,
-                trigger_manager,
-            ),
+            backends,
             stored_runner_cache: Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashSet::new()),
             ),
             waited_look: Arc::default(),
+            fetcher: Arc::default(),
             rate_upkeep: Arc::default(),
+            parked_look: Arc::default(),
+            joins_left: Arc::default(),
+            outbox: Arc::default(),
+            at_once: Arc::new(at_once::AtOnce::new(room)),
+            care: Arc::default(),
+            turn_failures: Arc::new(FailureLog::new("asking the store for a turn")),
             auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
             event_emitter: Arc::new(NoopEmitter),
             is_observed: false,
@@ -247,24 +284,14 @@ impl Orchestrator {
         payloads: Option<Arc<PayloadManager>>,
         auto_purge_hours: f64,
     ) -> Self {
-        Self {
-            backends: backends::RuntimeBackends::for_runner(
-                invocation_control,
-                state_backend,
-                broker,
-                trigger_manager,
-                payloads,
-            ),
-            stored_runner_cache: Arc::new(
-                tokio::sync::Mutex::new(std::collections::HashSet::new()),
-            ),
-            waited_look: Arc::default(),
-            rate_upkeep: Arc::default(),
-            auto_purge_delay_secs: hours_to_purge_secs(auto_purge_hours),
-            event_emitter: Arc::new(NoopEmitter),
-            is_observed: false,
-            workflow_emitter: Arc::new(NoopEmitter),
-        }
+        let backends = backends::RuntimeBackends::for_runner(
+            invocation_control,
+            state_backend,
+            broker,
+            trigger_manager,
+            payloads,
+        );
+        Self::over(backends, auto_purge_hours)
     }
 
     pub(crate) fn broker(&self) -> Arc<dyn Broker> {
@@ -364,6 +391,18 @@ impl Orchestrator {
             .invocation_control
             .get_invocation_statuses(invocation_ids)
             .await
+    }
+
+    /// The status of each run that exists, read in blocks.
+    pub(crate) async fn statuses_of(
+        &self,
+        runs: &[InvocationId],
+    ) -> RustvelloResult<HashMap<InvocationId, InvocationStatus>> {
+        let mut statuses = HashMap::with_capacity(runs.len());
+        for block in runs.chunks(MAX_BATCH_IDS) {
+            statuses.extend(self.get_invocation_statuses(block).await?);
+        }
+        Ok(statuses)
     }
 
     /// Release the run's concurrency place and wake the oldest parked run
@@ -526,7 +565,7 @@ impl Orchestrator {
         if status.is_terminal() {
             self.backends
                 .invocation_control
-                .release_waiters(invocation_id)
+                .clear_waiters(invocation_id)
                 .await?;
             if self.auto_purge_delay_secs > 0 {
                 self.backends
@@ -548,94 +587,6 @@ impl Orchestrator {
             self.report_workflow_finished(invocation_id, status).await;
         }
         Ok(record)
-    }
-
-    /// Take an admitted invocation for a worker: set `Pending`, if asked only
-    /// while no worker has started it. The error is `InvalidStatusTransition`,
-    /// as for any lost race.
-    ///
-    /// The answer is `Waiting` when its rate limit does not let it start yet. The
-    /// worker then has nothing to do or to release: the run stands in the line and
-    /// keeps its concurrency place.
-    pub(crate) async fn take(
-        &self,
-        candidate: &Candidate,
-        runner_id: &RunnerId,
-    ) -> RustvelloResult<RatedClaim> {
-        let claim = match candidate.rate.as_deref() {
-            Some(rate) => self.start_rated(candidate, runner_id, rate).await,
-            None => self
-                .set_pending(candidate, runner_id)
-                .await
-                .map(|record| RatedClaim::started(record, None)),
-        };
-        if claim.as_ref().err().is_none_or(queueing::is_final_refusal) {
-            let id = &candidate.invocation_id;
-            rustvello_core::failpoints::boundary("take.pending", id.as_str()).await?;
-            self.settle(id, candidate.entry).await;
-        }
-        let claim = claim?;
-        if matches!(claim, RatedClaim::Started { .. }) {
-            self.confirm_place(candidate, runner_id).await?;
-        }
-        Ok(claim)
-    }
-
-    /// [`Self::take`] for a task without a rate limit.
-    async fn set_pending(
-        &self,
-        candidate: &Candidate,
-        runner_id: &RunnerId,
-    ) -> RustvelloResult<InvocationStatusRecord> {
-        let id = &candidate.invocation_id;
-        let status = InvocationStatus::Pending;
-        if !candidate.not_started && candidate.entry.is_none() {
-            return self.set_invocation_status(id, status, runner_id).await;
-        }
-        let (task_id, arguments) = if self.backends.trigger_manager.is_some() {
-            self.get_trigger_context(id).await
-        } else {
-            (TaskId::new("_", "_"), BTreeMap::new())
-        };
-        let control = &self.backends.invocation_control;
-        if let Some(publication) = self.publication()? {
-            let claimed = match candidate.entry {
-                Some(entry) => publication.claim_delivered(id, runner_id, entry).await?,
-                None => publication.claim_not_started(id, runner_id).await?,
-            };
-            if let Some(record) = claimed {
-                self.report_published_status(id, runner_id, status, &task_id, arguments)
-                    .await?;
-                return Ok(record);
-            }
-            // Not in one transaction: check, then write.
-            if candidate.not_started {
-                require_not_started(id, control.get_invocation_status(id).await?.status)?;
-            }
-            return self
-                .set_invocation_status_with_context(id, status, runner_id, &task_id, arguments)
-                .await;
-        }
-        if !candidate.not_started {
-            return self
-                .set_invocation_status_with_context(id, status, runner_id, &task_id, arguments)
-                .await;
-        }
-        let record = control.claim_not_started(id, runner_id).await?;
-        self.record_status_change(id, &record, runner_id, &task_id, arguments, None)
-            .await?;
-        if candidate.skips_queue {
-            self.forget_queue_entry(id).await;
-        }
-        Ok(record)
-    }
-
-    /// Drop the queue entry of an invocation just taken without it. A failure
-    /// costs at most an early retry, so the invocation still runs.
-    async fn forget_queue_entry(&self, invocation_id: &InvocationId) {
-        if let Err(error) = self.backends.broker.forget_invocation(invocation_id).await {
-            tracing::warn!(%invocation_id, %error, "queue entry not removed");
-        }
     }
 
     /// History and trigger notification of a status that was just written.
@@ -819,7 +770,7 @@ impl Orchestrator {
     /// Store a successful result and transition to Success with explicit context.
     ///
     /// 1. Store result in state backend
-    /// 2. Set status to Success (includes release_waiters, auto_purge, history), and
+    /// 2. Set status to Success (includes clear_waiters, auto_purge, history), and
     ///    report the status and the result to the trigger system (if configured)
     pub async fn set_invocation_result_with_context(
         &self,
@@ -946,7 +897,7 @@ impl Orchestrator {
     /// Store an exception and transition to Failed with explicit context.
     ///
     /// 1. Store error in state backend
-    /// 2. Set status to Failed (includes release_waiters, auto_purge, history), and
+    /// 2. Set status to Failed (includes clear_waiters, auto_purge, history), and
     ///    report the status and the failure to the trigger system (if configured)
     pub async fn set_invocation_exception_with_context(
         &self,
@@ -1111,6 +1062,16 @@ impl Orchestrator {
             Err(_) => BTreeMap::new(),
         };
         (inv_dto.task_id, args)
+    }
+
+    /// Whether the history of a run has begun. Its first entry is `Registered`.
+    async fn has_history(&self, invocation_id: &InvocationId) -> RustvelloResult<bool> {
+        let first = self
+            .backends
+            .state_backend
+            .list_history(invocation_id, None, PageSize::new(1), Order::OldestFirst)
+            .await?;
+        Ok(!first.items.is_empty())
     }
 
     /// Report a status that was written without a note. A process that dies before

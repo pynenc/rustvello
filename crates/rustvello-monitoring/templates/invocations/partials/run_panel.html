@@ -89,7 +89,7 @@
     </section>
     {% if !run.family.is_empty() %}
     <section class="rl-sec">
-      <h3>Family{% if run.more_family > 0 %} <span class="q n">{{ run.more_family }} more on the full page</span>{% endif %}</h3>
+      <h3>Family{% if !run.more_family.is_empty() %} <span class="q n">{{ run.more_family }} more on the full page</span>{% endif %}</h3>
       <ul class="rl-family">
         {% for member in run.family %}
         <li class="d{{ member.depth }}{% if member.this %} this{% endif %}">

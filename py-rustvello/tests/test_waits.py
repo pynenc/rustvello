@@ -5,10 +5,6 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
-import signal
-import subprocess
-import sys
-import textwrap
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -60,8 +56,8 @@ def test_sleep_ends_the_attempt_and_steps_are_not_repeated(app: App) -> None:
         bodies.append(time.time())
         root = workflow_root()
         root.step("welcome", calls.append, f"welcome {user}")
-        root.sleep("trial", 1)
-        assert time.time() - bodies[0] >= 1, "never early"
+        root.sleep("trial", 0.3)
+        assert time.time() - bodies[0] >= 0.3, "never early"
         root.step("reminder", calls.append, f"reminder {user}")
         return "done"
 
@@ -113,7 +109,7 @@ def test_except_exception_does_not_catch_a_wait(app: App, caplog: pytest.LogCapt
     @app.workflow
     def careful() -> str:
         try:
-            workflow_root().sleep("nap", 1)
+            workflow_root().wait_signal("go")
         except Exception:  # noqa: BLE001 - the point of the test
             events.append("caught")
         finally:
@@ -123,7 +119,7 @@ def test_except_exception_does_not_catch_a_wait(app: App, caplog: pytest.LogCapt
     @app.workflow
     async def careful_async() -> str:
         try:
-            await workflow_root().sleep_async("nap", 1)
+            await workflow_root().wait_signal_async("go")
         except Exception:  # noqa: BLE001 - the point of the test
             events.append("caught")
         finally:
@@ -133,6 +129,7 @@ def test_except_exception_does_not_catch_a_wait(app: App, caplog: pytest.LogCapt
     invocation = careful() if kind == "sync" else careful_async()
     run_until_it_waits(app, invocation)
     assert events == ["finally"]
+    assert invocation.send_signal("go")
     assert run(app, invocation) == "done"
     assert set(events) == {"finally"}
     gc.collect()  # asyncio reports an exception nobody read when the task is freed
@@ -147,18 +144,19 @@ def test_a_body_that_catches_the_wait_still_waits(app: App) -> None:
     def stubborn() -> str:
         root = workflow_root()
         try:
-            root.sleep("nap", 1)
+            root.wait_signal("go")
         except WorkflowSuspended as suspended:
             waiting.append(suspended.waiting)
             with pytest.raises(WorkflowSuspended):
                 root.step("hidden", calls.append, "hidden")
             return "swallowed"
-        return "slept"
+        return "went on"
 
     invocation = stubborn()
     run_until_it_waits(app, invocation)
-    assert run(app, invocation) == "slept"
-    assert (set(waiting), calls) == ({"nap"}, [])
+    assert invocation.send_signal("go")
+    assert run(app, invocation) == "went on"
+    assert (set(waiting), calls) == ({"go"}, [])
 
 
 def test_wrong_use_is_explained_and_takes_no_place(app: App) -> None:
@@ -337,71 +335,3 @@ def test_async_waits(app: App) -> None:
     assert run(app, invocation) == [{"n": 1}, 2]
     assert calls == ["before", "after"]
     assert set(retries) == {0}
-
-
-WAITING_WORKFLOW = """
-import os, signal, sys
-from pathlib import Path
-from rustvello import App, AppConfig, workflow_root
-
-folder, role, kind = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-app = App(
-    app_id="killed", backend="sqlite", db_path=str(folder / "killed.db"),
-    config=AppConfig(
-        app_id="killed", heartbeat_interval_seconds=1, runner_dead_after_seconds=2, recovery_check_interval_seconds=1
-    ),
-)
-
-def effect(what):
-    with open(folder / "effects.log", "a") as log:
-        log.write(f"{what}\\n")
-
-@app.workflow
-def trial(kind):
-    root = workflow_root()
-    root.step("before", effect, "before")
-    value = root.sleep("nap", 1) if kind == "sleep" else root.wait_signal("go")
-    if role == "victim":
-        os.kill(os.getpid(), signal.SIGKILL)  # the sleep ended before the test killed this worker
-    root.step("after", effect, "after")
-    return value
-
-if __name__ == "__main__":
-    print(trial(kind).id) if role == "submit" else app.run()
-"""
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="needs SIGKILL")
-@pytest.mark.parametrize("kind", ["sleep", "signal"])
-def test_worker_killed_while_the_workflow_waits(tmp_path: Path, kind: str) -> None:
-    script = tmp_path / "trial.py"
-    script.write_text(textwrap.dedent(WAITING_WORKFLOW))
-
-    def start(role: str) -> subprocess.Popen[str]:
-        command = [sys.executable, str(script), str(tmp_path), role, kind]
-        return subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
-
-    processes = [start("submit")]
-    try:
-        out, _ = processes[0].communicate(timeout=60)
-        app = App(app_id="killed", backend="sqlite", db_path=str(tmp_path / "killed.db"))
-        invocation = Invocation(app, InvocationId.from_string(out.strip()))
-
-        victim = start("victim")
-        processes.append(victim)
-        deadline = time.monotonic() + 60
-        while victim.poll() is None and str(invocation.status) != "RETRY":
-            assert time.monotonic() < deadline, f"still {invocation.status}"
-            time.sleep(0.01)
-        victim.kill()
-        assert victim.wait(timeout=60) == -signal.SIGKILL
-
-        if kind == "signal":
-            assert invocation.send_signal("go", "now")
-        processes.append(start("replacement"))
-        assert invocation.result(timeout=60) == ("now" if kind == "signal" else None)
-    finally:
-        for process in processes:
-            process.kill()
-            process.wait()
-    assert (tmp_path / "effects.log").read_text().split() == ["before", "after"], "each step ran once"

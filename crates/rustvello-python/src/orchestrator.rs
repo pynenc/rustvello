@@ -39,6 +39,7 @@ impl_py_orchestrator!(PyMemOrchestrator);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::types::PyDict;
     use pyo3::Python;
     use rustvello_core::orchestrator::OrchestratorStatus;
     use rustvello_proto::call::{CallDTO, SerializedArguments};
@@ -85,41 +86,59 @@ mod tests {
     }
 
     #[test]
-    fn get_invocations_by_status() {
+    fn runs_come_in_pages() {
         Python::attach(|py| {
             let orch = PyMemOrchestrator::new();
             let inv1 = register_invocation(&orch, "mod", "func");
             let inv2 = register_invocation(&orch, "mod", "func");
+            let list = |statuses: Option<&str>, limit: usize, after: Option<&str>| {
+                let statuses = statuses.map(|status| vec![status.to_owned()]);
+                let (runs, next) = orch
+                    .list_runs(py, None, None, statuses, None, limit, after)
+                    .unwrap();
+                let id = |run: &Bound<'_, PyDict>| -> String {
+                    let id = run.get_item("invocation_id").unwrap().unwrap();
+                    id.extract().unwrap()
+                };
+                (runs.iter().map(id).collect::<Vec<_>>(), next)
+            };
 
             // Pending acquires_ownership → needs runner_id
             orch.set_invocation_status(py, &inv1, "PENDING", Some("runner-1"))
                 .unwrap();
+            assert_eq!(list(Some("PENDING"), 100, None), (vec![inv1.clone()], None));
+            assert_eq!(
+                list(Some("REGISTERED"), 100, None),
+                (vec![inv2.clone()], None)
+            );
 
-            let pending = orch
-                .get_invocations_by_status(py, "PENDING", None, None)
-                .unwrap();
-            assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0], inv1);
-
-            let registered = orch
-                .get_invocations_by_status(py, "REGISTERED", None, None)
-                .unwrap();
-            assert_eq!(registered.len(), 1);
-            assert_eq!(registered[0], inv2);
+            let (mut seen, next) = list(None, 1, None);
+            assert_eq!(seen.len(), 1);
+            let (rest, next) = list(None, 1, Some(&next.expect("there is one more")));
+            seen.extend(rest);
+            assert_eq!(next, None);
+            seen.sort();
+            let mut all = vec![inv1, inv2];
+            all.sort();
+            assert_eq!(seen, all);
         });
     }
 
     #[test]
-    fn waiting_for_and_release() {
+    fn waiting_for_and_clear() {
         Python::attach(|py| {
             let orch = PyMemOrchestrator::new();
             let inv1 = register_invocation(&orch, "mod", "f1");
             let inv2 = register_invocation(&orch, "mod", "f2");
 
             orch.set_waiting_for(py, &inv1, &inv2).unwrap();
+            let waiters = || orch.list_waiters(py, &inv2, 100, None).unwrap();
+            assert!(orch.has_waiters(py, &inv2).unwrap());
+            assert_eq!(waiters(), (vec![inv1], None));
 
-            let released = orch.release_waiters(py, &inv2).unwrap();
-            assert!(released.contains(&inv1));
+            orch.clear_waiters(py, &inv2).unwrap();
+            assert!(!orch.has_waiters(py, &inv2).unwrap());
+            assert_eq!(waiters(), (vec![], None));
         });
     }
 

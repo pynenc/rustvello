@@ -16,9 +16,7 @@ pub struct PyInvocationResult {
 impl PyInvocationResult {
     #[getter]
     fn invocation_id(&self) -> PyInvocationId {
-        PyInvocationId {
-            inner: self.invocation_id.clone(),
-        }
+        self.invocation_id.clone().into()
     }
 
     #[getter]

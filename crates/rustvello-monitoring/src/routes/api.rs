@@ -4,23 +4,38 @@
 //! Every route here returns JSON. Agents and scripts read these instead of the
 //! HTML pages; `/api/capabilities` lists them.
 
+use std::collections::HashMap;
+
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Json};
+use axum::response::{IntoResponse, Json, Response};
 use axum::Router;
-use rustvello_core::guarantees::{MONGODB, MONGODB_STANDALONE};
-use rustvello_proto::identifiers::TaskId;
-use rustvello_proto::status::InvocationStatus;
+use rustvello_core::error::RustvelloError;
+use rustvello_core::guarantees::{CELLER, CELLER_MEMORY, MONGODB, MONGODB_STANDALONE};
+use rustvello_core::page::{RunCursor, RunFilter, MAX_BATCH_IDS};
+use rustvello_proto::identifiers::{InvocationId, TaskId};
+use rustvello_proto::status::ALL_STATUSES;
 
 use crate::health::health_report;
-use crate::query::{DEFAULT_PAGE_SIZE, PAGE_SIZES};
+use crate::query::{CursorRequest, DEFAULT_PAGE_SIZE, PAGE_SIZES};
 use crate::routes::rate_limits::{self, load_waiting_tasks};
-use crate::routes::runners::collect_runner_rows;
+use crate::routes::runners::{answering, page_by_id, runner_rows, RunnersQuery};
+use crate::routes::store;
+use crate::runs::table::status_named;
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, AppResult};
 
-/// Largest `limit` accepted by `/api/invocations`.
-const MAX_API_LIMIT: usize = 500;
+/// Largest `limit` of a list. What belongs to its lines is then one more read.
+const MAX_API_LIMIT: usize = MAX_BATCH_IDS;
+
+pub(crate) fn json_error(status: StatusCode, error: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": error }))).into_response()
+}
+
+/// The store did not answer, or not with what was asked for.
+pub(crate) fn store_error(error: &RustvelloError) -> Response {
+    json_error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string())
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -31,11 +46,15 @@ pub fn router() -> Router<AppState> {
         .route("/queues", axum::routing::get(queues))
         .route("/rate-limits", axum::routing::get(rate_limits::api_list))
         .route("/rate-limits/key", axum::routing::get(rate_limits::api_key))
+        .route("/store/story", axum::routing::get(store::api_story))
         .route("/config", axum::routing::get(config))
 }
 
 async fn capabilities(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
+    // The names that `status` takes and that the answers have.
+    let statuses = ALL_STATUSES.iter().map(|status| format!("{status:?}"));
+    let statuses: Vec<String> = statuses.collect();
     Ok(axum::response::Json(serde_json::json!({
         "schema_version": 1,
         "app_id": app.app_id,
@@ -45,6 +64,7 @@ async fn capabilities(State(state): State<AppState>) -> AppResult<impl IntoRespo
             "default_page_size": DEFAULT_PAGE_SIZE,
             "page_sizes": PAGE_SIZES,
             "maximum_page_size": 200,
+            "next_page": "a JSON list has `next`: pass it as `after` for the page that follows; null on the last page. A page can have fewer lines than the limit, or none, and still a `next`: go on until it is null. No list takes an offset, except the ones of the rate limits",
         },
         "health": {
             "path": "/health",
@@ -54,31 +74,40 @@ async fn capabilities(State(state): State<AppState>) -> AppResult<impl IntoRespo
         },
         "json": {
             "runners": "/api/runners",
-            "invocations": "/api/invocations?status={status}&task_id={task_id}&limit={limit}&offset={offset}",
-            "invocation_statuses": ["Registered", "Pending", "Running", "Success", "Failed", "Retry", "Paused", "Scheduled", "ConcurrencyControlled"],
+            "runners_next_page": "/api/runners?limit={limit}&after={next}",
+            "invocations": "/api/invocations?status={status}&task_id={task_id}&limit={limit}&after={next}",
+            "invocation_statuses": statuses,
             "queues": "/api/queues",
             "rate_limits": "/api/rate-limits?task_id={task_id}&limit={limit}&offset={offset}",
             "rate_limit": "/api/rate-limits/key?task_id={task_id}&key={partition_key}",
+            "store_story": "/api/store/story?from={rfc3339}&to={rfc3339} (404 when the store keeps no diary)",
             "config": "/api/config",
+        },
+        "metrics": {
+            "path": "/metrics",
+            "format": "Prometheus text format 0.0.4",
+            "applications": "every application of this monitor, told apart by the label app_id",
         },
         "investigation": {
             "invocation": "/invocations/{invocation_id}/investigation",
             "invocation_record": "/invocations/{invocation_id}/api",
-            "invocation_history": "/invocations/{invocation_id}/history",
+            "invocation_history": "/invocations/{invocation_id}/history?limit={limit}",
+            "invocation_history_pages": "an object: history (states, oldest first, 200 of them, at most 1000 with `limit`) and next (the address of the page that follows, or null)",
+            "long_history": "`invocation` has the first 20 and the last 200 states of a longer history; history_gap_at is the place in `history` where the others are missing, or null",
             "waiting": "`invocation` and `invocation_record` have a `waiting` object while a workflow sleeps or waits for a signal, else null: kind (sleep or signal), name, until (RFC3339 or null), since; its status is Retry",
             "waits_for": "`invocation` and `invocation_record` have a `waits_for` object while a running task waits for its child runs, else null: runs (ids) and complete (false when it has more open child runs than were checked)",
             "rate_wait": "`invocation` and `invocation_record` have a `rate_wait` object while a run stands in the line of its rate limit, else null: limit, partition_key, since, due (null until it is among the next to start), runs_in_line, last_start; its status does not change",
             "cli": "rustvello investigate <invocation-id> --app-id <app-id> --db-path <sqlite-db> --format json",
         },
         "lists": {
-            "invocations": "/invocations?page={page}&limit={limit}",
-            "tasks": "/tasks?page={page}&limit={limit}",
-            "workflows": "/workflows?page={page}&limit={limit}",
-            "workflow_runs": "/workflows/{workflow_type}?page={page}&limit={limit}",
-            "runners": "/runners",
+            "invocations": "/invocations?limit={limit}&after={next}",
+            "tasks": "/tasks",
+            "workflows": "/workflows?limit={limit}&after={next}",
+            "workflow_runs": "/workflows/{workflow_type}?limit={limit}&after={next}",
+            "runners": "/runners?limit={limit}&after={next}",
             "rate_limits": "/rate-limits?task_id={task_id}&page={page}&limit={limit}",
-            "events": "/events?page={page}&limit={limit}",
-            "atomic_service": "/atomic-service?page={page}&limit={limit}",
+            "events": "/events?limit={limit}&after={next}",
+            "atomic_service": "/atomic-service?limit={limit}&after={next}",
         },
         "timeline": {
             "path": "/invocations/timeline",
@@ -111,16 +140,33 @@ async fn health(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     Ok((status, Json(report)))
 }
 
-/// Active runners with class, language, host, pid and heartbeat age.
-async fn runners(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+/// Active runners and the workers inside them by id, with class, language, host, pid
+/// and heartbeat age. `workers` counts the runners alone, on all pages.
+async fn runners(
+    State(state): State<AppState>,
+    Query(query): Query<RunnersQuery>,
+) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
-    let rows = collect_runner_rows(&app).await;
+    let request = page_by_id(query.after, query.limit, MAX_API_LIMIT);
+    let all = answering(&app, None);
+    let (page, workers) = tokio::try_join!(
+        app.orchestrator
+            .list_active_runners(&all, request.after.as_ref(), request.size),
+        app.orchestrator
+            .count_active_runners(app.config.runner_dead_after_seconds),
+    )
+    .map_err(|error| store_error(&error))?;
+    let next = page.next.map(|next| next.to_string());
+    let rows = runner_rows(&app, page.items).await;
     Ok(Json(serde_json::json!({
         "app_id": app.app_id,
         "dead_after_seconds": app.config.runner_dead_after_seconds,
         "heartbeat_interval_seconds": app.config.heartbeat_interval_seconds,
+        "workers": workers,
+        "limit": request.size.get(),
         "count": rows.len(),
         "runners": rows,
+        "next": next,
     })))
 }
 
@@ -131,100 +177,82 @@ pub struct InvocationsQuery {
     /// Canonical task id, for example `python::orders.process`.
     pub task_id: Option<String>,
     pub limit: Option<usize>,
-    pub offset: Option<usize>,
+    /// The `next` of the page before.
+    pub after: Option<String>,
 }
 
-/// Invocations by status as compact JSON records (newest first as the
-/// orchestrator stores them). Bounded by `limit` (default page size, at most
-/// `MAX_API_LIMIT`).
+/// Invocations as compact JSON records, the last one submitted first, at most
+/// `MAX_API_LIMIT` in one answer.
 async fn invocations(
     State(state): State<AppState>,
     Query(query): Query<InvocationsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
-    let statuses: Option<Vec<InvocationStatus>> = match query.status.as_deref() {
-        None | Some("") => None,
-        Some(raw) => match raw.parse::<InvocationStatus>() {
-            Ok(status) => Some(vec![status]),
-            Err(_) => {
-                return Ok((
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": format!("unknown status {raw:?}")})),
-                )
-                    .into_response())
-            }
-        },
-    };
-    let task_id =
-        match query.task_id.as_deref() {
-            None | Some("") => None,
-            Some(raw) => match raw.parse::<TaskId>() {
-                Ok(task_id) => Some(task_id),
-                Err(error) => return Ok((
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": format!("invalid task_id {raw:?}: {error}")})),
-                )
-                    .into_response()),
-            },
-        };
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_API_LIMIT);
-    let offset = query.offset.unwrap_or(0);
-    let ids = match app
-        .orchestrator
-        .get_invocation_ids_paginated(task_id.as_ref(), statuses.as_deref(), limit, offset)
-        .await
-    {
-        Ok(ids) => ids,
-        Err(error) => {
-            return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"error": error.to_string()})),
-            )
-                .into_response())
-        }
-    };
-    let mut records = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let status = app
-            .orchestrator
-            .get_invocation_status(id)
-            .await
-            .ok()
-            .map(|record| format!("{:?}", record.status));
-        let mut record = serde_json::json!({
-            "invocation_id": id.to_string(),
-            "status": status,
-            "investigation": format!("/invocations/{id}/investigation"),
-        });
-        if let Ok(inv) = app.state_backend.get_invocation(id).await {
-            record["task_id"] = serde_json::Value::String(inv.task_id.to_string());
-            record["created_at"] = serde_json::Value::String(inv.created_at.to_rfc3339());
-            record["updated_at"] = serde_json::Value::String(inv.updated_at.to_rfc3339());
-            record["parent_invocation_id"] = inv
-                .parent_invocation_id
-                .as_ref()
-                .map_or(serde_json::Value::Null, |p| {
-                    serde_json::Value::String(p.to_string())
-                });
-            if record["status"].is_null() {
-                record["status"] = serde_json::Value::String(format!("{:?}", inv.status));
-            }
-        }
-        records.push(record);
+    let bad = |error: String| json_error(StatusCode::BAD_REQUEST, &error);
+    let mut filter = RunFilter::default();
+    if let Some(raw) = query.status.as_deref().filter(|raw| !raw.is_empty()) {
+        let status = status_named(raw).ok_or_else(|| {
+            bad(format!(
+                "unknown status {raw:?}; /api/capabilities lists them"
+            ))
+        })?;
+        filter.statuses.push(status);
     }
+    if let Some(raw) = query.task_id.as_deref().filter(|raw| !raw.is_empty()) {
+        let task = raw
+            .parse::<TaskId>()
+            .map_err(|error| bad(format!("invalid task_id {raw:?}: {error}")))?;
+        filter.task = Some(task);
+    }
+    let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE).min(MAX_API_LIMIT);
+    let request = CursorRequest::<RunCursor>::parse(query.after.as_deref(), Some(limit))
+        .map_err(|error| bad(error.to_string()))?;
+    let page = app
+        .orchestrator
+        .list_runs(&filter, request.after.as_ref(), request.size)
+        .await
+        .map_err(|error| store_error(&error))?;
+    let ids: Vec<InvocationId> = page
+        .items
+        .iter()
+        .map(|run| run.invocation_id.clone())
+        .collect();
+    let stored = app
+        .state_backend
+        .get_invocations(&ids)
+        .await
+        .map_err(|error| store_error(&error))?;
+    let stored: HashMap<_, _> = stored
+        .into_iter()
+        .map(|run| (run.invocation_id.clone(), run))
+        .collect();
+    let records: Vec<serde_json::Value> = page
+        .items
+        .iter()
+        .map(|run| {
+            let id = &run.invocation_id;
+            let stored = stored.get(id);
+            let parent = stored.and_then(|stored| stored.parent_invocation_id.as_ref());
+            serde_json::json!({
+                "invocation_id": id.to_string(),
+                "status": format!("{:?}", run.status),
+                "investigation": format!("/invocations/{id}/investigation"),
+                "task_id": run.task_id.to_string(),
+                "created_at": run.submitted.to_rfc3339(),
+                "updated_at": stored.map(|stored| stored.updated_at.to_rfc3339()),
+                "parent_invocation_id": parent.map(ToString::to_string),
+            })
+        })
+        .collect();
     Ok(Json(serde_json::json!({
         "app_id": app.app_id,
         "status": query.status,
         "task_id": query.task_id,
-        "limit": limit,
-        "offset": offset,
+        "limit": request.size.get(),
         "count": records.len(),
         "invocations": records,
-    }))
-    .into_response())
+        "next": page.next.map(|next| next.to_string()),
+    })))
 }
 
 /// Queued invocations per declared broker queue, and those that stand in the line
@@ -233,24 +261,16 @@ async fn queues(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let mut depths = serde_json::Map::new();
     for queue in &app.config.broker_queues {
-        match app
-            .broker
-            .count_invocations_in_queues(std::slice::from_ref(queue), None)
-            .await
-        {
-            Ok(depth) => {
-                depths.insert(queue.clone(), serde_json::json!(depth));
-            }
-            Err(error) => {
-                return Ok((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({"error": error.to_string(), "queue": queue})),
-                )
-                    .into_response())
-            }
-        }
+        let names = std::slice::from_ref(queue);
+        let depth = app.broker.count_invocations_in_queues(names, None).await;
+        let depth = depth.map_err(|error| {
+            let answer = serde_json::json!({ "error": error.to_string(), "queue": queue });
+            (StatusCode::SERVICE_UNAVAILABLE, Json(answer)).into_response()
+        })?;
+        depths.insert(queue.clone(), serde_json::json!(depth));
     }
-    let total = app.broker.count_invocations(None).await.unwrap_or(0);
+    let total = app.broker.count_invocations(None).await;
+    let total = total.map_err(|error| store_error(&error))?;
     let rate_limited = load_waiting_tasks(&app).await;
     Ok(Json(serde_json::json!({
         "app_id": app.app_id,
@@ -282,13 +302,15 @@ async fn config(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
 }
 
 /// The row that holds for this app. MongoDB with transactions, but with the queue
-/// in another broker, promises no more than a standalone server.
+/// in another broker, promises no more than a standalone server. No row describes
+/// Celler with the queue elsewhere.
 fn effective_profile(
     declared: Option<&'static str>,
     atomic_publication: bool,
 ) -> Option<&'static str> {
     match declared {
         Some(MONGODB) if !atomic_publication => Some(MONGODB_STANDALONE),
+        Some(CELLER | CELLER_MEMORY) if !atomic_publication => None,
         other => other,
     }
 }
@@ -322,6 +344,12 @@ mod tests {
     fn advertised_page_sizes_match_public_contract() {
         assert_eq!(PAGE_SIZES, [25, 50, 100, 200]);
         assert!(PAGE_SIZES.contains(&DEFAULT_PAGE_SIZE));
+    }
+
+    #[test]
+    fn celler_with_another_broker_shows_no_row() {
+        assert_eq!(effective_profile(Some(CELLER), true), Some(CELLER));
+        assert_eq!(effective_profile(Some(CELLER), false), None);
     }
 
     #[test]

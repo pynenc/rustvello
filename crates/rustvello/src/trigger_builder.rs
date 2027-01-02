@@ -128,11 +128,10 @@ impl TriggerBuilder {
         self
     }
 
-    /// Skip a firing while the task's concurrency check refuses a new run
-    /// with the firing's arguments: nothing is published and the trigger run
-    /// is recorded as skipped. Meant for cron (and interval) triggers. A task
-    /// without a concurrency limit counts as limited to one pending or
-    /// running run.
+    /// Skip a firing while the last run is not over: it runs, or still waits in its
+    /// queue. Nothing is published, and the trigger run is recorded as skipped. Meant for
+    /// cron (and interval) triggers. A task with a concurrency limit may have as many open
+    /// runs as the limit allows.
     pub fn skip_if_running(mut self, skip: bool) -> Self {
         self.skip_if_running = skip;
         self

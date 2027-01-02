@@ -15,9 +15,10 @@
 //!    submitted and submits nothing. A join that fails stores its callback
 //!    and the steps after it as FAILED (never run, never queued) before
 //!    it is marked failed, so joins waiting on those steps complete too.
-//! 4. [`Orchestrator::sweep_joins`] (run with recovery) completes open joins
-//!    whose members are all final: a crash between a member's final status
-//!    and the join update, or a claim whose process died.
+//! 4. [`Orchestrator::sweep_joins`] (by the process that has the turn) completes open
+//!    joins whose members are all final: a crash between a member's final status
+//!    and the join update, or a claim whose process died. A join that stays open holds
+//!    up no later one: the next pass goes on behind those that this one left.
 //! 5. A step can be cancelled before it starts. The cancelled step is written to
 //!    the join while nobody has claimed it, so either the canceller or the
 //!    process that starts the step decides, never both. Then it is stored as
@@ -26,12 +27,12 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 
-use rustvello_core::broker::MAX_WAITED_IDS;
 use rustvello_core::context::get_or_create_runner_context;
 use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
 use rustvello_core::failpoints;
-use rustvello_core::join::status_before_start;
+use rustvello_core::join::{status_before_start, JoinProgress};
 use rustvello_core::publication::{PublicationRoute, SubmissionPublication};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::call::{CallDTO, SerializedArguments};
@@ -47,8 +48,11 @@ use super::{queue_note, Orchestrator};
 /// claim is retried outside the sweep; the sweep uses `runner_dead_after_seconds`.
 const JOIN_CLAIM_STALE_SECONDS: u64 = 60;
 
-/// Open joins examined per sweep; the rest wait for the next pass.
+/// Joins that the sweep gets with one read, besides those it goes past.
 const JOIN_SWEEP_BATCH: usize = 500;
+
+/// Joins that stay as they are after which a pass ends.
+const JOINS_LEFT_PER_PASS: usize = 2000;
 
 /// Key that marks an error description in the results of a `call` join
 /// (the literal is repeated in `member_error`).
@@ -56,6 +60,9 @@ pub const JOIN_ERROR_KEY: &str = "rustvello_error";
 
 /// Error type stored on a step that never ran because a run before it did not succeed.
 pub const EARLIER_RUN_FAILED: &str = "EarlierRunFailed";
+
+/// Error type of a run that ended and was removed before the join could start its step.
+const REMOVED: &str = "InvocationRemoved";
 
 /// Error type stored on a step that was cancelled before it started.
 const CANCELLED_BEFORE_START: &str = "CancelledBeforeStart";
@@ -70,23 +77,42 @@ impl Orchestrator {
     pub(crate) async fn register_join(&self, join: &JoinRecord) -> RustvelloResult<()> {
         self.backends.state_backend.create_join(join).await?;
         // Members that finished before the join existed never reported to it.
-        let mut latest = None;
-        for member in &join.members {
-            if self.member_is_final(member).await {
-                latest = self
-                    .backends
-                    .state_backend
-                    .record_join_member_final(&join.join_id, member)
-                    .await?;
+        let progress = match self.record_ended(&join.join_id, &join.members).await {
+            Ok(progress) => progress,
+            Err(error) => {
+                // The join is stored, so the caller has what it asked for.
+                tracing::warn!(join_id = %join.join_id, "members of a new join not checked; the maintenance sweep completes the join: {error}");
+                return Ok(());
             }
-        }
-        if let Some(record) = latest {
-            if record.state.is_open() && record.all_finished() {
-                self.complete_join(&record.join_id, JOIN_CLAIM_STALE_SECONDS)
-                    .await?;
-            }
+        };
+        if progress.is_some_and(JoinProgress::is_ready) {
+            self.complete_join(&join.join_id, JOIN_CLAIM_STALE_SECONDS)
+                .await?;
         }
         Ok(())
+    }
+
+    /// Report those of `members` that have ended to the join. `None`: none has.
+    async fn record_ended(
+        &self,
+        join_id: &JoinId,
+        members: &[InvocationId],
+    ) -> RustvelloResult<Option<JoinProgress>> {
+        let statuses = self.statuses_of(members).await?;
+        let mut progress = None;
+        for member in members {
+            if statuses
+                .get(member)
+                .is_some_and(InvocationStatus::is_terminal)
+            {
+                progress = self
+                    .backends
+                    .state_backend
+                    .record_join_member_final(join_id, member)
+                    .await?;
+            }
+        }
+        Ok(progress)
     }
 
     /// Record a member's final status in each join it belongs to.
@@ -113,15 +139,12 @@ impl Orchestrator {
             .get_member_joins(invocation_id)
             .await?;
         for join_id in joins {
-            let Some(join) = self
+            let progress = self
                 .backends
                 .state_backend
                 .record_join_member_final(&join_id, invocation_id)
-                .await?
-            else {
-                continue;
-            };
-            if join.state.is_open() && join.all_finished() {
+                .await?;
+            if progress.is_some_and(JoinProgress::is_ready) {
                 self.complete_join(&join_id, JOIN_CLAIM_STALE_SECONDS)
                     .await?;
             }
@@ -132,25 +155,48 @@ impl Orchestrator {
     /// Complete open joins whose members are all final. Returns how many
     /// joins this pass completed or failed.
     pub(crate) async fn sweep_joins(&self, app_config: &AppConfig) -> RustvelloResult<u32> {
-        let open = self
-            .backends
-            .state_backend
-            .get_open_joins(JOIN_SWEEP_BATCH)
-            .await?;
+        // Where the statuses are in another store than the joins, the store of the joins
+        // does not know which members ended: each open one is looked at.
+        let is_one_store = self.publication()?.is_some();
+        let joins = &self.backends.state_backend;
+        // The lists begin with the oldest join. Those that the last pass left are at the
+        // front; if one of them is gone since, a later one waits for the next way round.
+        let mut left = self.joins_left.load(Ordering::Relaxed);
+        let mut left_now = 0;
         let mut finished = 0;
-        for join_id in open {
-            match self
-                .sweep_one_join(&join_id, app_config.runner_dead_after_seconds)
-                .await
-            {
-                Ok(true) => finished += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(%join_id, "join sweep left the join for the next pass: {error}")
+        while left_now < JOINS_LEFT_PER_PASS {
+            let most = left + JOIN_SWEEP_BATCH;
+            let listed = if is_one_store {
+                joins.ready_joins(most).await?
+            } else {
+                joins.get_open_joins(most).await?
+            };
+            let fresh = listed.get(left..).unwrap_or_default();
+            let mut done = 0;
+            let stale_after = app_config.runner_dead_after_seconds;
+            let swept = self
+                .at_once
+                .each(fresh, |id| self.sweep_one_join(id, stale_after))
+                .await;
+            for (join_id, swept) in fresh.iter().zip(swept) {
+                match swept {
+                    Ok(true) => done += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%join_id, "join sweep left the join for the next pass: {error}")
+                    }
                 }
             }
+            finished += done;
+            left_now += fresh.len() - done;
+            let is_end = fresh.len() < JOIN_SWEEP_BATCH;
+            left = if is_end { 0 } else { most - done };
+            self.joins_left.store(left, Ordering::Relaxed);
+            if is_end {
+                break;
+            }
         }
-        Ok(finished)
+        Ok(u32::try_from(finished).unwrap_or(u32::MAX))
     }
 
     async fn sweep_one_join(
@@ -158,23 +204,21 @@ impl Orchestrator {
         join_id: &JoinId,
         stale_after_seconds: u64,
     ) -> RustvelloResult<bool> {
-        let Some(mut join) = self.backends.state_backend.get_join(join_id).await? else {
+        let Some(join) = self.backends.state_backend.get_join(join_id).await? else {
             return Ok(false);
         };
-        for member in join.members.clone() {
-            if join.finished.contains(&member) || !self.member_is_final(&member).await {
-                continue;
-            }
-            if let Some(updated) = self
-                .backends
-                .state_backend
-                .record_join_member_final(join_id, &member)
-                .await?
-            {
-                join = updated;
-            }
-        }
-        if !join.state.is_open() || !join.all_finished() {
+        let reported: HashSet<&InvocationId> = join.finished.iter().collect();
+        let missing: Vec<InvocationId> = join
+            .members
+            .iter()
+            .filter(|member| !reported.contains(member))
+            .cloned()
+            .collect();
+        let progress = self
+            .record_ended(join_id, &missing)
+            .await?
+            .unwrap_or_else(|| JoinProgress::from(&join));
+        if !progress.is_ready() {
             return Ok(false);
         }
         self.complete_join(join_id, stale_after_seconds).await
@@ -210,15 +254,12 @@ impl Orchestrator {
             return Ok(true);
         }
 
+        let statuses = self.statuses_of(&join.members).await?;
         let mut results = Vec::with_capacity(join.members.len());
         for member in &join.members {
-            let status = self
-                .backends
-                .invocation_control
-                .get_invocation_status(member)
-                .await?
-                .status;
-            if status == InvocationStatus::Success {
+            // `None`: it ended, and was removed since.
+            let status = statuses.get(member).copied();
+            if status == Some(InvocationStatus::Success) {
                 results.push(self.member_result(member).await?);
                 continue;
             }
@@ -231,7 +272,7 @@ impl Orchestrator {
                     .state_backend
                     .finish_join(join_id, JoinState::Failed, Some(member))
                     .await?;
-                tracing::info!(%join_id, %member, %status, "join failed: a member did not succeed");
+                tracing::info!(%join_id, %member, ?status, "join failed: a member did not succeed");
                 return Ok(true);
             }
             results.push(self.member_error(member, status).await);
@@ -279,14 +320,6 @@ impl Orchestrator {
         Ok(true)
     }
 
-    async fn member_is_final(&self, member: &InvocationId) -> bool {
-        self.backends
-            .invocation_control
-            .get_invocation_status(member)
-            .await
-            .is_ok_and(|record| record.status.is_terminal())
-    }
-
     /// A member's result, opened from the payload store when stored.
     async fn member_result(&self, member: &InvocationId) -> RustvelloResult<serde_json::Value> {
         let Some(payload) = self.backends.state_backend.get_result(member).await? else {
@@ -301,8 +334,16 @@ impl Orchestrator {
     async fn member_error(
         &self,
         member: &InvocationId,
-        status: InvocationStatus,
+        status: Option<InvocationStatus>,
     ) -> serde_json::Value {
+        let Some(status) = status else {
+            let error = TaskError {
+                error_type: REMOVED.to_owned(),
+                message: removed_text(member),
+                traceback: None,
+            };
+            return failed_run_value(member, InvocationStatus::Failed, Some(error));
+        };
         let stored = self
             .backends
             .state_backend
@@ -417,14 +458,7 @@ impl Orchestrator {
                 .store_workflow_run(workflow)
                 .await?;
         }
-        let registered = self
-            .backends
-            .state_backend
-            .get_history(invocation_id)
-            .await?
-            .iter()
-            .any(|h| h.status_record.status == InvocationStatus::Registered);
-        if !registered {
+        if !self.has_history(invocation_id).await? {
             let record = self
                 .backends
                 .invocation_control
@@ -447,7 +481,7 @@ impl Orchestrator {
         &self,
         join: &JoinRecord,
         member: &InvocationId,
-        status: InvocationStatus,
+        status: Option<InvocationStatus>,
     ) -> RustvelloResult<()> {
         let error = TaskError {
             error_type: EARLIER_RUN_FAILED.to_owned(),
@@ -465,7 +499,14 @@ impl Orchestrator {
         Ok(())
     }
 
-    async fn why_step_never_ran(&self, member: &InvocationId, status: InvocationStatus) -> String {
+    async fn why_step_never_ran(
+        &self,
+        member: &InvocationId,
+        status: Option<InvocationStatus>,
+    ) -> String {
+        let Some(status) = status else {
+            return format!("this step never ran: {}", removed_text(member));
+        };
         let state = &self.backends.state_backend;
         let error = state.get_error(member).await.ok().flatten();
         let task_id = state
@@ -632,7 +673,7 @@ impl Orchestrator {
     ) -> RustvelloResult<Option<JoinRecord>> {
         let state = &self.backends.state_backend;
         let key = JoinRecord::step_key(invocation_id);
-        match state.get_member_joins(&key).await?.first() {
+        match state.first_member_joins(&key, 1).await?.first() {
             Some(join_id) => self.current_link(join_id).await,
             None => Ok(None),
         }
@@ -658,19 +699,14 @@ impl Orchestrator {
                     runs.push(step.clone());
                     continue;
                 }
-                let open = join.members.iter().filter(|m| !join.finished.contains(m));
+                let finished: HashSet<&InvocationId> = join.finished.iter().collect();
+                let open = join.members.iter().filter(|m| !finished.contains(m));
                 members.extend(open.filter(|m| seen.insert((*m).clone())).cloned());
             }
-            let mut exist = HashSet::new();
-            for block in members.chunks(MAX_WAITED_IDS) {
-                let statuses = self
-                    .backends
-                    .invocation_control
-                    .get_invocation_statuses(block)
-                    .await?;
-                exist.extend(statuses.into_iter().map(|(id, _)| id));
-            }
-            (members, unstarted) = members.into_iter().partition(|id| exist.contains(id));
+            let statuses = self.statuses_of(&members).await?;
+            (members, unstarted) = members
+                .into_iter()
+                .partition(|id| statuses.contains_key(id));
             runs.append(&mut members);
         }
         Ok(runs)
@@ -683,20 +719,6 @@ impl Orchestrator {
         runner_id: &'a RunnerId,
     ) -> StatusFuture<'a> {
         Box::pin(self.set_invocation_status(invocation_id, status, runner_id))
-    }
-
-    /// Whether this invocation is a join step stored as never run (recovery
-    /// leaves it to the join sweep instead of queueing it).
-    pub(crate) async fn is_unrun_join_step(&self, invocation_id: &InvocationId) -> bool {
-        self.backends
-            .state_backend
-            .get_error(invocation_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|error| {
-                [EARLIER_RUN_FAILED, CANCELLED_BEFORE_START].contains(&error.error_type.as_str())
-            })
     }
 
     /// The join a line of steps has reached: its first that is not completed, else
@@ -714,6 +736,12 @@ impl Orchestrator {
             current = current.next_in_chain();
         }
     }
+}
+
+/// Whether a run with this error is a join step that never runs. Recovery leaves it to
+/// the join sweep instead of queueing it.
+pub(super) fn is_unrun_step(error: &TaskError) -> bool {
+    [EARLIER_RUN_FAILED, CANCELLED_BEFORE_START].contains(&error.error_type.as_str())
 }
 
 /// The invocation record of a join step, under its derived id.
@@ -737,6 +765,10 @@ fn callback_invocation(
             call.call_id.clone(),
         )
     }
+}
+
+fn removed_text(member: &InvocationId) -> String {
+    format!("run {member} was removed before the steps after it began, so nobody knows its result")
 }
 
 /// What a `call` step gets in the place of the result of a run that did not succeed.

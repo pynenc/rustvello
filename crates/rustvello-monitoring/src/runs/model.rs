@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use rustvello_core::history_note::HistoryNote;
 use rustvello_core::rate::RateWait;
 use rustvello_proto::config::DEFAULT_QUEUE;
-use rustvello_proto::invocation::InvocationHistory;
+use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
 use rustvello_proto::status::InvocationStatus;
 
 use super::range::TimeRange;
@@ -21,6 +21,25 @@ pub struct RunIdentity {
     pub parent: Option<String>,
     /// Id and task of the workflow it belongs to.
     pub workflow: Option<(String, String)>,
+}
+
+impl RunIdentity {
+    pub fn of(stored: &InvocationDTO) -> Self {
+        Self {
+            task_id: stored.task_id.to_string(),
+            call_id: stored.call_id.to_string(),
+            parent: stored
+                .parent_invocation_id
+                .as_ref()
+                .map(ToString::to_string),
+            workflow: stored.workflow.as_ref().map(|workflow| {
+                (
+                    workflow.workflow_id.to_string(),
+                    workflow.workflow_type.to_string(),
+                )
+            }),
+        }
+    }
 }
 
 /// Why a run does not run.
@@ -179,6 +198,10 @@ pub struct Run {
     pub identity: Arc<RunIdentity>,
     /// Oldest first, up to the end of the window.
     pub history: Vec<InvocationHistory>,
+    /// Index in `history` of the first state after those that were not read: a run can
+    /// have a million. 0: its beginning is missing. `attempts`, `recovered` and the sums
+    /// of times then say at least how much.
+    pub gap: Option<usize>,
     pub segments: Vec<Segment>,
     pub state: RunState,
     /// Since when it is in this state.
@@ -211,9 +234,11 @@ impl Run {
         self.sum(|activity| matches!(activity, Activity::Waits(_)))
     }
 
-    /// Seconds from the submission to the first start; `None` before it.
+    /// Seconds from the submission to the first start; `None` before it, and when the
+    /// first start was not read.
     pub fn waited_to_start(&self) -> Option<f64> {
-        self.history
+        let read = self.gap.unwrap_or(self.history.len());
+        self.history[..read]
             .iter()
             .find(|entry| entry.status_record.status == InvocationStatus::Running)
             .map(|entry| seconds_between(self.submitted, entry.status_record.timestamp))
@@ -319,9 +344,10 @@ pub struct RunWindow {
     pub runs: Vec<Run>,
     /// In the order of their names.
     pub workers: Vec<Worker>,
-    /// The history had too many entries: only what happened after this is counted.
+    /// The history had too many entries: the window is complete from here on, and there
+    /// is more before.
     pub cut_at: Option<DateTime<Utc>>,
-    /// Runs that wait or run now and were left out because there are too many.
+    /// At least so many runs that wait or run now were left out: there are too many.
     pub more_open: usize,
     /// Slot id to the index of its worker in `workers`.
     pub(crate) slot_worker: HashMap<String, usize>,
@@ -413,11 +439,13 @@ impl RunWindow {
     }
 }
 
-/// How many attempts began in a history (oldest first).
-pub fn attempts(history: &[InvocationHistory]) -> usize {
+/// How many attempts began in a history (oldest first), as far as it was read.
+pub fn attempts(history: &[InvocationHistory], gap: Option<usize>) -> usize {
     let mut goes_on = false;
     let mut attempts = 0;
-    for entry in history {
+    for (index, entry) in history.iter().enumerate() {
+        // The first start after the gap may only go on after a sleep.
+        goes_on |= gap == Some(index);
         match entry.status_record.status {
             InvocationStatus::Running => {
                 attempts += usize::from(!goes_on);
@@ -432,7 +460,9 @@ pub fn attempts(history: &[InvocationHistory]) -> usize {
             _ => {}
         }
     }
-    attempts
+    let started =
+        |entry: &InvocationHistory| entry.status_record.status == InvocationStatus::Running;
+    attempts.max(usize::from(history.iter().any(started)))
 }
 
 /// Whether an attempt begins with the segment at `index`: a body ran, and not to go
@@ -462,6 +492,8 @@ pub struct LifeContext<'a> {
     pub last_seen: &'a HashMap<String, DateTime<Utc>>,
     /// Silence after which a worker counts as dead, in seconds.
     pub dead_after: u64,
+    /// As [`Run::gap`].
+    pub gap: Option<usize>,
 }
 
 /// Turn a history (oldest first) into segments.
@@ -476,6 +508,10 @@ pub fn build_segments(history: &[InvocationHistory], context: &LifeContext<'_>) 
         .unwrap_or_else(|| DEFAULT_QUEUE.to_owned());
     let mut segments: Vec<Segment> = Vec::new();
     for (index, entry) in history.iter().enumerate() {
+        // Nobody read what came next: an empty place, no guess.
+        if context.gap == Some(index + 1) {
+            continue;
+        }
         let start = entry.status_record.timestamp;
         let next = history.get(index + 1);
         let end = next.map_or(context.now, |next| next.status_record.timestamp);

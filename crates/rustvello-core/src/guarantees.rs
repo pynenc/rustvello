@@ -15,6 +15,12 @@ pub const MONGODB: &str = "mongodb";
 /// describes a replica set whose queue is in another broker.
 pub const MONGODB_STANDALONE: &str = "mongodb-standalone";
 
+/// Profile of a Celler store in a folder, also behind a keeper (optional).
+pub const CELLER: &str = "celler";
+
+/// Profile of a Celler store that lives in memory only.
+pub const CELLER_MEMORY: &str = "celler-memory";
+
 /// How strongly a backend provides one property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,19 +120,15 @@ impl BackendGuarantees {
 use GuaranteeLevel::{BestEffort, Guaranteed, NotApplicable, NotSupported};
 
 const ORDERING_SUITE: &[&str] = &[
-    "crates/rustvello-test-suite/src/broker.rs::suite_broker_fifo_ordering",
-    "crates/rustvello-test-suite/src/broker.rs::suite_broker_named_queues_and_priorities",
+    "crates/rustvello-test-suite/src/broker.rs::test_fifo_ordering",
+    "crates/rustvello-test-suite/src/broker.rs::test_named_queues_and_priorities",
 ];
 const FALLBACK_TRIGGER_FAULTS: &[&str] = &[
-    "crates/rustvello/tests/trigger_fallback_faults.rs::fallback_trigger_publication_is_exactly_once_after_failure_at_every_boundary",
+    "crates/rustvello/tests/kills/trigger_fallback_faults.rs::fallback_trigger_publication_is_exactly_once_after_failure_at_every_boundary",
 ];
 const DELAYED_DELIVERY_SUITE: &[&str] = &[
-    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability",
-    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_invisible_until_due",
-    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_language_routing",
-    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_counts_exclude_delayed",
-    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_purge_removes_delayed",
-    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_due_entries_respect_priority",
+    "crates/rustvello-test-suite/src/broker.rs::test_delayed_delivery_invisible_until_due",
+    "crates/rustvello-test-suite/src/broker.rs::test_delayed_delivery_once_due",
 ];
 const UNGUARDED_STEPS_NOTE: &str =
     "the check that the attempt is still the current one and the save are two operations; no kill test yet";
@@ -135,7 +137,8 @@ const STEP_SUITE: &[&str] = &[
 ];
 const UNGUARDED_WAITS_NOTE: &str =
     "the wait or signal is written first and the state is read again after it, in place of one transaction; no kill test yet";
-const WAIT_SUITE: &[&str] = &["crates/rustvello/tests/waits.rs::a_signal_before_the_wait_is_kept"];
+const WAIT_SUITE: &[&str] =
+    &["crates/rustvello/tests/stores/waits.rs::a_signal_before_the_wait_is_kept"];
 const RATE_LIMIT_SUITE: &[&str] = &[
     "crates/rustvello-test-suite/src/rate.rs::test_no_period_exceeds_the_bound",
     "crates/rustvello-test-suite/src/rate.rs::test_twenty_claims_at_once",
@@ -187,67 +190,70 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 Guaranteed,
                 "the status and the queue change in one transaction; kill-tested at every boundary",
                 &[
-                    "crates/rustvello/tests/publication_crash_acceptance.rs::submission_kill_at_every_boundary_and_lost_ack_replay",
-                    "crates/rustvello/tests/publication_crash_acceptance.rs::retry_and_terminal_publication_survive_every_kill_boundary",
-                    "crates/rustvello/tests/wait_kill.rs::sqlite_waits_survive_kill_at_every_boundary",
+                    "crates/rustvello/tests/kills/publication_crash_acceptance.rs::submission_kill_at_every_boundary_and_lost_ack_replay",
+                    "crates/rustvello/tests/kills/publication_crash_acceptance.rs::retry_and_claim_publication_survive_every_kill_boundary",
+                    "crates/rustvello/tests/kills/publication_crash_acceptance.rs::terminal_payload_and_cleanup_survive_every_kill_boundary",
+                    "crates/rustvello/tests/kills/wait_kill.rs::sqlite_waits_survive_kill_at_every_boundary",
                 ],
             ),
             atomic_publication: g(
                 Guaranteed,
                 "one SQLite transaction per publication; kill-tested at every boundary",
                 &[
-                    "crates/rustvello/tests/publication_crash_acceptance.rs::submission_kill_at_every_boundary_and_lost_ack_replay",
-                    "crates/rustvello/tests/publication_crash_acceptance.rs::retry_and_terminal_publication_survive_every_kill_boundary",
+                    "crates/rustvello/tests/kills/publication_crash_acceptance.rs::submission_kill_at_every_boundary_and_lost_ack_replay",
+                    "crates/rustvello/tests/kills/publication_crash_acceptance.rs::retry_and_claim_publication_survive_every_kill_boundary",
+                    "crates/rustvello/tests/kills/publication_crash_acceptance.rs::terminal_payload_and_cleanup_survive_every_kill_boundary",
+                    "crates/rustvello-sqlite/src/publication_tests/boundaries.rs::nobody_sees_a_change_before_its_commit",
                 ],
             ),
             trigger_atomicity: g(
                 Guaranteed,
                 "claim, run record and condition clear in one transaction; publication idempotent by the run-derived invocation id",
                 &[
-                    "crates/rustvello/tests/trigger_crash_acceptance.rs::sqlite_trigger_firing_survives_kill_at_every_boundary",
-                    "crates/rustvello/tests/trigger_crash_acceptance.rs::sqlite_concurrent_trigger_recoverers_publish_once",
+                    "crates/rustvello/tests/kills/trigger_crash_acceptance.rs::sqlite_trigger_firing_survives_kill_at_every_boundary",
+                    "crates/rustvello/tests/kills/trigger_crash_acceptance.rs::sqlite_concurrent_trigger_recoverers_publish_once",
                 ],
             ),
             stale_owner_recovery: g(
                 Guaranteed,
                 "ownership-fenced recovery; a resumed stale worker cannot publish",
                 &[
-                    "crates/rustvello/tests/publication_crash_acceptance.rs::recovery_of_crashed_recovery_and_competing_recoverers_preserves_lineage",
-                    "crates/rustvello/tests/publication_crash_acceptance.rs::resumed_stale_worker_cannot_publish_after_replacement",
-                    "crates/rustvello/tests/stale_owner_concurrency.rs::duplicate_pending_claim_preserves_winner_slot",
+                    "crates/rustvello/tests/kills/publication_crash_acceptance.rs::recovery_of_crashed_recovery_and_competing_recoverers_preserves_lineage",
+                    "crates/rustvello/tests/kills/publication_crash_acceptance.rs::resumed_stale_worker_cannot_publish_after_replacement",
+                    "crates/rustvello/tests/kills/stale_owner_concurrency.rs::duplicate_pending_claim_preserves_winner_slot",
                 ],
             ),
             ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
             durability: g(
                 Guaranteed,
                 "file databases only (WAL); an in-memory database is not durable",
-                &["crates/rustvello/tests/publication_crash_acceptance.rs::terminal_payload_and_cleanup_survive_every_kill_boundary"],
+                &["crates/rustvello/tests/kills/publication_crash_acceptance.rs::terminal_payload_and_cleanup_survive_every_kill_boundary"],
             ),
             delayed_retry: g(
                 Guaranteed,
                 "queue row with its not-before time committed with RETRY in one transaction (local clock); kill-tested during the backoff",
                 &[
-                    "crates/rustvello/tests/durable_retry_kill.rs::sqlite_retry_survives_worker_kill_during_backoff_and_fires_once",
-                    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability",
+                    "crates/rustvello/tests/kills/durable_retry_kill.rs::sqlite_retry_survives_worker_kill_during_backoff_and_fires_once",
+                    "crates/rustvello-test-suite/src/broker.rs::test_delayed_delivery_once_due",
                 ],
             ),
             saved_steps: g(
                 Guaranteed,
                 "written in one statement, only while the attempt is the current one; kill-tested at every boundary",
-                &["crates/rustvello/tests/step_kill.rs::sqlite_saved_steps_survive_kill_at_every_boundary",
-                  "crates/rustvello/tests/saved_steps.rs::sqlite_replaced_attempt_cannot_save"],
+                &["crates/rustvello/tests/kills/step_kill.rs::sqlite_saved_steps_survive_kill_at_every_boundary",
+                  "crates/rustvello/tests/stores/saved_steps.rs::sqlite_replaced_attempt_cannot_save"],
             ),
             sleeps_and_signals: g(
                 Guaranteed,
                 "a wait commits its status and its wake-up in one transaction, a signal its value and the wake-up; kill-tested at every boundary",
-                &["crates/rustvello/tests/wait_kill.rs::sqlite_waits_survive_kill_at_every_boundary"],
+                &["crates/rustvello/tests/kills/wait_kill.rs::sqlite_waits_survive_kill_at_every_boundary"],
             ),
             rate_limits: g(
                 Guaranteed,
                 "the start is spent and the run taken in one transaction, on the clock of the machine; a crash wastes no start and never adds one; a run whose worker died starts again, and that start counts; kill-tested at every step and at random",
                 &[
-                    "crates/rustvello/tests/rate_limit_kill.rs::sqlite_rate_limit_holds_while_workers_are_killed_at_random",
-                    "crates/rustvello/tests/rate_limit_kill.rs::sqlite_rate_limit_holds_and_no_run_is_lost_at_every_step",
+                    "crates/rustvello/tests/kills/rate_limit_kill.rs::sqlite_rate_limit_holds_while_workers_are_killed_at_random",
+                    "crates/rustvello/tests/kills/rate_limit_kill.rs::sqlite_rate_limit_holds_and_no_run_is_lost_at_every_step",
                 ],
             ),
         },
@@ -258,7 +264,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 "the status and the queue change in one transaction; kill-tested at every boundary",
                 &[
                     "crates/rustvello-postgres/src/acceptance.rs::process_kills_at_every_publication_boundary",
-                    "crates/rustvello/tests/wait_kill.rs::postgres_waits_survive_kill_at_every_boundary",
+                    "crates/rustvello/tests/kills/wait_kill.rs::postgres_waits_survive_kill_at_every_boundary",
                 ],
             ),
             atomic_publication: g(
@@ -270,8 +276,8 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 Guaranteed,
                 "claim, run record and condition clear in one transaction; publication idempotent by the run-derived invocation id",
                 &[
-                    "crates/rustvello/tests/trigger_crash_acceptance.rs::postgres_trigger_firing_survives_kill_at_every_boundary",
-                    "crates/rustvello/tests/trigger_crash_acceptance.rs::postgres_concurrent_trigger_recoverers_publish_once",
+                    "crates/rustvello/tests/kills/trigger_crash_acceptance.rs::postgres_trigger_firing_survives_kill_at_every_boundary",
+                    "crates/rustvello/tests/kills/trigger_crash_acceptance.rs::postgres_concurrent_trigger_recoverers_publish_once",
                 ],
             ),
             stale_owner_recovery: g(
@@ -289,26 +295,26 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 Guaranteed,
                 "queue row reserved until the not-before time on the database clock, committed with RETRY; kill-tested during the backoff",
                 &[
-                    "crates/rustvello/tests/durable_retry_kill.rs::postgres_retry_survives_worker_kill_during_backoff_and_fires_once",
-                    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability",
+                    "crates/rustvello/tests/kills/durable_retry_kill.rs::postgres_retry_survives_worker_kill_during_backoff_and_fires_once",
+                    "crates/rustvello-test-suite/src/broker.rs::test_delayed_delivery_once_due",
                 ],
             ),
             saved_steps: g(
                 Guaranteed,
                 "written in one statement, only while the attempt is the current one; kill-tested at every boundary",
-                &["crates/rustvello/tests/step_kill.rs::postgres_saved_steps_survive_kill_at_every_boundary"],
+                &["crates/rustvello/tests/kills/step_kill.rs::postgres_saved_steps_survive_kill_at_every_boundary"],
             ),
             sleeps_and_signals: g(
                 Guaranteed,
                 "a wait commits its status and its wake-up in one transaction, a signal its value and the wake-up; kill-tested at every boundary",
-                &["crates/rustvello/tests/wait_kill.rs::postgres_waits_survive_kill_at_every_boundary"],
+                &["crates/rustvello/tests/kills/wait_kill.rs::postgres_waits_survive_kill_at_every_boundary"],
             ),
             rate_limits: g(
                 Guaranteed,
                 "the start is spent and the run taken in one transaction, on the database clock; a crash wastes no start and never adds one; a run whose worker died starts again, and that start counts; kill-tested at every step and at random",
                 &[
-                    "crates/rustvello/tests/rate_limit_kill.rs::postgres_rate_limit_holds_while_workers_are_killed_at_random",
-                    "crates/rustvello/tests/rate_limit_kill.rs::postgres_rate_limit_holds_and_no_run_is_lost_at_every_step",
+                    "crates/rustvello/tests/kills/rate_limit_kill.rs::postgres_rate_limit_holds_while_workers_are_killed_at_random",
+                    "crates/rustvello/tests/kills/rate_limit_kill.rs::postgres_rate_limit_holds_and_no_run_is_lost_at_every_step",
                 ],
             ),
         },
@@ -318,9 +324,9 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 Guaranteed,
                 "the status and the queue change in one script, and a run stays queued until a worker has it; kill-tested. What a crash of Redis itself forgets depends on its persistence",
                 &[
-                    "crates/rustvello/tests/lost_run_kill.rs::redis_loses_no_run_that_a_worker_got",
-                    "crates/rustvello/tests/wait_kill.rs::redis_waits_survive_kill_at_every_boundary",
-                    "crates/rustvello/tests/durable_retry_kill.rs::redis_retry_survives_worker_kill_during_backoff_and_fires_once",
+                    "crates/rustvello/tests/kills/lost_run_kill.rs::redis_loses_no_run_that_a_worker_got",
+                    "crates/rustvello/tests/kills/wait_kill.rs::redis_waits_survive_kill_at_every_boundary",
+                    "crates/rustvello/tests/kills/durable_retry_kill.rs::redis_retry_survives_worker_kill_during_backoff_and_fires_once",
                 ],
             ),
             atomic_publication: g(
@@ -338,18 +344,18 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
             ),
             delayed_retry: g(
                 Guaranteed,
-                "one script writes the status and the queue entry with its not-before time, on the clock of the worker; kill-tested; what a crash of Redis itself forgets depends on its persistence",
-                &["crates/rustvello/tests/durable_retry_kill.rs::redis_retry_survives_worker_kill_during_backoff_and_fires_once"],
+                "one script writes the status and the queue entry with its not-before time, on the clock of Redis; kill-tested; what a crash of Redis itself forgets depends on its persistence",
+                &["crates/rustvello/tests/kills/durable_retry_kill.rs::redis_retry_survives_worker_kill_during_backoff_and_fires_once"],
             ),
             saved_steps: g(
                 Guaranteed,
                 "one script checks that the attempt is still the current one and saves the step; kill-tested; what a crash of Redis itself forgets depends on its persistence",
-                &["crates/rustvello/tests/step_kill.rs::redis_saved_steps_survive_kill_at_every_boundary"],
+                &["crates/rustvello/tests/kills/step_kill.rs::redis_saved_steps_survive_kill_at_every_boundary"],
             ),
             sleeps_and_signals: g(
                 Guaranteed,
                 "one script writes the wait or the signal, the status and the queue; kill-tested; what a crash of Redis itself forgets depends on its persistence",
-                &["crates/rustvello/tests/wait_kill.rs::redis_waits_survive_kill_at_every_boundary"],
+                &["crates/rustvello/tests/kills/wait_kill.rs::redis_waits_survive_kill_at_every_boundary"],
             ),
             rate_limits: g(
                 BestEffort,
@@ -365,7 +371,7 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 &[
                     "crates/rustvello-mongo/src/acceptance/kills.rs::a_change_is_all_or_nothing_at_every_step",
                     "crates/rustvello-mongo/src/acceptance/kills.rs::a_kill_between_two_steps_of_a_claim_loses_nothing",
-                    "crates/rustvello/tests/wait_kill.rs::mongodb_waits_survive_kill_at_every_boundary",
+                    "crates/rustvello/tests/kills/wait_kill.rs::mongodb_waits_survive_kill_at_every_boundary",
                 ],
             ),
             atomic_publication: g(
@@ -380,8 +386,8 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 Guaranteed,
                 "claim, run record and condition clear in one transaction; publication idempotent by the run-derived invocation id; kill-tested at every boundary",
                 &[
-                    "crates/rustvello/tests/trigger_crash_acceptance.rs::mongodb_trigger_firing_survives_kill_at_every_boundary",
-                    "crates/rustvello/tests/trigger_crash_acceptance.rs::mongodb_concurrent_trigger_recoverers_publish_once",
+                    "crates/rustvello/tests/kills/trigger_crash_acceptance.rs::mongodb_trigger_firing_survives_kill_at_every_boundary",
+                    "crates/rustvello/tests/kills/trigger_crash_acceptance.rs::mongodb_concurrent_trigger_recoverers_publish_once",
                 ],
             ),
             stale_owner_recovery: g(
@@ -404,42 +410,42 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 Guaranteed,
                 "queue document with its not-before time committed with RETRY in one transaction; kill-tested during the backoff",
                 &[
-                    "crates/rustvello/tests/durable_retry_kill.rs::mongodb_retry_survives_worker_kill_during_backoff_and_fires_once",
-                    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability",
+                    "crates/rustvello/tests/kills/durable_retry_kill.rs::mongodb_retry_survives_worker_kill_during_backoff_and_fires_once",
+                    "crates/rustvello-test-suite/src/broker.rs::test_delayed_delivery_once_due",
                 ],
             ),
             saved_steps: g(
                 Guaranteed,
                 "written in one transaction, only while the attempt is the current one; kill-tested at every boundary",
                 &[
-                    "crates/rustvello/tests/step_kill.rs::mongodb_saved_steps_survive_kill_at_every_boundary",
-                    "crates/rustvello/tests/saved_steps.rs::mongodb_replaced_attempt_cannot_save",
+                    "crates/rustvello/tests/kills/step_kill.rs::mongodb_saved_steps_survive_kill_at_every_boundary",
+                    "crates/rustvello/tests/stores/saved_steps.rs::mongodb_replaced_attempt_cannot_save",
                 ],
             ),
             sleeps_and_signals: g(
                 Guaranteed,
                 "a wait commits its status and its wake-up in one transaction, a signal its value and the wake-up; kill-tested at every boundary",
                 &[
-                    "crates/rustvello/tests/wait_kill.rs::mongodb_waits_survive_kill_at_every_boundary",
+                    "crates/rustvello/tests/kills/wait_kill.rs::mongodb_waits_survive_kill_at_every_boundary",
                 ],
             ),
             rate_limits: g(
                 Guaranteed,
                 "the start is spent in one atomic update on the server clock, before the run is taken; a crash in between wastes that start and never adds one, and the next maintenance pass moves the line on; kill-tested at every step and at random",
                 &[
-                    "crates/rustvello/tests/rate_limit_kill.rs::mongodb_rate_limit_holds_while_workers_are_killed_at_random",
-                    "crates/rustvello/tests/rate_limit_kill.rs::mongodb_rate_limit_holds_and_no_run_is_lost_at_every_step",
+                    "crates/rustvello/tests/kills/rate_limit_kill.rs::mongodb_rate_limit_holds_while_workers_are_killed_at_random",
+                    "crates/rustvello/tests/kills/rate_limit_kill.rs::mongodb_rate_limit_holds_and_no_run_is_lost_at_every_step",
                 ],
             ),
         },
         mongo_without_transactions(
             MONGODB_STANDALONE,
-            &["crates/rustvello/tests/lost_run_kill.rs::mongodb_standalone_loses_no_run_at_any_point"],
+            &["crates/rustvello/tests/kills/lost_run_kill.rs::mongodb_standalone_loses_no_run_at_any_point"],
             "the start is spent in one atomic update on the server clock, before the run is taken; a crash in between wastes that start; no kill test yet",
         ),
         mongo_without_transactions(
             "mongodb3",
-            &["crates/rustvello/tests/lost_run_kill.rs::mongodb_36_loses_no_run_at_any_point"],
+            &["crates/rustvello/tests/kills/lost_run_kill.rs::mongodb_36_loses_no_run_at_any_point"],
             "as on a standalone server, but on the clock of the worker: clock differences between workers shift the limit; no kill test yet",
         ),
         BackendGuarantees {
@@ -448,8 +454,8 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 Guaranteed,
                 "with MongoDB for the statuses: a message is confirmed only when a worker has the run, a refused message is an error, and a run that did not reach its queue is queued by maintenance after a minute; kill-tested at every point",
                 &[
-                    "crates/rustvello/tests/lost_run_kill.rs::mongodb_with_rabbitmq_loses_no_run_at_any_point",
-                    "crates/rustvello/tests/lost_run_kill.rs::mongodb_36_with_rabbitmq_loses_no_run_at_any_point",
+                    "crates/rustvello/tests/kills/lost_run_kill.rs::mongodb_with_rabbitmq_loses_no_run_at_any_point",
+                    "crates/rustvello/tests/kills/lost_run_kill.rs::mongodb_36_with_rabbitmq_loses_no_run_at_any_point",
                     "crates/rustvello-rabbitmq/tests/suite.rs::a_delivery_that_is_not_settled_comes_back",
                 ],
             ),
@@ -496,18 +502,143 @@ pub fn guarantee_matrix() -> Vec<BackendGuarantees> {
                 "process-local: the delay is honoured and survives a runner restart in the same process, not a process exit",
                 &[
                     "crates/rustvello-mem/src/broker.rs::delayed_delivery_is_invisible_until_due_and_delivered_once",
-                    "crates/rustvello-test-suite/src/broker.rs::suite_broker_delayed_delivery_capability",
+                    "crates/rustvello-test-suite/src/broker.rs::test_delayed_delivery_once_due",
                 ],
             ),
             saved_steps: g(
                 BestEffort,
                 "process-local: steps survive a retry, not a process exit",
-                &["crates/rustvello/tests/saved_steps.rs::a_saved_step_is_not_run_again"],
+                &["crates/rustvello/tests/stores/saved_steps.rs::a_saved_step_is_not_run_again"],
             ),
             sleeps_and_signals: g(
                 BestEffort,
                 "process-local: a wait survives a runner restart in the same process, not a process exit",
                 WAIT_SUITE,
+            ),
+            rate_limits: g(
+                BestEffort,
+                "process-local: the limit holds within one process and is forgotten when it exits",
+                RATE_LIMIT_SUITE,
+            ),
+        },
+        BackendGuarantees {
+            backend: CELLER,
+            no_lost_run: g(
+                Guaranteed,
+                "the status and the queue change in one step, which is on the disk before it is answered, or in the memory of the machine while the disk does not answer (see durability); the store is stopped at every disk call, and a keeper and its workers are killed at random in the same run while submits go on",
+                &[
+                    "crates/rustvello-celler/tests/store/crash.rs::no_step_of_a_run_is_lost_or_half_done",
+                    "crates/rustvello-celler/tests/keepers/kill.rs::a_store_in_a_folder_keeps_what_it_answered_when_its_process_is_killed",
+                    "crates/rustvello-celler/tests/keepers/kill.rs::clients_see_nothing_of_a_keeper_that_is_killed_and_started_again",
+                    "crates/rustvello/tests/kills/rate_limit_kill.rs::celler_rate_limit_holds_and_no_run_is_lost_before_and_after_a_claim",
+                    "crates/rustvello/tests/celler_kill.rs::celler_no_run_is_lost_when_its_keeper_and_its_workers_are_killed",
+                ],
+            ),
+            atomic_publication: g(
+                Guaranteed,
+                "submission, claim, retry, recovery and completion are one step each, on the disk as a whole or not at all; stopped at every disk call",
+                &[
+                    "crates/rustvello-celler/tests/store/crash.rs::no_step_of_a_run_is_lost_or_half_done",
+                    "crates/rustvello-celler/tests/store/crash.rs::a_block_of_submits_is_there_whole_or_not_at_all",
+                ],
+            ),
+            trigger_atomicity: g(
+                Guaranteed,
+                "claim, run record and condition clear in one step; publication idempotent by the run-derived invocation id; stopped at every disk call",
+                &[
+                    "crates/rustvello-celler/tests/store/crash.rs::a_trigger_fires_once",
+                    "crates/rustvello/tests/kills/trigger_crash_acceptance.rs::celler_trigger_firing_survives_kill_between_any_two_changes",
+                    "crates/rustvello/tests/kills/trigger_crash_acceptance.rs::celler_concurrent_trigger_recoverers_publish_once",
+                ],
+            ),
+            stale_owner_recovery: g(
+                Guaranteed,
+                "delivery leases and ownership-fenced recovery; a late worker cannot publish: one stands still until others have its runs and then goes on, while the keeper and the other workers are killed at random",
+                &[
+                    "crates/rustvello-celler/tests/store/crash.rs::a_late_worker_changes_nothing_after_the_run_was_given_to_another",
+                    "crates/rustvello/tests/kills/step_kill.rs::celler_saved_steps_survive_kill_at_every_boundary",
+                    "crates/rustvello/tests/celler_kill.rs::celler_no_run_is_lost_when_its_keeper_and_its_workers_are_killed",
+                ],
+            ),
+            ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
+            durability: g(
+                Guaranteed,
+                "an answered change is synced to the one disk of the store; while that disk is slow or away it is in the memory of the machine only, which `saved_on` of the submitted run and the status say; when that disk is lost, everything is lost; shown with a simulated disk and with killed processes, not yet by cutting the power of a machine",
+                &[
+                    "crates/rustvello-celler/tests/store/saved_on.rs::a_submit_says_memory_while_the_disk_hangs",
+                    "crates/rustvello-celler/tests/store/crash.rs::a_payload_that_a_row_names_is_there",
+                    "crates/rustvello-celler/tests/keepers/kill.rs::a_store_in_a_folder_keeps_what_it_answered_when_its_process_is_killed",
+                ],
+            ),
+            delayed_retry: g(
+                Guaranteed,
+                "the queue entry with its not-before time and RETRY are one step, on the clock of the store; stopped at every disk call, and workers are killed during the backoff",
+                &[
+                    "crates/rustvello-celler/tests/store/crash.rs::a_delayed_retry_is_queued_once_and_for_its_time",
+                    "crates/rustvello/tests/kills/durable_retry_kill.rs::celler_retry_survives_worker_kill_during_backoff_and_fires_once",
+                ],
+            ),
+            saved_steps: g(
+                Guaranteed,
+                "one step checks that the attempt is still the current one and saves; workers are killed at every boundary",
+                &[
+                    "crates/rustvello-celler/tests/store/crash.rs::a_saved_step_of_a_workflow_is_there",
+                    "crates/rustvello/tests/kills/step_kill.rs::celler_saved_steps_survive_kill_at_every_boundary",
+                    "crates/rustvello/tests/stores/saved_steps.rs::celler_replaced_attempt_cannot_save",
+                ],
+            ),
+            sleeps_and_signals: g(
+                Guaranteed,
+                "a wait stores its status and its wake-up in one step, a signal its value and the wake-up; stopped at every disk call, and workers are killed between two steps",
+                &[
+                    "crates/rustvello-celler/tests/store/crash.rs::a_sleep_of_a_workflow_ends_once_and_not_before_its_time",
+                    "crates/rustvello-celler/tests/store/crash.rs::a_signal_is_stored_and_wakes_its_wait_or_neither",
+                    "crates/rustvello/tests/kills/wait_kill.rs::celler_waits_survive_kill_between_any_two_changes",
+                ],
+            ),
+            rate_limits: g(
+                Guaranteed,
+                "the start is spent and the run taken in one step, on the clock of the store; a crash wastes no start and never adds one; stopped at every disk call, and workers are killed at random",
+                &[
+                    "crates/rustvello-celler/tests/store/crash.rs::a_rate_limit_counts_every_start_and_loses_no_run",
+                    "crates/rustvello/tests/kills/rate_limit_kill.rs::celler_rate_limit_holds_while_workers_are_killed_at_random",
+                ],
+            ),
+        },
+        BackendGuarantees {
+            backend: CELLER_MEMORY,
+            no_lost_run: g(
+                NotApplicable,
+                "single process; nothing outlives it",
+                &[],
+            ),
+            atomic_publication: g(
+                BestEffort,
+                "submission, claim, retry, recovery and completion are one step each, within one process",
+                &[],
+            ),
+            trigger_atomicity: g(
+                BestEffort,
+                "claim, run record and condition clear in one step, within one process",
+                &[],
+            ),
+            stale_owner_recovery: g(NotApplicable, "single process; nothing outlives the runner", &[]),
+            ordering: g(Guaranteed, "priority, then FIFO, per queue", ORDERING_SUITE),
+            durability: g(NotSupported, "all state is lost when the process exits", &[]),
+            delayed_retry: g(
+                BestEffort,
+                "process-local: the delay is honoured and survives a runner restart in the same process, not a process exit",
+                DELAYED_DELIVERY_SUITE,
+            ),
+            saved_steps: g(
+                BestEffort,
+                "process-local: steps survive a retry, not a process exit",
+                STEP_SUITE,
+            ),
+            sleeps_and_signals: g(
+                BestEffort,
+                "process-local: a wait survives a runner restart in the same process, not a process exit",
+                &[],
             ),
             rate_limits: g(
                 BestEffort,
@@ -538,8 +669,8 @@ pub fn render_markdown() -> String {
         "What each backend promises when a process dies. The same data is served by\n\
          the monitoring API at `/api/capabilities` (`guarantees`). A backend may only\n\
          claim *guaranteed* when the listed tests prove it; those tests run in the\n\
-         release gate (`make test-fault`, `make test-fault-postgres`,\n\
-         `make test-fault-mongo`, `make test-fault-redis` and the backend suites in `release-gate.yml`), which\n\
+         release gate (`make test-rust`, `make test-fault-postgres`,\n\
+         `make test-fault-mongo`, `make test-fault-redis` and `make test-fault-rabbitmq`), which\n\
          also runs on pull requests that touch a backend, so a failing one blocks the\n\
          release.\n\n",
     );
@@ -551,7 +682,7 @@ pub fn render_markdown() -> String {
             out.push_str(&format!("| {} ", guarantee.level.label()));
         }
         // A broker stores no payloads; every other backend keeps them in
-        // chunks, so the default `max_payload_size` holds everywhere.
+        // chunks or files, so the default `max_payload_size` holds everywhere.
         let largest = if row.backend == "rabbitmq" {
             "n/a"
         } else {
@@ -592,9 +723,20 @@ pub fn render_markdown() -> String {
     );
     out.push_str(
         "\n*Largest payload* is the default `max_payload_size` (`PayloadConfig`): a\n\
-         larger value is refused before anything is written. Every backend keeps\n\
-         large values in 1 MiB chunks, so the limit is the same everywhere and can be\n\
-         raised; see [Large arguments and results](payloads.md).\n",
+         larger value is refused before anything is written. The databases keep\n\
+         large values in 1 MiB chunks and Celler keeps each in a file, so the limit is\n\
+         the same everywhere and can be raised; see\n\
+         [Large arguments and results](payloads.md).\n",
+    );
+    out.push_str(
+        "\n*Celler* is optional and new: it is not yet used in production. `celler` is a\n\
+         store in a folder, in the process of the app or of one keeper, and\n\
+         `celler-memory` one that lives in memory only. No row holds for a group of\n\
+         keepers. What is tested is a group of three on one machine, with a file as the\n\
+         referee: no run is lost when workers are killed at random, keepers one at a time,\n\
+         and in a storm where tens of workers and several keepers come, stop, freeze and die in\n\
+         steps (`celler_kill.rs`, `celler_kill/storm.rs`). Everything else about groups is best effort. See\n\
+         [Celler](celler.md).\n",
     );
     for row in &matrix {
         out.push_str(&format!("\n## {}\n\n", row.backend));

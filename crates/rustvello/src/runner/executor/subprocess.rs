@@ -449,25 +449,39 @@ mod tests {
 
     use super::*;
 
-    /// A tiny protocol-speaking worker written in Python; skips when python3 is absent.
+    /// Whether python3 is there. Without it these tests check nothing: that passes on the
+    /// machine of a developer, but not on a build server (which sets `CI`).
+    fn has_python() -> bool {
+        static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let found = *FOUND.get_or_init(|| {
+            let version = std::process::Command::new("python3")
+                .arg("--version")
+                .output();
+            version.is_ok_and(|output| output.status.success())
+        });
+        assert!(
+            found || std::env::var_os("CI").is_none(),
+            "python3 is missing, so the subprocess executor would not be tested"
+        );
+        found
+    }
+
+    fn python(script: String) -> Option<Vec<String>> {
+        has_python().then(|| vec!["python3".to_owned(), "-c".to_owned(), script])
+    }
+
+    /// A tiny protocol-speaking worker written in Python; `None` without python3.
     fn python_worker(body: &str) -> Option<Vec<String>> {
-        std::process::Command::new("python3")
-            .arg("--version")
-            .output()
-            .ok()?;
-        let script =
-            format!("import sys, json\nprint(json.dumps({{'ready': True}}), flush=True)\n{body}\n");
-        Some(vec!["python3".to_owned(), "-c".to_owned(), script])
+        python(format!(
+            "import sys, json\nprint(json.dumps({{'ready': True}}), flush=True)\n{body}\n"
+        ))
     }
 
     /// A worker whose ready line is `announcement` (a Python dict literal) and that then exits.
     fn python_worker_announcing(announcement: &str) -> Option<Vec<String>> {
-        std::process::Command::new("python3")
-            .arg("--version")
-            .output()
-            .ok()?;
-        let script = format!("import sys, json\nprint(json.dumps({announcement}), flush=True)\n");
-        Some(vec!["python3".to_owned(), "-c".to_owned(), script])
+        python(format!(
+            "import sys, json\nprint(json.dumps({announcement}), flush=True)\n"
+        ))
     }
 
     fn echo_worker() -> Option<Vec<String>> {
@@ -716,8 +730,10 @@ mod tests {
         // Goes on only after the test has seen the step before.
         let dir = tempfile::tempdir().unwrap();
         let Some(mut command) = python_worker(
+            // The limit ends it when a crash of the test left it alone.
             "import os, time\n\
-             def seen(name):\n    while not os.path.exists(os.path.join(sys.argv[1], name)): time.sleep(0.005)\n\
+             end = time.time() + 60\n\
+             def seen(name):\n    while not os.path.exists(os.path.join(sys.argv[1], name)) and time.time() < end: time.sleep(0.005)\n\
              def say(**line): print(json.dumps(line), flush=True)\n\
              sys.stdin.readline()\n\
              say(event='wait', on=['a', 'b'])\n\
@@ -854,18 +870,9 @@ mod tests {
 
     #[tokio::test]
     async fn unready_worker_is_a_configuration_error() {
-        if std::process::Command::new("python3")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        let Some(command) = python("import sys; sys.exit(1)".to_owned()) else {
             return;
-        }
-        let command = vec![
-            "python3".to_owned(),
-            "-c".to_owned(),
-            "import sys; sys.exit(1)".to_owned(),
-        ];
+        };
         let executor = SubprocessExecutor::new(spec(command), 1);
         let error = executor
             .execute(task(), SerializedArguments::new(), invocation(0), runner())

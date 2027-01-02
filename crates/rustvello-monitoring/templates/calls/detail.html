@@ -12,13 +12,15 @@
   </div>
   <div class="cols">
     <section class="cd main">
-      <h2>Runs <span class="q">{{ run_count }}</span></h2>
-      {% if lines.is_empty() %}
+      <h2>Runs{% if let Some(total) = pagination.total %} <span class="q">{{ total }}</span>{% endif %}</h2>
+      {% if lines.is_empty() && pagination.next.is_some() %}
+      <p class="empty">The store looked through many runs without one of this call, and stopped. The link Older goes on.</p>
+      {% else if lines.is_empty() %}
       <p class="empty">No stored run has this call. Finished runs are deleted after some time. <a href="/invocations">See the runs that are stored</a></p>
       {% else %}
       {% include "components/run_lines.html" %}
-      {% include "components/pager.html" %}
       {% endif %}
+      {% include "components/pager.html" %}
     </section>
     <div class="aside">
       <section class="cd">

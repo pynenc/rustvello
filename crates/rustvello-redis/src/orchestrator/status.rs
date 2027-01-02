@@ -1,19 +1,109 @@
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
 
 use rustvello_core::error::RustvelloError;
 use rustvello_core::error::RustvelloResult;
-use rustvello_core::orchestrator::OrchestratorStatus;
+use rustvello_core::orchestrator::{OrchestratorQuery, OrchestratorStatus};
 use rustvello_proto::call::CallDTO;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
+use super::concurrency::PLACES_LUA;
 use super::{
     deserialize_status_record, prefixed_key, rate, serialize_status_record, RedisOrchestrator,
 };
-use crate::broker::line_script;
-use crate::connection::redis_err;
+use crate::broker::{line_script, list_script};
+use crate::connection::{delete_all, redis_err};
+
+/// ARGV: prefix, run, status record, its time (µs), task and call. A run that is there
+/// already stays as it is.
+const REGISTER_LUA: &str = r#"
+local p, id = ARGV[1], ARGV[2]
+if redis.call('EXISTS', p .. 'orch:status:' .. id) == 1 then return end
+add_run(p, id, ARGV[5], ARGV[6], ARGV[4])
+set_status(p, id, ARGV[3], ARGV[4])
+"#;
+
+/// ARGV: prefix, run, the status record as it was read, the new one, its time (µs).
+/// Returns 1, 0 for an unknown run, or -1 when the record changed.
+///
+/// The whole record is compared: another run of the same status may belong to the worker
+/// that replaced this one.
+const SET_LUA: &str = r#"
+local p, id = ARGV[1], ARGV[2]
+local current = redis.call('GET', p .. 'orch:status:' .. id)
+if not current then return 0 end
+if current ~= ARGV[3] then return -1 end
+set_status(p, id, ARGV[4], ARGV[5])
+return 1
+"#;
+
+/// PURGE RECORDS (control, Redis): every key of a run and every line about it, removed
+/// in one script; the schedule entry is last. ARGV: prefix and run.
+const REMOVE_LUA: &str = r#"
+local p, id = ARGV[1], ARGV[2]
+-- Out of the line of its rate limit, which goes on.
+if read_run(p, id) and forget_entry(p, id) then add_count(p, -1) end
+remove_run(p, id)
+unmark_waited(p, id)
+release_place(p, id)
+redis.call('DEL', p .. 'orch:retries:' .. id,
+    p .. 'orch:waiters:' .. id,
+    p .. 'orch:waiting_for:' .. id,
+    p .. 'publication:submission:' .. id)
+redis.call('ZREM', p .. 'orch:auto_purge', id)
+"#;
+
+/// Pauses between two looks at the runs somebody waits for: they grow, so that a short
+/// run is seen at once and a long one costs little.
+const FIRST_PAUSE: Duration = Duration::from_millis(25);
+const LONGEST_PAUSE: Duration = Duration::from_millis(250);
+
+impl RedisOrchestrator {
+    async fn register(
+        &self,
+        id: &InvocationId,
+        call: &CallDTO,
+        runner_id: Option<RunnerId>,
+    ) -> RustvelloResult<InvocationStatusRecord> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| list_script(REGISTER_LUA));
+        let record = InvocationStatusRecord {
+            status: InvocationStatus::Registered,
+            timestamp: Utc::now(),
+            runner_id,
+        };
+        let mut conn = self.pool.conn().await?;
+        SCRIPT
+            .arg(self.pool.prefix())
+            .arg(id.as_str())
+            .arg(serialize_status_record(&record)?)
+            .arg(record.timestamp.timestamp_micros())
+            .arg(call.task_id.to_string())
+            .arg(call.call_id.to_string())
+            .invoke_async::<()>(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(record)
+    }
+
+    /// Returns when one of `ids` has ended or is unknown.
+    async fn first_end(&self, ids: &[InvocationId]) -> RustvelloResult<()> {
+        let mut pause = FIRST_PAUSE;
+        loop {
+            let statuses = self.get_invocation_statuses(ids).await?;
+            let has_ended = statuses.iter().any(|(_, status)| status.is_terminal());
+            if has_ended || statuses.len() < ids.len() {
+                return Ok(());
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(LONGEST_PAUSE);
+        }
+    }
+}
 
 #[async_trait]
 impl OrchestratorStatus for RedisOrchestrator {
@@ -41,28 +131,7 @@ impl OrchestratorStatus for RedisOrchestrator {
 
     async fn register_invocation(&self, call: &CallDTO) -> RustvelloResult<InvocationId> {
         let inv_id = InvocationId::new();
-        let record = InvocationStatusRecord {
-            status: InvocationStatus::Registered,
-            timestamp: Utc::now(),
-            runner_id: None,
-        };
-        let mut conn = self.pool.conn().await?;
-
-        let task_key = prefixed_key(&self.task_inv_prefix, &call.task_id.to_string());
-        let call_key = prefixed_key(&self.call_inv_prefix, &call.call_id.to_string());
-        redis::pipe()
-            .atomic()
-            .set(self.status_key(&inv_id), serialize_status_record(&record)?)
-            .sadd(&task_key, inv_id.as_str())
-            .sadd(&call_key, inv_id.as_str())
-            .sadd(
-                prefixed_key(&self.inv_idx_prefix, inv_id.as_str()),
-                &[&task_key, &call_key],
-            )
-            .query_async::<()>(&mut conn)
-            .await
-            .map_err(redis_err)?;
-
+        self.register(&inv_id, call, None).await?;
         Ok(inv_id)
     }
 
@@ -91,28 +160,8 @@ impl OrchestratorStatus for RedisOrchestrator {
     ) -> RustvelloResult<InvocationStatusRecord> {
         use rustvello_proto::status::status_record_transition;
 
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| list_script(SET_LUA));
         let status_key = self.status_key(invocation_id);
-
-        // Lua CAS script: atomically compare-and-set the status record.
-        // The whole record is compared: another run of the same status may belong
-        // to the worker that replaced this one.
-        // KEYS[1] = status key
-        // ARGV[1] = the record as it was read
-        // ARGV[2] = new JSON record to write
-        // Returns: 1 = success, 0 = key not found, -1 = status conflict
-        let cas_script = redis::Script::new(
-            r#"
-            local current = redis.call('GET', KEYS[1])
-            if current == false then
-                return 0
-            end
-            if current ~= ARGV[1] then
-                return -1
-            end
-            redis.call('SET', KEYS[1], ARGV[2])
-            return 1
-            "#,
-        );
 
         // CAS retry loop: read → validate in Rust → atomic write in Lua
         loop {
@@ -134,10 +183,12 @@ impl OrchestratorStatus for RedisOrchestrator {
 
             let new_record_json = serialize_status_record(&new_record)?;
 
-            let result: i32 = cas_script
-                .key(&status_key)
+            let result: i32 = SCRIPT
+                .arg(self.pool.prefix())
+                .arg(invocation_id.as_str())
                 .arg(&current)
                 .arg(&new_record_json)
+                .arg(new_record.timestamp.timestamp_micros())
                 .invoke_async(&mut conn)
                 .await
                 .map_err(redis_err)?;
@@ -160,40 +211,7 @@ impl OrchestratorStatus for RedisOrchestrator {
         call: &CallDTO,
         runner_id: Option<&RunnerId>,
     ) -> RustvelloResult<InvocationStatusRecord> {
-        let record = InvocationStatusRecord {
-            status: InvocationStatus::Registered,
-            timestamp: Utc::now(),
-            runner_id: runner_id.cloned(),
-        };
-        let mut conn = self.pool.conn().await?;
-        // Only set if not already present (NX = set if not exists)
-        // SET ... NX returns OK (Some) when set, nil (None) when key exists.
-        // Parse as Option<String> to propagate real connection errors.
-        let result: Option<String> = redis::cmd("SET")
-            .arg(self.status_key(invocation_id))
-            .arg(serialize_status_record(&record)?)
-            .arg("NX")
-            .query_async(&mut conn)
-            .await
-            .map_err(redis_err)?;
-        let was_set = result.is_some();
-        if was_set {
-            // Index by task and call, and remember both sets for removal
-            let task_key = prefixed_key(&self.task_inv_prefix, &call.task_id.to_string());
-            let call_key = prefixed_key(&self.call_inv_prefix, &call.call_id.to_string());
-            redis::pipe()
-                .atomic()
-                .sadd(&task_key, invocation_id.as_str())
-                .sadd(&call_key, invocation_id.as_str())
-                .sadd(
-                    prefixed_key(&self.inv_idx_prefix, invocation_id.as_str()),
-                    &[&task_key, &call_key],
-                )
-                .query_async::<()>(&mut conn)
-                .await
-                .map_err(redis_err)?;
-        }
-        Ok(record)
+        self.register(invocation_id, call, runner_id.cloned()).await
     }
 
     async fn increment_invocation_retries(
@@ -214,70 +232,35 @@ impl OrchestratorStatus for RedisOrchestrator {
     }
 
     async fn remove_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
-        // PURGE RECORDS (control, Redis): every per-invocation key or set
-        // member below, removed in one script; the schedule entry is last.
-        let script = line_script(
-            r#"
-            local p, id = ARGV[1], ARGV[2]
-            -- Out of the line of its rate limit, which goes on.
-            if read_run(p, id) and forget_entry(p, id) then add_count(p, -1) end
-            local idx = p .. 'orch:inv_idx:' .. id
-            for _, key in ipairs(redis.call('SMEMBERS', idx)) do redis.call('SREM', key, id) end
-            local cc_rev = p .. 'orch:cc_rev:' .. id
-            for _, key in ipairs(redis.call('SMEMBERS', cc_rev)) do redis.call('SREM', key, id) end
-            redis.call('DEL', idx, cc_rev,
-                p .. 'orch:status:' .. id,
-                p .. 'orch:retries:' .. id,
-                p .. 'orch:waiters:' .. id,
-                p .. 'publication:submission:' .. id)
-            redis.call('ZREM', p .. 'orch:auto_purge', id)
-            return 1
-            "#,
-        );
-        let mut conn = self.pool.conn().await?;
+        static SCRIPT: LazyLock<redis::Script> =
+            LazyLock::new(|| line_script(&[PLACES_LUA, REMOVE_LUA].concat()));
         rustvello_core::orchestrator::OrchestratorConcurrency::remove_parked_invocation(
             self,
             invocation_id,
         )
         .await?;
-        script
+        let mut conn = self.pool.conn().await?;
+        SCRIPT
             .arg(self.pool.prefix())
             .arg(invocation_id.as_str())
-            .invoke_async::<i64>(&mut conn)
+            .invoke_async::<()>(&mut conn)
             .await
-            .map_err(redis_err)?;
-        Ok(())
+            .map_err(redis_err)
+    }
+
+    async fn wait_for_end(&self, ids: &[InvocationId], at_most: Duration) -> RustvelloResult<()> {
+        // Its time is over: nobody ended.
+        tokio::time::timeout(at_most, self.first_end(ids))
+            .await
+            .unwrap_or(Ok(()))
     }
 
     async fn purge(&self) -> RustvelloResult<()> {
         // First, so that no run of a line stays queued.
         rate::empty_lines(&self.pool, None).await?;
         let mut conn = self.pool.conn().await?;
-        let patterns = [
-            format!("{}*", self.status_prefix),
-            format!("{}*", self.task_inv_prefix),
-            format!("{}*", self.call_inv_prefix),
-            format!("{}*", self.waiters_prefix),
-            format!("{}orch:waiting_for:*", self.pool.prefix()),
-            format!("{}orch:waited_for", self.pool.prefix()),
-            format!("{}*", self.cc_prefix),
-            format!("{}*", self.cc_rev_prefix),
-            format!("{}*", self.heartbeat_prefix),
-            format!("{}*", self.retries_prefix),
-            self.auto_purge_key.clone(),
-            format!("{}*", self.inv_idx_prefix),
-            format!("{}orch:parked*", self.pool.prefix()),
-            format!("{}rate:*", self.pool.prefix()),
-        ];
-        for pattern in &patterns {
-            let keys = crate::connection::scan_keys(&mut conn, pattern).await?;
-            if !keys.is_empty() {
-                redis::cmd("DEL")
-                    .arg(&keys)
-                    .query_async::<()>(&mut conn)
-                    .await
-                    .map_err(redis_err)?;
-            }
+        for part in ["orch:", "rate:"] {
+            delete_all(&mut conn, &format!("{}{part}", self.pool.prefix())).await?;
         }
         Ok(())
     }

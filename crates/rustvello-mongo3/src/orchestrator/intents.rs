@@ -12,11 +12,13 @@ use mongodb::options::{FindOptions, UpdateOptions};
 use mongodb::Collection;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::page::Order;
 use rustvello_core::queue_intent::{QueueIntent, QueueIntents};
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 
 use super::INTENTS_COL;
 use crate::connection::{is_duplicate_key, mongo_err, MongoPool};
+use crate::page;
 
 pub(super) struct MongoQueueIntents {
     pub(super) pool: Arc<MongoPool>,
@@ -160,13 +162,7 @@ fn open_filter(
     let mut filter = Document::new();
     if let Some((at, id)) = after {
         noted_at.insert("$gte", cut(at));
-        filter.insert(
-            "$or",
-            vec![
-                doc! { "noted_at": { "$gt": cut(at) } },
-                doc! { "_id": { "$gt": id.as_str() } },
-            ],
-        );
+        filter = page::past("noted_at", cut(at), id.as_str(), Order::OldestFirst);
     }
     filter.insert("noted_at", noted_at);
     filter

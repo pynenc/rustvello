@@ -6,6 +6,8 @@
 //! cargo test -p rustvello-mongo3 -- --ignored          # only Docker tests
 //! cargo test -p rustvello-mongo3 -- --include-ignored   # all tests
 //! ```
+//!
+//! Each test starts a server, unless `RUSTVELLO_MONGODB3_URI` names one to share.
 
 use std::sync::Arc;
 
@@ -21,6 +23,11 @@ use testcontainers::core::{ContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::GenericImage;
 
+use databases::TestDatabase;
+
+#[path = "common/databases.rs"]
+mod databases;
+
 fn mongo36_image() -> GenericImage {
     GenericImage::new("mongo", "3.6")
         .with_exposed_port(ContainerPort::Tcp(27017))
@@ -29,48 +36,59 @@ fn mongo36_image() -> GenericImage {
         ))
 }
 
-/// Start a Mongo 3.6 container and return a `MongoPool`.
-async fn mongo_pool() -> (testcontainers::ContainerAsync<GenericImage>, Arc<MongoPool>) {
+/// A started container; `None` when the server is shared.
+type Container = Option<testcontainers::ContainerAsync<GenericImage>>;
+
+/// Keeps the databases of a test from other tests, and its container alive.
+type Guard = (Vec<TestDatabase>, Container);
+
+/// The server named by `RUSTVELLO_MONGODB3_URI`, or a freshly started container.
+async fn mongo_server() -> (Container, String) {
+    if let Ok(uri) = std::env::var("RUSTVELLO_MONGODB3_URI") {
+        return (None, uri);
+    }
     let container = mongo36_image().start().await.unwrap();
     let host = container.get_host().await.unwrap();
     let port = container.get_host_port_ipv4(27017).await.unwrap();
-    let uri = format!("mongodb://{host}:{port}/");
-    let pool = Arc::new(MongoPool::new(&uri, "rustvello_test", "test"));
-    (container, pool)
+    (Some(container), format!("mongodb://{host}:{port}/"))
 }
 
-async fn make_broker() -> (testcontainers::ContainerAsync<GenericImage>, Mongo3Broker) {
+/// A database that no other test uses now.
+async fn new_pool(uri: &str) -> (TestDatabase, Arc<MongoPool>) {
+    let database = TestDatabase::lease(uri).await;
+    let pool = MongoPool::with_exact_database(uri, &database.name, None);
+    (database, Arc::new(pool))
+}
+
+async fn mongo_pool() -> (Guard, Arc<MongoPool>) {
+    let (container, uri) = mongo_server().await;
+    let (database, pool) = new_pool(&uri).await;
+    ((vec![database], container), pool)
+}
+
+async fn make_broker() -> (Guard, Mongo3Broker) {
     let (c, pool) = mongo_pool().await;
     (c, Mongo3Broker::new(pool))
 }
 
-async fn make_orchestrator() -> (
-    testcontainers::ContainerAsync<GenericImage>,
-    Mongo3Orchestrator,
-) {
+async fn make_orchestrator() -> (Guard, Mongo3Orchestrator) {
     let (c, pool) = mongo_pool().await;
     (c, Mongo3Orchestrator::new(pool))
 }
 
-async fn make_state_backend() -> (
-    testcontainers::ContainerAsync<GenericImage>,
-    Mongo3StateBackend,
-) {
+async fn make_state_backend() -> (Guard, Mongo3StateBackend) {
     let (c, pool) = mongo_pool().await;
     (c, Mongo3StateBackend::new(pool))
 }
 
-async fn make_trigger_store() -> (
-    testcontainers::ContainerAsync<GenericImage>,
-    Mongo3TriggerStore,
-) {
+async fn make_trigger_store() -> (Guard, Mongo3TriggerStore) {
     let (c, pool) = mongo_pool().await;
     (c, Mongo3TriggerStore::new(pool))
 }
 
 /// A payload store that keeps its container running while a test uses it.
 struct ContainerPayloadStore {
-    _container: testcontainers::ContainerAsync<GenericImage>,
+    _container: Guard,
     store: Mongo3PayloadStore,
 }
 
@@ -121,7 +139,7 @@ async fn make_payload_store() -> ContainerPayloadStore {
     }
 }
 
-async fn make_triple() -> (testcontainers::ContainerAsync<GenericImage>, BackendTriple) {
+async fn make_triple() -> (Guard, BackendTriple) {
     let (container, pool) = mongo_pool().await;
     let triple = BackendTriple {
         broker: Arc::new(Mongo3Broker::new(Arc::clone(&pool))),
@@ -131,7 +149,7 @@ async fn make_triple() -> (testcontainers::ContainerAsync<GenericImage>, Backend
     (container, triple)
 }
 
-async fn make_purge_backends() -> (testcontainers::ContainerAsync<GenericImage>, PurgeBackends) {
+async fn make_purge_backends() -> (Guard, PurgeBackends) {
     let (container, pool) = mongo_pool().await;
     let backends = PurgeBackends {
         orchestrator: Arc::new(Mongo3Orchestrator::new(Arc::clone(&pool))),
@@ -156,6 +174,19 @@ mod broker_suite {
         let (_c, broker) = make_broker().await;
         rustvello_test_suite::broker::test_forget_invocation(&broker).await;
     }
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn suite_broker_queued_runs() {
+        let (_c, broker) = make_broker().await;
+        rustvello_test_suite::broker::test_queued_runs(&broker).await;
+    }
+}
+
+/// This broker does not pick the next run itself, and says so.
+mod next_delivery_suite {
+    use super::*;
+    rustvello_test_suite::next_delivery_suite!(ignored: make_triple().await);
 }
 
 mod orchestrator_suite {
@@ -213,9 +244,9 @@ mod lifecycle_suite {
     rustvello_test_suite::async_lifecycle_suite!(make_triple());
 }
 
-/// Create two full backend sets with different app_ids sharing the same container.
+/// Two full backend sets with a database each on the same server.
 async fn make_isolation_pair() -> (
-    testcontainers::ContainerAsync<GenericImage>,
+    Guard,
     Mongo3Broker,
     Mongo3Broker,
     Mongo3Orchestrator,
@@ -227,16 +258,11 @@ async fn make_isolation_pair() -> (
     Mongo3PayloadStore,
     Mongo3PayloadStore,
 ) {
-    let container = mongo36_image().start().await.unwrap();
-    let host = container.get_host().await.unwrap();
-    let port = container.get_host_port_ipv4(27017).await.unwrap();
-    let uri = format!("mongodb://{host}:{port}/");
-
-    let pool_a = Arc::new(MongoPool::new(&uri, "rustvello_test", "app_a"));
-    let pool_b = Arc::new(MongoPool::new(&uri, "rustvello_test", "app_b"));
-
+    let (container, uri) = mongo_server().await;
+    let (database_a, pool_a) = new_pool(&uri).await;
+    let (database_b, pool_b) = new_pool(&uri).await;
     (
-        container,
+        (vec![database_a, database_b], container),
         Mongo3Broker::new(Arc::clone(&pool_a)),
         Mongo3Broker::new(Arc::clone(&pool_b)),
         Mongo3Orchestrator::new(Arc::clone(&pool_a)),
@@ -253,4 +279,14 @@ async fn make_isolation_pair() -> (
 mod isolation_suite {
     use super::*;
     rustvello_test_suite::async_isolation_suite!(make_isolation_pair());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn declared_guarantees_match_ports() {
+    let (_container, pool) = mongo_pool().await;
+    rustvello_test_suite::trigger::test_declared_guarantees(
+        &Mongo3Orchestrator::new(Arc::clone(&pool)),
+        &Mongo3TriggerStore::new(pool),
+    );
 }

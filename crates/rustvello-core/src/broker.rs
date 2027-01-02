@@ -1,9 +1,12 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
+use rustvello_proto::call::CallDTO;
 use rustvello_proto::config::{MAX_PRIORITY, MIN_PRIORITY};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
+use rustvello_proto::invocation::InvocationDTO;
 
 use crate::error::RustvelloError;
 use crate::error::RustvelloResult;
@@ -35,8 +38,17 @@ pub fn validate_routing(queue_name: &str, priority: f64) -> RustvelloResult<()> 
     Ok(())
 }
 
+/// What a worker needs to start a run, read together with its delivery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeliveredRun {
+    pub invocation: InvocationDTO,
+    pub call: CallDTO,
+    /// Retries so far.
+    pub retries: u32,
+}
+
 /// What a queue handed to a worker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct Delivery {
     pub invocation_id: InvocationId,
@@ -45,6 +57,8 @@ pub struct Delivery {
     /// [`RuntimePublication::claim_delivered`](crate::publication::RuntimePublication::claim_delivered).
     /// `None` when the backend does not tell.
     pub entry: Option<i64>,
+    /// The run itself, from a store that has it at hand. `None`: the worker reads it.
+    pub run: Option<Box<DeliveredRun>>,
 }
 
 impl Delivery {
@@ -52,8 +66,35 @@ impl Delivery {
         Self {
             invocation_id,
             entry,
+            run: None,
         }
     }
+
+    pub fn with_run(mut self, run: DeliveredRun) -> Self {
+        self.run = Some(Box::new(run));
+        self
+    }
+}
+
+/// A run in a queue, as a tool needs it that copies a store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedRun {
+    pub invocation_id: InvocationId,
+    /// Of two runs in one queue with one priority, the one with the smaller text is
+    /// handed out first.
+    pub place: String,
+    pub queue: String,
+    pub priority: f64,
+    /// `None`: a worker may take it now.
+    pub due: Option<DateTime<Utc>>,
+}
+
+/// The work that a worker can take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkWants<'a> {
+    pub language: TaskLanguage,
+    /// In the order in which the worker asks them.
+    pub queues: &'a [String],
 }
 
 /// Message broker interface for routing invocations to runners.
@@ -170,6 +211,17 @@ pub trait Broker: Send + Sync {
         Ok(())
     }
 
+    /// The worker that got the entry `entry` does not take the run: it is due again at
+    /// once, in its old place. Called right after the delivery, also when the backends
+    /// publish in one transaction.
+    ///
+    /// An entry that is no longer there is not an error. The default does nothing: the
+    /// run comes again when its time as in [`Self::settle`] is over.
+    async fn give_back(&self, invocation_id: &InvocationId, entry: i64) -> RustvelloResult<()> {
+        let _ = (invocation_id, entry);
+        Ok(())
+    }
+
     /// Whether [`Self::deliver_waited`] works. When `false` (a broker that cannot
     /// pick one entry), a run somebody waits for is taken by its id past the
     /// queue, and only while no worker has started it.
@@ -198,12 +250,79 @@ pub trait Broker: Send + Sync {
         Ok(None)
     }
 
+    /// Whether [`Self::next_delivery`] works.
+    fn picks_next(&self) -> bool {
+        false
+    }
+
+    /// The next run for a worker, in one call: one that somebody waits for in any of
+    /// `queues`, by priority, then age; else the first entry of the first of `queues`
+    /// that has one.
+    ///
+    /// Exactly [`Self::deliver_for_language_from_queue`] in all else. The cost does
+    /// not depend on how many runs somebody waits for, nor on how many of them this
+    /// worker cannot take. Such a store also tells the run ([`Delivery::run`]) if it
+    /// has it.
+    async fn next_delivery(
+        &self,
+        language: TaskLanguage,
+        queues: &[String],
+    ) -> RustvelloResult<Option<Delivery>> {
+        let _ = (language, queues);
+        Err(RustvelloError::NotSupported {
+            backend: self.backend_name().to_owned(),
+            method: "next_delivery".to_owned(),
+        })
+    }
+
+    /// Whether one [`Self::next_deliveries`] for many runs costs the store less than a
+    /// [`Self::next_delivery`] for each. The slots of a process that look at the same time
+    /// then share one question.
+    ///
+    /// Only for a broker that keeps what it hands out and does [`Self::give_back`]: a slot
+    /// can be gone when the answer comes.
+    fn delivers_many(&self) -> bool {
+        false
+    }
+
+    /// The next runs, at most `most`, in the order in which as many calls of
+    /// [`Self::next_delivery`] would hand them out, and each by its rules.
+    ///
+    /// An empty answer says that there is nothing now. One with fewer than `most` does
+    /// not: a broker may limit what it hands out at once, and the caller asks again. The
+    /// default hands out one.
+    async fn next_deliveries(
+        &self,
+        language: TaskLanguage,
+        queues: &[String],
+        most: usize,
+    ) -> RustvelloResult<Vec<Delivery>> {
+        if most == 0 {
+            return Ok(Vec::new());
+        }
+        let next = self.next_delivery(language, queues).await?;
+        Ok(next.into_iter().collect())
+    }
+
     /// Count invocations in the selected logical queues.
     async fn count_invocations_in_queues(
         &self,
         queue_names: &[String],
         task_id: Option<&TaskId>,
     ) -> RustvelloResult<usize>;
+
+    /// How long the oldest run that a worker could take now is in `queue_name`, for
+    /// [`crate::gauges`]. Zero when there is none.
+    ///
+    /// It is asked every few seconds, so a backend answers only when it can tell
+    /// without searching its queue table; `None`, the default, says that it cannot.
+    async fn oldest_waiting(
+        &self,
+        queue_name: &str,
+    ) -> RustvelloResult<Option<std::time::Duration>> {
+        let _ = queue_name;
+        Ok(None)
+    }
 
     /// Queue an invocation for processing by a runner.
     ///
@@ -271,20 +390,47 @@ pub trait Broker: Send + Sync {
         Ok(results)
     }
 
-    /// Block until work is available or cancellation is requested.
+    /// Whether [`Self::wait_for_work`] ends by itself when work comes, also work
+    /// whose delay is over. A worker then waits long; else it asks every
+    /// `idle_sleep_ms`.
+    fn tells_of_work(&self) -> bool {
+        false
+    }
+
+    /// Block until there may be work that fits `wants`, or cancellation is requested.
     ///
-    /// Returns `true` if work may be available, `false` if cancelled.
-    /// Default implementation sleeps for 100ms. Backends with notification
-    /// support (e.g. `MemBroker`) should override with zero-cost waiting.
-    async fn wait_for_work(&self, cancel: &CancellationToken) -> bool {
-        tokio::select! {
-            _ = cancel.cancelled() => false,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => true,
-        }
+    /// Returns `true` if work may be available, `false` if cancelled. It may also
+    /// return without work: the worker looks and waits again. Work that came between
+    /// the last look of the worker and this call must not be missed for long.
+    ///
+    /// The default only ends with the cancellation: a worker stops waiting after
+    /// `idle_sleep_ms` by itself. A backend that can notify wakes about as many
+    /// waiting workers as runs came, not all of them.
+    async fn wait_for_work(&self, wants: &WorkWants<'_>, cancel: &CancellationToken) -> bool {
+        let _ = wants;
+        cancel.cancelled().await;
+        false
+    }
+
+    /// Whether the queue answers: one cheap question, for health probes. The default
+    /// counts a queue that nobody uses.
+    async fn ping(&self) -> RustvelloResult<()> {
+        let nobody = ["health-check".to_owned()];
+        self.count_invocations_in_queues(&nobody, None)
+            .await
+            .map(drop)
     }
 
     /// Count queued invocations, optionally filtered by task.
     async fn count_invocations(&self, task_id: Option<&TaskId>) -> RustvelloResult<usize>;
+
+    /// Those of `ids`, at most [`MAX_BATCH_IDS`](crate::page::MAX_BATCH_IDS), that are in
+    /// a queue, in any order. For a tool that copies a store. `None`, the default, says
+    /// that this broker cannot tell.
+    async fn queued_runs(&self, ids: &[InvocationId]) -> RustvelloResult<Option<Vec<QueuedRun>>> {
+        let _ = ids;
+        Ok(None)
+    }
 
     /// Drop the queue entries of an invocation that a worker took without them,
     /// because somebody waits for it. An entry left behind would start a later

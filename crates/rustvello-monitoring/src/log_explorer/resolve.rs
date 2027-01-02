@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use futures_util::{stream, StreamExt};
 use rustvello_core::error::RustvelloError;
+use rustvello_core::page::{PageSize, RunnerFilter};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
-use rustvello_proto::invocation::InvocationHistory;
+use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
 use rustvello_proto::status::InvocationStatus;
 use rustvello_proto::trigger::TriggerRunId;
 
@@ -16,6 +17,8 @@ use crate::AppInstance;
 
 /// Most runs read for one paste.
 pub const MAX_RUNS: usize = 200;
+/// States read of each run: its last ones.
+const MAX_STATES: usize = 50;
 /// Most runners and workers read for one paste.
 const MAX_RUNNERS: usize = 200;
 /// Most UUIDs without a kind that are looked up.
@@ -55,7 +58,7 @@ pub struct KnownRun {
     pub parent: Option<InvocationId>,
     /// Type and id of the workflow it belongs to.
     pub workflow: Option<(String, String)>,
-    /// Oldest first.
+    /// The last states, oldest first.
     pub history: Vec<InvocationHistory>,
 }
 
@@ -163,7 +166,14 @@ async fn complete_runner_ids(app: &AppInstance, lines: &mut [ParsedLogLine], kno
     short.retain(|id| !is_uuid(id));
     let short = known.cut(short, MAX_RUNNERS);
     let answers: Vec<_> = stream::iter(short.into_iter().map(|id| async move {
-        let answer = app.state_backend.get_matching_runner_contexts(&id).await;
+        let filter = RunnerFilter {
+            id_prefix: Some(id.clone()),
+            ..RunnerFilter::default()
+        };
+        // A second one says that the id is not clear.
+        let two = PageSize::new(2);
+        let answer = app.state_backend.list_runner_contexts(&filter, None, two);
+        let answer = answer.await.map(|page| page.items);
         (id, answer)
     }))
     .buffer_unordered(PARALLEL)
@@ -172,21 +182,17 @@ async fn complete_runner_ids(app: &AppInstance, lines: &mut [ParsedLogLine], kno
     let mut whole: HashMap<String, String> = HashMap::new();
     for (id, answer) in answers {
         let answer = match answer {
-            Ok(mut contexts) => {
-                // The store also finds the text in the middle of an id.
-                contexts.retain(|context| context.runner_id.starts_with(&id));
-                match (contexts.pop(), contexts.is_empty()) {
-                    (Some(context), true) => {
-                        whole.insert(id, context.runner_id.clone());
-                        known
-                            .runners
-                            .insert(context.runner_id.clone(), Lookup::Found(context));
-                        continue;
-                    }
-                    (Some(_), false) => Lookup::Unclear,
-                    (None, _) => Lookup::Missing,
+            Ok(mut contexts) => match (contexts.pop(), contexts.is_empty()) {
+                (Some(context), true) => {
+                    whole.insert(id, context.runner_id.clone());
+                    known
+                        .runners
+                        .insert(context.runner_id.clone(), Lookup::Found(context));
+                    continue;
                 }
-            }
+                (Some(_), false) => Lookup::Unclear,
+                (None, _) => Lookup::Missing,
+            },
             Err(error) => {
                 tracing::warn!(%error, "log page: cannot look up a runner");
                 Lookup::Unclear
@@ -219,34 +225,53 @@ async fn complete_runner_ids(app: &AppInstance, lines: &mut [ParsedLogLine], kno
     }
 }
 
+/// Two reads for all of them.
 async fn load_runs(app: &AppInstance, ids: Vec<String>) -> Vec<(String, Lookup<KnownRun>)> {
-    stream::iter(ids.into_iter().map(|id| async move {
-        let run = load_run(app, &id).await;
-        (id, run)
-    }))
-    .buffer_unordered(PARALLEL)
-    .collect()
-    .await
-}
-
-async fn load_run(app: &AppInstance, id: &str) -> Lookup<KnownRun> {
-    let typed = InvocationId::from(id);
-    let run = match app.state_backend.get_invocation(&typed).await {
-        Ok(run) => run,
-        Err(RustvelloError::InvocationNotFound { .. }) => return Lookup::Missing,
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let store = &app.state_backend;
+    let typed: Vec<InvocationId> = ids
+        .iter()
+        .map(|id| InvocationId::from(id.as_str()))
+        .collect();
+    let (runs, histories) = tokio::join!(
+        store.get_invocations(&typed),
+        store.get_histories(&typed, PageSize::new(MAX_STATES)),
+    );
+    let runs = match runs {
+        Ok(runs) => runs,
         Err(error) => {
-            tracing::warn!(%error, invocation_id = %id, "log page: cannot read a run");
-            return Lookup::Unclear;
+            tracing::warn!(%error, "log page: cannot read the runs");
+            return all_unclear(ids);
         }
     };
-    let mut history = app
-        .state_backend
-        .get_history(&typed)
-        .await
-        .unwrap_or_default();
+    let mut histories: HashMap<InvocationId, Vec<InvocationHistory>> = histories
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "log page: cannot read the histories of the runs");
+            Vec::new()
+        })
+        .into_iter()
+        .collect();
+    let mut found: HashMap<String, KnownRun> = runs
+        .into_iter()
+        .map(|run| {
+            let history = histories.remove(&run.invocation_id).unwrap_or_default();
+            (run.invocation_id.to_string(), known_run(run, history))
+        })
+        .collect();
+    ids.into_iter()
+        .map(|id| {
+            let run = found.remove(&id).map_or(Lookup::Missing, Lookup::Found);
+            (id, run)
+        })
+        .collect()
+}
+
+fn known_run(run: InvocationDTO, mut history: Vec<InvocationHistory>) -> KnownRun {
     history.sort_by_key(|entry| entry.status_record.timestamp);
-    Lookup::Found(KnownRun {
-        id: id.to_owned(),
+    KnownRun {
+        id: run.invocation_id.to_string(),
         // The record of the run may be older than its last status.
         status: history
             .last()
@@ -260,24 +285,38 @@ async fn load_run(app: &AppInstance, id: &str) -> Lookup<KnownRun> {
             )
         }),
         history,
-    })
+    }
 }
 
+/// One read for all of them.
 async fn load_runners(
     app: &AppInstance,
     ids: Vec<String>,
 ) -> Vec<(String, Lookup<StoredRunnerContext>)> {
-    stream::iter(ids.into_iter().map(|id| async move {
-        let runner = load_runner(app, &id).await;
-        (id, runner)
-    }))
-    .buffer_unordered(PARALLEL)
-    .collect()
-    .await
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let contexts = match app.state_backend.get_runner_contexts(&ids).await {
+        Ok(contexts) => contexts,
+        Err(error) => {
+            tracing::warn!(%error, "log page: cannot read the runners");
+            return all_unclear(ids);
+        }
+    };
+    let mut found: HashMap<String, StoredRunnerContext> = contexts
+        .into_iter()
+        .map(|context| (context.runner_id.clone(), context))
+        .collect();
+    ids.into_iter()
+        .map(|id| {
+            let runner = found.remove(&id).map_or(Lookup::Missing, Lookup::Found);
+            (id, runner)
+        })
+        .collect()
 }
 
-async fn load_runner(app: &AppInstance, id: &str) -> Lookup<StoredRunnerContext> {
-    answer(app.state_backend.get_runner_context(id).await)
+fn all_unclear<T>(ids: Vec<String>) -> Vec<(String, Lookup<T>)> {
+    ids.into_iter().map(|id| (id, Lookup::Unclear)).collect()
 }
 
 /// A read that says "nothing there" with `None`.
@@ -323,21 +362,28 @@ async fn load_triggers(app: &AppInstance, lines: &[ParsedLogLine], known: &mut K
         return;
     };
     let events = known.cut(distinct(lines, Target::Event), MAX_TRIGGERS);
-    for id in events {
-        let event = answer(
-            store
-                .get_event(&id)
-                .await
-                .map(|event| event.map(|event| event.event_code)),
-        );
-        known.events.insert(id, event);
-    }
     let runs = known.cut(distinct(lines, Target::TriggerRun), MAX_TRIGGERS);
-    for id in runs {
+    let events = stream::iter(events.into_iter().map(|id| async move {
+        let event = store.get_event(&id).await;
+        (
+            id,
+            answer(event.map(|event| event.map(|event| event.event_code))),
+        )
+    }))
+    .buffer_unordered(PARALLEL)
+    .collect::<Vec<_>>();
+    let runs = stream::iter(runs.into_iter().map(|id| async move {
         let run = store.get_trigger_run(&TriggerRunId::from(id.clone())).await;
-        let run = answer(run.map(|run| run.map(|run| run.task_id.to_string())));
-        known.trigger_runs.insert(id, run);
-    }
+        (
+            id,
+            answer(run.map(|run| run.map(|run| run.task_id.to_string()))),
+        )
+    }))
+    .buffer_unordered(PARALLEL)
+    .collect::<Vec<_>>();
+    let (events, runs) = tokio::join!(events, runs);
+    known.events.extend(events);
+    known.trigger_runs.extend(runs);
 }
 
 /// The parents of the runs, their parents and so on, up to [`MAX_PARENTS`].

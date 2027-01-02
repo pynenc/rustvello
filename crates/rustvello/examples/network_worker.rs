@@ -1,5 +1,6 @@
 //! Public Rust-only consumer. DSN stays in the environment, never argv or receipts.
 use rustvello::prelude::*;
+use rustvello_core::page::{Order, PageSize};
 use std::time::Duration;
 
 #[rustvello::task(module = "network_example", max_retries = 1)]
@@ -63,10 +64,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("history") => {
             let id =
                 InvocationId::from_string(args.get(2).ok_or("invocation ID required")?.clone());
-            println!(
-                "{}",
-                serde_json::to_string(&app.state_backend().get_history(&id).await?)?
-            );
+            // The first 100 entries; `next` is where a longer one goes on.
+            let page = app
+                .state_backend()
+                .list_history(&id, None, PageSize::new(100), Order::OldestFirst)
+                .await?;
+            println!("{}", serde_json::to_string(&page.items)?);
         }
         Some("submit") => {
             let id = InvocationId::from_string(

@@ -9,9 +9,8 @@ import pytest
 from rustvello import App, TaskLanguage
 
 
-def _conditions(app: App) -> dict:
-    store = app._backend_objects["trigger"]
-    return {cid: json.loads(raw) for cid, raw in store.get_all_conditions()}
+def _condition(app: App, condition_id: str) -> dict:
+    return json.loads(app._backend_objects["trigger"].get_condition(condition_id))
 
 
 class TestTriggerRegistration:
@@ -24,8 +23,9 @@ class TestTriggerRegistration:
 
         tdef = app.trigger(cleanup).on_cron("*/5 * * * *").with_args(region="eu").register()
         store = app._backend_objects["trigger"]
-        condition = _conditions(app)[tdef.condition_id]["Cron"]
+        condition = _condition(app, tdef.condition_id)["Cron"]
         assert condition == {"cron_expression": "*/5 * * * *", "min_interval_seconds": 50}
+        assert [json.loads(raw)["Cron"] for _, raw in store.get_cron_conditions()] == [condition]
         [trigger] = [json.loads(raw) for raw in store.get_triggers_for_condition(tdef.condition_id)]
         assert trigger["task_id"]["name"] == "cleanup"
         assert trigger["argument_template"] == {"region": "eu"}
@@ -51,9 +51,8 @@ class TestTriggerRegistration:
 
         seconds = app.trigger(tick).on_cron("*/2 * * * * *").register()
         interval = app.trigger(tick).on_interval(2.5).register()
-        conditions = _conditions(app)
-        assert conditions[seconds.condition_id]["Cron"]["min_interval_seconds"] == 0
-        assert conditions[interval.condition_id]["Cron"] == {
+        assert _condition(app, seconds.condition_id)["Cron"]["min_interval_seconds"] == 0
+        assert _condition(app, interval.condition_id)["Cron"] == {
             "cron_expression": "* * * * * *",
             "min_interval_seconds": 3,
         }

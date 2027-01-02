@@ -1,15 +1,16 @@
 """Backend factory for the standalone App.
 
 Maps backend name strings (``"memory"``, ``"sqlite"``, ``"redis"``,
-``"postgres"``, ``"mongo"``, ``"mongo3"``) to the corresponding PyO3 component
+``"postgres"``, ``"mongo"``, ``"mongo3"``, ``"celler"``) to the corresponding PyO3 component
 objects. ``broker="rabbitmq"`` swaps the broker for the RabbitMQ transport.
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-_BACKEND_NAMES = {"memory", "sqlite", "redis", "postgres", "mongo", "mongo3"}
+_BACKEND_NAMES = {"memory", "sqlite", "redis", "postgres", "mongo", "mongo3", "celler"}
 _BROKER_NAMES = {"rabbitmq"}
 
 
@@ -25,6 +26,9 @@ def create_backends(
     mongo_url: str = "",
     mongo_db: str = "",
     mongo_db_verbatim: bool = False,
+    celler_url: str = "",
+    celler_secret: str | None = None,
+    celler_settings: dict[str, Any] | None = None,
     broker: str | None = None,
     rabbitmq_url: str = "",
     rabbitmq_prefix: str = "",
@@ -49,8 +53,8 @@ def create_backends(
     """
     if backend in _BROKER_NAMES:
         raise ValueError(
-            f"{backend!r} is only a queue, not a backend. Use it as the broker of a MongoDB or memory backend: "
-            f'App(backend="mongo", broker="{backend}"); "mongo3" and "memory" work too'
+            f"{backend!r} is only a queue, not a backend. Use it as the broker of a MongoDB, Celler or memory backend: "
+            f'App(backend="mongo", broker="{backend}"); "mongo3", "celler" and "memory" work too'
         )
     if backend not in _BACKEND_NAMES:
         raise ValueError(f"Unknown backend {backend!r}. Choose from: {', '.join(sorted(_BACKEND_NAMES))}")
@@ -67,6 +71,9 @@ def create_backends(
         mongo_url=mongo_url,
         mongo_db=mongo_db,
         mongo_db_verbatim=mongo_db_verbatim,
+        celler_url=celler_url,
+        celler_secret=celler_secret,
+        celler_settings=celler_settings,
         payloads={"inline_threshold": payload_inline_threshold, "max_payload_size": max_payload_size},
     )
     if broker == "rabbitmq":
@@ -88,6 +95,9 @@ def _create_component_backends(
     mongo_url: str,
     mongo_db: str,
     mongo_db_verbatim: bool,
+    celler_url: str,
+    celler_secret: str | None,
+    celler_settings: dict[str, Any] | None,
     payloads: dict[str, int | None],
 ) -> dict[str, Any]:
     if backend == "sqlite":
@@ -186,6 +196,26 @@ def _create_component_backends(
             "broker": RustMongo3Broker(mongo3_pool),
             "trigger": RustMongo3TriggerStore(mongo3_pool),
             "client_data_store": RustMongo3ClientDataStore(mongo3_pool),
+        }
+
+    if backend == "celler":
+        from rustvello.rustvello import (
+            RustCellerBroker,
+            RustCellerClientDataStore,
+            RustCellerOrchestrator,
+            RustCellerStateBackend,
+            RustCellerStore,
+            RustCellerTriggerStore,
+        )
+
+        settings = json.dumps(celler_settings) if celler_settings else None
+        store = RustCellerStore(celler_url, app_id, secret=celler_secret, settings_json=settings)
+        return {
+            "orchestrator": RustCellerOrchestrator(store),
+            "state_backend": RustCellerStateBackend(store, **payloads),
+            "broker": RustCellerBroker(store),
+            "trigger": RustCellerTriggerStore(store),
+            "client_data_store": RustCellerClientDataStore(store),
         }
 
     # "memory"

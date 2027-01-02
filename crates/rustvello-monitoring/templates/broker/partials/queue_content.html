@@ -17,10 +17,10 @@
             <td><div class="qu-bar">{% if queue.percent > 0 %}<i class="b-wait-now" style="width:{{ queue.percent }}%"></i>{% endif %}</div></td>
             {% if let Some(run) = queue.oldest %}
             <td title="{{ run.task_id }}, {{ run.id }}, since {{ run.since_full }}"><a href="/invocations/{{ run.id }}">{{ run.task }}</a></td>
-            <td class="r n">{{ run.lasts }}</td>
             {% else %}
-            <td class="q">–</td><td class="r q">–</td>
+            <td class="q">–</td>
             {% endif %}
+            {% if let Some(lasts) = queue.lasts %}<td class="r n">{{ lasts }}</td>{% else %}<td class="r q">–</td>{% endif %}
             <td title="The highest priority goes first, then the oldest">by priority, then age</td>
             <td>{% if queue.consumed %}yes{% else if queue.stuck %}<span class="st s-fail"><i></i>no, they stay</span>{% else %}no{% endif %}</td>
             <td title="{{ queue.all_tasks }}">{% if queue.tasks.is_empty() %}<span class="q">–</span>{% endif %}{% for task in queue.tasks %}{% if !loop.first %}, {% endif %}<a class="wf-ink" href="/tasks/{{ task.task_id }}">{{ task.name }}</a>{% endfor %}{% if queue.more_tasks > 0 %} <span class="q">and {{ queue.more_tasks }} more</span>{% endif %}</td>

@@ -233,7 +233,7 @@ impl fmt::Display for RateLimitBy {
 }
 
 /// A limit with its burst: what a backend needs to decide about a start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RatePolicy {
     limit: RateLimit,
     burst: u32,

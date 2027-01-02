@@ -28,7 +28,7 @@ def ping() -> int:
     return os.getpid()
 
 
-@app.task(timeout=0.3, timeout_grace=5.0)
+@app.task(timeout=0.3, timeout_grace=30.0)
 def sleeps_then_cleans_up(marker: str) -> str:
     started = time.monotonic()
     try:
@@ -38,7 +38,7 @@ def sleeps_then_cleans_up(marker: str) -> str:
     return "never"
 
 
-@app.task(timeout=0.3, timeout_grace=5.0)
+@app.task(timeout=0.3, timeout_grace=30.0)
 def catches_and_returns() -> str:
     try:
         time.sleep(60)
@@ -57,7 +57,7 @@ def ignores_the_timeout(marker: str) -> str:
     return "never"
 
 
-@app.task(timeout=0.3, timeout_grace=5.0)
+@app.task(timeout=0.3, timeout_grace=30.0)
 async def async_sleeps(marker: str) -> str:
     try:
         await asyncio.sleep(60)

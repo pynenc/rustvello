@@ -360,7 +360,8 @@ def checkout(items: list[int], email: str) -> str:
 ```
 
 This works in any task, not only in a workflow, with `result()`, `result_async()`
-and `wait_results()`, and in Rust with `handle.wait(..)`.
+and `wait_results()`, and in Rust with `handle.wait(..)`. The store tells the waiting side when the run
+ends. `poll_interval` (the value that `wait` takes) is only the longest time between two looks.
 
 **Waiting does not block the children.** `num_workers` (or `num_processes`) says how
 many tasks run at once. A task that waits keeps its place, so its worker lends it one

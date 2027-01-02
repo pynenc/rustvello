@@ -3,9 +3,6 @@ mod join;
 mod query;
 mod runner;
 
-#[cfg(test)]
-mod tests;
-
 use std::sync::Arc;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};

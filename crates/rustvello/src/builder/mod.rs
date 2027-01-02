@@ -61,6 +61,17 @@ pub(super) enum BackendPreset {
         db_name: String,
         app_id: String,
     },
+    #[cfg(feature = "celler")]
+    Celler(Box<CellerConfig>),
+}
+
+/// A Celler store that `build()` opens: for every part, or for the queue only.
+#[derive(Debug, Clone)]
+#[cfg(feature = "celler")]
+pub(super) struct CellerConfig {
+    pub url: String,
+    pub app_id: String,
+    pub options: rustvello_celler::OpenOptions,
 }
 
 /// Deferred RabbitMQ broker configuration (broker-only preset).
@@ -125,6 +136,9 @@ pub struct RustvelloBuilder {
     /// Deferred RabbitMQ config — broker-only, combined with another preset.
     #[cfg(feature = "rabbitmq")]
     pub(super) rabbitmq_config: Option<RabbitMqConfig>,
+    /// A Celler store for the queue only, combined with another preset.
+    #[cfg(feature = "celler")]
+    pub(super) celler_broker_config: Option<CellerConfig>,
 }
 
 /// Namespace type for `Rustvello::builder()`.
@@ -164,6 +178,8 @@ impl RustvelloBuilder {
             backend_preset: None,
             #[cfg(feature = "rabbitmq")]
             rabbitmq_config: None,
+            #[cfg(feature = "celler")]
+            celler_broker_config: None,
         }
     }
 
@@ -206,16 +222,12 @@ impl RustvelloBuilder {
         let s = argument_print_mode_str(mode);
         self.programmatic
             .insert("argument_print_mode", ConfigValue::String(s.to_string()));
-        self.programmatic
-            .insert("print_arguments", ConfigValue::Bool(true));
         self
     }
 
     /// Hide all argument values in logs and display.
-    pub fn hide_arguments(mut self) -> Self {
-        self.programmatic
-            .insert("print_arguments", ConfigValue::Bool(false));
-        self
+    pub fn hide_arguments(self) -> Self {
+        self.argument_print_mode(ArgumentPrintMode::Hidden)
     }
 
     /// Set the maximum length for truncated argument display.
@@ -245,35 +257,6 @@ impl RustvelloBuilder {
         self
     }
 
-    /// Set the TTL for cached invocation status checks (seconds, 0 = no cache).
-    pub fn cached_status_time(mut self, seconds: f64) -> Self {
-        self.programmatic
-            .insert("cached_status_time_seconds", ConfigValue::Float(seconds));
-        self
-    }
-
-    /// Set the cron expression for recovering pending invocations.
-    pub fn recover_pending_cron(mut self, cron: impl Into<String>) -> Self {
-        self.programmatic
-            .insert("recover_pending_cron", ConfigValue::String(cron.into()));
-        self
-    }
-
-    /// Set the cron expression for recovering running invocations from dead runners.
-    pub fn recover_running_cron(mut self, cron: impl Into<String>) -> Self {
-        self.programmatic
-            .insert("recover_running_cron", ConfigValue::String(cron.into()));
-        self
-    }
-
-    /// Set module paths to scan for trigger task registration.
-    pub fn trigger_task_modules(mut self, modules: Vec<String>) -> Self {
-        let arr = modules.into_iter().map(ConfigValue::String).collect();
-        self.programmatic
-            .insert("trigger_task_modules", ConfigValue::Array(arr));
-        self
-    }
-
     /// Set the logging level (trace, debug, info, warn, error).
     pub fn logging_level(mut self, level: impl Into<String>) -> Self {
         self.programmatic
@@ -289,26 +272,10 @@ impl RustvelloBuilder {
         self
     }
 
-    /// Set whether to use ANSI colors in text format (None = auto-detect TTY).
-    pub fn log_use_colors(mut self, use_colors: Option<bool>) -> Self {
-        if let Some(b) = use_colors {
-            self.programmatic
-                .insert("log_use_colors", ConfigValue::Bool(b));
-        }
-        self
-    }
-
     /// Set whether to show compact context in logs.
     pub fn compact_log_context(mut self, compact: bool) -> Self {
         self.programmatic
             .insert("compact_log_context", ConfigValue::Bool(compact));
-        self
-    }
-
-    /// Set whether the orchestrator uses blocking/waiting semantics.
-    pub fn blocking_control(mut self, enabled: bool) -> Self {
-        self.programmatic
-            .insert("blocking_control", ConfigValue::Bool(enabled));
         self
     }
 
@@ -318,22 +285,6 @@ impl RustvelloBuilder {
             "auto_final_invocation_purge_hours",
             ConfigValue::Float(hours),
         );
-        self
-    }
-
-    /// Set the scheduler evaluation interval in seconds.
-    pub fn scheduler_interval(mut self, seconds: u64) -> Self {
-        self.programmatic.insert(
-            "scheduler_interval_seconds",
-            ConfigValue::Integer(seconds as i64),
-        );
-        self
-    }
-
-    /// Set whether the trigger scheduler is enabled.
-    pub fn enable_scheduler(mut self, enabled: bool) -> Self {
-        self.programmatic
-            .insert("enable_scheduler", ConfigValue::Bool(enabled));
         self
     }
 
@@ -560,11 +511,6 @@ pub(super) fn parse_task_config_override(
             .collect();
         if !errs.is_empty() {
             o.retry_for_errors = Some(errs);
-        }
-    }
-    if let Some(toml::Value::Integer(v)) = table.get("parallel_batch_size") {
-        if let Ok(n) = usize::try_from(*v) {
-            o.parallel_batch_size = Some(n);
         }
     }
     let millis = |key: &str| {
@@ -794,7 +740,7 @@ heartbeat_interval_seconds = 11
     #[tokio::test]
     async fn builder_hide_arguments() {
         let app = Rustvello::builder().hide_arguments().build().await.unwrap();
-        assert!(!app.config.print_arguments);
+        assert_eq!(app.config.argument_print_mode, ArgumentPrintMode::Hidden);
     }
 
     #[tokio::test]
@@ -853,16 +799,6 @@ heartbeat_interval_seconds = 11
     }
 
     #[tokio::test]
-    async fn builder_blocking_control() {
-        let app = Rustvello::builder()
-            .blocking_control(true)
-            .build()
-            .await
-            .unwrap();
-        assert!(app.config.blocking_control);
-    }
-
-    #[tokio::test]
     async fn builder_sub_builder_logging() {
         let app = Rustvello::builder()
             .app_id("sub-log")
@@ -878,7 +814,7 @@ heartbeat_interval_seconds = 11
         assert_eq!(app.config.app_id, "sub-log");
         assert_eq!(app.config.logging_level, "debug");
         assert!(app.config.compact_log_context);
-        assert!(!app.config.print_arguments);
+        assert_eq!(app.config.argument_print_mode, ArgumentPrintMode::Hidden);
         assert_eq!(app.config.truncate_arguments_length, 42);
     }
 
@@ -886,17 +822,11 @@ heartbeat_interval_seconds = 11
     async fn builder_sub_builder_performance() {
         let app = Rustvello::builder()
             .performance()
-            .cached_status_time(5.0)
-            .scheduler_interval(120)
-            .enable_scheduler(false)
             .auto_final_invocation_purge_hours(48.0)
             .done()
             .build()
             .await
             .unwrap();
-        assert!((app.config.cached_status_time_seconds - 5.0).abs() < f64::EPSILON);
-        assert_eq!(app.config.scheduler_interval_seconds, 120);
-        assert!(!app.config.enable_scheduler);
         assert!((app.config.auto_final_invocation_purge_hours - 48.0).abs() < f64::EPSILON);
     }
 
@@ -908,8 +838,6 @@ heartbeat_interval_seconds = 11
             .heartbeat_interval(10)
             .runner_dead_after(200)
             .recovery_check_interval(45)
-            .recover_pending_cron("0 */5 * * * *")
-            .blocking_control(true)
             .done()
             .build()
             .await
@@ -918,8 +846,6 @@ heartbeat_interval_seconds = 11
         assert_eq!(app.config.heartbeat_interval_seconds, 10);
         assert_eq!(app.config.runner_dead_after_seconds, 200);
         assert_eq!(app.config.recovery_check_interval_seconds, 45);
-        assert_eq!(app.config.recover_pending_cron, "0 */5 * * * *");
-        assert!(app.config.blocking_control);
     }
 
     #[tokio::test]
@@ -998,21 +924,12 @@ heartbeat_interval_seconds = 11
         assert_eq!(cfg.heartbeat_interval_seconds, 30);
         assert_eq!(cfg.runner_dead_after_seconds, 300);
         assert_eq!(cfg.recovery_check_interval_seconds, 60);
-        assert!(cfg.print_arguments);
         assert_eq!(cfg.argument_print_mode, ArgumentPrintMode::Truncated);
         assert_eq!(cfg.truncate_arguments_length, 32);
-        assert_eq!(cfg.recover_pending_cron, "*/5 * * * *");
-        assert_eq!(cfg.recover_running_cron, "*/15 * * * *");
-        assert!(cfg.trigger_task_modules.is_empty());
-        assert_eq!(cfg.cached_status_time_seconds, 0.0);
         assert_eq!(cfg.logging_level, "info");
         assert_eq!(cfg.log_format, LogFormat::Text);
-        assert!(cfg.log_use_colors.is_none());
         assert!(cfg.compact_log_context);
-        assert!(cfg.blocking_control);
         assert_eq!(cfg.auto_final_invocation_purge_hours, 168.0);
-        assert_eq!(cfg.scheduler_interval_seconds, 60);
-        assert!(cfg.enable_scheduler);
     }
 
     /// Verify that the new class-specific env key format (RUSTVELLO__APP__*)

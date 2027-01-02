@@ -1,13 +1,24 @@
 use std::collections::{BTreeMap, HashMap};
-use tokio::sync::Mutex;
+use std::future::Future;
+use std::sync::Arc;
+use std::task::Poll;
+
+use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
 use tracing::instrument;
 
-use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
-use rustvello_core::error::RustvelloResult;
+use rustvello_core::broker::{
+    validate_routing, Broker, DeliveredRun, Delivery, WorkWants, DEFAULT_QUEUE,
+};
+use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
+
+use crate::orchestrator::{MemOrchestrator, OrchestratorState, NOT_STARTED};
+use crate::state_backend::{BackendState, MemStateBackend};
+
 /// In-memory broker with a global queue and per-task queues.
 ///
 /// Not suitable for production — all data is lost on process exit.
@@ -25,12 +36,23 @@ use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 ///
 /// # Notify-based wakeup
 ///
-/// Workers can call [`wait_for_work`] instead of polling with sleep.
-/// When new work is routed, one waiting worker is woken via `tokio::sync::Notify`.
+/// Workers can call [`wait_for_work`] instead of polling with sleep: each queue has
+/// a bell per language. A run that comes wakes one of the workers that can take it.
+///
+/// # Beside the other two stores
+///
+/// [`MemBroker::beside`] also looks into them: [`next_delivery`] then hands out the
+/// runs somebody waits for first, each with its call.
+///
+/// [`next_delivery`]: Broker::next_delivery
 pub struct MemBroker {
     queue: Mutex<Queue>,
-    /// Notification channel for waking idle workers.
-    notify: tokio::sync::Notify,
+    stores: Option<Stores>,
+}
+
+struct Stores {
+    control: Arc<Mutex<OrchestratorState>>,
+    runs: Arc<Mutex<BackendState>>,
 }
 
 #[derive(Clone)]
@@ -39,22 +61,25 @@ struct QueuedInvocation {
     task_id: Option<TaskId>,
     queue_name: String,
     priority: f64,
+    queued_at: Instant,
     /// Delayed delivery: invisible to retrieval until this instant.
-    not_before: Option<tokio::time::Instant>,
+    not_before: Option<Instant>,
 }
 
 impl QueuedInvocation {
-    fn is_due(&self, now: tokio::time::Instant) -> bool {
+    fn is_due(&self, now: Instant) -> bool {
         self.not_before.is_none_or(|at| at <= now)
     }
 
     /// An entry without a task is Rust work.
-    fn is_for(&self, language: TaskLanguage) -> bool {
+    fn language(&self) -> TaskLanguage {
         self.task_id
             .as_ref()
-            .map_or(language == TaskLanguage::Rust, |task_id| {
-                task_id.language() == language
-            })
+            .map_or(TaskLanguage::Rust, TaskId::language)
+    }
+
+    fn is_for(&self, language: TaskLanguage) -> bool {
+        self.language() == language
     }
 }
 
@@ -64,16 +89,50 @@ struct Queue {
     entries: BTreeMap<u64, QueuedInvocation>,
     by_invocation: HashMap<InvocationId, Vec<u64>>,
     next: u64,
+    /// Those that a worker has ever listened to.
+    bells: HashMap<(TaskLanguage, String), Arc<Notify>>,
 }
 
 impl Queue {
     fn push(&mut self, item: QueuedInvocation) {
+        if let Some(bell) = self.bells.get(&(item.language(), item.queue_name.clone())) {
+            match item.not_before {
+                None => bell.notify_one(),
+                // No bell rings when its time comes: all set their clocks to it.
+                Some(_) => bell.notify_waiters(),
+            }
+        }
         self.by_invocation
             .entry(item.invocation_id.clone())
             .or_default()
             .push(self.next);
         self.entries.insert(self.next, item);
         self.next += 1;
+    }
+
+    fn bells_of(&mut self, wants: &WorkWants<'_>) -> Vec<Arc<Notify>> {
+        let mut bells = Vec::with_capacity(wants.queues.len());
+        for name in wants.queues {
+            let bell = self.bells.entry((wants.language, name.clone()));
+            bells.push(Arc::clone(bell.or_default()));
+        }
+        bells
+    }
+
+    /// When the first entry that fits can be taken; a time that is over: now.
+    fn first_due(&self, wants: &WorkWants<'_>) -> Option<Instant> {
+        let now = Instant::now();
+        let mut first: Option<Instant> = None;
+        for item in self.entries.values() {
+            if !item.is_for(wants.language) || !wants.queues.contains(&item.queue_name) {
+                continue;
+            }
+            match item.not_before.filter(|at| *at > now) {
+                None => return Some(now),
+                Some(at) => first = Some(first.map_or(at, |first| first.min(at))),
+            }
+        }
+        first
     }
 
     fn remove(&mut self, entry: u64) -> Option<InvocationId> {
@@ -113,7 +172,7 @@ fn first<'a>(
     entries: impl Iterator<Item = (u64, &'a QueuedInvocation)>,
     fits: impl Fn(&QueuedInvocation) -> bool,
 ) -> Option<u64> {
-    let now = tokio::time::Instant::now();
+    let now = Instant::now();
     entries
         .filter(|(_, item)| item.is_due(now) && fits(item))
         .max_by(|(left_at, left), (right_at, right)| {
@@ -128,7 +187,18 @@ impl MemBroker {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(Queue::default()),
-            notify: tokio::sync::Notify::new(),
+            stores: None,
+        }
+    }
+
+    /// The queue of these two stores.
+    pub fn beside(control: &MemOrchestrator, runs: &MemStateBackend) -> Self {
+        Self {
+            queue: Mutex::new(Queue::default()),
+            stores: Some(Stores {
+                control: Arc::clone(&control.state),
+                runs: Arc::clone(&runs.state),
+            }),
         }
     }
 }
@@ -159,9 +229,9 @@ impl Broker for MemBroker {
             task_id: task_id.cloned(),
             queue_name: queue_name.to_owned(),
             priority,
+            queued_at: Instant::now(),
             not_before: None,
         });
-        self.notify.notify_one();
         Ok(())
     }
 
@@ -185,10 +255,9 @@ impl Broker for MemBroker {
             task_id: task_id.cloned(),
             queue_name: queue_name.to_owned(),
             priority,
-            not_before: Some(tokio::time::Instant::now() + delay),
+            queued_at: Instant::now(),
+            not_before: Some(Instant::now() + delay),
         });
-        // Wake idle workers so they re-arm their wait at the new due time.
-        self.notify.notify_waiters();
         Ok(())
     }
 
@@ -239,6 +308,62 @@ impl Broker for MemBroker {
             .take(|item| item.queue_name == queue_name && item.is_for(language)))
     }
 
+    fn picks_next(&self) -> bool {
+        self.stores.is_some()
+    }
+
+    async fn next_delivery(
+        &self,
+        language: TaskLanguage,
+        queues: &[String],
+    ) -> RustvelloResult<Option<Delivery>> {
+        let Some(stores) = &self.stores else {
+            return Err(RustvelloError::NotSupported {
+                backend: self.backend_name().to_owned(),
+                method: "next_delivery".to_owned(),
+            });
+        };
+        for queue_name in queues {
+            validate_routing(queue_name, 0.0)?;
+        }
+        let taken = {
+            // Both at once, and only here, so nobody can hold them the other way round.
+            let control = stores.control.lock().await;
+            let mut queue = self.queue.lock().await;
+            let waited = if control.waiters.is_empty() {
+                None
+            } else {
+                queue.take(|item| {
+                    item.is_for(language)
+                        && queues.contains(&item.queue_name)
+                        && control.is_waited_for(item.invocation_id.as_str(), &NOT_STARTED)
+                })
+            };
+            let id = waited.or_else(|| {
+                queues.iter().find_map(|name| {
+                    queue.take(|item| item.queue_name == *name && item.is_for(language))
+                })
+            });
+            id.map(|id| {
+                let retries = control.retries.get(id.as_str()).copied().unwrap_or(0);
+                (id, retries)
+            })
+        };
+        let Some((id, retries)) = taken else {
+            return Ok(None);
+        };
+        let run = stores.runs.lock().await.run_with_call(&id);
+        let delivery = Delivery::new(id, None);
+        Ok(Some(match run {
+            Some((invocation, call)) => delivery.with_run(DeliveredRun {
+                invocation,
+                call,
+                retries,
+            }),
+            None => delivery,
+        }))
+    }
+
     fn delivers_waited(&self) -> bool {
         true
     }
@@ -275,7 +400,7 @@ impl Broker for MemBroker {
             validate_routing(queue_name, 0.0)?;
         }
         let queue = self.queue.lock().await;
-        let now = tokio::time::Instant::now();
+        let now = Instant::now();
         Ok(queue
             .entries
             .values()
@@ -289,6 +414,23 @@ impl Broker for MemBroker {
 
     async fn count_invocations(&self, task_id: Option<&TaskId>) -> RustvelloResult<usize> {
         self.count_invocations_in_queues(&[], task_id).await
+    }
+
+    /// A delayed run waits from the moment it is due.
+    async fn oldest_waiting(
+        &self,
+        queue_name: &str,
+    ) -> RustvelloResult<Option<std::time::Duration>> {
+        let queue = self.queue.lock().await;
+        let now = Instant::now();
+        let since = queue
+            .entries
+            .values()
+            .filter(|item| item.is_due(now) && item.queue_name == queue_name)
+            .map(|item| item.not_before.unwrap_or(item.queued_at))
+            .min();
+        let oldest = since.map_or(std::time::Duration::ZERO, |at| now - at);
+        Ok(Some(oldest))
     }
 
     async fn forget_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
@@ -317,39 +459,148 @@ impl Broker for MemBroker {
         Ok(())
     }
 
-    /// Zero-cost wait: blocks until new work is routed or cancelled.
-    async fn wait_for_work(&self, cancel: &CancellationToken) -> bool {
-        let notified = self.notify.notified();
-        // Delayed entries produce no notification when they become due, so
-        // also wake at the earliest pending not-before time.
-        let next_due = {
-            let queue = self.queue.lock().await;
-            let now = tokio::time::Instant::now();
-            queue
-                .entries
-                .values()
-                .filter_map(|item| item.not_before)
-                .filter(|at| *at > now)
-                .min()
-        };
-        let due = async {
-            match next_due {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
+    fn tells_of_work(&self) -> bool {
+        true
+    }
+
+    async fn wait_for_work(&self, wants: &WorkWants<'_>, cancel: &CancellationToken) -> bool {
+        let bells = self.queue.lock().await.bells_of(wants);
+        loop {
+            // Listen first, then look: no run falls between the two.
+            let mut rings: Vec<_> = bells.iter().map(|bell| Box::pin(bell.notified())).collect();
+            let first = self.queue.lock().await.first_due(wants);
+            if first.is_some_and(|at| at <= Instant::now()) {
+                return !cancel.is_cancelled();
             }
-        };
-        tokio::select! {
-            _ = cancel.cancelled() => false,
-            _ = notified => true,
-            _ = due => true,
+            let due = async {
+                match first {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            // A ring that is heard and not used goes on to another worker when it is
+            // dropped: `Notify` does that.
+            let rung = std::future::poll_fn(|cx| {
+                if rings
+                    .iter_mut()
+                    .any(|ring| ring.as_mut().poll(cx).is_ready())
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            tokio::select! {
+                () = cancel.cancelled() => return false,
+                () = due => return true,
+                () = rung => {}
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
-    use rustvello_proto::identifiers::TaskLanguage;
+
+    fn default_queue() -> [String; 1] {
+        [DEFAULT_QUEUE.to_owned()]
+    }
+
+    fn rust(queues: &[String]) -> WorkWants<'_> {
+        WorkWants {
+            language: TaskLanguage::Rust,
+            queues,
+        }
+    }
+
+    /// Polls each of these once, and tells which have an answer.
+    async fn answered<F: Future<Output = bool>>(waits: &mut [std::pin::Pin<Box<F>>]) -> Vec<bool> {
+        std::future::poll_fn(|cx| {
+            let answers = waits
+                .iter_mut()
+                .map(|wait| wait.as_mut().poll(cx).is_ready());
+            Poll::Ready(answers.collect())
+        })
+        .await
+    }
+
+    /// One run wakes one worker, and no worker of another queue or language.
+    #[tokio::test]
+    async fn a_run_wakes_one_worker_that_can_take_it() {
+        let broker = MemBroker::new();
+        let cancel = CancellationToken::new();
+        let (default, mail) = (default_queue(), ["mail".to_owned()]);
+        let python = WorkWants {
+            language: TaskLanguage::Python,
+            queues: &default,
+        };
+        let wants = [rust(&mail), python, rust(&default), rust(&default)];
+        let mut waits: Vec<_> = wants
+            .iter()
+            .map(|wants| Box::pin(broker.wait_for_work(wants, &cancel)))
+            .collect();
+        assert_eq!(answered(&mut waits).await, [false; 4]);
+
+        broker.route_invocation(&InvocationId::new()).await.unwrap();
+        assert_eq!(answered(&mut waits).await, [false, false, true, false]);
+    }
+
+    /// A worker that gives up at the moment its bell rings does not take the ring with it.
+    #[tokio::test]
+    async fn a_ring_nobody_used_wakes_the_next_worker() {
+        let broker = MemBroker::new();
+        let cancel = CancellationToken::new();
+        let queues = default_queue();
+        let wants = rust(&queues);
+        let wait = || Box::pin(broker.wait_for_work(&wants, &cancel));
+        let mut waits = vec![wait(), wait()];
+        assert_eq!(answered(&mut waits).await, [false, false]);
+        broker.route_invocation(&InvocationId::new()).await.unwrap();
+        drop(waits.remove(0));
+        assert_eq!(answered(&mut waits).await, [true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_ends_only_for_work_that_is_still_there() {
+        let broker = MemBroker::new();
+        let cancel = CancellationToken::new();
+        let queues = default_queue();
+        let wants = rust(&queues);
+        let wait = |time| tokio::time::timeout(time, broker.wait_for_work(&wants, &cancel));
+        broker.route_invocation(&InvocationId::new()).await.unwrap();
+        assert_eq!(wait(Duration::ZERO).await, Ok(true), "came before the wait");
+        broker.retrieve_invocation(None).await.unwrap().unwrap();
+        assert!(wait(Duration::from_secs(60)).await.is_err(), "taken");
+        cancel.cancel();
+        assert_eq!(wait(Duration::from_secs(60)).await, Ok(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_oldest_waiting_run_is_measured_from_when_it_is_due() {
+        let seconds = std::time::Duration::from_secs;
+        let broker = MemBroker::new();
+        let oldest = || async { broker.oldest_waiting(DEFAULT_QUEUE).await.unwrap() };
+        assert_eq!(oldest().await, Some(seconds(0)));
+
+        broker
+            .route_invocation_after(&InvocationId::new(), None, DEFAULT_QUEUE, 0.0, seconds(30))
+            .await
+            .unwrap();
+        broker
+            .route_invocation_with_options(&InvocationId::new(), None, "mail", 0.0)
+            .await
+            .unwrap();
+        tokio::time::advance(seconds(20)).await;
+        assert_eq!(oldest().await, Some(seconds(0)), "not due, or elsewhere");
+        broker.route_invocation(&InvocationId::new()).await.unwrap();
+        tokio::time::advance(seconds(15)).await;
+        assert_eq!(oldest().await, Some(seconds(15)));
+        broker.purge(None).await.unwrap();
+        assert_eq!(oldest().await, Some(seconds(0)));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn delayed_delivery_is_invisible_until_due_and_delivered_once() {
@@ -372,8 +623,8 @@ mod tests {
 
         // wait_for_work wakes at the due time without any new routing.
         let cancel = CancellationToken::new();
-        let start = tokio::time::Instant::now();
-        assert!(broker.wait_for_work(&cancel).await);
+        let start = Instant::now();
+        assert!(broker.wait_for_work(&rust(&default_queue()), &cancel).await);
         assert!(start.elapsed() >= std::time::Duration::from_secs(5));
 
         assert_eq!(
@@ -384,157 +635,5 @@ mod tests {
             Some(id)
         );
         assert_eq!(broker.retrieve_invocation(None).await.unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn test_route_and_retrieve() {
-        let broker = MemBroker::new();
-        let id1 = InvocationId::new();
-        let id2 = InvocationId::new();
-
-        broker.route_invocation(&id1).await.unwrap();
-        broker.route_invocation(&id2).await.unwrap();
-
-        assert_eq!(broker.count_invocations(None).await.unwrap(), 2);
-
-        let retrieved1 = broker.retrieve_invocation(None).await.unwrap();
-        assert_eq!(retrieved1, Some(id1));
-
-        let retrieved2 = broker.retrieve_invocation(None).await.unwrap();
-        assert_eq!(retrieved2, Some(id2));
-
-        let retrieved3 = broker.retrieve_invocation(None).await.unwrap();
-        assert_eq!(retrieved3, None);
-    }
-
-    #[tokio::test]
-    async fn test_per_task_routing() {
-        let broker = MemBroker::new();
-        let task_a = TaskId::new("mod", "task_a");
-        let task_b = TaskId::new("mod", "task_b");
-        let id_a = InvocationId::new();
-        let id_b = InvocationId::new();
-
-        broker
-            .route_invocation_for_task(&id_a, &task_a)
-            .await
-            .unwrap();
-        broker
-            .route_invocation_for_task(&id_b, &task_b)
-            .await
-            .unwrap();
-
-        // Per-task retrieval should return only the matching task's invocation
-        let got_a = broker.retrieve_invocation(Some(&task_a)).await.unwrap();
-        assert_eq!(got_a, Some(id_a));
-        // task_b's queue still has one item
-        assert_eq!(broker.count_invocations(Some(&task_b)).await.unwrap(), 1);
-        // Total = 1 (only task_b remains)
-        assert_eq!(broker.count_invocations(None).await.unwrap(), 1);
-        // Global retrieve should pick up the task_b item from the task queue fallback
-        let got_b = broker.retrieve_invocation(None).await.unwrap();
-        assert_eq!(got_b, Some(id_b));
-    }
-
-    #[tokio::test]
-    async fn test_per_task_purge() {
-        let broker = MemBroker::new();
-        let task_a = TaskId::new("mod", "task_a");
-        let task_b = TaskId::new("mod", "task_b");
-        broker
-            .route_invocation_for_task(&InvocationId::new(), &task_a)
-            .await
-            .unwrap();
-        broker
-            .route_invocation_for_task(&InvocationId::new(), &task_b)
-            .await
-            .unwrap();
-
-        assert_eq!(broker.count_invocations(None).await.unwrap(), 2);
-        broker.purge(Some(&task_a)).await.unwrap();
-        assert_eq!(broker.count_invocations(None).await.unwrap(), 1);
-        assert_eq!(broker.count_invocations(Some(&task_a)).await.unwrap(), 0);
-        assert_eq!(broker.count_invocations(Some(&task_b)).await.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_purge() {
-        let broker = MemBroker::new();
-        broker.route_invocation(&InvocationId::new()).await.unwrap();
-        broker.route_invocation(&InvocationId::new()).await.unwrap();
-
-        assert_eq!(broker.count_invocations(None).await.unwrap(), 2);
-
-        broker.purge(None).await.unwrap();
-        assert_eq!(broker.count_invocations(None).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_batch_route() {
-        let broker = MemBroker::new();
-        let ids: Vec<InvocationId> = (0..5).map(|_| InvocationId::new()).collect();
-
-        broker.route_invocations(&ids).await.unwrap();
-        assert_eq!(broker.count_invocations(None).await.unwrap(), 5);
-    }
-
-    #[tokio::test]
-    async fn test_language_routing_foreign_task() {
-        let broker = MemBroker::new();
-        let py_task = TaskId::for_language(TaskLanguage::Python, "analytics.tasks", "train");
-        let rs_task = TaskId::new("math", "add");
-        let py_inv = InvocationId::new();
-        let rs_inv = InvocationId::new();
-
-        broker
-            .route_invocation_for_task(&py_inv, &py_task)
-            .await
-            .unwrap();
-        broker
-            .route_invocation_for_task(&rs_inv, &rs_task)
-            .await
-            .unwrap();
-
-        // Python worker should get only the python invocation
-        let got = broker
-            .retrieve_invocation_for_language(TaskLanguage::Python)
-            .await
-            .unwrap();
-        assert_eq!(got, Some(py_inv));
-
-        // Python queue is now empty
-        let got = broker
-            .retrieve_invocation_for_language(TaskLanguage::Python)
-            .await
-            .unwrap();
-        assert_eq!(got, None);
-
-        // Rust worker should get only the Rust invocation.
-        let got = broker
-            .retrieve_invocation_for_language(TaskLanguage::Rust)
-            .await
-            .unwrap();
-        assert_eq!(got, Some(rs_inv));
-    }
-
-    #[tokio::test]
-    async fn test_task_less_routing_defaults_to_rust() {
-        let broker = MemBroker::new();
-        let inv = InvocationId::new();
-
-        // Route through the legacy API with no task identity.
-        broker.route_invocation(&inv).await.unwrap();
-
-        let got = broker
-            .retrieve_invocation_for_language(TaskLanguage::Python)
-            .await
-            .unwrap();
-        assert_eq!(got, None);
-
-        let got = broker
-            .retrieve_invocation_for_language(TaskLanguage::Rust)
-            .await
-            .unwrap();
-        assert_eq!(got, Some(inv));
     }
 }

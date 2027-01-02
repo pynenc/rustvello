@@ -161,14 +161,6 @@ class TestExtendedTaskConfig:
         key = f"{blocker._language}::{blocker._module}.{blocker._name}"
         assert sync_app._task_configs[key]["blocking"] is True
 
-    def test_parallel_batch_size(self, sync_app: App) -> None:
-        @sync_app.task(parallel_batch_size=50)
-        def batchy(x: int) -> int:
-            return x
-
-        key = f"{batchy._language}::{batchy._module}.{batchy._name}"
-        assert sync_app._task_configs[key]["parallel_batch_size"] == 50
-
     def test_on_concurrency_limit_wait(self, sync_app: App) -> None:
         @sync_app.task(on_concurrency_limit="wait")
         def waiter(x: int) -> int:
@@ -194,7 +186,6 @@ class TestExtendedTaskConfig:
         assert cfg["concurrency"] == "unlimited"
         assert cfg["key_arguments"] == []
         assert cfg["blocking"] is False
-        assert cfg["parallel_batch_size"] == 100
         assert cfg["on_concurrency_limit"] == "skip"
 
     def test_extended_config_tasks_still_work(self, sync_app: App) -> None:

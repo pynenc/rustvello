@@ -267,8 +267,6 @@ pub struct TaskConfig {
     pub running_concurrency: Option<u32>,
     /// Parameter names used as concurrency keys (when using Task concurrency)
     pub key_arguments: Vec<String>,
-    /// Batch size for `parallelize()` — how many calls to submit at once
-    pub parallel_batch_size: usize,
     /// Whether this task explicitly defines a workflow or sub-workflow root.
     #[serde(default, alias = "force_new_workflow")]
     pub is_workflow_task: bool,
@@ -404,7 +402,6 @@ impl Default for TaskConfig {
             concurrency_control: ConcurrencyControlType::Unlimited,
             running_concurrency: None,
             key_arguments: Vec::new(),
-            parallel_batch_size: 100,
             is_workflow_task: false,
             blocking: false,
             retry_delay_ms: 0,
@@ -464,61 +461,27 @@ pub struct AppConfig {
     /// `0` recovers without limit.
     #[config(default = 3u32)]
     pub max_invocation_recoveries: u32,
-    /// Whether to display arguments in logs
-    #[config(default = true)]
-    pub print_arguments: bool,
     /// How arguments are displayed in logs/monitoring
     #[config(default = ArgumentPrintMode::Truncated)]
     pub argument_print_mode: ArgumentPrintMode,
     /// Maximum length for truncated argument display
     #[config(default = 32usize)]
     pub truncate_arguments_length: usize,
-    /// Cron expression for recovering pending invocations (empty = disabled)
-    #[config(default = "*/5 * * * *")]
-    pub recover_pending_cron: String,
-    /// Cron expression for recovering running invocations from dead runners (empty = disabled)
-    #[config(default = "*/15 * * * *")]
-    pub recover_running_cron: String,
-    /// Module paths to scan for trigger task registration
-    #[config(default = vec![])]
-    pub trigger_task_modules: Vec<String>,
-    /// TTL for cached invocation status checks (seconds, 0 = no cache)
-    #[config(default = 0.0f64)]
-    pub cached_status_time_seconds: f64,
     /// Logging level (trace, debug, info, warn, error)
     #[config(default = "info")]
     pub logging_level: String,
     /// Log output format (Text or Json)
     #[config(default = LogFormat::Text)]
     pub log_format: LogFormat,
-    /// Whether to use ANSI colors in text format (None = auto-detect TTY)
-    pub log_use_colors: Option<bool>,
     /// Whether to show compact context (abbreviated names, truncated IDs)
     #[config(default = true)]
     pub compact_log_context: bool,
-    /// Blocking control — whether orchestrator uses blocking/waiting semantics
-    #[config(default = true)]
-    pub blocking_control: bool,
     /// Hours after which finished invocations are purged (default 168 = 7 days;
     /// 0 keeps them forever)
     #[config(default = 168.0f64)]
     pub auto_final_invocation_purge_hours: f64,
-    /// Scheduler evaluation interval in seconds (trigger scheduler)
-    #[config(default = 60u64)]
-    pub scheduler_interval_seconds: u64,
-    /// Whether the scheduler is enabled
-    #[config(default = true)]
-    pub enable_scheduler: bool,
-    /// Total cycle interval for atomic global services (triggers, recovery, etc.)
-    /// in minutes. The interval is divided equally among all active runners.
-    #[config(default = 5.0f64)]
-    pub atomic_service_interval_minutes: f64,
-    /// Safety margin (minutes) subtracted from each runner's time slot to prevent
-    /// overlapping execution of atomic services across distributed runners.
-    #[config(default = 1.0f64)]
-    pub atomic_service_spread_margin_minutes: f64,
-    /// How frequently an individual runner checks if it should execute atomic
-    /// global services (minutes). Should be less than `atomic_service_interval_minutes`.
+    /// How often a runner asks for its turn at the atomic services (minutes): triggers,
+    /// purge and others. The one that has the turn does the work for all.
     #[config(default = 0.5f64)]
     pub atomic_service_check_interval_minutes: f64,
     /// How often a worker re-reads the status of an invocation it is running
@@ -552,23 +515,12 @@ impl Default for AppConfig {
             runner_dead_after_seconds: 300,
             recovery_check_interval_seconds: 60,
             max_invocation_recoveries: 3,
-            print_arguments: true,
             argument_print_mode: ArgumentPrintMode::Truncated,
             truncate_arguments_length: 32,
-            recover_pending_cron: "*/5 * * * *".to_owned(),
-            recover_running_cron: "*/15 * * * *".to_owned(),
-            trigger_task_modules: Vec::new(),
-            cached_status_time_seconds: 0.0,
             logging_level: "info".to_string(),
             log_format: LogFormat::Text,
-            log_use_colors: None,
             compact_log_context: true,
-            blocking_control: true,
             auto_final_invocation_purge_hours: 168.0,
-            scheduler_interval_seconds: 60,
-            enable_scheduler: true,
-            atomic_service_interval_minutes: 5.0,
-            atomic_service_spread_margin_minutes: 1.0,
             atomic_service_check_interval_minutes: 0.5,
             cancellation_check_interval_seconds: 1.0,
             max_lent_slots: None,
@@ -692,7 +644,74 @@ impl Default for PayloadConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+
+    /// The code of the engine, without comments and the files that only copy settings.
+    fn engine_code(folder: &Path, code: &mut String) {
+        let copies = ["builder", "task_config.rs", "config.rs"];
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if copies.iter().any(|name| path.ends_with(name)) {
+                continue;
+            }
+            if path.is_dir() {
+                engine_code(&path, code);
+            } else {
+                add_code(&std::fs::read_to_string(&path).unwrap(), code);
+            }
+        }
+    }
+
+    fn add_code(text: &str, code: &mut String) {
+        // `.then_some(config.x)` copies a setting that differs from the usual one.
+        let skipped = |line: &str| {
+            line.trim_start().starts_with("//")
+                || line.contains("!= base.")
+                || line.contains(".then_some(")
+        };
+        for line in text.lines().filter(|line| !skipped(line)) {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+
+    fn is_read(setting: &str, code: &str) -> bool {
+        let field = format!(".{setting}");
+        code.match_indices(&field).any(|(at, _)| {
+            let rest = &code[at + field.len()..];
+            let longer = rest.starts_with(|c: char| c == '_' || c.is_alphanumeric());
+            !longer && !rest.starts_with('(') && !rest.starts_with(" = ")
+        })
+    }
+
+    /// Settings that nothing reads look as if they worked: `enable_scheduler = false`
+    /// switched nothing off.
+    #[test]
+    fn the_engine_reads_every_setting() {
+        let code = "config.queues; config.slots = 3; config.mode()";
+        let read = ["queues", "queue", "slots", "mode"].map(|name| is_read(name, code));
+        assert_eq!(read, [true, false, false, false]);
+
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut code = String::new();
+        // The methods of the settings themselves.
+        let own = include_str!("config.rs").split("#[cfg(test)]").next();
+        add_code(own.unwrap(), &mut code);
+        for name in ["rustvello", "rustvello-core", "rustvello-python"] {
+            engine_code(&crates.join(name).join("src"), &mut code);
+        }
+        for settings in [
+            serde_json::to_value(AppConfig::default()).unwrap(),
+            serde_json::to_value(TaskConfig::default()).unwrap(),
+        ] {
+            let mut unread: Vec<_> = settings.as_object().unwrap().keys().collect();
+            assert!(unread.len() > 10);
+            unread.retain(|name| !is_read(name, &code));
+            assert!(unread.is_empty(), "nothing reads {unread:?}: remove them");
+        }
+    }
 
     #[test]
     fn task_config_defaults() {
@@ -761,7 +780,6 @@ mod tests {
             concurrency_control: ConcurrencyControlType::Task,
             running_concurrency: Some(5),
             key_arguments: vec!["order_id".to_string()],
-            parallel_batch_size: 50,
             is_workflow_task: true,
             blocking: false,
             retry_delay_ms: 250,

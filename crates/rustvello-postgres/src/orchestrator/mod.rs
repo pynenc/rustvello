@@ -1,9 +1,10 @@
-mod blocking;
+pub(crate) mod blocking;
 mod concurrency;
 pub(crate) mod parking;
+pub(crate) mod places;
 pub(crate) mod query;
 pub(crate) mod rate;
-mod recovery;
+pub(crate) mod recovery;
 mod status;
 
 use std::sync::Arc;

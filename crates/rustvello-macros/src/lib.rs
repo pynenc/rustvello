@@ -85,11 +85,10 @@ use syn::{
 /// | Attribute       | Type       | Description                                     |
 /// |-----------------|------------|-------------------------------------------------|
 /// | `max_retries`   | `u32`      | Maximum retry attempts (default: 0)             |
-/// | `module`        | `&str`     | Override module in TaskId                        |
+/// | `module`        | `&str`     | Module in the TaskId (default: the Rust module, `shop::orders` as `shop.orders`) |
 /// | `concurrency`   | `&str`     | Concurrency control: "unlimited"|"task"|"argument"|"none" |
 /// | `key_arguments` | `[&str]`   | Parameter names used as concurrency keys        |
 /// | `retry_for_errors` | `[&str]` | Error type names that trigger retries            |
-/// | `parallel_batch_size` | `usize` | Batch size for parallelize()                   |
 /// | `blocking`      | `bool`     | Run on a blocking thread                         |
 /// | `queue`         | `&str`     | Logical broker queue                             |
 /// | `priority`      | `f64`      | Broker priority from -100.0 through 100.0       |
@@ -144,7 +143,6 @@ struct TaskAttrs {
     concurrency: Option<String>,
     key_arguments: Option<Vec<String>>,
     retry_for_errors: Option<Vec<String>>,
-    parallel_batch_size: Option<usize>,
     blocking: Option<bool>,
     queue: Option<String>,
     priority: Option<f64>,
@@ -181,7 +179,6 @@ impl Parse for TaskAttrs {
         let mut concurrency = None;
         let mut key_arguments = None;
         let mut retry_for_errors = None;
-        let mut parallel_batch_size = None;
         let mut blocking = None;
         let mut queue = None;
         let mut priority = None;
@@ -271,11 +268,6 @@ impl Parse for TaskAttrs {
                     let items: Punctuated<LitStr, Token![,]> =
                         Punctuated::parse_terminated(&content)?;
                     retry_for_errors = Some(items.iter().map(LitStr::value).collect());
-                }
-                "parallel_batch_size" => {
-                    check_dup!(parallel_batch_size);
-                    let lit: LitInt = input.parse()?;
-                    parallel_batch_size = Some(lit.base10_parse()?);
                 }
                 "retry_delay_ms" => {
                     check_dup!(retry.retry_delay_ms);
@@ -380,7 +372,6 @@ impl Parse for TaskAttrs {
                         "concurrency",
                         "key_arguments",
                         "retry_for_errors",
-                        "parallel_batch_size",
                         "blocking",
                         "queue",
                         "priority",
@@ -436,7 +427,6 @@ impl Parse for TaskAttrs {
             concurrency,
             key_arguments,
             retry_for_errors,
-            parallel_batch_size,
             blocking,
             queue,
             priority,
@@ -710,7 +700,7 @@ fn generate_no_params(
             /// Create a new instance with the default task ID and config.
             pub fn new() -> Self {
                 Self {
-                    task_id: #proto_path::identifiers::TaskId::new(#module_expr, #fn_name_str),
+                    task_id: #proto_path::identifiers::TaskId::in_module(#module_expr, #fn_name_str),
                     config: #config_body,
                 }
             }
@@ -793,7 +783,7 @@ fn generate_with_params(
             /// Create a new instance with the default task ID and config.
             pub fn new() -> Self {
                 Self {
-                    task_id: #proto_path::identifiers::TaskId::new(#module_expr, #fn_name_str),
+                    task_id: #proto_path::identifiers::TaskId::in_module(#module_expr, #fn_name_str),
                     config: #config_body,
                 }
             }
@@ -953,10 +943,6 @@ fn build_config(
         });
     }
 
-    if let Some(batch) = attrs.parallel_batch_size {
-        setters.push(quote! { config.parallel_batch_size = #batch; });
-    }
-
     let retry = &attrs.retry;
     if let Some(ms) = retry.retry_delay_ms {
         setters.push(quote! { config.retry_delay_ms = #ms; });
@@ -1047,4 +1033,102 @@ fn to_pascal_case(s: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// What the macro makes of the first function in `source` that has an attribute.
+    fn expand(source: &str) -> syn::Result<proc_macro2::TokenStream> {
+        let mut task = syn::parse_file(source)?
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                syn::Item::Fn(func) if !func.attrs.is_empty() => Some(func),
+                _ => None,
+            })
+            .expect("no function with an attribute");
+        let options = match task.attrs.remove(0).meta {
+            syn::Meta::List(list) => list.tokens,
+            _ => proc_macro2::TokenStream::new(),
+        };
+        expand_task(syn::parse2(options)?, task)
+    }
+
+    /// The same files as in `tests/compile_fail.rs`, without a compiler: the text of
+    /// each error. Where the error points is checked only there.
+    #[test]
+    fn each_mistake_has_its_text() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compile_fail");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|kind| kind != "rs") {
+                continue;
+            }
+            let Err(error) = expand(&std::fs::read_to_string(&path).unwrap()) else {
+                panic!("{} is accepted", path.display());
+            };
+            let shown = std::fs::read_to_string(path.with_extension("stderr")).unwrap();
+            let expected: Vec<&str> = shown
+                .lines()
+                .take_while(|line| !line.trim_start().starts_with("-->"))
+                .collect();
+            // The compiler puts the next lines of a text under its first one.
+            let text = format!("error: {}", error.to_string().replace('\n', "\n       "));
+            assert_eq!(text, expected.join("\n"), "{}", path.display());
+            checked += 1;
+        }
+        assert!(checked >= 13, "only {checked} files in compile_fail");
+    }
+
+    /// Mistakes without a file in `compile_fail`.
+    #[test]
+    fn values_out_of_range_are_refused() {
+        for (options, text) in [
+            (
+                "priority = 101",
+                "priority must be between -100.0 and 100.0",
+            ),
+            (
+                "priority = -100.5",
+                "priority must be between -100.0 and 100.0",
+            ),
+            ("priority = \"high\"", "priority must be a numeric literal"),
+            (
+                "timeout_ms = 0",
+                "timeout_ms must be greater than 0 (omit it for no deadline)",
+            ),
+            ("retry_backoff = 0.5", "retry_backoff must be >= 1.0"),
+            (
+                "retry_jitter = \"some\"",
+                "retry_jitter must be \"none\", \"full\" or \"equal\"",
+            ),
+            (
+                "on_concurrency_limit = \"drop\"",
+                "on_concurrency_limit must be \"skip\" or \"wait\"",
+            ),
+            (
+                "rate_limit_burst = 1001",
+                "invalid rate_limit_burst 1001; expected 1 to 1000",
+            ),
+        ] {
+            let Err(error) = expand(&format!("#[task({options})] fn work() {{}}")) else {
+                panic!("{options} is accepted");
+            };
+            assert_eq!(error.to_string(), text, "{options}");
+        }
+    }
+
+    #[test]
+    fn a_misspelt_option_gets_a_suggestion() {
+        let error = expand("#[task(max_retrys = 3)] fn work() {}").unwrap_err();
+        assert!(
+            error.to_string().contains("Did you mean `max_retries`?"),
+            "{error}"
+        );
+    }
 }

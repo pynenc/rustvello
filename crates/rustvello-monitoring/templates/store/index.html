@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Store · Rustvello{% endblock %}
+{% block range %}{% include "components/range.html" %}{% endblock %}
+{% block extra_head %}<script src="/static/js/store.js" defer></script>{% endblock %}
+{% block content %}
+<div class="dn tlp sv">
+  <div class="hd">
+    <h1>Store</h1>
+    <span class="f">{% if let Ok(picture) = picture %}{{ picture.store }}, {{ picture.lanes.len() }} {% if picture.lanes.len() == 1 %}keeper{% else %}keepers{% endif %}: the processes that hold the data{% endif %}</span>
+    <span class="sp"></span>
+    {% if let Some(href) = zoom_out %}<a class="bt" id="store-zoom-out" href="{{ href }}" title="A longer time (key -)">Zoom out</a>{% else %}<span class="bt off" aria-disabled="true">Zoom out</span>{% endif %}
+    {% if let Some(href) = zoom_in %}<a class="bt" id="store-zoom-in" href="{{ href }}" title="A shorter time (key +)">Zoom in</a>{% else %}<span class="bt off" aria-disabled="true">Zoom in</span>{% endif %}
+    {% if let Some(href) = reset %}<a class="bt" id="store-reset" href="{{ href }}" title="Back to the usual time (key 0)">Reset</a>{% else %}<span class="bt off" aria-disabled="true" title="This is the usual time">Reset</span>{% endif %}
+    <a class="bt" href="{{ timeline_url }}" title="The runs of the same time, with the store above them">Runs in this time</a>
+    <details class="mn right tl-help">
+      <summary class="bt" title="Mouse, keys and signs" aria-label="Help: mouse, keys and signs">?</summary>
+      <div>
+        <section>
+          <h3>Mouse</h3>
+          <dl>
+            <dt>Point</dt><dd>at the picture to read that moment in the labels</dd>
+            <dt>Click</dt><dd>an empty place to keep the moment, a sign to read about it, a keeper to open it</dd>
+            <dt>Drag</dt><dd>over the picture to zoom in</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Keys</h3>
+          <dl>
+            <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>the next older, the next newer event</dd>
+            <dt><kbd>+</kbd> <kbd>-</kbd></dt><dd>zoom in, zoom out</dd>
+            <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>earlier, later by a quarter</dd>
+            <dt><kbd>0</kbd></dt><dd>back to the usual time</dd>
+            <dt><kbd>Esc</kbd></dt><dd>close</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Words</h3>
+          <dl>
+            <dt>Keeper</dt><dd>a process that holds the data. One writes, the others confirm each change</dd>
+            <dt>Flush</dt><dd>the moment in which a disk keeps a change for good</dd>
+            <dt>Epoch</dt><dd>a number that goes up with each new writer</dd>
+            <dt>Care</dt><dd>what the atomic service of the workers does for the store</dd>
+          </dl>
+        </section>
+        <section>
+          <h3>Risk</h3>
+          <dl>
+            <dt><i class="sv-risk k-none"></i> No risk</dt><dd>one keeper may go and nothing is lost</dd>
+            <dt><i class="sv-risk k-watch"></i> Watch</dt><dd>one more fault can lose something or stop the store</dd>
+            <dt><i class="sv-risk k-high"></i> High risk</dt><dd>something is lost, is on one memory only, or nobody writes</dd>
+          </dl>
+        </section>
+      </div>
+    </details>
+  </div>
+
+  <div class="wp" data-panel-place>
+  <div class="wp-main">
+  <div id="store-live"{% if live || picture.is_err() %} data-refresh="5"{% endif %}>
+    {% if let Ok(picture) = picture %}{% include "store/partials/live.html" %}{% endif %}
+    {% if let Err(away) = picture %}{% include "store/partials/away.html" %}{% endif %}
+  </div>
+  </div>
+  <aside class="rl-panel" id="keeper-panel" aria-label="The open keeper" hidden></aside>
+  </div>
+</div>
+{% endblock %}

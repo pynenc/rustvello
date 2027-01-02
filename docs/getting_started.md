@@ -110,8 +110,8 @@ async fn main() -> RustvelloResult<()> {
     // Submit a task — returns an InvocationHandle
     let handle = app.submit_call(&AddTask::new(), AddParams { x: 3, y: 4 }).await?;
 
-    // Poll until a worker (Step 4) has run it
-    let result = handle.wait(std::time::Duration::from_millis(50)).await?;
+    // Wait until a worker (Step 4) has run it, and look at least once a second
+    let result = handle.wait(std::time::Duration::from_secs(1)).await?;
     println!("3 + 4 = {result}");  // 7
 
     Ok(())
@@ -119,7 +119,7 @@ async fn main() -> RustvelloResult<()> {
 ```
 
 Submitting only queues the invocation: a worker sharing the same backend must
-run it (Step 4), otherwise `wait()` polls forever; use `wait_timeout()` to bound
+run it (Step 4), otherwise `wait()` never ends; use `wait_timeout()` to bound
 it. `result()` reads a finished invocation and returns an error while it is
 still pending. With `.dev_mode(true)`, `app.call(...)` runs the task inline and
 needs no worker. The [README quick start](https://github.com/pynenc/rustvello#quick-start-rust)
@@ -180,7 +180,7 @@ rustvello = { version = "0.21", features = ["redis"] }
 ```
 
 `cargo install rustvello-cli` adds a command line tool that shows what a SQLite database
-holds: see {doc}`cli/index`.
+or a [Celler](celler.md) store holds: see {doc}`cli/index`.
 
 ---
 
@@ -340,7 +340,6 @@ than two minutes, for example while no worker ran, is skipped).
 @app.task(
     concurrency="keys",
     key_arguments=["user_id"],
-    parallel_batch_size=50,
     on_concurrency_limit="wait",  # a refused run waits for a free place
 )
 def process_user(user_id: str, data: str) -> str:

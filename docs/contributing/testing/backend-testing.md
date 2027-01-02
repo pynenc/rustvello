@@ -145,14 +145,14 @@ mod broker_suite {
 
 ### Step 4: Verify with the validator
 
-Run the all-tests validator to confirm your tests are properly wired:
+Check that the backend runs every suite:
 
 ```bash
 cargo test -p rustvello-test-suite
 ```
 
-If you're a direct consumer (not via macros), add your crate's test file to the
-`CONSUMERS` list in `all_tests_validator.rs`.
+A backend that cannot run a suite goes into the list of exceptions in
+`crates/rustvello-test-suite/src/wiring.rs`, with the reason.
 
 ## Adding a New Shared Test
 
@@ -214,6 +214,7 @@ it and fail with a clear error message listing the missing test.
 | -------- | :----: | :----------: | :----------: | :----------: | :----------: | :-------: |
 | mem      |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
 | sqlite   |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
+| celler   |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
 | redis    |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
 | mongo    |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |
 | postgres |   ✅   |      ✅      |      ✅      |      ✅      |      ✅      |    ✅     |

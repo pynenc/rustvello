@@ -5,6 +5,7 @@ use async_trait::async_trait;
 
 use rustvello_core::error::RustvelloResult;
 use rustvello_core::orchestrator::{OrchestratorConcurrency, ParkedInvocation};
+use rustvello_core::page::{Order, Page, PageSize, SinceCursor};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::config::TaskConfig;
 use rustvello_proto::identifiers::InvocationId;
@@ -267,30 +268,84 @@ impl OrchestratorConcurrency for MemOrchestrator {
         }
     }
 
-    async fn get_parked_keys(
+    async fn parked_keys(
         &self,
         task_id: Option<&TaskId>,
-    ) -> RustvelloResult<Vec<(TaskId, String)>> {
+        after: Option<&(TaskId, String)>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<(TaskId, String), (TaskId, String)>> {
+        let place = |(task, key): &(TaskId, String)| (task.to_string(), key.clone());
+        let after = after.map(place);
         let state = self.state.lock().await;
-        Ok(state
-            .parked
-            .keys()
-            .filter(|(task, _)| task_id.is_none_or(|t| t == task))
-            .cloned()
-            .collect())
+        let keys = state.parked.keys();
+        let keys = keys.filter(|(task, _)| task_id.is_none_or(|id| id == task));
+        let page = Page::pick(
+            keys.cloned(),
+            after.as_ref(),
+            size,
+            Order::OldestFirst,
+            place,
+        );
+        let next = page.next.and_then(|_| page.items.last().cloned());
+        Ok(Page {
+            items: page.items,
+            next,
+        })
     }
 
-    async fn get_parked_invocations(
+    async fn has_parked(&self, task_id: &TaskId) -> RustvelloResult<bool> {
+        let state = self.state.lock().await;
+        let parked = state.parked.keys().any(|(task, _)| task == task_id);
+        Ok(parked)
+    }
+
+    async fn oldest_parked(
         &self,
         task_id: &TaskId,
         cc_key: &str,
-    ) -> RustvelloResult<Vec<ParkedInvocation>> {
+    ) -> RustvelloResult<Option<ParkedInvocation>> {
         let state = self.state.lock().await;
-        Ok(state
-            .parked
-            .get(&(task_id.clone(), cc_key.to_owned()))
-            .cloned()
-            .unwrap_or_default())
+        let key = (task_id.clone(), cc_key.to_owned());
+        Ok(state.parked.get(&key).and_then(|e| e.first()).cloned())
+    }
+
+    async fn list_parked(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+        after: Option<&SinceCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ParkedInvocation, SinceCursor>> {
+        let state = self.state.lock().await;
+        let key = (task_id.clone(), cc_key.to_owned());
+        let parked = state.parked.get(&key).into_iter().flatten();
+        let place = |run: &&ParkedInvocation| run.cursor();
+        let page = Page::pick(parked, after, size, Order::OldestFirst, place);
+        Ok(page.map(ParkedInvocation::clone))
+    }
+
+    async fn parked_among(&self, ids: &[InvocationId]) -> RustvelloResult<Vec<InvocationId>> {
+        let state = self.state.lock().await;
+        let is_parked = |id: &&InvocationId| state.parked_by_id.contains_key(id.as_str());
+        Ok(ids.iter().filter(is_parked).cloned().collect())
+    }
+
+    async fn raise_parked_limit(
+        &self,
+        task_id: &TaskId,
+        cc_key: &str,
+        limit: u32,
+        most: usize,
+    ) -> RustvelloResult<usize> {
+        let mut state = self.state.lock().await;
+        let key = (task_id.clone(), cc_key.to_owned());
+        let oldest = state.parked.get_mut(&key).into_iter().flatten().take(most);
+        let mut raised = 0;
+        for run in oldest.filter(|run| run.limit < limit) {
+            run.limit = limit;
+            raised += 1;
+        }
+        Ok(raised)
     }
 
     async fn remove_parked_invocation(

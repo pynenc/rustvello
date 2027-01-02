@@ -21,12 +21,16 @@ the backend your app already uses and needs no other service.
 | Events                                      | [Events and the runs they triggered](#event-investigation)                         |
 | Logs                                        | Paste a block of logs; it finds the runs and workers in it ([Logging](logging.md)) |
 | Settings                                    | The settings of the app and of each task                                           |
+| Store                                       | With Celler: who writes, what its answers stand on, what happened ([more](#store)) |
 | Orchestrator, Atomic service, State backend | What these parts of the app store and do now                                       |
 | Payloads                                    | Large arguments and results that are stored apart ([more](../payloads.md))         |
 
 The menu at the left shows all pages. **Smaller menu** at its bottom leaves only the icons; on a
 narrow window that happens by itself. A monitor can show several apps: switch between them at the
-bottom of the menu. The monitor loads nothing from the internet, so it also works in a closed
+bottom of the menu. The choice belongs to your browser: nobody else's pages change. A script chooses
+with the cookie `rustvello_app=<app>`. A request that changes something must also name the app,
+`/broker/purge?app=<app>`: without it the answer is 400, and 409 when the browser shows another
+app. Other sites cannot show the monitor in a frame. The monitor loads nothing from the internet, so it also works in a closed
 network.
 
 ### Time range
@@ -35,11 +39,21 @@ Overview, Runs, Timeline and Tasks show one time range. Choose it at the top rig
 the last minute up to the last week, or two dates. It starts with the last 15 minutes, and it
 stays when you go from one of these pages to another. All times are UTC.
 
-When a range has more history than a page can read, the page says from when on it counts. An
-empty page says which range it looked at and offers longer ones.
+An empty page says which range it looked at and offers longer ones.
 
 To see the monitor with a small app that works, fails and waits, run `make monitor-demo` in the
 repository ([more](../contributing/monitoring-test-fixtures.md)).
+
+### What a page reads
+
+The monitor reads a part of what is stored, never all of it, however many runs there are:
+
+- **A time range is read once for all open tabs**, and after that only what is new, at most once a
+  second. It holds the newest 5,000 changes of status. When there are more, the page says from when
+  on it is complete, and the timeline hatches the time before.
+- **Open runs are in it even if they began long before**: up to 500 that wait and 500 that run. The
+  page says when some are left out.
+- **Counts stop at 10,000** and then read `10,000+`.
 
 ### Words
 
@@ -87,6 +101,11 @@ waiting and the finished ones. Many runs of one task that wait for the same thin
 Each line has the arguments, the life of the run as a bar, the number of attempts, the worker,
 and the error or the reason to wait. Click a line to open the run at the right of the list, with
 its history, arguments and result.
+
+**Older**, below the list, goes on to the runs that were submitted before the shown time. To see the
+runs that one run submitted, whenever they ran, open `/invocations?parent=<run id>`; for all runs of a
+workflow, `/invocations?workflow=<run id>`. In such an address `after=` is a place in the list, which
+the links fill in.
 
 ![Runs: a chart of the submitted runs, and the failed runs first in the table](../_static/img/monitor-runs.webp)
 
@@ -165,10 +184,31 @@ as `argument_print_mode` says, so hidden arguments stay hidden.
 
 The page of a waiting run says so, since when, and when its turn comes. In the timeline each
 limit has a row of its own under **Waiting**, one per key.
-The **Queues** page counts these runs apart from the queued ones.
+The **Queues** page counts these runs apart from the queued ones. It waits at most 2 seconds for a
+broker to count: after that, `500+` means that the page knows of 500 and there can be more.
 
 As JSON: `/api/rate-limits` (options `task_id`, `limit`, `offset`), `/api/rate-limits/key` for
 one key with its starts, and `rate_wait` in the JSON of an invocation.
+
+### Store
+
+This page is in the menu when the state is in [Celler](../celler.md).
+
+![Store: a quarter of an hour with a slow disk, disks that are away, a killed writer and a full memory](../_static/img/monitor-store.webp)
+
+- **The sentence at the top** says what you would lose now, and if one more thing broke. It promises
+  that one keeper may go only when no keeper reports trouble. Below it stand the [state
+  lines](../celler-operations.md#what-a-state-line-asks-for) of the keepers, each with what to do.
+- **The picture** has a line for each keeper: its role, how long its flushes to the disk take, and
+  how much is only in memory. Below are the calls per second and the turns of the
+  [care](../celler.md#somebody-looks-after-it).
+- **Point at the picture** to read one moment, and click to keep it. Click a sign to see its event
+  in the list below. **Runs in this time** opens the timeline for the same minutes.
+- **When the store does not answer**, the page is still there within two seconds. It shows what each
+  keeper says itself, and the menu says since when the store is not known.
+
+The store keeps this history itself, for two days. To look at a store in trouble
+without breaking one, run `make store-demo` in a checkout of Rustvello.
 
 ### Timeline
 
@@ -209,16 +249,27 @@ These rows at the top explain the rest:
   "Queue: media". All lines use the same colours for the same numbers, so dark means the same
   everywhere. The line of busy slots shows whether the workers were full.
 
+- **Store** is there when the state is in [Celler](../celler.md): one line for each keeper. Dark is
+  the writer, thin is a copy, stripes mean that its answers stand on memory because its disk is
+  slow or away. Such times also have stripes across the runs below.
+
+![Timeline: the disk of the writer gets slow, runs start late and queue up, the writer moves, and the queue empties](../_static/img/monitor-timeline-store.webp)
+
+In this picture the disk of `keeper-1` gets slow at 09:31:39. Runs take longer to start, slots are
+empty and the queue grows. At 09:32:35 the atomic service has moved the writer to `keeper-2`, and
+the workers catch up. The disk of `keeper-3`, which hangs a little later, costs the runs nothing.
+
 Zoom in and out with the buttons at the top. **Filters** shows only some runs: a task, a workflow
 type, one workflow, or a list of run ids. The filters and the range are in the address, so a link
 shows the same view.
 
 ### Task Occupancy Histograms
 
-The chart counts the runs that were registered, taken or running in each stretch of time, stacked
-by task. It stands below the timeline, on the page of a workflow type (the latest three runs, up
-to ten) and in **Logs** for the runs of the pasted text. Up to 8 tasks have a colour, always the same
-one for a task; the others are "Other". It has the same time axis as the rows above it. Point at a bar to see its numbers, click it to list its runs.
+The chart counts the runs that were registered, taken or running in each stretch of time, stacked by
+task. It stands below the timeline, on the page of a workflow type (the latest three runs, up to
+ten) and in **Logs** for the runs of the pasted text. Up to 8 tasks have a colour, always the same
+one for a task; the others are "Other". It has the same time axis as the rows above it. Point at a
+bar to see its numbers, click it to list its runs.
 
 ### Logs
 
@@ -245,7 +296,8 @@ trigger run. Details expose machine-readable investigation URLs:
 
 - `/events/{event_id}/api` returns the event, related trigger runs, and useful
   dashboard links.
-- `/events/{event_id}/trigger-runs` returns trigger-run evidence for the event.
+- `/events/{event_id}/trigger-runs` returns trigger-run evidence for the event. Both have the trigger
+  runs in pages: pass `next` as `after`.
 - `/events/{event_id}/trace` returns source and generated invocation IDs so a
   human, script, or coding agent can jump directly to the relevant timeline
   scope.
@@ -327,8 +379,8 @@ serves the files from disk instead.
 ### Read-only mode
 
 `read_only=True`, `--read-only` or `RUSTVELLO_MONITORING_READ_ONLY=1` refuses
-every request that changes data (purge, rerun, cancel answer 403) and hides
-the purge buttons, so the monitor can be exposed to more people safely.
+every request that changes data (purge, sweep and run again answer 403) and hides
+their buttons, so the monitor can be exposed to more people safely.
 `/api/capabilities` reports `read_only`.
 
 ### Start-up check and `/health`
@@ -336,8 +388,8 @@ the purge buttons, so the monitor can be exposed to more people safely.
 Before serving, the monitor reads every component once; a refused read fails
 the start with the backend's own error (Python: `RuntimeError`; Rust:
 `check_backends: false` in `MonitorConfig` skips it). `GET /health` (and
-`/api/health`) returns the same report while serving: HTTP 200 when every
-component answered, 503 otherwise, with one JSON body:
+`/api/health`) asks each component for one key while serving, all at once, and gives up after
+2 seconds: HTTP 200 when every component answered, 503 otherwise, with one JSON body:
 
 ```json
 {
@@ -355,7 +407,6 @@ component answered, 503 otherwise, with one JSON body:
     "trigger_store": { "status": "ok", "implementation": "Trigger store" }
   },
   "runners": { "active": 0, "dead_after_seconds": 300 },
-  "queues": { "default": 0, "hpa": 12 },
   "retention": { "purge_hours": 168.0, "purge": "after 168 h" },
   "problems": [
     "state_backend: ...",
@@ -370,7 +421,8 @@ component answered, 503 otherwise, with one JSON body:
 
 Having no runners is a `problem`, not an error: a monitor pod stays healthy
 while the workers are down. `App.health()` returns the same dictionary
-without a server, and `python -m rustvello.doctor module:app` prints it and
+without a server and **with the length of each queue** (`"queues": {"default": 0}`), for which it may
+take longer. `python -m rustvello.doctor module:app` prints that and
 exits non-zero on a refused read (1) or no runners (2) ([CLI](../cli/index.md)).
 
 ### JSON API for scripts and agents
@@ -378,26 +430,36 @@ exits non-zero on a refused read (1) or no runners (2) ([CLI](../cli/index.md)).
 Everything the pages show is available as JSON; `GET /api/capabilities`
 lists the routes:
 
-| Route                                                          | Content                                                                                  |
-| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `/api/runners`                                                 | Active runners: class, language, executor, host, pid, heartbeat age                      |
-| `/api/invocations?status=Failed&task_id=...&limit=50&offset=0` | Invocations by status (newest first) with task id, timestamps and the investigation link |
-| `/invocations/{id}/investigation`                              | One invocation: status, what it waits for, stored error, history, runners, workflow      |
-| `/api/queues`                                                  | Queued invocations per declared queue                                                    |
-| `/api/rate-limits`                                             | Rate limits per task and key: limit, starts used, runs waiting, next and last start      |
-| `/api/config`                                                  | Effective `AppConfig`, backend implementations, registered tasks, `retention`            |
-| `/api/health`                                                  | The health report above                                                                  |
+| Route                                                           | Content                                                                                                       |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `/api/runners?limit=50&after=...`                               | Active runners: class, language, executor, host, pid, heartbeat age                                           |
+| `/api/invocations?status=Failed&task_id=...&limit=50&after=...` | Invocations by status (newest first) with task id, timestamps and the investigation link                      |
+| `/invocations/{id}/investigation`                               | One invocation: status, what it waits for, stored error, history, runners, workflow                           |
+| `/invocations/{id}/history`                                     | The states of one invocation, oldest first, 200 in a page: `history` and `next`, the address of the next page |
+| `/payloads/{digest}?whole=true`                                 | All of a large stored value, as a download. Without `whole`, its first 1 MiB                                  |
+| `/api/queues`                                                   | Queued invocations per declared queue; 503 when a number cannot be read, never a zero                         |
+| `/api/rate-limits`                                              | Rate limits per task and key: limit, starts used, runs waiting, next and last start                           |
+| `/api/config`                                                   | Effective `AppConfig`, backend implementations, registered tasks, `retention`                                 |
+| `/api/health`                                                   | The health report above                                                                                       |
+| `/metrics`                                                      | Not JSON: waiting and running runs for Prometheus ([Autoscaling](autoscaling.md))                             |
+
+Long lists come in pages of 50, at most 500 with `limit`. `next` is the `after` of the next page, or
+`null` on the last one. A page can be short or empty and still have a `next`: the store looked
+through many lines that do not fit, and stopped. Go on until `next` is `null`. Only `/api/rate-limits` takes an `offset`.
+
+Of a history with more than 220 states, the investigation has the first 20 and the last 200, and
+`history_gap_at` is the place where the others are missing. `/invocations/{id}/history` has them all.
 
 ---
 
 ## MonitorConfig
 
-| Field            | Type         | Default          | Description                                                           |
-| ---------------- | ------------ | ---------------- | --------------------------------------------------------------------- |
-| `bind`           | `SocketAddr` | `127.0.0.1:8000` | Address and port to listen on                                         |
-| `log_level`      | `String`     | `"info"`         | Monitoring server log level setting                                   |
-| `read_only`      | `bool`       | `false`          | Refuse purge, rerun and cancel; also `RUSTVELLO_MONITORING_READ_ONLY` |
-| `check_backends` | `bool`       | `true`           | Probe every backend before serving; a refused read is an error        |
+| Field            | Type         | Default          | Description                                                                |
+| ---------------- | ------------ | ---------------- | -------------------------------------------------------------------------- |
+| `bind`           | `SocketAddr` | `127.0.0.1:8000` | Address and port to listen on                                              |
+| `log_level`      | `String`     | `"info"`         | Monitoring server log level setting                                        |
+| `read_only`      | `bool`       | `false`          | Refuse to purge, sweep or run again; also `RUSTVELLO_MONITORING_READ_ONLY` |
+| `check_backends` | `bool`       | `true`           | Probe every backend before serving; a refused read is an error             |
 
 ---
 
@@ -430,6 +492,10 @@ The exporter maps retries as sibling execution spans under the persisted W3C par
 logs survive unsampled or incomplete spans, and completion metrics exclude invocation,
 attempt, trace, span, and workflow IDs.
 
+Task and rate limit metrics name the application and the host, not the worker or its process:
+those are new at each start and would begin a new time series each time. They are on spans and
+logs. Run one worker process per host name when your receiver turns deltas into totals.
+
 ### Rate limit metrics
 
 | Metric                                | Kind               | Meaning                                                     |
@@ -439,6 +505,18 @@ attempt, trace, span, and workflow IDs.
 
 The only attribute is the task, `rustvello.task.id`. The key is left out, because it would make
 one series per customer.
+
+### Queue and worker gauges
+
+| Metric                               | Kind           | Meaning                                                           |
+| ------------------------------------ | -------------- | ----------------------------------------------------------------- |
+| `rustvello.queue.waiting`            | Gauge          | Runs in a queue that a worker could take now                      |
+| `rustvello.queue.oldest_waiting.age` | Gauge, seconds | How long the oldest of them waits; only memory and Celler tell it |
+| `rustvello.runs.running`             | Gauge          | Runs that are running                                             |
+| `rustvello.runners.active`           | Gauge          | Runners with a recent heartbeat                                   |
+
+One runner sends them for the whole application, about every 15 seconds. With zero workers nobody
+does, so read `/metrics` of the monitor to scale from zero: [Autoscaling](autoscaling.md).
 
 ### Workflow run events
 
@@ -529,6 +607,7 @@ CSRF origin validation is enforced on all state-mutating routes.
 :hidden:
 :maxdepth: 2
 
+autoscaling
 logging
 triggers
 ```

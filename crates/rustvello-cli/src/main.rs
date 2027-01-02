@@ -1,12 +1,21 @@
-use clap::{Parser, Subcommand};
-use std::sync::Arc;
+mod backends;
+mod celler;
 
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+
+use backends::Use;
 use rustvello::builder::Rustvello;
 use rustvello::logging::{init_logging, LogConfig};
 use rustvello::prelude::*;
-use rustvello_core::state_backend::{StateBackendCore, StateBackendRunner};
+use rustvello_core::page::{Count, Order, PageSize, RunCursor, RunFilter, TurnCursor, COUNT_MOST};
 use rustvello_core::suspension::{get_waiting, SignalOutcome, WaitKind, Waiting};
 use uuid::Uuid;
+
+/// How much of a long history `investigate` prints.
+const HISTORY_ENTRIES: usize = 200;
 
 #[derive(Parser)]
 #[command(
@@ -30,7 +39,7 @@ enum Commands {
         #[arg(short, long, default_value = "rustvello")]
         app_id: String,
 
-        /// SQLite database path
+        /// SQLite database, or a Celler store: its folder or `celler://host:port`
         #[arg(short, long)]
         db_path: String,
     },
@@ -48,7 +57,7 @@ enum Commands {
         #[arg(short, long, default_value = "rustvello")]
         app_id: String,
 
-        /// SQLite database path
+        /// SQLite database, or a Celler store: its folder or `celler://host:port`
         #[arg(short, long)]
         db_path: String,
     },
@@ -73,12 +82,12 @@ enum Commands {
         #[arg(short, long, default_value = "rustvello")]
         app_id: String,
 
-        /// SQLite database path
+        /// SQLite database, or a Celler store: its folder or `celler://host:port`
         #[arg(short, long)]
         db_path: String,
     },
 
-    /// List invocations, optionally filtered by status
+    /// List invocations, the last submitted first, of one status or task or all
     List {
         /// Filter by status (REGISTERED, PENDING, RUNNING, SUCCESS, FAILED, RETRY, CANCELLED)
         #[arg(short, long)]
@@ -88,11 +97,19 @@ enum Commands {
         #[arg(short, long)]
         task: Option<String>,
 
+        /// How many to show, up to 1000
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+
+        /// Go on after this place, which the list before gave
+        #[arg(long)]
+        after: Option<RunCursor>,
+
         /// Application ID used to namespace the backend data
         #[arg(short, long, default_value = "rustvello")]
         app_id: String,
 
-        /// SQLite database path
+        /// SQLite database, or a Celler store: its folder or `celler://host:port`
         #[arg(short, long)]
         db_path: String,
     },
@@ -106,7 +123,7 @@ enum Commands {
         #[arg(short, long, default_value = "rustvello")]
         app_id: String,
 
-        /// SQLite database path
+        /// SQLite database, or a Celler store: its folder or `celler://host:port`
         #[arg(short, long)]
         db_path: String,
 
@@ -115,19 +132,25 @@ enum Commands {
         format: InvestigationFormat,
     },
 
-    /// Purge all data of one application (broker queue, invocations, results)
+    /// Purge all data of one application (triggers, queues, invocations, results)
     Purge {
         /// Application ID used to namespace the backend data
         #[arg(short, long, default_value = "rustvello")]
         app_id: String,
 
-        /// SQLite database path
+        /// SQLite database, or a Celler store: its folder or `celler://host:port`
         #[arg(short, long)]
         db_path: String,
 
         /// Skip confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+
+    /// Run and look after a Celler store (optional and new)
+    Celler {
+        #[command(subcommand)]
+        command: celler::Command,
     },
 
     /// Show system information
@@ -155,33 +178,6 @@ fn parse_status(s: &str) -> Option<InvocationStatus> {
     s.parse::<InvocationStatus>().ok()
 }
 
-type SqliteBackends = (
-    Arc<rustvello_sqlite::broker::SqliteBroker>,
-    Arc<rustvello_sqlite::orchestrator::SqliteOrchestrator>,
-    Arc<rustvello_sqlite::state_backend::SqliteStateBackend>,
-    Arc<rustvello_core::payload::PayloadManager>,
-);
-
-fn make_sqlite_backends(
-    db_path: &str,
-    app_id: &str,
-) -> Result<SqliteBackends, Box<dyn std::error::Error>> {
-    let db = Arc::new(rustvello_sqlite::db::Database::open(db_path, app_id)?);
-    Ok((
-        Arc::new(rustvello_sqlite::broker::SqliteBroker::new(Arc::clone(&db))),
-        Arc::new(rustvello_sqlite::orchestrator::SqliteOrchestrator::new(
-            Arc::clone(&db),
-        )),
-        Arc::new(rustvello_sqlite::state_backend::SqliteStateBackend::new(
-            Arc::clone(&db),
-        )),
-        Arc::new(rustvello_core::payload::PayloadManager::new(
-            Arc::new(rustvello_sqlite::payload_store::SqlitePayloadStore::new(db)),
-            rustvello_proto::config::PayloadConfig::default(),
-        )),
-    ))
-}
-
 /// What a workflow waits for, in words. `{:?}` keeps control characters of the
 /// name away from the terminal.
 fn describe_waiting(waiting: &Waiting) -> String {
@@ -206,43 +202,106 @@ fn describe_waiting(waiting: &Waiting) -> String {
     }
 }
 
+/// The store of a command, or the end of the program.
+async fn opened(db_path: &str, app_id: &str, r#use: Use) -> backends::Backends {
+    backends::open(db_path, app_id, r#use)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to open database: {}", e);
+            std::process::exit(1);
+        })
+}
+
+/// One page of the runs that fit, and how to see the next one.
+async fn print_runs(
+    orchestrator: &dyn InvocationControlBackend,
+    filter: &RunFilter,
+    after: Option<&RunCursor>,
+    limit: PageSize,
+) -> RustvelloResult<()> {
+    let page = orchestrator.list_runs(filter, after, limit).await?;
+    let found = match orchestrator.count_runs(filter, COUNT_MOST).await? {
+        Count::Exact(number) => number.to_string(),
+        Count::AtLeast(number) => format!("{number}+"),
+    };
+    let mut which = String::new();
+    for status in &filter.statuses {
+        which += &format!(" with status {status}");
+    }
+    if let Some(task) = &filter.task {
+        which += &format!(" for task {task}");
+    }
+    println!("Found {found} invocations{which}:");
+    for run in &page.items {
+        println!("  {}", run.invocation_id);
+    }
+    // Not part of the list, so a program that reads the ids does not see it.
+    if let Some(next) = page.next {
+        eprintln!(
+            "These are {} of them, the last submitted first. For the next ones add: --after {next}",
+            page.items.len()
+        );
+    }
+    Ok(())
+}
+
+/// The runner that wrote an entry.
+fn runner_of(entry: &InvocationHistory) -> Option<&RunnerId> {
+    entry
+        .runner_id
+        .as_ref()
+        .or(entry.status_record.runner_id.as_ref())
+}
+
 async fn print_investigation(
     invocation_id: &str,
     app_id: &str,
     db_path: &str,
     format: InvestigationFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_, orchestrator, state_backend, _) = make_sqlite_backends(db_path, app_id)?;
     let inv_id = InvocationId::try_from_string(invocation_id.to_owned())?;
+    let store = backends::open(db_path, app_id, Use::Read).await?;
+    let (orchestrator, state_backend) = (store.orchestrator, store.state_backend);
     let invocation = state_backend.get_invocation(&inv_id).await?;
-    let history = state_backend.get_history(&inv_id).await.unwrap_or_default();
+    let size = PageSize::new(HISTORY_ENTRIES);
+    let page = state_backend
+        .list_history(&inv_id, None, size, Order::NewestFirst)
+        .await?;
+    let older_left_out = page.next.is_some();
+    let mut history = page.items;
+    history.reverse();
+    let first = if older_left_out {
+        let first = state_backend
+            .list_history(&inv_id, None, PageSize::new(1), Order::OldestFirst)
+            .await?;
+        first.items.into_iter().next()
+    } else {
+        history.first().cloned()
+    };
+    let registration =
+        first.filter(|entry| entry.status_record.status == InvocationStatus::Registered);
+
+    let runners: BTreeSet<&RunnerId> = history
+        .iter()
+        .chain(&registration)
+        .filter_map(runner_of)
+        .collect();
+    let runners: Vec<String> = runners.into_iter().map(ToString::to_string).collect();
     let mut runner_contexts = serde_json::Map::new();
-    for entry in &history {
-        if let Some(runner_id) = entry
-            .runner_id
-            .as_ref()
-            .or(entry.status_record.runner_id.as_ref())
-        {
-            let runner_id = runner_id.to_string();
-            if runner_contexts.contains_key(&runner_id) {
-                continue;
-            }
-            if let Ok(Some(context)) = state_backend.get_runner_context(&runner_id).await {
-                runner_contexts.insert(
-                    runner_id,
-                    serde_json::json!({
-                        "class": context.runner_cls,
-                        "language": context.runner_language.to_string(),
-                        "executor": context.executor_kind.to_string(),
-                        "hostname": context.hostname,
-                        "pid": context.pid,
-                        "thread_id": context.thread_id,
-                        "parent_runner_id": context.parent_runner_id,
-                        "parent_runner_class": context.parent_runner_cls,
-                    }),
-                );
-            }
-        }
+    for context in state_backend.get_runner_contexts(&runners).await? {
+        runner_contexts.insert(
+            context.runner_id,
+            serde_json::json!({
+                "class": context.runner_cls,
+                "language": context.runner_language.to_string(),
+                "executor": context.executor_kind.to_string(),
+                "hostname": context.hostname,
+                "pid": context.pid,
+                "thread_id": context.thread_id,
+                "parent_runner_id": context.parent_runner_id,
+                "parent_runner_class": context.parent_runner_cls,
+            }),
+        );
     }
     let latest_status = orchestrator.get_invocation_status(&inv_id).await.ok();
     let waiting = get_waiting(
@@ -253,45 +312,28 @@ async fn print_investigation(
             .map_or(invocation.status, |record| record.status),
     )
     .await?;
-    let registration = history
-        .iter()
-        .find(|entry| entry.status_record.status == InvocationStatus::Registered);
-    let registration_runner_id = registration.and_then(|entry| {
-        entry
-            .runner_id
-            .as_ref()
-            .or(entry.status_record.runner_id.as_ref())
-            .map(std::string::ToString::to_string)
-    });
-    let registration_time = registration.map(|entry| entry.status_record.timestamp);
-    let atomic_execution = if let (Some(runner_id), Some(timestamp)) =
-        (registration_runner_id.as_ref(), registration_time)
-    {
-        orchestrator
-            .get_atomic_service_timeline()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|execution| {
-                execution.runner_id == *runner_id
-                    && execution.start <= timestamp
-                    && timestamp <= execution.end
-            })
-    } else {
-        None
+    let registration_runner = registration.as_ref().and_then(runner_of);
+    let registration_time = registration
+        .as_ref()
+        .map(|entry| entry.status_record.timestamp);
+    let atomic_execution = match (registration_runner, registration_time) {
+        (Some(runner), Some(time)) => {
+            // The last turn of this runner that had begun by then.
+            let place = TurnCursor::new(time + Duration::from_micros(1), runner.clone());
+            let turns = orchestrator
+                .service_turns(Some(runner), Some(&place), PageSize::new(1))
+                .await?;
+            turns.items.into_iter().find(|turn| time <= turn.end)
+        }
+        _ => None,
     };
     let history_json = history
         .iter()
         .map(|entry| {
-            let runner_id = entry
-                .runner_id
-                .as_ref()
-                .or(entry.status_record.runner_id.as_ref())
-                .map(std::string::ToString::to_string);
             serde_json::json!({
                 "status": entry.status_record.status.to_string(),
                 "timestamp": entry.status_record.timestamp.to_rfc3339(),
-                "runner_id": runner_id,
+                "runner_id": runner_of(entry).map(ToString::to_string),
                 "message": entry.message,
                 "registered_by_invocation_id": entry.registered_by_inv_id.as_ref().map(std::string::ToString::to_string),
             })
@@ -322,7 +364,7 @@ async fn print_investigation(
         })),
         "registration": {
             "timestamp": registration_time.map(|time| time.to_rfc3339()),
-            "runner_id": registration_runner_id,
+            "runner_id": registration_runner.map(ToString::to_string),
             "atomic_service_execution": atomic_execution.map(|execution| serde_json::json!({
                 "runner_id": execution.runner_id,
                 "start": execution.start.to_rfc3339(),
@@ -332,6 +374,7 @@ async fn print_investigation(
         },
         "runner_contexts": runner_contexts,
         "history": history_json,
+        "older_history_left_out": older_left_out,
     });
 
     match format {
@@ -359,6 +402,9 @@ async fn print_investigation(
                 println!("Runner:     {runner_id}");
             }
             println!("History:");
+            if older_left_out {
+                println!("  (only the last {HISTORY_ENTRIES} entries)");
+            }
             if let Some(history) = report["history"].as_array() {
                 for entry in history {
                     println!(
@@ -388,11 +434,6 @@ async fn main() {
             app_id,
             db_path,
         } => {
-            let (_, orchestrator, state_backend, payloads) =
-                make_sqlite_backends(&db_path, &app_id).unwrap_or_else(|e| {
-                    eprintln!("Failed to open database: {}", e);
-                    std::process::exit(1);
-                });
             let inv_id = match Uuid::parse_str(&invocation_id) {
                 Ok(uuid) => InvocationId::from_string(uuid.to_string()),
                 Err(_) => {
@@ -400,6 +441,8 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
+            let store = opened(&db_path, &app_id, Use::Read).await;
+            let (orchestrator, state_backend) = (store.orchestrator, store.state_backend);
 
             match orchestrator.get_invocation_status(&inv_id).await {
                 Ok(record) => {
@@ -420,7 +463,7 @@ async fn main() {
                     // Show result or error if terminal
                     if record.status == InvocationStatus::Success {
                         match state_backend.get_result(&inv_id).await {
-                            Ok(Some(result)) => match payloads.open(&result).await {
+                            Ok(Some(result)) => match store.payloads.open(&result).await {
                                 Ok(text) => println!("Result:     {}", text),
                                 Err(e) => eprintln!("Warning: failed to open result: {}", e),
                             },
@@ -445,58 +488,34 @@ async fn main() {
         Commands::List {
             status,
             task,
+            limit,
+            after,
             app_id,
             db_path,
         } => {
-            let (_, orchestrator, _, _) =
-                make_sqlite_backends(&db_path, &app_id).unwrap_or_else(|e| {
-                    eprintln!("Failed to open database: {}", e);
-                    std::process::exit(1);
-                });
-
-            let task_id = task.map(|t| {
-                t.parse::<TaskId>().unwrap_or_else(|e| {
-                    eprintln!("Invalid task ID '{}': {}", t, e);
-                    std::process::exit(1);
-                })
-            });
-
-            if let Some(status_str) = status {
-                let status = parse_status(&status_str).unwrap_or_else(|| {
-                    eprintln!("Invalid status: {}", status_str);
-                    std::process::exit(1);
-                });
-
-                match orchestrator
-                    .get_invocations_by_status(status, task_id.as_ref())
-                    .await
-                {
-                    Ok(ids) => {
-                        println!("Found {} invocations with status {}:", ids.len(), status);
-                        for id in &ids {
-                            println!("  {}", id);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
+            let orchestrator = opened(&db_path, &app_id, Use::Read).await.orchestrator;
+            let filter = RunFilter {
+                task: task.map(|t| {
+                    t.parse::<TaskId>().unwrap_or_else(|e| {
+                        eprintln!("Invalid task ID '{}': {}", t, e);
                         std::process::exit(1);
-                    }
-                }
-            } else if let Some(tid) = task_id {
-                match orchestrator.get_invocations_by_task(&tid).await {
-                    Ok(ids) => {
-                        println!("Found {} invocations for task {}:", ids.len(), tid);
-                        for id in &ids {
-                            println!("  {}", id);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        std::process::exit(1);
-                    }
-                }
-            } else {
-                println!("Specify --status or --task to filter invocations");
+                    })
+                }),
+                call: None,
+                statuses: status
+                    .map(|name| {
+                        parse_status(&name).unwrap_or_else(|| {
+                            eprintln!("Invalid status: {}", name);
+                            std::process::exit(1);
+                        })
+                    })
+                    .into_iter()
+                    .collect(),
+            };
+            let limit = PageSize::new(limit.into());
+            if let Err(e) = print_runs(&*orchestrator, &filter, after.as_ref(), limit).await {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
             }
         }
 
@@ -525,15 +544,10 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            let app = Rustvello::builder()
-                .app_id(app_id.clone())
-                .sqlite(&db_path, &app_id)
-                .build()
-                .await
-                .unwrap_or_else(|e| {
-                    eprintln!("Failed to open database: {}", e);
-                    std::process::exit(1);
-                });
+            let app = backends::app(&db_path, &app_id).await.unwrap_or_else(|e| {
+                eprintln!("Failed to open database: {}", e);
+                std::process::exit(1);
+            });
             match app.cancel(&inv_id).await {
                 Ok(CancelOutcome::Cancelled) => println!("Invocation {inv_id} cancelled"),
                 Ok(CancelOutcome::AlreadyFinal(status)) => {
@@ -567,15 +581,10 @@ async fn main() {
                 eprintln!("Text needs its own quotes, for example '\"yes\"'. Nothing was sent.");
                 std::process::exit(1);
             }
-            let app = Rustvello::builder()
-                .app_id(app_id.clone())
-                .sqlite(&db_path, &app_id)
-                .build()
-                .await
-                .unwrap_or_else(|e| {
-                    eprintln!("Failed to open database: {}", e);
-                    std::process::exit(1);
-                });
+            let app = backends::app(&db_path, &app_id).await.unwrap_or_else(|e| {
+                eprintln!("Failed to open database: {}", e);
+                std::process::exit(1);
+            });
             match app.send_signal_json(&inv_id, &name, value).await {
                 Ok(SignalOutcome::Accepted) => {
                     println!("Signal {name:?} stored for workflow {inv_id}");
@@ -604,28 +613,33 @@ async fn main() {
                 std::process::exit(0);
             }
 
-            let (broker, orchestrator, state_backend, payloads) =
-                make_sqlite_backends(&db_path, &app_id).unwrap_or_else(|e| {
-                    eprintln!("Failed to open database: {}", e);
-                    std::process::exit(1);
-                });
-            if let Err(e) = broker.purge(None).await {
+            let store = opened(&db_path, &app_id, Use::Change).await;
+            // First: what they have pending would become new runs in a store already purged.
+            if let Err(e) = store.triggers.purge().await {
+                eprintln!("Failed to purge triggers: {}", e);
+                std::process::exit(1);
+            }
+            if let Err(e) = store.broker.purge(None).await {
                 eprintln!("Failed to purge broker: {}", e);
                 std::process::exit(1);
             }
-            if let Err(e) = orchestrator.purge().await {
+            if let Err(e) = store.orchestrator.purge().await {
                 eprintln!("Failed to purge orchestrator: {}", e);
                 std::process::exit(1);
             }
-            if let Err(e) = state_backend.purge().await {
+            if let Err(e) = store.state_backend.purge().await {
                 eprintln!("Failed to purge state backend: {}", e);
                 std::process::exit(1);
             }
-            if let Err(e) = payloads.purge().await {
+            if let Err(e) = store.payloads.purge().await {
                 eprintln!("Failed to purge payload store: {}", e);
                 std::process::exit(1);
             }
             println!("All data purged.");
+        }
+
+        Commands::Celler { command } => {
+            std::process::exit(celler::run(command).await);
         }
 
         Commands::Info => {
@@ -675,28 +689,12 @@ async fn main() {
                 app.config.recovery_check_interval_seconds
             );
             println!(
-                "  print_arguments              = {}",
-                app.config.print_arguments
-            );
-            println!(
                 "  argument_print_mode          = {:?}",
                 app.config.argument_print_mode
             );
             println!(
                 "  truncate_arguments_length    = {}",
                 app.config.truncate_arguments_length
-            );
-            println!(
-                "  recover_pending_cron         = {:?}",
-                app.config.recover_pending_cron
-            );
-            println!(
-                "  recover_running_cron         = {:?}",
-                app.config.recover_running_cron
-            );
-            println!(
-                "  cached_status_time_seconds   = {}",
-                app.config.cached_status_time_seconds
             );
             println!(
                 "  logging_level                = {:?}",
@@ -707,28 +705,12 @@ async fn main() {
                 app.config.log_format
             );
             println!(
-                "  log_use_colors               = {:?}",
-                app.config.log_use_colors
-            );
-            println!(
                 "  compact_log_context          = {}",
                 app.config.compact_log_context
             );
             println!(
-                "  blocking_control             = {}",
-                app.config.blocking_control
-            );
-            println!(
                 "  auto_final_inv_purge_hours   = {}",
                 app.config.auto_final_invocation_purge_hours
-            );
-            println!(
-                "  scheduler_interval_seconds   = {}",
-                app.config.scheduler_interval_seconds
-            );
-            println!(
-                "  enable_scheduler             = {}",
-                app.config.enable_scheduler
             );
         }
     }

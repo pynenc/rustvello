@@ -23,6 +23,8 @@ rate-limits
 idempotency
 configuration/index
 storage-and-permissions
+celler
+celler-operations
 payloads
 monitoring/index
 guarantees
@@ -219,14 +221,15 @@ Each one runs with one command and needs no server:
 
 ## Backends
 
-| Backend    | Rust feature    | Use it for                                    |
-| ---------- | --------------- | --------------------------------------------- |
-| SQLite     | `sqlite`        | One machine; the file holds queue and results |
-| PostgreSQL | `postgres`      | Several machines                              |
-| Memory     | `mem` (default) | Tests and local tries                         |
-| Redis      | `redis`         | Where Redis is already required (weaker)      |
-| MongoDB    | `mongodb`       | A replica set; a single server is weaker      |
-| RabbitMQ   | `rabbitmq`      | The queue only, together with MongoDB         |
+| Backend       | Rust feature    | Use it for                                    |
+| ------------- | --------------- | --------------------------------------------- |
+| SQLite        | `sqlite`        | One machine; the file holds queue and results |
+| PostgreSQL    | `postgres`      | Several machines                              |
+| Memory        | `mem` (default) | Tests and local tries                         |
+| Redis         | `redis`         | Where Redis is already required (weaker)      |
+| MongoDB       | `mongodb`       | A replica set; a single server is weaker      |
+| RabbitMQ      | `rabbitmq`      | The queue only, together with MongoDB         |
+| {doc}`celler` | `celler`        | Optional and new, not yet used in production  |
 
 The Python package includes all of them. "Weaker" is explained in
 {doc}`guarantees`.

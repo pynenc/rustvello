@@ -74,6 +74,8 @@
         {% for (name, value) in view.storage %}<dt>{{ name }}</dt><dd class="n">{{ value }}</dd>{% endfor %}
       </dl>
     </section>
+    {% else if view.uncounted %}
+    <p class="note">The orchestrator did not count in time what it keeps.</p>
     {% endif %}
   </div>
 </div>

@@ -1,6 +1,6 @@
 """``async def`` tasks: parity with the Rust async task tests.
 
-Each scenario mirrors ``crates/rustvello/tests/async_task_tests.rs``: real
+Each scenario mirrors ``crates/rustvello/tests/it/async_task_tests.rs``: real
 network I/O through a local TCP echo server, overlap bounded by the worker
 count, retries, errors, context across ``await`` points, child submission,
 workflows, dev mode and cancellation.
@@ -173,27 +173,32 @@ def test_async_bodies_overlap_bounded_by_workers() -> None:
     app = _running_app("async_worker_concurrency")
     lock = threading.Lock()
     state = {"active": 0, "peak": 0}
+    full = threading.Event()
 
     @app.task
-    async def concurrent_sleep(ms: int) -> int:
+    async def overlaps(n: int) -> int:
         with lock:
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
-        await asyncio.sleep(ms / 1000)
+            if state["active"] == 4:
+                full.set()
+        # No body ends before four of them have run at once.
+        deadline = time.monotonic() + 60
+        while not full.is_set():
+            assert time.monotonic() < deadline, "four bodies never ran at once"
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)  # time enough for a fifth one to show
         with lock:
             state["active"] -= 1
-        return ms
+        return n
 
-    invocations = [concurrent_sleep(300) for _ in range(8)]
+    invocations = [overlaps(n) for n in range(8)]
     app.run(num_workers=4, block=False, idle_sleep_ms=5)
     try:
-        started = time.monotonic()
-        assert app.wait_results(invocations, timeout=30) == [300] * 8
-        elapsed = time.monotonic() - started
+        assert app.wait_results(invocations, timeout=90) == list(range(8))
     finally:
         app.stop()
     assert state["peak"] == 4, "the worker count bounds concurrent async bodies"
-    assert elapsed < 2.0, f"8 x 300ms on 4 workers took {elapsed:.2f}s (serial: 2.4s)"
 
 
 def test_async_retry_then_success(echo_addr: tuple[str, int]) -> None:

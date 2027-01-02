@@ -1,5 +1,7 @@
 //! PostgreSQL-backed [`OrchestratorStatus`] implementation.
 
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
@@ -11,6 +13,7 @@ use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use super::{rate, PostgresOrchestrator};
 use crate::db::{parse_status, pg_err};
+use crate::runs;
 
 /// PURGE RECORDS (control, PostgreSQL): every table holding one invocation's
 /// control records, as `(table, invocation column)`. Deleted in this order in
@@ -27,6 +30,10 @@ const CONTROL_RECORDS: &[(&str, &str)] = &[
     ("invocations", "invocation_id"),
     ("auto_purge_schedule", "invocation_id"),
 ];
+
+/// The pauses of [`OrchestratorStatus::wait_for_end`] between two looks.
+const FIRST_PAUSE: Duration = Duration::from_millis(50);
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
 impl PostgresOrchestrator {
     /// The checked status change; `not_started` as in `claim_not_started`.
@@ -109,6 +116,12 @@ impl OrchestratorStatus for PostgresOrchestrator {
 
     fn guarantee_profile(&self) -> Option<&'static str> {
         Some("postgres")
+    }
+
+    /// Half of the pool: when the server is slow, a heartbeat that waits for a connection
+    /// until its time is over makes the others believe that this worker is dead.
+    fn room_for_upkeep(&self) -> Option<usize> {
+        Some(self.db.options.max_pool_size / 2)
     }
 
     fn runtime_publication(
@@ -320,6 +333,28 @@ impl OrchestratorStatus for PostgresOrchestrator {
         Ok(())
     }
 
+    /// Looks again and again. The pause grows with the time that has gone by, so an end is
+    /// seen late by a tenth of the wait. A `LISTEN` would need a connection of its own for
+    /// every one that waits.
+    async fn wait_for_end(&self, ids: &[InvocationId], at_most: Duration) -> RustvelloResult<()> {
+        let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        let started = Instant::now();
+        let mut pause = FIRST_PAUSE;
+        while !runs::any_ended(&self.db, &ids).await? {
+            let left = at_most.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(pause.min(left)).await;
+            pause = (started.elapsed() / 10).clamp(FIRST_PAUSE, LONGEST_PAUSE);
+        }
+        Ok(())
+    }
+
+    async fn ping(&self) -> RustvelloResult<()> {
+        self.db.ping().await
+    }
+
     async fn purge(&self) -> RustvelloResult<()> {
         let mut client = self.db.conn().await?;
         let tx = client.transaction().await.map_err(pg_err)?;
@@ -338,6 +373,8 @@ impl OrchestratorStatus for PostgresOrchestrator {
         tx.execute("DELETE FROM runner_heartbeats", &[])
             .await
             .map_err(pg_err)?;
+        tx.execute("DELETE FROM atomic_service_timeline", &[])
+            .await?;
         tx.execute("DELETE FROM auto_purge_schedule", &[])
             .await
             .map_err(pg_err)?;

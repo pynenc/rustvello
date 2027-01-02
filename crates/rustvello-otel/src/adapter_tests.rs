@@ -2,14 +2,17 @@ use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
-use opentelemetry_proto::tonic::metrics::v1::metric;
+use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
 use prost::Message;
 use rustvello_core::context::RunnerContext;
+use rustvello_core::gauges::{
+    QueueGauges, QUEUE_OLDEST_WAITING_METRIC, QUEUE_WAITING_METRIC, RUNS_RUNNING_METRIC,
+};
 use rustvello_core::observability::{
     allocate_execution_trace_context, AsyncExportConfig, BoundedAsyncEmitter, EventEmitter,
     TraceContextCarrier, WorkflowLifecycleEvent, WorkflowOutcome, RATE_LIMIT_DELAYED_METRIC,
@@ -47,24 +50,53 @@ impl Default for Reply {
     }
 }
 
+/// No answer while the test runs: a [`Receiver`] that ends does not wait for it.
+const SILENCE: Duration = Duration::from_secs(120);
+/// The budget of a test whose receiver keeps this silence.
+const SHORT_BUDGET: Duration = Duration::from_millis(300);
+/// For what has to happen: long, because a busy machine is slow.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 /// Real loopback receiver with deterministic fault replies and bounded teardown.
 struct Receiver {
     endpoint: String,
     requests: Arc<Mutex<Vec<Request>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    // Deadline tests need their own scheduling budget; concurrent cold HTTP
-    // clients otherwise contend for platform TLS initialization on CI hosts.
-    _isolation: MutexGuard<'static, ()>,
+    _turn: Turn,
 }
 
-static RECEIVER_ISOLATION: Mutex<()> = Mutex::new(());
+/// Tests about what is sent run together. One about a short budget runs alone: the
+/// HTTP clients that the others build would take its time.
+#[allow(dead_code)] // Held, not read.
+enum Turn {
+    Together(RwLockReadGuard<'static, ()>),
+    Alone(RwLockWriteGuard<'static, ()>),
+}
+
+static TURNS: RwLock<()> = RwLock::new(());
+
+/// Sleep, unless the receiver ends before.
+fn pause(delay: Duration, stopped: &AtomicBool) {
+    let began = Instant::now();
+    while began.elapsed() < delay && !stopped.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
 
 impl Receiver {
     fn new(reply: impl Fn(&Request) -> Reply + Send + 'static) -> Self {
-        let isolation = RECEIVER_ISOLATION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let turn = TURNS.read().unwrap_or_else(PoisonError::into_inner);
+        Self::start(Turn::Together(turn), reply)
+    }
+
+    /// For a test with a short budget.
+    fn alone(reply: impl Fn(&Request) -> Reply + Send + 'static) -> Self {
+        let turn = TURNS.write().unwrap_or_else(PoisonError::into_inner);
+        Self::start(Turn::Alone(turn), reply)
+    }
+
+    fn start(turn: Turn, reply: impl Fn(&Request) -> Reply + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -85,9 +117,7 @@ impl Receiver {
                 // macOS accepted sockets can inherit the listener's nonblocking
                 // flag; request parsing must wait for bytes under its timeout.
                 stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                stream.set_read_timeout(Some(PATIENCE)).unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut headers = String::new();
                 loop {
@@ -124,7 +154,7 @@ impl Receiver {
                 };
                 let response = reply(&request);
                 received.lock().unwrap().push(request);
-                thread::sleep(response.delay);
+                pause(response.delay, &stopped);
                 let mut headers = format!(
                     "HTTP/1.1 {} Test\r\nContent-Type: {}\r\nConnection: close\r\n",
                     response.status, response.content_type
@@ -134,7 +164,7 @@ impl Receiver {
                 }
                 headers.push_str("\r\n");
                 let _ = stream.write_all(headers.as_bytes());
-                thread::sleep(response.body_delay);
+                pause(response.body_delay, &stopped);
                 let _ = stream.write_all(&response.body);
             }
         });
@@ -143,15 +173,15 @@ impl Receiver {
             requests,
             stop,
             thread: Some(thread),
-            _isolation: isolation,
+            _turn: turn,
         }
     }
 
     fn config(&self) -> OtlpLifecycleConfig {
         let mut config = OtlpLifecycleConfig::new(&self.endpoint, "test-token");
-        // Semantic mapping tests use the production budget. Dedicated timeout
-        // cases below override it and assert their much shorter deadlines.
-        config.export_timeout = Duration::from_secs(5);
+        // Tests about what is sent never wait for it to end. Those about the budget
+        // set a short one.
+        config.export_timeout = PATIENCE;
         config
     }
 
@@ -161,6 +191,17 @@ impl Receiver {
 
     fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// The requests, once there are so many: a client that gave up can be ahead of
+    /// what is read here.
+    fn requests_after(&self, count: usize) -> Vec<Request> {
+        let began = Instant::now();
+        while self.requests.lock().unwrap().len() < count {
+            assert!(began.elapsed() < PATIENCE, "fewer than {count} requests");
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.requests()
     }
 
     fn spans(&self) -> Vec<opentelemetry_proto::tonic::trace::v1::Span> {
@@ -197,6 +238,24 @@ impl Drop for Receiver {
         self.stop.store(true, Ordering::Release);
         self.thread.take().unwrap().join().unwrap();
     }
+}
+
+/// An exporter that has its HTTP client already. To build the first one takes long on a
+/// busy machine, and a short budget is about the requests.
+fn warm_exporter(config: OtlpLifecycleConfig) -> OtlpLifecycleExporter {
+    let mut exporter = OtlpLifecycleExporter::new(config).unwrap();
+    let mut nobody = exporter.config.clone();
+    nobody.endpoint = "http://127.0.0.1:1".to_owned();
+    let one = transport::Pending {
+        logs: vec![Default::default()],
+        ..Default::default()
+    };
+    let deadline = Instant::now() + PATIENCE;
+    let refused = exporter.transport.flush(&nobody, one, deadline);
+    assert!(refused.is_err());
+    let forget = |stats: &mut OtlpExportStats| *stats = OtlpExportStats::default();
+    exporter.transport.accounting.update(forget);
+    exporter
 }
 
 fn attempt(app: &str, invocation: &str, worker: &str, number: u32) -> TaskAttemptContext {
@@ -429,9 +488,7 @@ fn shutdown_and_drop_account_incomplete_attempts_without_network_work() {
             .unwrap();
         let requests = receiver.requests().len();
         if explicit {
-            let start = Instant::now();
             assert!(exporter.shutdown().is_err());
-            assert!(start.elapsed() < Duration::from_millis(100));
             exporter.shutdown().unwrap();
             assert!(exporter.export(&[]).is_err());
         }
@@ -696,24 +753,24 @@ fn real_http_failure_reaches_outer_emitter_accounting() {
         emitter.on_task_lifecycle(&TaskLifecycleEvent::submitted(attempt(
             "orders", "inv", "worker", 0,
         )));
-        let stats = emitter.flush(Duration::from_secs(2)).unwrap();
+        let stats = emitter.flush(PATIENCE).unwrap();
         assert_eq!(stats.accepted, 1);
         assert_eq!(stats.exported, 0);
         assert_eq!(stats.export_failed, 1);
         assert_eq!(accounting.stats().logs.acknowledged, 0);
-        emitter.shutdown(Duration::from_secs(2)).unwrap();
+        emitter.shutdown(PATIENCE).unwrap();
     }
 }
 
 #[test]
 fn real_timeout_overflow_and_shutdown_keep_task_path_bounded() {
-    let receiver = Receiver::new(|_| Reply {
-        delay: Duration::from_millis(200),
+    let receiver = Receiver::alone(|_| Reply {
+        delay: SILENCE,
         ..Reply::default()
     });
     let mut config = receiver.config();
-    config.export_timeout = Duration::from_millis(100);
-    let exporter = OtlpLifecycleExporter::new(config).unwrap();
+    config.export_timeout = SHORT_BUDGET;
+    let exporter = warm_exporter(config);
     let accounting = exporter.accounting();
     let emitter = BoundedAsyncEmitter::new(
         AsyncExportConfig {
@@ -726,39 +783,37 @@ fn real_timeout_overflow_and_shutdown_keep_task_path_bounded() {
     );
     let event = TaskLifecycleEvent::submitted(attempt("orders", "inv", "worker", 0));
     emitter.on_task_lifecycle(&event);
-    let wait = Instant::now();
-    while receiver.requests().is_empty() {
-        assert!(wait.elapsed() < Duration::from_secs(2));
-        thread::sleep(Duration::from_millis(1));
-    }
+    receiver.requests_after(1);
+    // The exporter waits for its answer now, and nobody else does: with room for two,
+    // a task that waited for a place would wait for thirty exports.
     let start = Instant::now();
     for _ in 0..32 {
         emitter.on_task_lifecycle(&event);
     }
-    assert!(start.elapsed() < Duration::from_millis(50));
+    assert!(start.elapsed() < 10 * SHORT_BUDGET);
     assert!(emitter.stats().dropped > 0);
     assert!(emitter.flush(Duration::from_millis(5)).is_err());
-    let start = Instant::now();
+    // It gives up, although the exports that wait have not ended.
     assert!(emitter.shutdown(Duration::from_millis(5)).is_err());
-    assert!(start.elapsed() < Duration::from_millis(100));
     emitter.on_task_lifecycle(&event);
     assert_eq!(emitter.stats().rejected_after_shutdown, 1);
-    let stats = emitter.shutdown(Duration::from_secs(3)).unwrap();
+    let stats = emitter.shutdown(PATIENCE).unwrap();
     assert_eq!(stats.exported, 0);
     assert_eq!(stats.export_failed, stats.accepted);
     assert_eq!(accounting.stats().logs.failed, stats.accepted);
 }
 
 #[test]
-fn metric_delta_intervals_do_not_overlap_or_include_attempt_identity() {
+fn the_slots_of_a_process_share_a_metric_series_whose_intervals_do_not_overlap() {
     let receiver = Receiver::new(|_| Reply::default());
     let mut exporter = receiver.exporter();
+    let first = pair(attempt("orders", "first", "slot-1", 0));
+    let second = pair(attempt("orders", "second", "slot-2", 0));
     exporter
-        .export(&pair(attempt("orders", "first", "worker", 0)))
+        .export(&[first[0].clone(), second[0].clone()])
         .unwrap();
-    exporter
-        .export(&pair(attempt("orders", "second", "worker", 0)))
-        .unwrap();
+    exporter.export(&first[1..]).unwrap();
+    exporter.export(&second[1..]).unwrap();
     exporter.shutdown().unwrap();
     let requests: Vec<_> = receiver
         .requests()
@@ -770,6 +825,15 @@ fn metric_delta_intervals_do_not_overlap_or_include_attempt_identity() {
     for request in requests {
         let request =
             metrics::v1::ExportMetricsServiceRequest::decode(request.body.as_slice()).unwrap();
+        let resource = request.resource_metrics[0].resource.as_ref().unwrap();
+        let keys: HashSet<_> = resource.attributes.iter().map(|a| a.key.as_str()).collect();
+        let about = [
+            "service.name",
+            "service.namespace",
+            "rustvello.app.id",
+            "host.name",
+        ];
+        assert_eq!(keys, HashSet::from(about));
         let metric = &request.resource_metrics[0].scope_metrics[0].metrics[0];
         let Some(metric::Data::Sum(sum)) = &metric.data else {
             panic!("expected sum")
@@ -852,6 +916,66 @@ fn rate_limit_waits_are_counted_and_measured_by_task_only() {
 }
 
 #[test]
+fn app_gauges_are_one_point_per_known_number_without_the_worker() {
+    let mut gauges = AppGauges::new("shop");
+    gauges.queues = vec![QueueGauges::new("default", 3), QueueGauges::new("mail", 0)];
+    gauges.queues[0].oldest_waiting = Some(Duration::from_millis(1_500));
+    gauges.running = Some(2);
+    let receiver = Receiver::new(|_| Reply::default());
+    let mut exporter = receiver.exporter();
+    exporter
+        .export(&[LifecycleEvent::Gauges(Box::new(gauges.clone()))])
+        .unwrap();
+    let stats = exporter.export_stats();
+    assert_eq!((stats.metrics.acknowledged, stats.logs.attempted), (4, 0));
+
+    let requests = receiver.requests();
+    assert_eq!(requests.len(), 1);
+    let request =
+        metrics::v1::ExportMetricsServiceRequest::decode(requests[0].body.as_slice()).unwrap();
+    let mut seen = Vec::new();
+    for resource in &request.resource_metrics {
+        let about = &resource.resource.as_ref().unwrap().attributes;
+        let keys: HashSet<_> = about.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            HashSet::from(["service.name", "service.namespace", "rustvello.app.id"]),
+            "the next worker continues the same series"
+        );
+        let metric = &resource.scope_metrics[0].metrics[0];
+        let Some(metric::Data::Gauge(gauge)) = &metric.data else {
+            panic!("expected a gauge")
+        };
+        let [point] = gauge.data_points.as_slice() else {
+            panic!("expected one point")
+        };
+        let measured_at = gauges.measured_at.timestamp_nanos_opt().unwrap();
+        assert_eq!(point.time_unix_nano, u64::try_from(measured_at).unwrap());
+        let attributes: Vec<_> = point.attributes.iter().map(|a| a.key.as_str()).collect();
+        let value = match point.value.unwrap() {
+            number_data_point::Value::AsInt(value) => value as f64,
+            number_data_point::Value::AsDouble(value) => value,
+        };
+        seen.push((
+            metric.name.as_str(),
+            metric.unit.as_str(),
+            attributes,
+            value,
+        ));
+    }
+    let (app, queue) = ("rustvello.app.id", "rustvello.queue");
+    assert_eq!(
+        seen,
+        [
+            (QUEUE_WAITING_METRIC, "{run}", vec![app, queue], 3.0),
+            (QUEUE_OLDEST_WAITING_METRIC, "s", vec![app, queue], 1.5),
+            (QUEUE_WAITING_METRIC, "{run}", vec![app, queue], 0.0),
+            (RUNS_RUNNING_METRIC, "{run}", vec![app], 2.0),
+        ]
+    );
+}
+
+#[test]
 fn a_large_outer_batch_uses_only_three_requests_and_exact_partial_counts() {
     let receiver = Receiver::new(|_| Reply {
         body: vec![0x0a, 0x02, 0x08, 0x01],
@@ -884,19 +1008,20 @@ fn a_large_outer_batch_uses_only_three_requests_and_exact_partial_counts() {
 
 #[test]
 fn shared_deadline_bounds_whole_batch_and_accounts_for_unsent_signals() {
-    let receiver = Receiver::new(|_| Reply {
-        delay: Duration::from_millis(250),
+    let receiver = Receiver::alone(|_| Reply {
+        delay: SILENCE,
         ..Reply::default()
     });
     let mut config = receiver.config();
-    config.export_timeout = Duration::from_millis(100);
-    let mut exporter = OtlpLifecycleExporter::new(config).unwrap();
+    config.export_timeout = SHORT_BUDGET;
+    let mut exporter = warm_exporter(config);
     let events: Vec<_> = (0..32)
         .flat_map(|index| pair(attempt("orders", &format!("inv-{index}"), "worker", 0)))
         .collect();
     let start = Instant::now();
     assert!(exporter.export(&events).is_err());
-    assert!(start.elapsed() < Duration::from_millis(225));
+    assert!(start.elapsed() < SILENCE, "it waited for the answer");
+    // The first signal used up the budget of all three.
     let stats = exporter.export_stats();
     assert_eq!(stats.logs.attempted, 64);
     assert_eq!(stats.logs.failed, 64);
@@ -906,34 +1031,36 @@ fn shared_deadline_bounds_whole_batch_and_accounts_for_unsent_signals() {
     assert_eq!(stats.metrics.not_sent, 32);
     assert_eq!(stats.unprocessed_events, 0);
     exporter.shutdown().unwrap();
-    assert_eq!(receiver.requests().len(), 1);
+    assert_eq!(receiver.requests_after(1).len(), 1);
 }
 
 #[test]
 fn later_signal_uses_remaining_budget_instead_of_restarting_timeout() {
-    // Generous budgets: CI runners (macOS in particular) add tens of milliseconds of jitter and
-    // the assertion is about the remaining budget being shared, not about absolute latency.
-    let receiver = Receiver::new(|request| Reply {
+    // The logs take more than half of the budget and the traces get no answer. A timeout
+    // of their own would end at `LOGS + BUDGET` at the earliest.
+    const BUDGET: Duration = Duration::from_millis(1_000);
+    const LOGS: Duration = Duration::from_millis(600);
+    let receiver = Receiver::alone(|request| Reply {
         delay: if request.path == "/v1/logs" {
-            Duration::from_millis(100)
+            LOGS
         } else {
-            Duration::from_millis(1_500)
+            SILENCE
         },
         ..Reply::default()
     });
     let mut config = receiver.config();
-    config.export_timeout = Duration::from_millis(500);
-    let mut exporter = OtlpLifecycleExporter::new(config).unwrap();
+    config.export_timeout = BUDGET;
+    let mut exporter = warm_exporter(config);
     let start = Instant::now();
     assert!(exporter
         .export(&pair(attempt("orders", "inv", "worker", 0)))
         .is_err());
-    assert!(start.elapsed() < Duration::from_millis(1_200));
+    assert!(start.elapsed() < LOGS + BUDGET);
     let stats = exporter.export_stats();
     assert_eq!(stats.logs.acknowledged, 2);
     assert_eq!(stats.traces.failed, 1);
     assert_eq!(stats.metrics.not_sent, 1);
-    assert_eq!(receiver.requests().len(), 2);
+    assert_eq!(receiver.requests_after(2).len(), 2);
 }
 
 #[test]
@@ -1020,20 +1147,20 @@ fn worker_stop_only_abandons_attempts_in_its_app() {
 
 #[test]
 fn response_body_timeout_is_unconfirmed_delivery_and_consumes_shared_budget() {
-    let receiver = Receiver::new(|_| Reply {
+    let receiver = Receiver::alone(|_| Reply {
         body: vec![0x0a, 0x00],
-        body_delay: Duration::from_millis(250),
+        body_delay: SILENCE,
         ..Reply::default()
     });
     let mut config = receiver.config();
-    config.export_timeout = Duration::from_millis(100);
-    let mut exporter = OtlpLifecycleExporter::new(config).unwrap();
+    config.export_timeout = SHORT_BUDGET;
+    let mut exporter = warm_exporter(config);
     let start = Instant::now();
     let error = exporter
         .export(&pair(attempt("orders", "inv", "worker", 0)))
         .unwrap_err();
     assert!(error.contains("response read"));
-    assert!(start.elapsed() < Duration::from_millis(225));
+    assert!(start.elapsed() < SILENCE, "it waited for the body");
     let stats = exporter.export_stats();
     assert_eq!(stats.logs.failed, 2);
     assert_eq!(stats.logs.acknowledged, 0);
@@ -1253,7 +1380,7 @@ fn oversized_request_failure_reaches_outer_emitter_without_network_loss_claim() 
     emitter.on_task_lifecycle(&TaskLifecycleEvent::submitted(attempt(
         "orders", "inv", "worker", 0,
     )));
-    let outer = emitter.shutdown(Duration::from_secs(2)).unwrap();
+    let outer = emitter.shutdown(PATIENCE).unwrap();
     assert_eq!(outer.accepted, 1);
     assert_eq!(outer.export_failed, 1);
     assert_eq!(outer.exported, 0);

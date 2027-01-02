@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -7,19 +6,17 @@ use mongodb::bson::oid::ObjectId;
 use mongodb::bson::{doc, Document};
 use mongodb::error::{ErrorKind, WriteFailure};
 use mongodb::options::{
-    Acknowledgment, ClientOptions, DatabaseOptions, IndexOptions, ReadPreference,
-    SelectionCriteria, WriteConcern,
+    Acknowledgment, ClientOptions, DatabaseOptions, ReadPreference, SelectionCriteria, WriteConcern,
 };
-use mongodb::{Client, Database, IndexModel};
+use mongodb::{Client, Database};
 use tokio::sync::OnceCell;
 
 use rustvello_core::error::{InfraErrorKind, RustvelloError, RustvelloResult};
 use rustvello_core::guarantees::{MONGODB, MONGODB_STANDALONE};
 use rustvello_core::publication::PublicationDomain;
 
-use crate::broker::QUEUE_COL;
-use crate::orchestrator::rate::{self, Runs, LIMITS_COL, LINE, RUNS_COL, STARTS_COL};
-use crate::orchestrator::INTENTS_COL;
+use crate::indexes::{ensure_collections, ensure_indexes};
+use crate::orchestrator::upgrade::adopt_listed_runs;
 
 /// MongoDB refuses a longer application name.
 const MAX_APP_NAME_BYTES: usize = 128;
@@ -302,6 +299,7 @@ impl MongoPool {
             ensure_indexes(&db).await.map_err(mongo_err)?;
             true
         };
+        adopt_listed_runs(&safe_database(&client, &self.db_name)).await?;
         Ok(Connection {
             client,
             app_name,
@@ -354,241 +352,6 @@ async fn hello(client: &Client) -> mongodb::error::Result<Document> {
     }
 }
 
-/// Collections that exist before the first transaction: creating one inside a
-/// transaction conflicts with every other transaction that does the same.
-const COLLECTIONS: &[&str] = &[
-    "broker_queue",
-    "orch_admission",
-    "orch_atomic_service_timeline",
-    "orch_auto_purge",
-    "orch_concurrency",
-    "orch_heartbeat",
-    "orch_parked",
-    "orch_queue_intents",
-    "orch_retries",
-    "orch_status",
-    "orch_submissions",
-    "orch_waiters",
-    "payload_chunks",
-    "payload_holders",
-    "payloads",
-    "rate_limits",
-    "rate_runs",
-    "rate_starts",
-    "state_app_infos",
-    "state_calls",
-    "state_errors",
-    "state_history",
-    "state_invocations",
-    "state_joins",
-    "state_results",
-    "state_retry_carries",
-    "state_runner_contexts",
-    "state_unused_calls",
-    "state_workflow_data",
-    "state_workflow_runs",
-    "state_workflow_sub_invocations",
-    "trg_conditions",
-    "trg_cron_executions",
-    "trg_definitions",
-    "trg_event_records",
-    "trg_report_notes",
-    "trg_runs",
-    "trg_trigger_run_records",
-    "trg_valid_conditions",
-];
-
-async fn ensure_collections(db: &Database) -> mongodb::error::Result<()> {
-    const NAMESPACE_EXISTS: i32 = 48;
-    let existing = db.list_collection_names().await?;
-    for name in COLLECTIONS {
-        if existing.iter().any(|known| known == name) {
-            continue;
-        }
-        match db.create_collection(*name).await {
-            // Another process starts at the same time.
-            Err(error) if command_code(&error) == Some(NAMESPACE_EXISTS) => {}
-            result => result?,
-        }
-    }
-    Ok(())
-}
-
-/// The keys of every index, by collection. Uniqueness never depends on one of
-/// these; it always comes from `_id`.
-fn indexes() -> Vec<(&'static str, Vec<Document>)> {
-    vec![
-        (
-            "broker_queue",
-            vec![
-                // Claims sort by priority, then arrival, within one queue.
-                // `not_before` comes last so the scan skips delayed entries on the
-                // index keys alone, without fetching their documents.
-                doc! { "queue_name": 1, "priority": -1, "_id": 1, "not_before": 1 },
-                doc! { "queue_name": 1, "task_id": 1, "priority": -1, "_id": 1, "not_before": 1 },
-                // The entries of one invocation.
-                doc! { "invocation_id": 1 },
-            ],
-        ),
-        (
-            "orch_status",
-            vec![
-                doc! { "task_id": 1 },
-                doc! { "call_id": 1 },
-                doc! { "status_name": 1 },
-            ],
-        ),
-        // The place of one run; the runs one waiter waits for; parked runs of one
-        // key, oldest first.
-        ("orch_admission", vec![doc! { "places.i": 1 }]),
-        ("orch_concurrency", vec![doc! { "invocations": 1 }]),
-        ("orch_waiters", vec![doc! { "waiters": 1 }]),
-        (
-            "orch_parked",
-            vec![doc! { "task_id": 1, "cc_key": 1, "parked_at_us": 1, "_id": 1 }],
-        ),
-        // Notes of runs about to be queued, in the order of their pages.
-        (INTENTS_COL, vec![doc! { "noted_at": 1, "_id": 1 }]),
-        ("orch_atomic_service_timeline", vec![doc! { "start": -1 }]),
-        ("orch_auto_purge", vec![doc! { "scheduled_at": 1 }]),
-        (
-            "trg_conditions",
-            vec![
-                doc! { "condition_type": 1 },
-                doc! { "event_code": 1 },
-                doc! { "task_ids": 1 },
-            ],
-        ),
-        (
-            "trg_definitions",
-            vec![doc! { "task_id": 1 }, doc! { "condition_ids": 1 }],
-        ),
-        (
-            "trg_event_records",
-            vec![
-                doc! { "event_code": 1, "timestamp": -1 },
-                doc! { "emitted_by_invocation_id": 1, "timestamp": -1 },
-            ],
-        ),
-        (
-            "trg_trigger_run_records",
-            vec![
-                doc! { "claimed_at": -1 },
-                doc! { "triggered_invocation_id": 1 },
-            ],
-        ),
-        // Conditions still to use, and old used ones; notes of reports by age.
-        ("trg_valid_conditions", vec![doc! { "consumed_at": 1 }]),
-        ("trg_report_notes", vec![doc! { "noted_at": 1, "_id": 1 }]),
-        // History by runner, by time range and by invocation.
-        (
-            "state_history",
-            vec![
-                doc! { "runner_id": 1 },
-                doc! { "timestamp": 1 },
-                doc! { "invocation_id": 1 },
-            ],
-        ),
-        (
-            "state_runner_contexts",
-            vec![doc! { "parent_runner_id": 1 }],
-        ),
-        // Retention purge looks up the users of a call and the records owned by an
-        // invocation; the longer keys keep the monitor's pages in a stable order.
-        (
-            "state_invocations",
-            vec![doc! { "call_id": 1 }, doc! { "workflow_id": 1, "_id": 1 }],
-        ),
-        ("state_workflow_data", vec![doc! { "workflow_id": 1 }]),
-        (
-            "state_workflow_sub_invocations",
-            vec![doc! { "workflow_id": 1 }, doc! { "sub_invocation_id": 1 }],
-        ),
-        (
-            "state_workflow_runs",
-            vec![
-                doc! { "workflow_type": 1, "_id": -1 },
-                doc! { "workflow_type": 1 },
-            ],
-        ),
-        // Payloads: last use for the sweep; chunks in order, and by age for orphan
-        // cleanup; holders by holder (release) and by payload (sweep).
-        (
-            crate::payload_store::PAYLOADS_COL,
-            vec![doc! { "used_at": 1 }],
-        ),
-        (
-            crate::payload_store::CHUNKS_COL,
-            vec![doc! { "d": 1, "n": 1 }, doc! { "at": 1 }],
-        ),
-        (
-            crate::payload_store::HOLDERS_COL,
-            vec![doc! { "h": 1 }, doc! { "d": 1 }],
-        ),
-        (
-            crate::join::JOIN_COL,
-            vec![doc! { "members": 1 }, doc! { "state": 1, "created_at": 1 }],
-        ),
-        // Rate limits: pages of the monitor, keys to forget, runs in a line.
-        (
-            LIMITS_COL,
-            vec![
-                rate::page_index(false),
-                rate::page_index(true),
-                rate::idle_index(),
-            ],
-        ),
-        (STARTS_COL, vec![doc! { "expires_at": 1 }]),
-        (RUNS_COL, vec![Runs::Own.index()]),
-    ]
-}
-
-/// Indexes with only the documents that match a filter: a run without a rate limit
-/// and a key without a line cost them nothing.
-fn partial_indexes() -> Vec<(&'static str, Document, Document)> {
-    vec![
-        (
-            QUEUE_COL,
-            Runs::Queue.index(),
-            doc! { LINE: { "$exists": true } },
-        ),
-        (
-            LIMITS_COL,
-            rate::open_lines_index(),
-            doc! { "line": { "$gt": 0 } },
-        ),
-    ]
-}
-
-/// [`indexes`] and [`partial_indexes`] by collection: what one command creates.
-fn index_models() -> BTreeMap<&'static str, Vec<IndexModel>> {
-    let mut models: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for (collection, keys) in indexes() {
-        let new = keys
-            .into_iter()
-            .map(|keys| IndexModel::builder().keys(keys).build());
-        models.entry(collection).or_default().extend(new);
-    }
-    for (collection, keys, filter) in partial_indexes() {
-        let options = IndexOptions::builder()
-            .partial_filter_expression(filter)
-            .build();
-        let model = IndexModel::builder().keys(keys).options(options).build();
-        models.entry(collection).or_default().push(model);
-    }
-    models
-}
-
-/// One command per collection: on a slow disk each command can take a second.
-async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
-    for (collection, models) in index_models() {
-        db.collection::<Document>(collection)
-            .create_indexes(models)
-            .await?;
-    }
-    Ok(())
-}
-
 fn connect_err(error: mongodb::error::Error) -> RustvelloError {
     RustvelloError::Infrastructure {
         kind: InfraErrorKind::Connection,
@@ -631,6 +394,10 @@ pub(crate) mod testing {
     use testcontainers_modules::mongo::Mongo;
 
     use super::*;
+    use crate::databases::TestDatabase;
+
+    /// Keeps the database of a test from other tests, and its container alive.
+    pub(crate) type Guard = (TestDatabase, Option<ContainerAsync<Mongo>>);
 
     /// The server named by `RUSTVELLO_MONGODB_URI`, or a new replica set of one node.
     async fn server() -> (Option<ContainerAsync<Mongo>>, String) {
@@ -646,28 +413,28 @@ pub(crate) mod testing {
         }
     }
 
-    fn new_pool(uri: &str) -> Arc<MongoPool> {
-        let app_id = ObjectId::new().to_hex();
-        Arc::new(MongoPool::new(uri, "unit", &app_id))
+    async fn new_pool() -> (Guard, Arc<MongoPool>) {
+        let (container, uri) = server().await;
+        let database = TestDatabase::lease(&uri).await;
+        let pool = MongoPool::with_exact_database(&uri, &database.name, None);
+        ((database, container), Arc::new(pool))
     }
 
     /// A connected pool with a database of its own. Keep the first value as long as
     /// the pool.
-    pub(crate) async fn pool() -> (Option<ContainerAsync<Mongo>>, Arc<MongoPool>) {
-        let (container, uri) = server().await;
-        let pool = new_pool(&uri);
+    pub(crate) async fn pool() -> (Guard, Arc<MongoPool>) {
+        let (guard, pool) = new_pool().await;
         pool.connect().await.unwrap();
-        (container, pool)
+        (guard, pool)
     }
 
     /// [`pool`], but without transactions, as on a standalone server: it is used
     /// before it is connected.
-    pub(crate) async fn separate_pool() -> (Option<ContainerAsync<Mongo>>, Arc<MongoPool>) {
-        let (container, uri) = server().await;
-        let pool = new_pool(&uri);
+    pub(crate) async fn separate_pool() -> (Guard, Arc<MongoPool>) {
+        let (guard, pool) = new_pool().await;
         pool.db().await.unwrap();
         assert!(!pool.transactions());
-        (container, pool)
+        (guard, pool)
     }
 }
 
@@ -720,27 +487,6 @@ mod tests {
         let earlier = Instant::now().checked_sub(LOOK_EVERY).unwrap();
         *pool.last_look.lock().unwrap() = Some(earlier);
         assert!(pool.may_look_for_abandoned());
-    }
-
-    #[test]
-    fn every_indexed_collection_is_created_first() {
-        for collection in index_models().into_keys() {
-            assert!(COLLECTIONS.contains(&collection), "{collection} is missing");
-        }
-    }
-
-    /// The partial ones too, so that each collection needs one command.
-    #[test]
-    fn all_indexes_of_a_collection_are_created_together() {
-        let models = index_models();
-        for (collection, keys, _) in partial_indexes() {
-            let together = &models[collection];
-            assert!(together.len() > 1, "{collection}");
-            assert!(together.iter().any(|model| model.keys == keys));
-        }
-        let listed: usize = indexes().iter().map(|(_, keys)| keys.len()).sum();
-        let created: usize = models.values().map(Vec::len).sum();
-        assert_eq!(created, listed + partial_indexes().len());
     }
 
     #[test]

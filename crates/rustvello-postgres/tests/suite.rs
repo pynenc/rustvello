@@ -149,11 +149,23 @@ mod purge_suite {
 mod broker_suite {
     use super::*;
     rustvello_test_suite::async_broker_suite!(make_broker());
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn suite_broker_queued_runs() {
+        let (_c, broker) = make_broker().await;
+        rustvello_test_suite::broker::test_queued_runs(&broker).await;
+    }
 }
 
 mod orchestrator_suite {
     use super::*;
     rustvello_test_suite::async_orchestrator_suite!(make_orchestrator());
+}
+
+mod suspension_suite {
+    use super::*;
+    rustvello_test_suite::suspension_suite!(ignored: make_triple().await);
 }
 
 mod waited_delivery_suite {
@@ -169,6 +181,16 @@ mod waiting_suite {
 mod rate_suite {
     use super::*;
     rustvello_test_suite::rate_publication_suite!(ignored: make_triple().await);
+}
+
+mod publication_suite {
+    use super::*;
+    rustvello_test_suite::publication_suite!(ignored: make_triple().await);
+}
+
+mod next_delivery_suite {
+    use super::*;
+    rustvello_test_suite::next_delivery_suite!(ignored: make_triple().await);
 }
 
 mod state_backend_suite {

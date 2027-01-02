@@ -8,18 +8,24 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use rustvello_core::error::RustvelloResult;
+use rustvello_core::orchestrator::AtomicServiceExecution;
+use rustvello_core::page::{
+    EventFilter, Page, PageSize, RunsOf, TriggerRunFilter, TurnCursor, COUNT_MOST,
+};
 use rustvello_core::rate::{RateKey, RateLimitQuery, RateLimitView, MAX_RATE_PAGE};
-use rustvello_proto::identifiers::{InvocationId, TaskId};
+use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::ConcurrencyControlType;
-use rustvello_proto::trigger::{EventQuery, EventRecord, TriggerRunQuery, TriggerRunRecord};
+use rustvello_proto::trigger::{EventRecord, TriggerRunRecord};
 
 use crate::histogram::{
     build_histogram, parse_categories, HistogramEntry, HistogramPanel, HistogramPanelOptions,
 };
+use crate::routes::store::read_story;
 use crate::runs::{
     self, words, RangeParams, Run, RunState, RunWindow, Strip, TimeRange, WaitReason, PRESETS,
 };
 use crate::state::AppState;
+use crate::store_view;
 use crate::timeline::{self, Scope, StripRow, Timeline, Waits};
 use crate::util::view_helpers::{get_active_app, render_error, AppResult, HtmlTemplate};
 use crate::view::FilterSummaryItem;
@@ -29,8 +35,10 @@ const PATH: &str = "/invocations/timeline";
 /// Width of the drawing below the timeline, close to that of a track, so that its
 /// text keeps its size.
 const HISTOGRAM_WIDTH: f64 = 1_100.0;
-/// Events and trigger runs of one page.
-const MAX_EVENTS: usize = 500;
+/// Events of one page, trigger runs, and rounds of the atomic service.
+const MAX_MARKS: usize = 500;
+/// Members of a workflow of one page.
+const MAX_MEMBERS: usize = 500;
 /// Up to this many listed runs the Tab key stops at every bar.
 const MAX_REACHABLE: usize = 50;
 
@@ -181,6 +189,10 @@ struct TimelineTemplate {
     kept: Vec<(&'static str, String)>,
     waits: Waits,
     timeline: Timeline,
+    /// Up to here the page is not complete, in percent.
+    complete_from: Option<f64>,
+    /// Lanes of the keepers, when the store keeps a diary.
+    store: Option<store_view::Group>,
     levels: Vec<(usize, String)>,
     histogram: HistogramPanel,
 }
@@ -191,10 +203,9 @@ pub(crate) async fn timeline(
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
     let now = Utc::now();
-    let (loaded, service, workflow_types) = tokio::join!(
+    let (loaded, workflow_types) = tokio::join!(
         load_window(&state, &app, &query, now),
-        app.orchestrator.get_atomic_service_timeline(),
-        app.state_backend.get_all_workflow_types(),
+        app.state_backend.workflow_types(None, PageSize::MAX),
     );
     let (mut window, fitted) = loaded.map_err(|error| {
         render_error(
@@ -210,22 +221,16 @@ pub(crate) async fn timeline(
     let mut notes = Vec::new();
     if let Some(from) = window.cut_at {
         notes.push(format!(
-            "There is too much to read in this time range: only what happened after {} UTC is counted. Zoom in to see the time before it.",
+            "Too much happened in this time range to show all of it. The page is complete from {} UTC; there is more before, in the hatched part. Zoom in to see that time.",
             words::clock_ms(from, window.as_of())
         ));
     }
     if window.more_open > 0 {
         notes.push(format!(
-            "{} more were left out, because there are too many to read at once.",
-            words::count(window.more_open, "run", "runs")
+            "At least {} left out, because there are too many to read at once.",
+            words::count(window.more_open, "more run is", "more runs are")
         ));
     }
-    let service = service.unwrap_or_else(|error| {
-        notes.push(format!(
-            "The rounds of the atomic service could not be read: {error}"
-        ));
-        Vec::new()
-    });
 
     let mut filtered = filter(&mut window, &query);
     let limit = given(query.limit.as_ref())
@@ -245,7 +250,15 @@ pub(crate) async fn timeline(
         notes.push("The selected run did nothing in this time range.".to_owned());
     }
 
-    let (events, trigger_runs) = read_events(&app, &window.range, &mut notes).await;
+    let (happened, story) = tokio::join!(
+        read_happened(&app, &window.range, &mut notes),
+        read_story(&app, window.range.start, window.range.end),
+    );
+    let story = story.unwrap_or_else(|error| {
+        notes.push(format!("The diary of the store could not be read: {error}"));
+        None
+    });
+    let store = story.map(|story| store_view::group(&story, &window.range, &window.workers));
     let mut waits = timeline::waits(&window, filtered);
     read_limits(&app, &mut waits.reasons, &window, live, filtered).await;
     let base = encode(query.pairs());
@@ -256,9 +269,9 @@ pub(crate) async fn timeline(
             && window.runs.len() <= MAX_REACHABLE,
         query: &base,
         dead_after: app.config.runner_dead_after_seconds,
-        service: &service,
-        events: &events,
-        trigger_runs: &trigger_runs,
+        service: &happened.rounds,
+        events: &happened.events,
+        trigger_runs: &happened.trigger_runs,
     };
     let layout = timeline::layout(&window, &scope);
     let range = window.range.clone();
@@ -288,6 +301,7 @@ pub(crate) async fn timeline(
     let mut task_ids: BTreeSet<String> = app.task_ids.iter().map(ToString::to_string).collect();
     task_ids.extend(given(query.task_id.as_ref()).map(str::to_owned));
     let mut workflow_types: BTreeSet<String> = workflow_types
+        .map(|page| page.items)
         .unwrap_or_default()
         .iter()
         .map(ToString::to_string)
@@ -337,6 +351,10 @@ pub(crate) async fn timeline(
         kept,
         waits,
         timeline: layout,
+        complete_from: window
+            .cut_at
+            .map(|at| words::position(at, range.start, range.end)),
+        store,
         levels: Strip::legend(),
         histogram,
         query,
@@ -344,43 +362,70 @@ pub(crate) async fn timeline(
     }))
 }
 
-/// The events of the range and what triggers started in it.
-async fn read_events(
-    app: &AppInstance,
-    range: &TimeRange,
-    notes: &mut Vec<String>,
-) -> (Vec<EventRecord>, Vec<TriggerRunRecord>) {
-    let Some(store) = &app.trigger_store else {
-        return (Vec::new(), Vec::new());
-    };
-    let events = EventQuery {
+/// What happened in the range beside the runs, the newest first.
+struct Happened {
+    events: Vec<EventRecord>,
+    trigger_runs: Vec<TriggerRunRecord>,
+    rounds: Vec<AtomicServiceExecution>,
+}
+
+async fn read_happened(app: &AppInstance, range: &TimeRange, notes: &mut Vec<String>) -> Happened {
+    let size = PageSize::new(MAX_MARKS);
+    let of_events = EventFilter {
         start: Some(range.start),
         end: Some(range.end),
-        limit: Some(MAX_EVENTS),
-        ..EventQuery::default()
+        ..EventFilter::default()
     };
-    let started = TriggerRunQuery {
+    let of_started = TriggerRunFilter {
         start: Some(range.start),
         end: Some(range.end),
-        limit: Some(MAX_EVENTS),
-        ..TriggerRunQuery::default()
+        ..TriggerRunFilter::default()
     };
-    let (events, started) =
-        tokio::join!(store.get_events(&events), store.get_trigger_runs(&started));
-    let events = events.unwrap_or_else(|error| {
-        notes.push(format!("The events could not be read: {error}"));
-        Vec::new()
+    // Rounds have no filter by time, but a place in their list is a time.
+    let at_end = TurnCursor::new(range.end, RunnerId::from(""));
+    let triggers = app.trigger_store.as_ref();
+    let (events, trigger_runs, rounds) = tokio::join!(
+        async {
+            match triggers {
+                Some(store) => store.list_events(&of_events, None, size).await,
+                None => Ok(Page::empty()),
+            }
+        },
+        async {
+            match triggers {
+                Some(store) => store.list_trigger_runs(&of_started, None, size).await,
+                None => Ok(Page::empty()),
+            }
+        },
+        app.orchestrator.service_turns(None, Some(&at_end), size),
+    );
+    let rounds = rounds.map(|page| Page {
+        next: page.next.filter(|last| last.started > range.start),
+        ..page
     });
-    if events.len() == MAX_EVENTS {
-        notes.push(format!(
-            "Only {MAX_EVENTS} events are shown. Zoom in to see all."
-        ));
+    Happened {
+        events: take(events, "events", notes),
+        trigger_runs: take(trigger_runs, "trigger runs", notes),
+        rounds: take(rounds, "rounds of the atomic service", notes),
     }
-    let started = started.unwrap_or_else(|error| {
-        notes.push(format!("What triggers started could not be read: {error}"));
-        Vec::new()
-    });
-    (events, started)
+}
+
+/// The things of a page. The notes say what is missing.
+fn take<T, C>(page: RustvelloResult<Page<T, C>>, what: &str, notes: &mut Vec<String>) -> Vec<T> {
+    match page {
+        Ok(page) => {
+            if page.next.is_some() {
+                notes.push(format!(
+                    "Only the last {MAX_MARKS} {what} are shown. Zoom in to see all."
+                ));
+            }
+            page.items
+        }
+        Err(error) => {
+            notes.push(format!("The {what} could not be read: {error}"));
+            Vec::new()
+        }
+    }
 }
 
 /// `545 runs in the last 15 min, 3 worker processes`.
@@ -446,17 +491,51 @@ async fn load_window(
     if !fixed {
         if let Some(workflow) = given(query.workflow_id.as_ref()) {
             let root = InvocationId::from_string(workflow);
-            let mut members = app.state_backend.get_workflow_invocations(&root).await?;
-            if !members.contains(&root) {
-                members.push(root);
-            }
+            let (members, left_out) = members_of(app, root).await?;
             // A part of an id has no members; the filter finds it in the range.
             if let Some(window) = runs::load_ids(state, app, members, None).await? {
-                return Ok((window, true));
+                let more_open = window.more_open + left_out;
+                return Ok((
+                    RunWindow {
+                        more_open,
+                        ..window
+                    },
+                    true,
+                ));
             }
         }
     }
     Ok((runs::load(state, app, &range).await?, fitted))
+}
+
+/// The first run of a workflow with the last submitted members, and how many members are
+/// left out.
+async fn members_of(
+    app: &AppInstance,
+    root: InvocationId,
+) -> RustvelloResult<(Vec<InvocationId>, usize)> {
+    let of = RunsOf::Workflow(root.clone());
+    let store = &app.state_backend;
+    let found = store
+        .list_related(&of, None, PageSize::new(MAX_MEMBERS))
+        .await?;
+    let mut members: Vec<InvocationId> = found
+        .items
+        .into_iter()
+        .map(|run| run.invocation_id)
+        .collect();
+    if !members.contains(&root) {
+        members.push(root);
+    }
+    let left_out = if found.next.is_some() {
+        let all = store.count_related(&of, COUNT_MOST).await?.number();
+        usize::try_from(all)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(members.len())
+    } else {
+        0
+    };
+    Ok((members, left_out))
 }
 
 /// Keep the runs of the filters. True when there is a filter.

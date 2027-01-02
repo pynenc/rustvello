@@ -76,7 +76,7 @@ class WaitLines:
     ``{"event": "resume"}`` says that none is left.
 
     The first wait and the resume are written at once, changes in between at most
-    every 0.2 seconds, with the next poll of any open wait.
+    every 0.2 seconds, with the next ``check()`` of any open wait.
     """
 
     def __init__(self, write: Callable[[str], None]) -> None:
@@ -192,7 +192,8 @@ def _shared_state_backend(app: App) -> Any:
     Steps saved in this process's own memory would be lost without a word, so
     ``workflow_root()`` refuses to work without a shared one.
     """
-    if app.backend == "memory" or app._backend_objects is None:
+    in_memory = app.backend == "memory" or (app.backend == "celler" and app._celler_url.startswith("memory:"))
+    if in_memory or app._backend_objects is None:
         return None
     return app._backend_objects["state_backend"]
 
@@ -311,7 +312,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--processes", type=int, default=None, help="worker processes (one interpreter each)")
     parser.add_argument("--workers", type=int, default=4, help="in-process worker slots when --processes is not set")
     parser.add_argument("--queues", nargs="*", default=None, help="broker queues this runner consumes")
-    parser.add_argument("--idle-sleep-ms", type=int, default=50, help="sleep when no work is available")
+    parser.add_argument(
+        "--idle-sleep-ms", type=int, default=50, help="pause of an idle worker, if the queue cannot tell of new work"
+    )
     parser.add_argument("--no-triggers", action="store_true", help="do not evaluate trigger conditions here")
     parser.add_argument(
         "--loglevel",

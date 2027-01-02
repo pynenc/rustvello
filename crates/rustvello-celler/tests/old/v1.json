@@ -1,0 +1,634 @@
+{
+  "00000000-0000-4000-8000-000000000001": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000001\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225600019772,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225600021290,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225600021870,
+        "worker",
+        null
+      ],
+      [
+        "SUCCESS",
+        1767225600022207,
+        "worker",
+        null
+      ]
+    ],
+    "made": 1767225600019772,
+    "parent": null,
+    "result": "1",
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225600022207,
+    "status": "SUCCESS",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": null,
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000002": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000002\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225600022468,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225600022686,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225600022782,
+        "worker",
+        null
+      ],
+      [
+        "SUCCESS",
+        1767225600022946,
+        "worker",
+        null
+      ]
+    ],
+    "made": 1767225600022468,
+    "parent": null,
+    "result": "2",
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225600022946,
+    "status": "SUCCESS",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": null,
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000003": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000003\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225600023064,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225600023226,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225600023300,
+        "worker",
+        null
+      ],
+      [
+        "SUCCESS",
+        1767225600023429,
+        "worker",
+        null
+      ]
+    ],
+    "made": 1767225600023064,
+    "parent": null,
+    "result": "3",
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225600023429,
+    "status": "SUCCESS",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": null,
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000004": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000004\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225600023692,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225600023824,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225600023913,
+        "worker",
+        null
+      ],
+      [
+        "SUCCESS",
+        1767225600024097,
+        "worker",
+        null
+      ]
+    ],
+    "made": 1767225600023692,
+    "parent": null,
+    "result": "4",
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225600024097,
+    "status": "SUCCESS",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": null,
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000005": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000005\""
+    },
+    "error": [
+      "ValueError",
+      "no such order",
+      "shop.py, line 7"
+    ],
+    "history": [
+      [
+        "REGISTERED",
+        1767225600024210,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225600024348,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225600024428,
+        "worker",
+        null
+      ],
+      [
+        "FAILED",
+        1767225600024602,
+        "worker",
+        null
+      ]
+    ],
+    "made": 1767225600024210,
+    "parent": null,
+    "result": null,
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225600024602,
+    "status": "FAILED",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": null,
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000006": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000006\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225600024716,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225600024830,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225600024905,
+        "worker",
+        null
+      ],
+      [
+        "SUCCESS",
+        1767225600025027,
+        "worker",
+        null
+      ]
+    ],
+    "made": 1767225600024716,
+    "parent": null,
+    "result": {
+      "bytes": 20482,
+      "sha256": "e7b366878c47cbea420cfab1d630d9759166bf15ddfa9cedc55bb8dd1ba15c9d"
+    },
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225600025027,
+    "status": "SUCCESS",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": null,
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000007": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000007\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603036526,
+        "caller",
+        "queue: critical"
+      ]
+    ],
+    "made": 1767225603036526,
+    "parent": null,
+    "result": null,
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225603036526,
+    "status": "REGISTERED",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": "caller",
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000008": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000008\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603036977,
+        "caller",
+        "queue: critical"
+      ]
+    ],
+    "made": 1767225603036977,
+    "parent": null,
+    "result": null,
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225603036977,
+    "status": "REGISTERED",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": "caller",
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000009": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000009\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603037354,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225603037494,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225603037609,
+        "worker",
+        null
+      ],
+      [
+        "RETRY",
+        1767225603037819,
+        "worker",
+        "next attempt at 2125-12-08T00:00:03.037819Z after ValueError: the shop is closed"
+      ]
+    ],
+    "made": 1767225603037354,
+    "parent": null,
+    "result": null,
+    "retries": 1,
+    "saved step": null,
+    "since": 1767225603037819,
+    "status": "RETRY",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": null,
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000010": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000010\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603037970,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225603038091,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225603038166,
+        "worker",
+        null
+      ]
+    ],
+    "made": 1767225603037970,
+    "parent": null,
+    "result": null,
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225603038166,
+    "status": "RUNNING",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": "worker",
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000011": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000011\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603038339,
+        "caller",
+        "queue: critical"
+      ]
+    ],
+    "made": 1767225603038339,
+    "parent": "00000000-0000-4000-8000-000000000010",
+    "result": null,
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225603038339,
+    "status": "REGISTERED",
+    "task": "rust::shop.work",
+    "who waits for it": [
+      "00000000-0000-4000-8000-000000000010"
+    ],
+    "worker": "caller",
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000012": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000012\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603038849,
+        "caller",
+        "queue: limited"
+      ],
+      [
+        "PENDING",
+        1767225603039617,
+        "worker",
+        "waited for its rate limit since 2026-01-01T00:00:03.038849Z, key: key north"
+      ]
+    ],
+    "made": 1767225603038849,
+    "parent": null,
+    "result": null,
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225603039617,
+    "status": "PENDING",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": "worker",
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000013": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000013\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603039186,
+        "caller",
+        "queue: limited"
+      ]
+    ],
+    "made": 1767225603039186,
+    "parent": null,
+    "result": null,
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225603039186,
+    "status": "REGISTERED",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": "caller",
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000014": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000014\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603039345,
+        "caller",
+        "queue: limited"
+      ]
+    ],
+    "made": 1767225603039345,
+    "parent": null,
+    "result": null,
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225603039345,
+    "status": "REGISTERED",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": "caller",
+    "workflow": null
+  },
+  "00000000-0000-4000-8000-000000000015": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000015\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603039780,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225603039912,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225603039990,
+        "worker",
+        null
+      ]
+    ],
+    "made": 1767225603039780,
+    "parent": null,
+    "result": null,
+    "retries": 0,
+    "saved step": "\"paid\"",
+    "since": 1767225603039990,
+    "status": "RUNNING",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": "worker",
+    "workflow": [
+      "00000000-0000-4000-8000-000000000015",
+      "rust::shop.work",
+      0
+    ]
+  },
+  "00000000-0000-4000-8000-000000000016": {
+    "arguments": {
+      "order": "\"00000000-0000-4000-8000-000000000016\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603040314,
+        "caller",
+        "queue: critical"
+      ],
+      [
+        "PENDING",
+        1767225603040430,
+        "worker",
+        null
+      ],
+      [
+        "RUNNING",
+        1767225603040509,
+        "worker",
+        null
+      ],
+      [
+        "SUCCESS",
+        1767225603040647,
+        "worker",
+        null
+      ]
+    ],
+    "made": 1767225603040314,
+    "parent": null,
+    "result": "16",
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225603040647,
+    "status": "SUCCESS",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": null,
+    "workflow": null
+  },
+  "in the line of the limit": [
+    [
+      "00000000-0000-4000-8000-000000000013",
+      "north",
+      "1/d",
+      1767225603039186
+    ],
+    [
+      "00000000-0000-4000-8000-000000000014",
+      "north",
+      "1/d",
+      1767225603039345
+    ]
+  ],
+  "order-17": {
+    "arguments": {
+      "order": "\"order-17\""
+    },
+    "error": null,
+    "history": [
+      [
+        "REGISTERED",
+        1767225603037179,
+        "caller",
+        "queue: critical"
+      ]
+    ],
+    "made": 1767225603037179,
+    "parent": null,
+    "result": null,
+    "retries": 0,
+    "saved step": null,
+    "since": 1767225603037179,
+    "status": "REGISTERED",
+    "task": "rust::shop.work",
+    "who waits for it": [],
+    "worker": "caller",
+    "workflow": null
+  },
+  "queued": 4,
+  "worker": [
+    "TaskRunner",
+    "machine-1",
+    7
+  ]
+}

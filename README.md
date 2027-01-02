@@ -291,9 +291,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Python and Rust workers can share one queue and call each other's tasks
 ([guide](docs/python_and_rust.md)).
 
-Other features: `postgres`, `redis`, `mongodb`, `rabbitmq` (together with MongoDB), or
-`full` for all of them. `cargo install rustvello-cli` adds a command line tool to
-inspect a SQLite database.
+Other features: `postgres`, `redis`, `mongodb`, `rabbitmq` (together with MongoDB),
+[`celler`](docs/celler.md) (optional and new, not yet used in production), or `full` for all
+of them. `cargo install rustvello-cli` adds a command line tool to inspect a SQLite database
+or a Celler store.
 
 ## How it is built
 

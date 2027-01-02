@@ -77,6 +77,10 @@
             <dt><span class="ev ev-back">↻ 3</span></dt><dd>runs taken back from a dead worker</dd>
             <dt><span class="ev ev-emit">◆</span></dt><dd>an event of the app</dd>
             <dt><i class="round"></i></dt><dd>a round of the atomic service, in the row of its worker</dd>
+            {% if store.is_some() %}
+            <dt><span class="sv-key"><i class="sv-band r-writer f-disk"></i></span></dt><dd>the keeper that writes the store; a thin line is a copy, dashes are a keeper that nobody hears</dd>
+            <dt><span class="sv-key"><i class="sv-band r-writer f-memory"></i></span></dt><dd>its answers stand on memory, also as a band behind all rows; a plain red band: nobody wrote</dd>
+            {% endif %}
           </dl>
         </section>
         <section>
@@ -126,8 +130,9 @@
   <div class="wp-main">
   <div class="tl-box"><div class="tl-in">
   <div class="cd tl" id="timeline-container" data-timeline-start="{{ range.start.to_rfc3339() }}" data-timeline-end="{{ range.end.to_rfc3339() }}">
-    <div class="grid" aria-hidden="true">{% for tick in timeline.ticks %}<i style="left:{{ tick.left }}%"></i>{% endfor %}</div>
+    <div class="grid" aria-hidden="true">{% if let Some(width) = complete_from %}<i class="before" style="width:{{ width }}%"></i>{% endif %}{% for tick in timeline.ticks %}<i style="left:{{ tick.left }}%"></i>{% endfor %}</div>
 
+    {% if let Some(group) = store %}<div class="sv-shades" aria-hidden="true">{% for shade in group.shades %}<i class="{{ shade.class }}" style="{{ shade.style() }}"></i>{% endfor %}</div>{% endif %}
     <div class="ln axis">
       <div class="l"><span class="q">Time, UTC</span><span class="q now">{% if live %}now{% else %}at end{% endif %}</span></div>
       <div class="p">{% for tick in timeline.ticks %}<span class="ax {{ tick.class }}" style="left:{{ tick.left }}%">{{ tick.label }}</span>{% endfor %}</div>
@@ -163,6 +168,7 @@
       <div class="ln why"><div class="l"><span class="q w" title="{{ waits.more }} more, with shorter lines">{{ waits.more }} more, with shorter lines</span></div><div class="p"></div></div>
       {% endif %}
     </details>
+    {% if let Some(group) = store %}{% include "store/partials/timeline_group.html" %}{% endif %}
     <div class="gap"></div>
 
     {% for run in timeline.runs %}

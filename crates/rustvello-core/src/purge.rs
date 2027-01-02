@@ -9,11 +9,11 @@
 //!    [`PURGE_MAX_BATCHES_PER_PASS`] batches per pass. It reads an index of
 //!    finished invocations by time, so its cost does not grow with history.
 //! 2. An invocation is kept (and checked again one retention period later)
-//!    when it is not final, when another invocation waits on it, or when its
-//!    parent or workflow root is not final.
-//! 3. [`StateBackendCore::purge_invocation`] removes the state records, and
-//!    [`StateBackendJoin::remove_finished_joins_of`] the finished joins the
-//!    invocation was a member of (open joins stay).
+//!    when it is not final, when another invocation waits on it, when an open join
+//!    needs its result, or when its parent or workflow root is not final.
+//! 3. [`StateBackendJoin::remove_finished_joins_of`] removes the finished joins the
+//!    invocation was a member of, and [`StateBackendCore::purge_invocation`] the state
+//!    records.
 //! 4. [`OrchestratorStatus::remove_invocation`] removes the control records,
 //!    the purge-schedule entry last, so an interrupted purge is retried.
 //! 5. The invocation's holds on stored payloads are released
@@ -24,6 +24,9 @@
 //! Each backend lists the records it removes per invocation in one place,
 //! marked with the comment `PURGE RECORDS`. A new kind of per-invocation
 //! record is added to that list, once per backend.
+//!
+//! Several invocations are purged at the same time, also two with the same call: the
+//! later one has to remove the call.
 //!
 //! [`OrchestratorStatus::due_for_purge`]: crate::orchestrator::OrchestratorStatus::due_for_purge
 //! [`OrchestratorStatus::remove_invocation`]: crate::orchestrator::OrchestratorStatus::remove_invocation
@@ -42,7 +45,7 @@ pub const PURGE_MAX_BATCHES_PER_PASS: usize = 10;
 /// What [`crate::state_backend::StateBackendCore::purge_invocation`] removed.
 ///
 /// Empty today: stored payloads are released by holder, not reported here.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct PurgedState {}
 

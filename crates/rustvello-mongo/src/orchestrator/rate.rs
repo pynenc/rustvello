@@ -44,7 +44,7 @@ use rustvello_proto::rate::{RateLimit, RatePolicy};
 use rustvello_proto::status::InvocationStatus;
 
 use super::{status_names, STATUS_COL};
-use crate::broker::{due_at_once, DELIVERY_FIELD, DELIVERY_LEASE_MS, QUEUE_COL};
+use crate::broker::{delivery_lease_ms, due_at_once, DELIVERY_FIELD, QUEUE_COL};
 use crate::connection::{is_duplicate_key, mongo_err, MongoPool};
 use crate::failpoints::boundary;
 use crate::publication::next_count;
@@ -533,6 +533,7 @@ pub(crate) fn waiting_entry(
     entry.extend(doc! {
         "invocation_id": id.as_str(),
         "task_id": request.key.task_id.to_string(),
+        "language": request.key.task_id.language().as_str(),
         "queue_name": RATE_QUEUE,
         "priority": request.route.priority,
         "rate_key": &request.key.key,
@@ -1145,7 +1146,7 @@ async fn bring_forward(
         let late = at > millis(due);
         let again = match runs {
             // Due and hidden for no longer than a delivery: a worker has it.
-            Runs::Queue => late && (due > now || at > millis(now) + DELIVERY_LEASE_MS),
+            Runs::Queue => late && (due > now || at > millis(now) + delivery_lease_ms()),
             Runs::Own => late || at.saturating_mul(1000) + micros(RATE_CALL_LOST_AFTER) <= now,
         };
         if !again {
@@ -1677,7 +1678,11 @@ impl RateLimitStore for MongoRateLimits {
     async fn age_for_testing(&self, key: &RateKey, by: Duration) -> RustvelloResult<()> {
         let (line, by_us) = (line_of(key), micros(by));
         let is_delayed = doc! { "$eq": [{ "$type": "$not_before" }, "date"] };
-        let earlier = doc! { "$subtract": ["$not_before", by_us / 1000] };
+        // Never before the time of an entry that is ready.
+        let earlier = doc! { "$max": [
+            crate::broker::due_at_once(),
+            { "$subtract": ["$not_before", by_us / 1000] },
+        ] };
         for runs in BOTH {
             collection(&self.pool, runs.collection())
                 .await?

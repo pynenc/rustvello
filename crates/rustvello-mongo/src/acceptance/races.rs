@@ -15,7 +15,7 @@ use rustvello_core::suspension::SignalOutcome;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::payload::Payload;
 
-use super::{new_db, one_place, owner, replica_set, standalone, Fixture, Status};
+use super::{one_place, owner, replica_set, standalone, Fixture, Status};
 
 const ROUNDS: usize = 60;
 
@@ -176,7 +176,7 @@ async fn two_equal_blocks_at_once_store_each_run_once() {
 #[ignore = "MongoDB gate: make test-fault-mongo"]
 async fn no_more_runs_than_the_limit_have_a_place() {
     for uri in [replica_set(), standalone()] {
-        let f = Fixture::open(uri, new_db(), InvocationId::new()).await;
+        let f = Fixture::leased(uri).await;
         let mut two_places = one_place();
         two_places.running_concurrency = Some(2);
         let (inside, most, taken) = (

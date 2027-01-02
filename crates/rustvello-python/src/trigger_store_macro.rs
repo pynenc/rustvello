@@ -133,21 +133,20 @@ macro_rules! impl_py_trigger_store {
                     .collect()
             }
 
-            /// Get all registered conditions. Returns list of (condition_id, condition_json).
-            fn get_all_conditions(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<Vec<(String, String)>> {
+            /// All registered schedules, as many as the code of the app has. Returns a list
+            /// of (condition_id, condition_json).
+            fn get_cron_conditions(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<Vec<(String, String)>> {
                 use rustvello_core::trigger::TriggerStore;
                 let store = std::sync::Arc::clone(&self.store)
                     as std::sync::Arc<dyn TriggerStore>;
                 let rt = crate::runtime::shared_runtime()?;
-                let conditions = py.detach(|| rt.block_on(store.get_all_conditions()))
+                let conditions = py.detach(|| rt.block_on(store.get_cron_conditions()))
                     .map_err(crate::error::to_py_err)?;
                 conditions
                     .iter()
-                    .map(|(cid, cond)| {
-                        let json = serde_json::to_string(cond).map_err(|e| {
-                            pyo3::exceptions::PyValueError::new_err(e.to_string())
-                        })?;
-                        Ok((cid.to_string(), json))
+                    .map(|(id, condition)| {
+                        let json = crate::pages::json(serde_json::to_string(condition))?;
+                        Ok((id.to_string(), json))
                     })
                     .collect()
             }
@@ -198,21 +197,40 @@ macro_rules! impl_py_trigger_store {
                     .map_err(crate::error::to_py_err)
             }
 
-            /// Get all valid conditions. Returns list of JSON strings.
-            fn get_valid_conditions(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<Vec<String>> {
+            /// One page of the ids of the conditions that have something waiting to start
+            /// a trigger, each once.
+            #[pyo3(signature = (limit=100, after=None))]
+            fn satisfied_conditions(
+                &self, py: pyo3::Python<'_>,
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
                 use rustvello_core::trigger::TriggerStore;
+                let after = after.map(rustvello_proto::trigger::ConditionId::from);
                 let store = std::sync::Arc::clone(&self.store)
                     as std::sync::Arc<dyn TriggerStore>;
                 let rt = crate::runtime::shared_runtime()?;
-                let vcs = py.detach(|| rt.block_on(store.get_valid_conditions()))
+                let page = py.detach(|| rt.block_on(store.satisfied_conditions(after.as_ref(), limit.into())))
                     .map_err(crate::error::to_py_err)?;
-                vcs.iter()
-                    .map(|vc| {
-                        serde_json::to_string(vc).map_err(|e| {
-                            pyo3::exceptions::PyValueError::new_err(e.to_string())
-                        })
-                    })
-                    .collect()
+                crate::pages::page(page, |id| Ok(id.to_string()))
+            }
+
+            /// One page of what satisfied a condition and is not used yet, as JSON texts.
+            #[pyo3(signature = (condition_id, limit=100, after=None))]
+            fn valid_conditions(
+                &self, py: pyo3::Python<'_>,
+                condition_id: &str,
+                limit: usize,
+                after: Option<&str>,
+            ) -> pyo3::PyResult<crate::pages::PyPage<String>> {
+                use rustvello_core::trigger::TriggerStore;
+                let cid = rustvello_proto::trigger::ConditionId::from(condition_id);
+                let store = std::sync::Arc::clone(&self.store)
+                    as std::sync::Arc<dyn TriggerStore>;
+                let rt = crate::runtime::shared_runtime()?;
+                let page = py.detach(|| rt.block_on(store.valid_conditions(&cid, after, limit.into())))
+                    .map_err(crate::error::to_py_err)?;
+                crate::pages::page(page, |valid| crate::pages::json(serde_json::to_string(valid)))
             }
 
             /// Clear valid conditions by ID list.

@@ -1,0 +1,67 @@
+[package]
+name = "rustvello-celler"
+description = "Celler, the store of Rustvello itself: tasks, state and queues without a database server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+kubernetes = ["rustvello-celler-repl/kubernetes"]
+bucket = ["rustvello-celler-repl/bucket"]
+fault-injection = ["rustvello-core/fault-injection"]
+# The disk of a keeper misbehaves when the file in RUSTVELLO_TROUBLE says so.
+trouble = ["rustvello-celler-log/trouble"]
+
+[dependencies]
+async-trait = { workspace = true }
+aws-lc-rs = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+hostname = { workspace = true }
+lru = { workspace = true }
+parking_lot = { workspace = true }
+postcard = { workspace = true }
+rmp-serde = { workspace = true }
+rustls = { workspace = true }
+rustvello-celler-log = { workspace = true }
+rustvello-celler-repl = { workspace = true }
+rustvello-core = { workspace = true }
+rustvello-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rusqlite = { workspace = true }
+rustvello-celler-log = { workspace = true, features = ["sim"] }
+rustvello-mem = { workspace = true }
+rustvello-sqlite = { workspace = true }
+rustvello-test-suite = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

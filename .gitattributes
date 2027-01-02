@@ -1,0 +1,2 @@
+# The files of a store that an old version wrote: the same bytes on every machine.
+crates/rustvello-celler/tests/old/** -text

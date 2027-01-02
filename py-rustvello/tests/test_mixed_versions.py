@@ -1,18 +1,26 @@
 """A worker older than sleeps, signals and rate limits shares a queue with a new one.
 
-Installs the old version from PyPI, so it only runs when asked:
+And a worker and a Celler keeper, of which one is of the last release.
+
+Installs the old versions from PyPI, so it only runs when asked:
 ``make test-mixed-versions``.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+
+from ._wait import wait_until
 
 pytestmark = pytest.mark.skipif(
     "RUSTVELLO_TEST_MIXED_VERSIONS" not in os.environ, reason="run make test-mixed-versions"
@@ -109,14 +117,63 @@ else:
 print(*(limit["waiting"] for limit in app.rate_limits()) if knows_limits else ())
 """
 
+# A result, one that is large enough to go as a file, a saved step, and an error.
+CELLER_APP = """
+import sys, time
+from rustvello import App, workflow_root
+
+app = App(app_id="mixed", backend="celler", celler_url=sys.argv[3])
+
+@app.task
+def text(length: int) -> str:
+    return "x" * length
+
+@app.task
+def fails() -> None:
+    raise ValueError("no such order")
+
+@app.workflow
+def order(n: int) -> int:
+    return workflow_root().step("double", lambda n: 2 * n, n)
+
+app.run(num_workers=1, idle_sleep_ms=10, block=False)
+try:
+    small, large, doubled, failed = text(3), text(200_000), order(21), fails()
+    print(small.result(timeout=60), len(large.result(timeout=60)), doubled.result(timeout=60))
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and not failed.status.is_terminal():
+        time.sleep(0.05)
+    print(failed.status)
+finally:
+    app.stop()
+"""
+
+
+def _python_with(folder: Path, package: str) -> str:
+    python = str(folder / "bin" / "python")
+    subprocess.run(["uv", "venv", "-q", "--allow-existing", str(folder)], check=True)
+    subprocess.run(["uv", "pip", "install", "-q", "--python", python, package], check=True)
+    return python
+
 
 @pytest.fixture(scope="module")
 def old_python(tmp_path_factory: pytest.TempPathFactory) -> str:
     """An interpreter with the old version."""
-    venv = tmp_path_factory.mktemp("old")
-    python = str(venv / "bin" / "python")
-    subprocess.run(["uv", "venv", "-q", "--allow-existing", str(venv)], check=True)
-    subprocess.run(["uv", "pip", "install", "-q", "--python", python, f"rustvello=={OLD_VERSION}"], check=True)
+    return _python_with(tmp_path_factory.mktemp("old"), f"rustvello=={OLD_VERSION}")
+
+
+@pytest.fixture(scope="module")
+def last_python(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """An interpreter with the last release, when that has Celler."""
+    python = _python_with(tmp_path_factory.mktemp("last"), "rustvello")
+    look = (
+        "from importlib import metadata, util\n"
+        "print(metadata.version('rustvello'), util.find_spec('rustvello.celler') is not None)"
+    )
+    done = subprocess.run([python, "-c", look], capture_output=True, text=True, timeout=60, check=True)
+    version, has_celler = done.stdout.split()
+    if has_celler != "True":
+        pytest.skip(f"the last release, {version}, has no Celler: this begins with the first one that has it")
     return python
 
 
@@ -163,3 +220,37 @@ def test_a_run_taken_by_an_old_worker_does_not_stop_the_line(tmp_path: Path, old
     assert script.log() == ["limited 0 old"], "it takes the called run and does not see those that wait"
     assert script.start(sys.executable, "new") == "1", "maintenance called the next run"
     assert script.log() == ["limited 0 old", "limited 1 new"], "the old worker did not count its start"
+
+
+@contextmanager
+def _keeper(python: str, folder: Path) -> Iterator[str]:
+    """A keeper of the version that *python* has, and its address."""
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        address = ("127.0.0.1", free.getsockname()[1])
+    listen = f"{address[0]}:{address[1]}"
+    config, log = folder / "keeper.toml", folder / "keeper.log"
+    config.write_text(f"folder = {json.dumps(str(folder / 'store'))}\nlisten = {json.dumps(listen)}\n")
+    command = [python, "-m", "rustvello.celler", "serve", "--config", str(config)]
+
+    def answers() -> bool:
+        assert keeper.poll() is None, log.read_text()
+        try:
+            socket.create_connection(address, timeout=1).close()
+        except OSError:
+            return False
+        return True
+
+    with log.open("w") as out, subprocess.Popen(command, cwd=folder, stdout=out, stderr=out) as keeper:
+        try:
+            wait_until("the keeper answers", answers)
+            yield f"celler://{listen}"
+        finally:
+            keeper.terminate()
+
+
+@pytest.mark.parametrize("old", ["worker", "keeper"])
+def test_a_worker_and_a_keeper_of_two_versions_work_together(tmp_path: Path, last_python: str, old: str) -> None:
+    pythons = {"worker": sys.executable, "keeper": sys.executable, old: last_python}
+    with _keeper(pythons["keeper"], tmp_path) as url:
+        told = Script(tmp_path, CELLER_APP).start(pythons["worker"], "work", url)
+    assert told.splitlines() == ["xxx 200000 42", "FAILED"]

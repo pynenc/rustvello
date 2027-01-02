@@ -120,7 +120,7 @@ pub async fn get_waiting(
 }
 
 /// What happened to a signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum SignalOutcome {
     /// Stored; a workflow waiting for it is queued to run now.

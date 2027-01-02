@@ -1,38 +1,49 @@
 //! The pages of the workers: every process with its slots, and one of them alone.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use askama::Template;
 use axum::extract::{Path, Query, State};
-use axum::response::IntoResponse;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::Router;
 use chrono::{DateTime, Utc};
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, StreamExt, TryStreamExt};
+use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::orchestrator::ActiveRunnerInfo;
+use rustvello_core::page::{
+    ActiveRunnerFilter, Count, HistoryCursor, Page, PageSize, RunnerFilter, COUNT_MOST,
+    MAX_BATCH_IDS,
+};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::config::AppConfig;
-use rustvello_proto::identifiers::InvocationId;
+use rustvello_proto::identifiers::{InvocationId, RunnerId};
+use rustvello_proto::invocation::InvocationHistory;
 use rustvello_proto::status::InvocationStatus;
 
 use crate::navigation::{MonitoringDestination, MonitoringLink, MonitoringScope, TimeWindow};
-use crate::query::{PageRequest, TotalCount};
+use crate::query::{CursorRequest, DEFAULT_PAGE_SIZE, PAGE_SIZES};
 use crate::routes::atomic_service::{rounds, Round};
 use crate::runs::overview::length;
 use crate::runs::{
-    self, words, Activity, Outcome, RangeParams, Run, RunState, RunWindow, TimeRange, Worker,
+    self, words, Activity, Outcome, RangeParams, Run, RunState, RunWindow, Slot, TimeRange, Worker,
     WorkerState,
 };
 use crate::state::AppState;
 use crate::util::formatting::{thousands, truncate_id};
-use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
-use crate::view::PaginationView;
+use crate::util::view_helpers::{get_active_app, render_error, AppResult, HtmlTemplate};
+use crate::view::{count_words, PaginationView};
 use crate::AppInstance;
 
 /// Class of the workers that run in a slot lent to a waiting task body.
 const LENT_WORKER_CLS: &str = "LentWorker";
-/// A worker without a sign of life for longer than this has no record worth asking for.
-const RECORDS_SECONDS: u64 = 30 * 24 * 3600;
 /// Little squares in one row, then a number.
 const SQUARES: usize = 16;
+/// Slots of one worker in the list, then a number.
+const SLOTS: usize = 32;
+/// Slots on the page of their worker.
+const SLOTS_OF_ONE: usize = 200;
 /// Silent workers in the table, then a number.
 const SILENT_ROWS: usize = 20;
 /// With more workers than this the slots are folded until somebody opens them.
@@ -46,15 +57,37 @@ const PARALLEL: usize = 16;
 pub(crate) type Setting = (&'static str, String, &'static str);
 
 #[derive(serde::Deserialize, Default)]
-pub struct RunnerDetailQuery {
-    pub page: Option<usize>,
+pub struct RunnersQuery {
+    /// Where the page begins: after this worker in the list, after this start on the
+    /// page of one worker.
+    pub after: Option<String>,
     pub limit: Option<usize>,
+}
+
+/// The page of a list by worker id that an address asks for.
+pub(crate) fn page_by_id(
+    after: Option<String>,
+    limit: Option<usize>,
+    most: usize,
+) -> CursorRequest<RunnerId> {
+    CursorRequest {
+        after: after.filter(|id| !id.is_empty()).map(RunnerId::from),
+        size: PageSize::new(limit.unwrap_or(DEFAULT_PAGE_SIZE).min(most)),
+    }
+}
+
+/// The answer when a page cannot be made without what the store does not tell.
+pub(crate) fn unread(what: &str, error: &RustvelloError) -> Response {
+    tracing::warn!(%error, "{what} could not be read");
+    render_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &format!("{what} could not be read: {error}"),
+    )
 }
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", axum::routing::get(overview))
-        .route("/refresh", axum::routing::get(refresh))
         .route("/{runner_id}", axum::routing::get(detail))
 }
 
@@ -77,8 +110,6 @@ pub(crate) struct RunnerRow {
     last_service_duration_secs: String,
     parent_runner_id: Option<String>,
     parent_runner_cls: Option<String>,
-    /// Active lent slots below this runner, at any depth.
-    lent_slots: usize,
     // The same times once more, for the page.
     #[serde(skip)]
     started: Option<DateTime<Utc>>,
@@ -89,6 +120,57 @@ pub(crate) struct RunnerRow {
 }
 
 impl RunnerRow {
+    fn new(
+        runner: ActiveRunnerInfo,
+        context: Option<StoredRunnerContext>,
+        now: DateTime<Utc>,
+        dead_after: u64,
+    ) -> Self {
+        let silence = (now - runner.last_heartbeat).num_seconds().max(0) as u64;
+        let took = |(start, end): (DateTime<Utc>, DateTime<Utc>)| {
+            format!("{:.2}s", (end - start).num_milliseconds() as f64 / 1000.0)
+        };
+        let round = runner.last_service_start.zip(runner.last_service_end);
+        let id = runner.runner_id.to_string();
+        let mut row = Self {
+            short_id: truncate_id(&id),
+            runner_id: id,
+            runner_cls: "Unknown".to_owned(),
+            runner_language: "unknown".to_owned(),
+            executor_kind: "unknown".to_owned(),
+            hostname: "—".to_owned(),
+            pid: "—".to_owned(),
+            started_at: "—".to_owned(),
+            last_heartbeat_secs_ago: silence,
+            is_active: silence <= dead_after,
+            is_atomic_eligible: runner.can_run_atomic_service,
+            has_execution_history: runner.last_service_start.is_some(),
+            last_service_start: runner
+                .last_service_start
+                .map_or_else(|| "—".to_owned(), |t| t.format("%H:%M:%S UTC").to_string()),
+            last_service_duration_secs: round.map_or_else(|| "—".to_owned(), took),
+            parent_runner_id: None,
+            parent_runner_cls: None,
+            started: None,
+            last_heartbeat: runner.last_heartbeat,
+            last_round: runner
+                .last_service_start
+                .map(|start| (start, runner.last_service_end)),
+        };
+        if let Some(context) = context {
+            row.runner_language = context.runner_language.to_string();
+            row.executor_kind = context.executor_kind.to_string();
+            row.pid = context.pid.to_string();
+            row.started_at = context.started_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            row.started = Some(context.started_at);
+            row.runner_cls = context.runner_cls;
+            row.hostname = context.hostname;
+            row.parent_runner_id = context.parent_runner_id;
+            row.parent_runner_cls = context.parent_runner_cls;
+        }
+        row
+    }
+
     fn is_lent_slot(&self) -> bool {
         self.is_active && self.runner_cls == LENT_WORKER_CLS
     }
@@ -101,111 +183,30 @@ fn parents_of(rows: &[RunnerRow]) -> HashMap<String, String> {
         .collect()
 }
 
-/// Count each active lent slot at every runner above it: a lent slot can hang from
-/// a worker, whose runner is the one an operator looks at.
-fn count_lent_slots(rows: &mut [RunnerRow]) {
-    let parents = parents_of(rows);
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for row in rows.iter().filter(|row| row.is_lent_slot()) {
-        // Bounded, should stored contexts ever name each other as parents.
-        let mut above = parents.get(&row.runner_id);
-        for _ in 0..rows.len() {
-            let Some(parent) = above else { break };
-            *counts.entry(parent.clone()).or_default() += 1;
-            above = parents.get(parent);
-        }
-    }
-    for row in rows {
-        row.lent_slots = counts.get(&row.runner_id).copied().unwrap_or(0);
+/// Whole workers, or the slots inside them, that gave a sign of life lately.
+pub(crate) fn answering(app: &AppInstance, whole: Option<bool>) -> ActiveRunnerFilter {
+    ActiveRunnerFilter {
+        seen_within: Duration::from_secs(app.config.runner_dead_after_seconds),
+        can_run_atomic_service: whole,
     }
 }
 
-pub(crate) async fn collect_runner_rows(app: &AppInstance) -> Vec<RunnerRow> {
-    let timeout = app.config.runner_dead_after_seconds;
-    let active_runners = app
-        .orchestrator
-        .get_active_runners(timeout, None)
-        .await
-        .unwrap_or_default();
-
-    let mut rows = Vec::new();
-    for runner in &active_runners {
-        let ctx = app
-            .state_backend
-            .get_runner_context(runner.runner_id.as_ref())
-            .await
-            .ok()
-            .flatten();
-
-        let hb_secs_ago = (Utc::now() - runner.last_heartbeat).num_seconds().max(0) as u64;
-        let is_active = hb_secs_ago <= timeout;
-
-        let has_execution_history = runner.last_service_start.is_some();
-
-        let last_service_start = runner
-            .last_service_start
-            .map_or_else(|| "—".to_owned(), |t| t.format("%H:%M:%S UTC").to_string());
-
-        let last_service_duration_secs = match (runner.last_service_start, runner.last_service_end)
-        {
-            (Some(s), Some(e)) => {
-                let d = (e - s).num_milliseconds() as f64 / 1000.0;
-                format!("{d:.2}s")
-            }
-            _ => "—".to_owned(),
-        };
-
-        let short_id = truncate_id(runner.runner_id.as_ref());
-        rows.push(RunnerRow {
-            runner_id: runner.runner_id.to_string(),
-            short_id,
-            runner_cls: ctx
-                .as_ref()
-                .map_or_else(|| "Unknown".to_owned(), |c| c.runner_cls.clone()),
-            runner_language: ctx
-                .as_ref()
-                .map_or_else(|| "unknown".to_owned(), |c| c.runner_language.to_string()),
-            executor_kind: ctx
-                .as_ref()
-                .map_or_else(|| "unknown".to_owned(), |c| c.executor_kind.to_string()),
-            hostname: ctx
-                .as_ref()
-                .map_or_else(|| "—".to_owned(), |c| c.hostname.clone()),
-            pid: ctx
-                .as_ref()
-                .map_or_else(|| "—".to_owned(), |c| c.pid.to_string()),
-            started_at: ctx.as_ref().map_or_else(
-                || "—".to_owned(),
-                |c| c.started_at.format("%Y-%m-%d %H:%M:%S").to_string(),
-            ),
-            last_heartbeat_secs_ago: hb_secs_ago,
-            is_active,
-            is_atomic_eligible: runner.can_run_atomic_service,
-            has_execution_history,
-            last_service_start,
-            last_service_duration_secs,
-            parent_runner_id: ctx.as_ref().and_then(|c| c.parent_runner_id.clone()),
-            parent_runner_cls: ctx.as_ref().and_then(|c| c.parent_runner_cls.clone()),
-            lent_slots: 0,
-            started: ctx.as_ref().map(|c| c.started_at),
-            last_heartbeat: runner.last_heartbeat,
-            last_round: runner
-                .last_service_start
-                .map(|start| (start, runner.last_service_end)),
-        });
-    }
-    count_lent_slots(&mut rows);
-    rows.sort_by(|a, b| a.runner_id.cmp(&b.runner_id));
-    rows
-}
-
-/// How many worker processes have a recent heartbeat, and how many slots they have.
-pub(crate) fn process_count(rows: &[RunnerRow]) -> (usize, usize) {
-    let processes = rows.iter().filter(|row| row.parent_runner_id.is_none());
-    let slots = rows
-        .iter()
-        .filter(|row| row.parent_runner_id.is_some() && !row.is_lent_slot());
-    (processes.count(), slots.count())
+/// These runners, in the same order, with what is stored about them.
+pub(crate) async fn runner_rows(
+    app: &AppInstance,
+    runners: Vec<ActiveRunnerInfo>,
+) -> Vec<RunnerRow> {
+    let ids = runners.iter().map(|runner| runner.runner_id.to_string());
+    let mut contexts = read_contexts(app, ids.collect()).await;
+    let now = Utc::now();
+    let dead_after = app.config.runner_dead_after_seconds;
+    runners
+        .into_iter()
+        .map(|runner| {
+            let context = contexts.remove(runner.runner_id.as_str());
+            RunnerRow::new(runner, context, now, dead_after)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -243,20 +244,24 @@ pub(crate) fn process_name(context: Option<&StoredRunnerContext>, id: &str) -> S
     }
 }
 
-/// What is stored about these workers. One that cannot be read is left out.
+/// What is stored about these workers. One without a record is left out, and all of
+/// them when they cannot be read: the pages then show their ids.
 pub(crate) async fn read_contexts(
     app: &AppInstance,
     ids: Vec<String>,
 ) -> HashMap<String, StoredRunnerContext> {
-    let store = &app.state_backend;
-    stream::iter(ids.into_iter().map(|id| async move {
-        let context = store.get_runner_context(&id).await.ok().flatten()?;
-        Some((id, context))
-    }))
-    .buffer_unordered(PARALLEL)
-    .filter_map(|found| async move { found })
-    .collect()
-    .await
+    let mut contexts = HashMap::with_capacity(ids.len());
+    for some in ids.chunks(MAX_BATCH_IDS) {
+        match app.state_backend.get_runner_contexts(some).await {
+            Ok(found) => contexts.extend(
+                found
+                    .into_iter()
+                    .map(|context| (context.runner_id.clone(), context)),
+            ),
+            Err(error) => tracing::warn!(%error, "cannot read the records of the workers"),
+        }
+    }
+    contexts
 }
 
 /// Minutes from the settings as `6 s` or `1 min`.
@@ -363,6 +368,8 @@ struct WorkerView {
     service_title: String,
     timeline_url: String,
     slots: Vec<SlotView>,
+    /// Slots that are left out of `slots`.
+    more_slots: usize,
     /// Its slots are shown before anybody asks.
     open: bool,
     /// The line above it: the first of the silent workers has one.
@@ -376,6 +383,52 @@ struct WorkerList {
     more_silent: usize,
     /// The runs could be read, so the busy slots are known.
     runs_known: bool,
+    /// All slots that answer were read, not only those that had runs.
+    slots_known: bool,
+    pagination: PaginationView,
+}
+
+/// One page of the workers that answer, with their slots.
+struct Answering {
+    rows: Vec<RunnerRow>,
+    request: CursorRequest<RunnerId>,
+    next: Option<RunnerId>,
+    /// Every worker that answers. `None`: the store does not count them.
+    total: Option<usize>,
+    /// Whether `rows` has the slots too. With more than one page of them it has none.
+    slots_known: bool,
+}
+
+impl Answering {
+    /// There is no other page.
+    fn is_all(&self) -> bool {
+        self.request.after.is_none() && self.next.is_none()
+    }
+}
+
+async fn read_answering(
+    app: &AppInstance,
+    request: CursorRequest<RunnerId>,
+) -> RustvelloResult<Answering> {
+    let store = &app.orchestrator;
+    let (workers, slots) = (answering(app, Some(true)), answering(app, Some(false)));
+    let (workers, slots, total) = tokio::try_join!(
+        store.list_active_runners(&workers, request.after.as_ref(), request.size),
+        store.list_active_runners(&slots, None, PageSize::MAX),
+        store.count_active_runners(app.config.runner_dead_after_seconds),
+    )?;
+    let slots_known = slots.next.is_none();
+    let mut runners = workers.items;
+    if slots_known {
+        runners.extend(slots.items);
+    }
+    Ok(Answering {
+        rows: runner_rows(app, runners).await,
+        request,
+        next: workers.next,
+        total,
+        slots_known,
+    })
 }
 
 /// What the runs of the last minutes say about the slots.
@@ -383,10 +436,12 @@ struct Known<'a> {
     window: Option<&'a RunWindow>,
     busy: HashMap<&'a str, &'a Run>,
     runs: HashMap<&'a str, usize>,
+    /// The slots that answer are known too.
+    slots: bool,
 }
 
 impl<'a> Known<'a> {
-    fn new(window: Option<&'a RunWindow>) -> Self {
+    fn new(window: Option<&'a RunWindow>, slots: bool) -> Self {
         let runs = window
             .into_iter()
             .flat_map(|window| &window.workers)
@@ -397,7 +452,15 @@ impl<'a> Known<'a> {
             window,
             busy: window.map(running_by_slot).unwrap_or_default(),
             runs,
+            slots,
         }
+    }
+
+    /// The slots of this worker that had runs in the last minutes.
+    fn slots_with_runs(&self, worker: &str) -> &'a [Slot] {
+        self.window
+            .and_then(|window| window.workers.iter().find(|found| found.id == worker))
+            .map_or(&[], |worker| worker.slots.as_slice())
     }
 
     fn work(&self, slot: &str) -> Option<Work> {
@@ -446,10 +509,16 @@ fn last_minutes(seen: DateTime<Utc>) -> TimeWindow {
     TimeWindow::new(seen - chrono::Duration::minutes(15), seen)
 }
 
-async fn worker_list(state: &AppState, app: &AppInstance) -> WorkerList {
+async fn worker_list(
+    state: &AppState,
+    app: &AppInstance,
+    request: CursorRequest<RunnerId>,
+) -> AppResult<WorkerList> {
     let now = Utc::now();
     let range = TimeRange::parse(&RangeParams::default(), now);
-    let (rows, window) = tokio::join!(collect_runner_rows(app), runs::load(state, app, &range));
+    let (answering, window) =
+        tokio::join!(read_answering(app, request), runs::load(state, app, &range));
+    let answering = answering.map_err(|error| unread("The workers", &error))?;
     let window = match window {
         Ok(window) => Some(window),
         Err(error) => {
@@ -457,13 +526,13 @@ async fn worker_list(state: &AppState, app: &AppInstance) -> WorkerList {
             None
         }
     };
-    let silent_ids: Vec<String> = silent_workers(&rows, window.as_ref())
+    let silent_ids: Vec<String> = silent_workers(&answering, window.as_ref())
         .iter()
         .take(SILENT_ROWS)
         .map(|worker| worker.id.clone())
         .collect();
     let contexts = read_contexts(app, silent_ids).await;
-    build_list(rows, window.as_ref(), &contexts, now)
+    Ok(build_list(answering, window.as_ref(), &contexts, now))
 }
 
 /// Runners by the process at the top of their line of parents.
@@ -486,12 +555,14 @@ fn by_process(rows: Vec<RunnerRow>) -> BTreeMap<String, Vec<RunnerRow>> {
 }
 
 /// Workers that had runs or a sign of life in the last minutes and have no recent
-/// heartbeat. Those that died first, then the last one seen first.
-fn silent_workers<'a>(rows: &[RunnerRow], window: Option<&'a RunWindow>) -> Vec<&'a Worker> {
-    let Some(window) = window else {
+/// heartbeat. Those that died first, then the last one seen first. Only the first page
+/// has them.
+fn silent_workers<'a>(answering: &Answering, window: Option<&'a RunWindow>) -> Vec<&'a Worker> {
+    let Some(window) = window.filter(|_| answering.request.after.is_none()) else {
         return Vec::new();
     };
-    let alive: HashSet<&str> = rows
+    let alive: HashSet<&str> = answering
+        .rows
         .iter()
         .flat_map(|row| {
             [
@@ -517,7 +588,7 @@ fn silent_workers<'a>(rows: &[RunnerRow], window: Option<&'a RunWindow>) -> Vec<
         .iter()
         .filter(|worker| {
             let id = worker.id.as_str();
-            !alive.contains(id) && !slots.contains(id)
+            worker.state != WorkerState::Answers && !alive.contains(id) && !slots.contains(id)
         })
         .collect();
     silent.sort_by_key(|worker| {
@@ -530,20 +601,39 @@ fn silent_workers<'a>(rows: &[RunnerRow], window: Option<&'a RunWindow>) -> Vec<
 }
 
 fn build_list(
-    rows: Vec<RunnerRow>,
+    answering: Answering,
     window: Option<&RunWindow>,
     contexts: &HashMap<String, StoredRunnerContext>,
     now: DateTime<Utc>,
 ) -> WorkerList {
-    let known = Known::new(window);
-    let silent = silent_workers(&rows, window);
-    let mut workers: Vec<WorkerView> = by_process(rows)
+    let known = Known::new(window, answering.slots_known);
+    let silent = silent_workers(&answering, window);
+    let address = format!("/runners?limit={}", answering.request.size.get());
+    let mut pagination = PaginationView::new(&address, &answering.request, answering.next.as_ref())
+        .with_words("First workers", "Next workers");
+    if let Some(total) = answering.total {
+        pagination = pagination.with_total(Count::Exact(total as u64));
+    }
+    let is_all = answering.is_all();
+    // The slots of all workers were read; those of the other pages do not belong here.
+    let here: HashSet<String> = answering
+        .rows
+        .iter()
+        .filter(|row| row.is_atomic_eligible)
+        .map(|row| row.runner_id.clone())
+        .collect();
+    let mut workers: Vec<WorkerView> = by_process(answering.rows)
         .into_iter()
+        .filter(|(id, _)| is_all || here.contains(id))
         .map(|(id, members)| answering_worker(id, members, &known, now))
         .collect();
     workers.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
 
-    let fact = list_fact(&workers, silent.len(), window.is_some());
+    let mut fact = list_fact(&workers, silent.len(), &known);
+    if !is_all {
+        let all = answering.total.map_or_else(|| "more".to_owned(), thousands);
+        fact = format!("{all} workers answer; on this page {fact}");
+    }
     let open = workers.len() <= OPEN_WORKERS;
     for worker in &mut workers {
         worker.open = open;
@@ -559,26 +649,32 @@ fn build_list(
         }
         workers.push(view);
     }
+    for worker in &mut workers {
+        worker.more_slots = worker.slots.len().saturating_sub(SLOTS);
+        worker.slots.truncate(SLOTS);
+    }
     WorkerList {
         workers,
         fact,
         more_silent: silent.len() - shown,
         runs_known: window.is_some(),
+        slots_known: answering.slots_known,
+        pagination,
     }
 }
 
-fn list_fact(workers: &[WorkerView], silent: usize, runs_known: bool) -> String {
+fn list_fact(workers: &[WorkerView], silent: usize, known: &Known<'_>) -> String {
     let slots = || workers.iter().flat_map(|worker| &worker.slots);
     let own = slots().filter(|slot| !slot.lent).count();
     let busy = slots()
         .filter(|slot| !slot.lent && slot.square == "busy")
         .count();
     let lent = slots().filter(|slot| slot.lent).count();
-    let mut parts = vec![
-        words::count(workers.len(), "worker", "workers"),
-        words::count(own, "slot", "slots"),
-    ];
-    if runs_known && own > 0 {
+    let mut parts = vec![words::count(workers.len(), "worker", "workers")];
+    if known.slots {
+        parts.push(words::count(own, "slot", "slots"));
+    }
+    if known.window.is_some() && own > 0 {
         parts.push(format!("{busy} busy"));
     }
     if lent > 0 {
@@ -613,6 +709,30 @@ fn slot_view(row: &RunnerRow, known: &Known<'_>, now: DateTime<Utc>) -> SlotView
         seen_title: stamp(row.last_heartbeat),
         started,
         started_title,
+    }
+}
+
+/// A slot of which only its runs are known.
+fn slot_by_runs(
+    slot: &Slot,
+    (square, class, word): (&'static str, &'static str, &'static str),
+    work: Option<Work>,
+) -> SlotView {
+    SlotView {
+        id: slot.id.clone(),
+        short: truncate_id(&slot.id),
+        kind: "–".to_owned(),
+        executor: "–".to_owned(),
+        lent: slot.lent,
+        square,
+        class,
+        word,
+        work,
+        runs: slot.runs,
+        seen: "–".to_owned(),
+        seen_title: "not known".to_owned(),
+        started: "–".to_owned(),
+        started_title: "not known".to_owned(),
     }
 }
 
@@ -692,12 +812,24 @@ fn answering_worker(
     let own_work = process
         .as_ref()
         .filter(|row| known.runs.contains_key(row.runner_id.as_str()));
-    let slots: Vec<SlotView> = own_work
-        .into_iter()
-        .chain(&members)
-        .map(|row| slot_view(row, known, now))
-        .collect();
-    let (squares, more_squares, slots_words) = slots_summary(&slots, known.window.is_some());
+    let slots: Vec<SlotView> = if known.slots {
+        own_work
+            .into_iter()
+            .chain(&members)
+            .map(|row| slot_view(row, known, now))
+            .collect()
+    } else {
+        let seen = |slot: &Slot| match known.work(&slot.id) {
+            Some(work) => slot_by_runs(slot, ("busy", "s-run", "Busy"), Some(work)),
+            None => slot_by_runs(slot, ("free", "s-off", "Free"), None),
+        };
+        known.slots_with_runs(&id).iter().map(seen).collect()
+    };
+    let (squares, more_squares, mut slots_words) = slots_summary(&slots, known.window.is_some());
+    if !known.slots {
+        let busy = slots.iter().filter(|slot| slot.work.is_some()).count();
+        slots_words = format!("{busy} busy");
+    }
     let lead = process.as_ref().or_else(|| members.first());
     let text = |of: fn(&RunnerRow) -> &String| lead.map_or_else(String::new, |row| of(row).clone());
     let name = match lead {
@@ -731,6 +863,7 @@ fn answering_worker(
         service_title,
         timeline_url: timeline_of(&id, None),
         slots,
+        more_slots: 0,
         open: false,
         heading: None,
         id,
@@ -745,22 +878,7 @@ fn silent_worker(
     let slots: Vec<SlotView> = worker
         .slots
         .iter()
-        .map(|slot| SlotView {
-            id: slot.id.clone(),
-            short: truncate_id(&slot.id),
-            kind: "–".to_owned(),
-            executor: "–".to_owned(),
-            lent: slot.lent,
-            square: "gone",
-            class: "s-off",
-            word: "Gone",
-            work: None,
-            runs: slot.runs,
-            seen: "–".to_owned(),
-            seen_title: "not known".to_owned(),
-            started: "–".to_owned(),
-            started_title: "not known".to_owned(),
-        })
+        .map(|slot| slot_by_runs(slot, ("gone", "s-off", "Gone"), None))
         .collect();
     let (squares, more_squares, slots_words) = slots_summary(&slots, true);
     let (class, word) = match worker.state {
@@ -795,6 +913,7 @@ fn silent_worker(
         service_title: "It has no turn while it is silent".to_owned(),
         timeline_url: timeline_of(&worker.id, worker.last_seen.map(last_minutes)),
         slots,
+        more_slots: 0,
         open: false,
         heading: None,
     }
@@ -807,30 +926,26 @@ struct RunnersOverviewTemplate {
     app_ids: Vec<String>,
     nav_path: &'static str,
     list: WorkerList,
+    pagination: PaginationView,
     facts: Vec<Setting>,
 }
 
-async fn overview(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+async fn overview(
+    State(state): State<AppState>,
+    Query(query): Query<RunnersQuery>,
+) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
+    let [.., most] = PAGE_SIZES;
+    let request = page_by_id(query.after, query.limit, most);
+    let list = worker_list(&state, &app, request).await?;
     Ok(HtmlTemplate(RunnersOverviewTemplate {
         app_id: app.app_id.clone(),
         app_ids: state.app_ids().unwrap_or_default(),
         nav_path: "runners",
-        list: worker_list(&state, &app).await,
+        pagination: list.pagination.clone(),
+        list,
         facts: settings(&app.config),
     }))
-}
-
-#[derive(Template)]
-#[template(path = "runners/partials/runners_table.html")]
-struct RunnersTablePartial {
-    list: WorkerList,
-}
-
-async fn refresh(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
-    let app = get_active_app(&state)?;
-    let list = worker_list(&state, &app).await;
-    Ok(HtmlTemplate(RunnersTablePartial { list }))
 }
 
 // ---------------------------------------------------------------------------
@@ -908,11 +1023,12 @@ struct RunnerDetailTemplate {
     slots: Vec<ChildView>,
     slots_words: String,
     runs: Vec<RunLine>,
-    run_total: String,
+    /// Which runs these are, or why there are none.
+    runs_words: String,
+    runs_failed: bool,
     /// Runs in the index of this worker whose history cannot be shown any more.
     runs_missing: usize,
-    pages: PaginationView,
-    pages_path: String,
+    pagination: PaginationView,
     timeline_url: String,
     runs_url: String,
     logs_url: String,
@@ -933,45 +1049,60 @@ fn state_of(
     }
 }
 
-/// One page of the runs that these workers had, worker after worker, and how many
-/// there are in all.
-async fn read_run_ids(
+/// What a worker started, the last start first.
+struct Attempts {
+    page: Page<InvocationHistory, HistoryCursor>,
+    /// `1,240 attempts that it started`.
+    words: String,
+}
+
+/// One page of the attempts of a worker. One with slots has the newest ones of all of
+/// them instead, without older pages: each slot has a list of its own.
+async fn read_attempts(
     app: &AppInstance,
-    workers: &[String],
-    page: PageRequest,
-) -> (Vec<InvocationId>, usize) {
-    let mut ids = Vec::new();
-    let mut seen = HashSet::new();
-    let mut total = 0;
-    let mut skip = page.offset();
-    for worker in workers {
-        let count = app
-            .state_backend
-            .count_invocations_by_runner(worker)
-            .await
-            .unwrap_or(0);
-        total += count;
-        let wanted = page.limit.saturating_sub(ids.len());
-        if wanted == 0 {
-            continue;
-        }
-        if skip >= count {
-            skip -= count;
-            continue;
-        }
-        let found = app
-            .state_backend
-            .get_invocation_ids_by_runner(worker, wanted, skip)
-            .await
-            .unwrap_or_default();
-        skip = 0;
-        for id in found {
-            if seen.insert(id.to_string()) {
-                ids.push(id);
-            }
-        }
+    runner_id: &str,
+    slots: &[ChildView],
+    request: &CursorRequest<HistoryCursor>,
+) -> RustvelloResult<Attempts> {
+    let store = &app.state_backend;
+    if slots.is_empty() {
+        let (page, count) = tokio::try_join!(
+            store.list_attempts(runner_id, request.after.as_ref(), request.size),
+            store.count_attempts(runner_id, COUNT_MOST),
+        )?;
+        let words = format!("{} attempts that it started", count_words(count));
+        return Ok(Attempts { page, words });
     }
-    (ids, total)
+    let size = request.size;
+    let asked: Vec<String> = std::iter::once(runner_id.to_owned())
+        .chain(slots.iter().take(SLOTS).map(|slot| slot.id.clone()))
+        .collect();
+    let pages: Vec<Page<InvocationHistory, HistoryCursor>> = stream::iter(asked)
+        .map(|id| async move { store.list_attempts(&id, None, size).await })
+        .buffered(PARALLEL)
+        .try_collect()
+        .await?;
+    let mut items: Vec<InvocationHistory> = pages.into_iter().flat_map(|page| page.items).collect();
+    items.sort_by_key(|entry| {
+        let at = entry.history_timestamp;
+        std::cmp::Reverse(at.unwrap_or(entry.status_record.timestamp))
+    });
+    items.truncate(size.get());
+    let which = if slots.len() > SLOTS {
+        format!("its first {SLOTS} slots")
+    } else {
+        "its slots".to_owned()
+    };
+    Ok(Attempts {
+        words: format!("the newest that it or {which} started; the page of a slot has older ones"),
+        page: Page { items, next: None },
+    })
+}
+
+/// The last sign of life of one worker or slot.
+async fn sign_of_life(app: &AppInstance, id: &str) -> RustvelloResult<Option<ActiveRunnerInfo>> {
+    let id = [RunnerId::from(id)];
+    Ok(app.orchestrator.signs_of_life(&id).await?.pop())
 }
 
 /// The lines of these runs in the same order, and how many have no history any more.
@@ -1049,6 +1180,10 @@ fn run_line(run: &Run, now: DateTime<Utc>) -> RunLine {
     }
 }
 
+fn is_lent(context: &StoredRunnerContext) -> bool {
+    context.runner_cls == LENT_WORKER_CLS
+}
+
 fn child_view(
     context: &StoredRunnerContext,
     seen: Option<DateTime<Utc>>,
@@ -1062,7 +1197,7 @@ fn child_view(
         kind: context.runner_cls.clone(),
         executor: context.executor_kind.to_string(),
         process: process_name(Some(context), &context.runner_id),
-        lent: context.runner_cls == LENT_WORKER_CLS,
+        lent: is_lent(context),
         class,
         word,
         seen: seen.map_or_else(|| "–".to_owned(), |seen| ago(seen, now)),
@@ -1071,7 +1206,7 @@ fn child_view(
 }
 
 /// `4 of 6 answer, 1 lent`: only what hangs from this worker directly.
-fn children_words(slots: &[ChildView]) -> String {
+fn children_words(slots: &[ChildView], more: bool) -> String {
     let answers = |slot: &&ChildView| slot.word == "Answers";
     let alive = slots.iter().filter(answers).count();
     let lent = slots
@@ -1083,36 +1218,48 @@ fn children_words(slots: &[ChildView]) -> String {
     if lent > 0 {
         text.push_str(&format!(", {lent} lent"));
     }
+    if more {
+        text.push_str(&format!(
+            "; it has more, these are the first {}",
+            slots.len()
+        ));
+    }
     text
 }
 
 async fn detail(
     State(state): State<AppState>,
     Path(runner_id): Path<String>,
-    Query(query): Query<RunnerDetailQuery>,
+    Query(query): Query<RunnersQuery>,
 ) -> AppResult<impl IntoResponse> {
     let app = get_active_app(&state)?;
+    let request = CursorRequest::<HistoryCursor>::read(query.after.as_deref(), query.limit)?;
     let now = Utc::now();
     let dead_after = app.config.runner_dead_after_seconds;
-    let page = PageRequest::new(query.page, query.limit);
 
-    let (context, children, records, all_rounds) = tokio::join!(
+    let its_slots = RunnerFilter {
+        parent: Some(runner_id.clone()),
+        id_prefix: None,
+    };
+    let answering_slots = answering(&app, Some(false));
+    let runner = RunnerId::from(runner_id.as_str());
+    let (context, children, alive, record, turns) = tokio::try_join!(
         app.state_backend.get_runner_context(&runner_id),
-        app.state_backend.get_runner_contexts_by_parent(&runner_id),
-        app.orchestrator.get_active_runners(RECORDS_SECONDS, None),
-        app.orchestrator.get_atomic_service_timeline(),
-    );
-    let context = context.ok().flatten();
-    let mut children = children.unwrap_or_default();
-    children.sort_by(|a, b| a.runner_id.cmp(&b.runner_id));
-    let records = records.unwrap_or_default();
-    let last_seen: HashMap<String, DateTime<Utc>> = records
+        app.state_backend
+            .list_runner_contexts(&its_slots, None, PageSize::new(SLOTS_OF_ONE)),
+        app.orchestrator
+            .list_active_runners(&answering_slots, None, PageSize::MAX),
+        sign_of_life(&app, &runner_id),
+        app.orchestrator
+            .service_turns(Some(&runner), None, PageSize::new(ROUNDS)),
+    )
+    .map_err(|error| unread("This worker", &error))?;
+    let seen = record.as_ref().map(|record| record.last_heartbeat);
+    let last_seen: HashMap<&str, DateTime<Utc>> = alive
+        .items
         .iter()
-        .map(|record| (record.runner_id.to_string(), record.last_heartbeat))
+        .map(|slot| (slot.runner_id.as_str(), slot.last_heartbeat))
         .collect();
-    let record = records
-        .iter()
-        .find(|record| record.runner_id.to_string() == runner_id);
 
     let parent = match context.as_ref().and_then(|c| c.parent_runner_id.clone()) {
         Some(id) => {
@@ -1137,27 +1284,42 @@ async fn detail(
     };
 
     let mut slots: Vec<ChildView> = children
+        .items
         .iter()
         .map(|child| {
-            let seen = last_seen.get(&child.runner_id).copied();
-            child_view(child, seen, dead_after, now)
+            let own = last_seen.get(child.runner_id.as_str()).copied();
+            // Too many slots to read them all: a process gives one sign of life for
+            // itself and its own slots, not for one that it has lent and got back.
+            let shared = seen.filter(|_| alive.next.is_some() && !is_lent(child));
+            child_view(child, own.or(shared), dead_after, now)
         })
         .collect();
     // Those that answer first, lent ones after the others.
     slots.sort_by_key(|slot| (slot.word != "Answers", slot.lent));
 
-    let mut workers = vec![runner_id.clone()];
-    workers.extend(children.iter().map(|child| child.runner_id.clone()));
-    let (ids, total) = read_run_ids(&app, &workers, page).await;
-    let (runs, runs_missing) = read_runs(&state, &app, ids, now).await;
-
-    let own_rounds: Vec<_> = all_rounds
-        .unwrap_or_default()
+    let attempts = read_attempts(&app, &runner_id, &slots, &request).await;
+    let runs_failed = attempts.is_err();
+    let Attempts {
+        page,
+        words: runs_words,
+    } = attempts.unwrap_or_else(|error| {
+        tracing::warn!(%error, "cannot read the attempts of a worker");
+        Attempts {
+            page: Page::empty(),
+            words: format!("could not be read: {error}"),
+        }
+    });
+    // A run that this worker had twice has one line.
+    let mut listed = HashSet::new();
+    let ids: Vec<InvocationId> = page
+        .items
         .into_iter()
-        .filter(|round| round.runner_id == runner_id)
-        .take(ROUNDS)
+        .map(|entry| entry.invocation_id)
+        .filter(|id| listed.insert(id.clone()))
         .collect();
-    let seen = record.map(|record| record.last_heartbeat);
+    let (runs, runs_missing) = read_runs(&state, &app, ids, now).await;
+    let address = format!("/runners/{runner_id}?limit={}", request.size.get());
+
     let (class, word) = state_of(seen, dead_after, now);
     let time = seen.filter(|_| word != "Answers").map(last_minutes);
     let started = context.as_ref().map(|c| c.started_at);
@@ -1191,18 +1353,14 @@ async fn detail(
         seen_title: seen.map_or_else(|| "not known".to_owned(), stamp),
         parent,
         takes_part: record.is_some_and(|record| record.can_run_atomic_service),
-        rounds: rounds(&own_rounds, &HashMap::new(), now),
-        slots_words: children_words(&slots),
+        rounds: rounds(&turns.items, &HashMap::new(), now),
+        slots_words: children_words(&slots, children.next.is_some()),
         slots,
         runs,
-        run_total: thousands(total),
+        runs_words,
+        runs_failed,
         runs_missing,
-        pages: PaginationView::new(
-            page,
-            TotalCount::Exact(total),
-            page.offset().saturating_add(page.limit) < total,
-        ),
-        pages_path: format!("/runners/{runner_id}"),
+        pagination: PaginationView::new(&address, &request, page.next.as_ref()),
         timeline_url: timeline_of(&runner_id, time),
         runs_url: MonitoringLink::new(MonitoringDestination::InvocationList)
             .with_scope(scope_of(&runner_id, time))
@@ -1217,7 +1375,6 @@ mod tests {
     use chrono::{Duration, TimeZone};
 
     use super::*;
-    use crate::runs::Slot;
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap()
@@ -1241,10 +1398,20 @@ mod tests {
             last_service_duration_secs: String::new(),
             parent_runner_id: parent.map(str::to_owned),
             parent_runner_cls: None,
-            lent_slots: 0,
             started: Some(now() - Duration::minutes(5)),
             last_heartbeat: now() - Duration::seconds(2),
             last_round: None,
+        }
+    }
+
+    /// All that answer, on one page.
+    fn all(rows: Vec<RunnerRow>) -> Answering {
+        Answering {
+            rows,
+            request: page_by_id(None, None, 200),
+            next: None,
+            total: None,
+            slots_known: true,
         }
     }
 
@@ -1266,6 +1433,17 @@ mod tests {
         }
     }
 
+    fn window(workers: Vec<Worker>) -> RunWindow {
+        RunWindow {
+            range: TimeRange::fixed(now() - Duration::minutes(15), now()),
+            runs: Vec::new(),
+            workers,
+            cut_at: None,
+            more_open: 0,
+            slot_worker: HashMap::new(),
+        }
+    }
+
     #[test]
     fn slots_stand_under_the_process_at_the_top() {
         let rows = vec![
@@ -1275,7 +1453,7 @@ mod tests {
             // Its process has no heartbeat of its own.
             row("worker-9", "PersistentTokioWorker", Some("runner-9")),
         ];
-        let list = build_list(rows, None, &HashMap::new(), now());
+        let list = build_list(all(rows), None, &HashMap::new(), now());
         let slots: Vec<(&str, Vec<&str>)> = list
             .workers
             .iter()
@@ -1300,20 +1478,13 @@ mod tests {
 
     #[test]
     fn silent_workers_come_last_and_one_that_answers_is_not_among_them() {
-        let window = RunWindow {
-            range: TimeRange::fixed(now() - Duration::minutes(15), now()),
-            runs: Vec::new(),
-            workers: vec![
-                silent("quiet", WorkerState::Silent),
-                silent("dead", WorkerState::Died),
-                silent("runner-1", WorkerState::Answers),
-            ],
-            cut_at: None,
-            more_open: 0,
-            slot_worker: HashMap::new(),
-        };
+        let window = window(vec![
+            silent("quiet", WorkerState::Silent),
+            silent("dead", WorkerState::Died),
+            silent("runner-1", WorkerState::Answers),
+        ]);
         let rows = vec![row("runner-1", "PersistentTokioRunner", None)];
-        let list = build_list(rows, Some(&window), &HashMap::new(), now());
+        let list = build_list(all(rows), Some(&window), &HashMap::new(), now());
         let words: Vec<(&str, &str)> = list
             .workers
             .iter()
@@ -1331,6 +1502,57 @@ mod tests {
         assert_eq!(list.workers[1].seen, "7 min 13 s ago");
         assert!(list.workers[1].heading.is_some() && list.workers[2].heading.is_none());
         assert_eq!(list.fact, "1 worker, 0 slots, 2 silent");
+    }
+
+    /// The slots of all workers are read once, for whichever page.
+    #[test]
+    fn a_page_has_only_its_own_workers_and_no_silent_ones_after_the_first() {
+        let many = 2 * SLOTS;
+        let mut rows = vec![row("runner-2", "PersistentTokioRunner", None)];
+        rows.extend((0..many).map(|slot| {
+            let id = format!("worker-{slot}");
+            row(&id, "PersistentTokioWorker", Some("runner-2"))
+        }));
+        rows.push(row("worker-x", "PersistentTokioWorker", Some("runner-3")));
+        let window = window(vec![silent("dead", WorkerState::Died)]);
+        let answering = Answering {
+            request: page_by_id(Some("runner-1".to_owned()), Some(1), 200),
+            next: Some(RunnerId::from("runner-2")),
+            total: Some(1_240),
+            ..all(rows)
+        };
+        let list = build_list(answering, Some(&window), &HashMap::new(), now());
+        let ids: Vec<&str> = list
+            .workers
+            .iter()
+            .map(|worker| worker.id.as_str())
+            .collect();
+        assert_eq!(ids, ["runner-2"]);
+        assert_eq!(
+            list.fact,
+            "1,240 workers answer; on this page 1 worker, 64 slots, 0 busy"
+        );
+        assert_eq!(list.workers[0].slots.len(), SLOTS);
+        assert_eq!(list.workers[0].more_slots, many - SLOTS);
+        assert_eq!(
+            list.pagination.next.as_deref(),
+            Some("/runners?limit=1&after=runner-2")
+        );
+        assert!(list.pagination.first.is_some());
+    }
+
+    /// With too many slots to read them all, the runs still tell which are at work.
+    #[test]
+    fn slots_that_were_not_read_come_from_the_runs() {
+        let window = window(vec![silent("runner-1", WorkerState::Answers)]);
+        let answering = Answering {
+            slots_known: false,
+            ..all(vec![row("runner-1", "PersistentTokioRunner", None)])
+        };
+        let list = build_list(answering, Some(&window), &HashMap::new(), now());
+        assert_eq!(list.workers[0].slots[0].id, "runner-1-slot");
+        assert_eq!(list.workers[0].slots_words, "0 busy");
+        assert_eq!(list.fact, "1 worker, 0 busy");
     }
 
     #[test]

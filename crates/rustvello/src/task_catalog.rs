@@ -8,6 +8,7 @@ use rustvello_core::task::{DynTask, ForeignTask, Task, TaskDefinition, TaskFn, T
 use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::rate::RatePolicy;
+use uuid::Uuid;
 
 use crate::task_config::{apply_task_env_overrides, TaskConfigOverride};
 
@@ -117,6 +118,18 @@ impl TaskCatalog {
 
     pub fn contains(&self, task_id: &TaskId) -> bool {
         self.registry.contains(task_id)
+    }
+
+    /// The same in every process that knows the same tasks.
+    pub(crate) fn fingerprint(&self) -> Uuid {
+        let mut tasks: Vec<String> = self
+            .registry
+            .task_ids()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        tasks.sort_unstable();
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, tasks.join("\n").as_bytes())
     }
 
     pub fn set_config_overrides(
@@ -261,7 +274,6 @@ impl TaskCatalog {
                 .then_some(config.running_concurrency),
             key_arguments: None,
             retry_for_errors: None,
-            parallel_batch_size: None,
             is_workflow_task: (config.is_workflow_task != base.is_workflow_task)
                 .then_some(config.is_workflow_task),
             blocking: (config.blocking != base.blocking).then_some(config.blocking),
@@ -419,6 +431,18 @@ mod tests {
             let overrides = HashMap::from([(task_id.name().to_owned(), per_task)]);
             catalog.set_config_overrides(overrides, TaskConfigOverride::default());
             assert_eq!(limit_texts(&catalog), expected);
+        }
+    }
+
+    #[test]
+    fn the_environment_overrides_an_option_of_one_task() {
+        let _env = Env::set("env_retries", &[("MAX_RETRIES", "7")]);
+        let catalog = TaskCatalog::new();
+        let base = TaskConfig::default();
+        for (name, retries) in [("env_retries", 7), ("env_no_retries", base.max_retries)] {
+            let task_id = TaskId::new("jobs", name);
+            let resolved = catalog.resolve_config(&AppConfig::default(), &task_id, &base);
+            assert_eq!(resolved.max_retries, retries, "{name}");
         }
     }
 

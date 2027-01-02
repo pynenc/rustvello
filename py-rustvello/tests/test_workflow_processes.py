@@ -1,11 +1,13 @@
-"""Workflows behave the same in worker processes as in worker threads."""
+"""Workflows in worker processes: steps, sleeps, signals and children cross the process boundary.
+
+The same behaviour in worker threads is tested in test_saved_steps.py, test_waits.py and test_then.py.
+"""
 
 from __future__ import annotations
 
 import importlib
 import json
 import sys
-import time
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -16,8 +18,9 @@ import pytest
 from rustvello import Invocation
 from rustvello.worker import PROTOCOL_VERSION, execute_request
 
+from ._wait import wait_until
+
 LIMIT_SECONDS = 60.0
-WORKERS = ["num_workers", "num_processes"]
 
 # A file, because the worker processes import it too. Bodies leave what they did in
 # files beside it, since they may run in another process.
@@ -161,8 +164,8 @@ def flows(load: Callable[[str], Any]) -> Any:
     return load("sqlite")
 
 
-def start(flows: Any, workers: str) -> None:
-    flows.app.run(block=False, idle_sleep_ms=10, **{workers: 2})
+def start(flows: Any) -> None:
+    flows.app.run(block=False, idle_sleep_ms=10, num_processes=2)
 
 
 def notes(tmp_path: Path, name: str) -> list[Any]:
@@ -170,16 +173,8 @@ def notes(tmp_path: Path, name: str) -> list[Any]:
     return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
 
 
-def wait_until(what: str, done: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + LIMIT_SECONDS
-    while not done():
-        assert time.monotonic() < deadline, f"never seen: {what}"
-        time.sleep(0.01)
-
-
-@pytest.mark.parametrize("workers", WORKERS)
-def test_a_retry_does_not_run_a_saved_step_again(flows: Any, tmp_path: Path, workers: str) -> None:
-    start(flows, workers)
+def test_a_retry_does_not_run_a_saved_step_again(flows: Any, tmp_path: Path) -> None:
+    start(flows)
     invocation = flows.retried()
     assert invocation.result(timeout=LIMIT_SECONDS) == ["charge", 1]
     assert notes(tmp_path, "effects") == [["charge", f"{invocation.id}:step:1"]]
@@ -187,10 +182,9 @@ def test_a_retry_does_not_run_a_saved_step_again(flows: Any, tmp_path: Path, wor
     assert first == second, "uuid(), random() and utc_now() give the recorded values"
 
 
-@pytest.mark.parametrize("workers", WORKERS)
 @pytest.mark.parametrize("flow", ["waits", "waits_async"])
-def test_sleep_and_signals(flows: Any, tmp_path: Path, workers: str, flow: str) -> None:
-    start(flows, workers)
+def test_sleep_and_signals(flows: Any, tmp_path: Path, flow: str) -> None:
+    start(flows)
     invocation: Invocation = getattr(flows, flow)()
     wait_until("the end of the sleep", lambda: bool(notes(tmp_path, "asks")))
     wait_until("the wait for the signal", lambda: str(invocation.status) == "RETRY")
@@ -202,15 +196,13 @@ def test_sleep_and_signals(flows: Any, tmp_path: Path, workers: str, flow: str) 
     assert notes(tmp_path, "effects") == [["before", f"{key}1"], ["after", f"{key}5"]]
 
 
-@pytest.mark.parametrize("workers", WORKERS)
-def test_a_body_that_hides_the_wait_still_waits(flows: Any, workers: str) -> None:
-    start(flows, workers)
+def test_a_body_that_hides_the_wait_still_waits(flows: Any) -> None:
+    start(flows)
     assert flows.hides_the_wait().result(timeout=LIMIT_SECONDS) == "slept"
 
 
-@pytest.mark.parametrize("workers", WORKERS)
-def test_child_tasks(flows: Any, tmp_path: Path, workers: str) -> None:
-    start(flows, workers)
+def test_child_tasks(flows: Any, tmp_path: Path) -> None:
+    start(flows)
     invocation = flows.sends_children()
     # The child is a member of the workflow; the joined runs give (2 + 4) * 2.
     assert invocation.result(timeout=LIMIT_SECONDS) == [["A1", str(invocation.id)], 12]
@@ -221,7 +213,7 @@ def test_child_tasks(flows: Any, tmp_path: Path, workers: str) -> None:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs SIGKILL")
 def test_a_killed_process_keeps_the_finished_steps(flows: Any, tmp_path: Path) -> None:
-    start(flows, "num_processes")
+    start(flows)
     invocation = flows.killed()
     assert invocation.result(timeout=LIMIT_SECONDS) == 1
     charge, notify = f"{invocation.id}:step:1", f"{invocation.id}:step:2"
@@ -230,7 +222,7 @@ def test_a_killed_process_keeps_the_finished_steps(flows: Any, tmp_path: Path) -
 
 def test_memory_is_refused_in_a_process(load: Callable[[str], Any]) -> None:
     flows = load("memory")
-    start(flows, "num_processes")
+    start(flows)
     with pytest.raises(RuntimeError, match="ConfigurationError.*needs a database backend.*--workers"):
         flows.asks_for_the_root().result(timeout=LIMIT_SECONDS)
 

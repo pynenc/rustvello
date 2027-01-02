@@ -2,6 +2,195 @@
 
 For detailed information on each version, please visit the [GitHub Releases page](https://github.com/pynenc/rustvello/releases).
 
+## Unreleased
+
+A store of our own, Celler, and a limit for every read: a page, a worker or a command reads a part of
+what is stored, never all of it.
+
+**Before you update:** Redis needs an empty store, see "Changed". SQLite and PostgreSQL get new
+columns and indexes at the first start, which can take minutes with many stored runs: stop the old
+workers first. See [Storage and permissions](storage-and-permissions.md).
+
+### Added
+
+- **Celler**, a store that needs no database server: in memory, in a folder of one process, or in
+  keeper processes for many. It is optional and new, **not yet used in production**, and nothing
+  changes for the other backends. Python `backend="celler"`, Rust feature `celler`, command line
+  `rustvello celler`. See [Celler](celler.md) and [Operating Celler](celler-operations.md). In short:
+  - With two or three keepers another one goes on when one is lost. When a disk is slow or away, a
+    keeper works on in the shared memory of its machine and says so.
+  - With the address `auto:<folder>` the first process starts the keeper and nothing has to be set up.
+  - With a secret, the connections between workers and keepers are encrypted (TLS 1.3), without
+    certificates.
+  - `rustvello celler backup` and `restore` copy a store while it runs, and go back to a moment.
+  - `rustvello celler import` moves the runs of an app from SQLite, PostgreSQL, Redis or MongoDB into a
+    new store.
+  - `rustvello celler status`, the page **Store** of the monitor, `/metrics` of each keeper and
+    OpenTelemetry say what the answers stand on, what happened, and what to do.
+  - The program that submits is told too: `saved_on` of a run is `"disk"`, or `"memory"` while a disk
+    is slow or away. With the other backends it is `None`.
+  - Its time comes from the clocks of all its keepers: one wrong clock does not move or stop it.
+  - It forgets: joins, events and trigger runs that are over go by age and by a share of the memory.
+  - Keepers on several machines, `peers:` as the referee and `auto:` with `?join=` are experimental.
+- `rustvello list`, `status`, `investigate`, `cancel`, `signal` and `purge` take a Celler folder or
+  address as `--db-path`.
+- **Metrics to scale workers on**, for every backend: the monitor has `GET /metrics` for Prometheus,
+  and workers send OpenTelemetry gauges. They say how many runs wait in each queue, how many run, and
+  how many cron times are over that no worker has started. See
+  [Metrics and autoscaling](monitoring/autoscaling.md), with examples for Kubernetes.
+- **The monitor lists the runs of a run or of a workflow** whenever they ran: `/invocations?parent=`
+  and `?workflow=`. **Older** goes on to the runs before the shown time.
+
+### Removed
+
+- **Methods of the backend traits that returned whole lists** (Rust, and the same names in Python).
+  Each has a call that gives a page, or a count that stops. The ones that were used most:
+
+  | Before                                                                              | Now                                                                             |
+  | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+  | `get_invocations_by_status`, `_by_task`, `_by_call`, `get_invocation_ids_paginated` | `list_runs`                                                                     |
+  | `count_invocations` (of the orchestrator)                                           | `count_runs`                                                                    |
+  | `get_existing_invocations`                                                          | `find_existing`                                                                 |
+  | `get_stale_pending_invocations`, `get_stale_running_invocations`                    | `stale_runs`                                                                    |
+  | `get_active_runner_ids`, `get_active_runners`                                       | `list_active_runners`                                                           |
+  | `get_history`, `get_history_in_timerange`                                           | `list_history`, `history_page`                                                  |
+  | `get_child_invocations`, `get_workflow_invocations`                                 | `list_related`; in Python `list_child_invocations`, `list_workflow_invocations` |
+  | `get_workflow_runs`, `get_all_workflow_runs`                                        | `list_workflow_runs`                                                            |
+  | `get_events`, `get_trigger_runs`                                                    | `list_events`, `list_trigger_runs`                                              |
+
+- **The records of workflow sub-invocations** (`store_workflow_sub_invocation` and
+  `get_workflow_sub_invocations`). Nothing wrote or read them.
+- **The settings `atomic_service_interval_minutes` and `atomic_service_spread_margin_minutes`.**
+  Workers no longer share out a time window. In Python, `with_atomic_services` takes only
+  `check_interval_minutes`.
+- **Settings that nothing read**: `enable_scheduler`, `scheduler_interval_seconds`,
+  `recover_pending_cron`, `recover_running_cron`, `blocking_control`, `cached_status_time_seconds`,
+  `trigger_task_modules`, `print_arguments`, `log_use_colors` and the task option
+  `parallel_batch_size`.
+
+### Changed
+
+- **Redis: the store has a new layout, and one of an older version is refused.** Let the old workers
+  finish and stop them, then delete the keys `rustvello:<app_id>:*` or use another app id.
+- **Redis is asked less when much waits.** A worker reads only the queue of its language, a limit by
+  arguments reads one list, and no script looks at more than about 1,000 lines, so one question
+  cannot hold up the server.
+- **Redis: a limit by arguments counts the runs with exactly the same limited arguments.** After a
+  change of `key_arguments`, runs that started under the old ones do not count under the new ones.
+- **Lists come in pages.** In Rust a page has at most 1,000 lines and a cursor, the place where the
+  next one begins (`rustvello_core::page`). In Python `list_runs`, `list_active_runners` and the
+  others take `limit` and `after` and return `(lines, next)`. See [API](api/index.md) and [Adding a
+  new backend](architecture.md#adding-a-new-backend).
+- **One worker at a time does the upkeep for all**: recovery, triggers, purge and gauges. Another one
+  takes over when it stops. `check_atomic_services` takes only the id of the runner.
+- **Workers ask the store less.** A process sends one sign of life for all its slots. Where the store
+  can tell of new work (memory and Celler), idle workers wait for that. With the others one idle
+  slot of a worker asks for all of them; until now each slot did, so an idle worker with 50 slots
+  asked 50 times as often as one with a single slot. The default of `with_idle_sleep` in Rust is now
+  50 ms, as in Python, and a pause above 100 ms is no longer cut to 100 ms.
+- **With PostgreSQL the free slots of a worker share one question for their next runs**, in one
+  commit. Until now each slot asked on its own, and the more workers there were, the more of them
+  met at the first entries of a queue. With `round_robin` or `random` the queues take turns by
+  question now, not by run.
+- **The end of a run waits twice for PostgreSQL**, not twelve times, unless the run holds a place of
+  a concurrency limit or stands in the line of a rate limit.
+- **Waiting for a result asks far less.** `result()`, `result_async()` and `wait_results()` in
+  Python, and `InvocationHandle::wait` in Rust, are told by the store when the run ends.
+  `poll_interval` is now the longest time between two looks. `result_async()` holds a thread only
+  while it asks the store.
+- **The upkeep works on 16 runs at a time**, not on one after the other: the runs of dead workers,
+  the runs of triggers, joins, parked runs and the purge. With a store that answers in 50 ms, the
+  1,000 runs that a fast scale down leaves behind are back in about 10 seconds, not in two minutes.
+  And the purge makes no pause while more are due.
+- **The retention removes events and trigger runs too**, when they are older than
+  `auto_final_invocation_purge_hours` and older than 7 days. They were kept forever. Workers that
+  are dead for long and that no stored run names are forgotten as well.
+- `rustvello list` shows 50 runs, the last submitted first, and works without a filter; `--limit` and
+  `--after` show more. `rustvello investigate` shows the last 200 entries of a history.
+- **The monitor reads a fixed amount for each page**, and a time range once for all open tabs. A page
+  with too much to show says from when it is complete.
+- **Monitor with several apps:** each browser has its own choice, and a request that changes
+  something must name its app (`?app=`).
+- **JSON of the monitor:** `/api/invocations` and `/api/runners` go on with `after` and `next`, not
+  with `offset`. `/invocations/{id}/history` answers `{history, next}`. `/health` answers within
+  about 2 seconds and has no `queues`; `App.health()` still has them.
+- **PostgreSQL: an operation may take 30 seconds** (`operation_timeout_ms`), not 5. A server with a
+  slow disk no longer throws away work that it would have finished.
+- MongoDB: indexes that no query uses any more are removed at the first connection.
+- SQLite and PostgreSQL: claiming work no longer reads runs that sleep or are for another language,
+  and limits by arguments no longer read all runs that share one argument. With PostgreSQL, only runs
+  that are due count for `max_queue_rows`.
+- MongoDB: claiming work, concurrency limits and later pages of a list cost the same however many
+  entries wait, are delayed or are for another language. A concurrency limit by arguments counts only
+  runs with exactly the same arguments. The first process that connects moves the stored runs: see
+  [Storage and permissions](storage-and-permissions.md).
+- A backend of your own (Rust) needs the method `list_workflow_data`, which names what a workflow
+  saved. A broker can implement `queued_runs`, so that its runs can move to Celler with their place in
+  the queue.
+- `EventEmitter::on_queue_depth` (Rust), which nothing ever called, is now `on_app_gauges`. A sink
+  that uses it also returns `true` from `wants_app_gauges`.
+
+### Fixed
+
+- **A Rust task in a module of your crate works.** `#[rustvello::task]` in any file but `main.rs` or
+  `lib.rs` stopped the program with "TaskId module must not contain '::'", unless it named a
+  `module`. Now `add` in `shop::orders` is the task `shop.orders.add`, as in Python. The names of
+  the other tasks stay. `TaskId::in_module(module_path!(), "add")` makes the same name by hand.
+- **Triggers of an app without a named backend** (Rust): `Rustvello::builder()` without `.memory()`
+  kept everything in memory but had no triggers, and did not say so.
+- **SQLite: many processes that open a new file together** no longer fail with "database is locked"
+  when the disk is slow. The tables are made in one transaction, about 80 before, and a file that has
+  them is opened without a write.
+- **SQLite with several processes**: waking the runs that waited for another run, and taking the
+  triggers of a task away, could fail with "database is locked" when another process wrote at the same
+  moment.
+- **A worker that is told to stop while it starts hears it.** It listened only once it had begun to
+  work. As the first process of a container it missed a signal that came before, for example while its
+  database was away, and ran until it was killed.
+- **A worker that is told to stop ends in time when its database does not answer.** It heard the
+  signal only between two calls to the database, so it could go on for minutes, and Kubernetes
+  killed it. Now an idle worker ends after about 5 seconds and a busy one gives the last results
+  20 seconds; a run that was not saved by then is taken back by another worker. An async task also
+  goes on while the database does not say whether it was cancelled.
+- **Runs that waited for a concurrency limit stayed parked after the limit was raised.** They now go
+  back to their queue.
+- **`skip_if_running` skips.** For a task without a concurrency limit the trigger never saw that
+  the last run was still going, so it started the next one every time. A run that still waits in
+  its queue counts now too: with all workers busy, each firing added one more.
+- **Runs at their limit no longer slow the work behind them.** A worker that met eight of them in a
+  row took its idle pause before the next eight. With thousands at the head of a queue, work that
+  could start had to wait for many seconds.
+- **An event names all its runs.** When one event started several tasks together, its page could
+  miss some of them.
+- **Waiting work no longer holds up other work.** 1,000 trigger runs of a task that no worker had
+  stopped all triggers of the app. They, a join that cannot be completed, and many concurrency keys
+  are now passed, and every one has its turn.
+- **A `when_all` or `then` could wait for ever** when the retention removed one of its finished runs.
+  They are kept until it has their results.
+- **The Rayon runner** ended when its store was away for a moment.
+- **`max_invocation_recoveries` counted workers that died before the run began.** Only a run that
+  had begun counts now. And a run is given up only if it is still lost: before, one that a living
+  worker had just taken could end as failed.
+- **Triggers that wait for two events**: many events that waited for their other half stopped all
+  other triggers.
+- Many large submits at the same moment went to the store in one block without a limit of its size. A
+  block now has at most 16 MiB of arguments.
+- **`rustvello purge` left the triggers.** It deletes them too. A mistyped `--db-path` is an error
+  and makes no file.
+- **Python:** `result_async()` no longer stops the event loop while the store answers, calls of several
+  threads through one `App` no longer wait for each other, and `hide_arguments()` hides them.
+- **OpenTelemetry metrics** began a new series for each worker slot and each start of a process.
+- **Monitor:** a purge, a sweep or **Run again** that failed looked like a success; now it answers
+  503 and says why. **Run again** is only offered for a run that waits, and uses the queue and
+  priority of its task. Pages do not wait for a full count, and say when a store stopped looking. A
+  run on a dead worker no longer looks as if it ran when there are more than 1,000 slots.
+- MongoDB and Redis: the Events page ignored the filters "matched" and "triggered" and showed the
+  first page again, and some lists had no order. On Redis the runs of a worker were missing.
+- PostgreSQL: a connection that failed did not say why.
+- MongoDB: events and trigger runs written by 0.21 or older are forgotten after their time too.
+- Redis and MongoDB took `*` and `.` in an id for a pattern. On Redis, a purge of an app with `*` in
+  its id deleted keys of other apps.
+
 ## 0.21.0 - 2026-12-29
 
 Settings that did nothing are gone, and wrong ones are refused at the start.

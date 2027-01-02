@@ -35,3 +35,5 @@ Add the following to `.vscode/settings.json`:
 - Set `"rust-analyzer.cargo.features": "all"` so that rust-analyzer checks all feature-gated code (mem, sqlite, etc.).
 - Set `"rust-analyzer.cargo.targetDir": true` to avoid build conflicts between rust-analyzer and `cargo build`.
 - If working on the Python bindings (`py-rustvello`), run `make develop` first to build the native extension.
+- Debug builds keep only file names and line numbers, which makes them much smaller. To see variables
+  in a debugger, build with `CARGO_PROFILE_DEV_DEBUG=full`.

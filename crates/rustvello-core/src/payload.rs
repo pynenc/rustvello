@@ -57,7 +57,7 @@ pub const CHUNK_SIZE: usize = 1024 * 1024;
 pub const PINNED_HOLDER: &str = "__pinned__";
 
 /// The stored bytes of one payload and their description.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoredPayload {
     /// What was stored: digest (or key), sizes and codec.
     pub meta: PayloadRef,

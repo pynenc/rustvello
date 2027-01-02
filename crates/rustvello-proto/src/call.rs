@@ -143,7 +143,7 @@ impl SerializedArguments {
 /// A call represents a task with specific arguments, ready to be invoked.
 ///
 /// This is the DTO form suitable for persistence and wire transfer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallDTO {
     pub call_id: CallId,
     pub task_id: TaskId,

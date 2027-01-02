@@ -29,7 +29,7 @@
       </div>
     </details>
     {% if run.can_rerun %}
-    <form method="post" action="/invocations/{{ run.id }}/rerun" onsubmit="return confirm('Put this run into the queue again?')">
+    <form method="post" action="/invocations/{{ run.id }}/rerun?app={{ app_id|urlencode_strict }}" onsubmit="return confirm('Put this run into its queue again?')">
       <button class="bt p" type="submit">Run again</button>
     </form>
     {% endif %}
@@ -97,8 +97,8 @@
             <thead><tr><th class="r">#</th><th>Status</th><th title="UTC">Time</th><th class="r">Stayed</th><th class="bar"><span class="visually-hidden">Share</span></th><th>Worker</th><th class="why">Why</th></tr></thead>
             <tbody>
               {% for row in run.rows %}
-              {% if row.gap > 0 %}
-              <tr class="gap"><td>{{ row.gap }} states are left out here. <a href="/invocations/{{ run.id }}/history">All of them as JSON</a></td></tr>
+              {% if row.gap %}
+              <tr class="gap"><td>States are left out here. <a href="/invocations/{{ run.id }}/history">All of them as JSON</a></td></tr>
               {% endif %}
               <tr{% if row.begins %} class="begins"{% endif %}>
                 <td class="q n r">{{ row.number }}</td>
@@ -132,9 +132,9 @@
                 <td class="life"><div class="trk">{% for bar in row.bars %}<i class="{{ bar.class }}" style="left:{{ bar.left }}%;width:{{ bar.width }}%" title="{{ bar.title }}"></i>{% endfor %}</div></td>
               </tr>
               {% endfor %}
-              {% if let Some(rest) = run.family.rest %}
+              {% for rest in run.family.rest %}
               <tr class="gap"><td><a href="{{ rest.1 }}">{{ rest.0 }}</a></td></tr>
-              {% endif %}
+              {% endfor %}
             </tbody>
           </table>
         </div>
@@ -203,7 +203,7 @@
           {% for link in run.steps.next %}
           <span class="one"><a href="/invocations/{{ link.id }}">{{ link.task }} <span class="m" title="{{ link.id }}">{{ link.short }}</span></a> <span class="q">{{ link.note }}</span></span>
           {% endfor %}
-          {% if run.steps.more_next > 0 %}<span class="q">and {{ run.steps.more_next }} more</span>{% endif %}
+          {% if run.steps.more_next %}<span class="q">and more</span>{% endif %}
         </p>
         {% endif %}
       </section>

@@ -9,12 +9,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use opentelemetry::logs::{AnyValue, LogRecord, Logger, LoggerProvider, Severity};
 use opentelemetry::trace::{Link, SpanContext, SpanKind, Status, TraceContextExt};
 use opentelemetry::{InstrumentationScope, Key, KeyValue};
+use opentelemetry_proto::transform::common::tonic::ResourceAttributesWithSchema;
 use opentelemetry_sdk::logs::{SdkLogRecord, SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::trace::SpanData;
 use opentelemetry_sdk::Resource;
+use rustvello_core::gauges::{AppGauges, StoreGauges};
 use rustvello_core::observability::{
     extract_w3c_trace_context, LifecycleEvent, LifecycleExporter, RateLimitEvent, RateLimitKind,
-    TaskAttemptContext, TaskLifecycleEvent, TaskLifecycleKind, WorkerLifecycleEvent,
+    StoreEvent, TaskAttemptContext, TaskLifecycleEvent, TaskLifecycleKind, WorkerLifecycleEvent,
     WorkerLifecycleKind, WorkerTelemetryContext, WorkflowLifecycleEvent, WorkflowLifecycleKind,
     WorkflowOutcome, LIFECYCLE_CONTEXT_VERSION,
 };
@@ -25,6 +27,9 @@ pub const INSTRUMENTATION_SCOPE_VERSION: &str = "1";
 /// Maximum protobuf request body accepted by the qualified OTLP receiver.
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
+mod env;
+mod gauges;
+mod store;
 mod transport;
 pub use transport::{OtlpExportAccounting, OtlpExportStats, SignalExportStats};
 
@@ -33,6 +38,10 @@ pub use transport::{OtlpExportAccounting, OtlpExportStats, SignalExportStats};
 pub struct OtlpLifecycleConfig {
     pub endpoint: String,
     pub bearer_token: String,
+    /// Sent instead of the bearer token.
+    pub headers: Option<Vec<(String, String)>>,
+    /// More attributes for the resource of a store: they win over its own.
+    pub resource: Vec<(String, String)>,
     /// Total budget for one export call, including mapping and all HTTP signals.
     pub export_timeout: Duration,
     /// Encoded protobuf body limit; may be lowered from the receiver's 4 MiB cap.
@@ -49,6 +58,8 @@ impl fmt::Debug for OtlpLifecycleConfig {
             .debug_struct("OtlpLifecycleConfig")
             .field("endpoint", &self.endpoint)
             .field("bearer_token", &"[REDACTED]")
+            .field("headers", &self.headers.as_ref().map(|_| "[REDACTED]"))
+            .field("resource", &self.resource)
             .field("export_timeout", &self.export_timeout)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("max_worker_resources", &self.max_worker_resources)
@@ -62,6 +73,8 @@ impl OtlpLifecycleConfig {
         Self {
             endpoint: endpoint.into().trim_end_matches('/').to_owned(),
             bearer_token: bearer_token.into(),
+            headers: None,
+            resource: Vec::new(),
             export_timeout: Duration::from_secs(5),
             max_request_bytes: MAX_REQUEST_BYTES,
             max_worker_resources: 256,
@@ -84,8 +97,15 @@ impl OtlpLifecycleConfig {
                 "OTLP endpoint must not contain credentials, query, or fragment".to_owned(),
             );
         }
-        if self.bearer_token.is_empty() {
+        if self.bearer_token.is_empty() && self.headers.is_none() {
             return Err("OTLP bearer token must not be empty".to_owned());
+        }
+        for (name, value) in self.headers.iter().flatten() {
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes());
+            let value = reqwest::header::HeaderValue::from_str(value);
+            if name.is_err() || value.is_err() {
+                return Err("an OTLP header has a name or a value that HTTP refuses".to_owned());
+            }
         }
         if self.export_timeout.is_zero()
             || self.max_request_bytes == 0
@@ -103,17 +123,10 @@ impl OtlpLifecycleConfig {
 
 /// Immutable resource facts; no SDK queues, timers, or drop-triggered exports.
 struct WorkerPipeline {
-    resource: opentelemetry_proto::transform::common::tonic::ResourceAttributesWithSchema,
-    metric_time: SystemTime,
-}
-
-impl WorkerPipeline {
-    /// The interval of the next metric: from the end of the last one to now.
-    fn next_interval(&mut self) -> (SystemTime, SystemTime) {
-        let start = self.metric_time;
-        self.metric_time = SystemTime::now().max(start + Duration::from_nanos(1));
-        (start, self.metric_time)
-    }
+    /// Of logs and spans.
+    resource: ResourceAttributesWithSchema,
+    /// Of metrics; see [`metrics_resource`].
+    metrics: ResourceAttributesWithSchema,
 }
 
 /// An observed start, with no auto-ending SDK span.
@@ -131,6 +144,8 @@ struct OpenAttempt {
 pub struct OtlpLifecycleExporter {
     config: OtlpLifecycleConfig,
     workers: HashMap<WorkerKey, WorkerPipeline>,
+    /// Where the interval of the last metric ended.
+    metric_time: SystemTime,
     open_attempts: HashMap<AttemptKey, OpenAttempt>,
     closed_attempts: HashSet<AttemptKey>,
     closed_order: VecDeque<AttemptKey>,
@@ -172,6 +187,7 @@ impl OtlpLifecycleExporter {
             pending: transport::Pending::default(),
             config,
             workers: HashMap::new(),
+            metric_time: SystemTime::now(),
             open_attempts: HashMap::new(),
             closed_attempts: HashSet::new(),
             closed_order: VecDeque::new(),
@@ -203,11 +219,20 @@ impl OtlpLifecycleExporter {
                 key,
                 WorkerPipeline {
                     resource: (&worker_resource(worker)).into(),
-                    metric_time: SystemTime::now(),
+                    metrics: (&metrics_resource(worker)).into(),
                 },
             );
         }
         Ok(())
+    }
+
+    /// The interval of the next metric: from the end of the last one to now. One clock
+    /// for all workers, because they share their series, and the intervals of a series
+    /// must not overlap.
+    fn next_interval(&mut self) -> (SystemTime, SystemTime) {
+        let start = self.metric_time;
+        self.metric_time = SystemTime::now().max(start + Duration::from_nanos(1));
+        (start, self.metric_time)
     }
 
     fn log(&mut self, key: &WorkerKey, record: SdkLogRecord) {
@@ -371,9 +396,9 @@ impl OtlpLifecycleExporter {
                     .accounting
                     .update(|stats| stats.unsampled_attempts += 1);
             }
-            let pipeline = self.workers.get_mut(&key).expect("validated resource");
-            let interval = pipeline.next_interval();
-            let metric = transport::completion_metric(&pipeline.resource, event, interval)?;
+            let interval = self.next_interval();
+            let resource = &self.workers.get(&key).expect("validated resource").metrics;
+            let metric = transport::completion_metric(resource, event, interval)?;
             self.pending.metrics.push(metric);
         }
         Ok(())
@@ -382,14 +407,51 @@ impl OtlpLifecycleExporter {
     /// Only metrics, no log: a busy limit delays many runs.
     fn process_rate_limit(&mut self, event: &RateLimitEvent) -> Result<(), String> {
         self.pipeline(&event.worker)?;
+        let interval = self.next_interval();
         let pipeline = self
             .workers
-            .get_mut(&worker_key(&event.worker))
+            .get(&worker_key(&event.worker))
             .expect("validated resource");
-        let interval = pipeline.next_interval();
-        let metric = transport::rate_limit_metric(&pipeline.resource, event, interval)?;
+        let metric = transport::rate_limit_metric(&pipeline.metrics, event, interval)?;
         self.pending.metrics.push(metric);
         Ok(())
+    }
+
+    /// Nothing is kept: the exporter does not grow with the applications it sees.
+    fn process_gauges(&mut self, gauges: &AppGauges) -> Result<(), String> {
+        self.pending.metrics.extend(gauges::metrics(gauges)?);
+        Ok(())
+    }
+
+    /// Nothing is kept here either: a store has few events.
+    fn process_store(&mut self, event: &StoreEvent) -> Result<(), String> {
+        let record = store::log(&self.logger, event)?;
+        let resource = store::resource(&event.source, &self.config.resource);
+        self.pending
+            .logs
+            .push(((&record, &instrumentation_scope()), &resource).into());
+        Ok(())
+    }
+
+    fn process_store_gauges(&mut self, gauges: &StoreGauges) -> Result<(), String> {
+        let resource = store::resource(&gauges.source, &self.config.resource);
+        let metrics = store::metrics(gauges, &resource)?;
+        self.pending.metrics.extend(metrics);
+        Ok(())
+    }
+
+    /// Turn one event into records that wait to be sent.
+    fn map(&mut self, event: &LifecycleEvent) -> Result<(), String> {
+        match event {
+            LifecycleEvent::Worker(event) => self.process_worker(event),
+            LifecycleEvent::Task(event) => self.process_task(event),
+            LifecycleEvent::Workflow(event) => self.process_workflow(event),
+            LifecycleEvent::RateLimit(event) => self.process_rate_limit(event),
+            LifecycleEvent::Gauges(gauges) => self.process_gauges(gauges),
+            LifecycleEvent::Store(event) => self.process_store(event),
+            LifecycleEvent::StoreGauges(gauges) => self.process_store_gauges(gauges),
+            _ => Err("unsupported native lifecycle event".to_owned()),
+        }
     }
 }
 
@@ -414,14 +476,7 @@ impl LifecycleExporter for OtlpLifecycleExporter {
                 });
                 break;
             }
-            let result = match event {
-                LifecycleEvent::Worker(event) => self.process_worker(event),
-                LifecycleEvent::Task(event) => self.process_task(event),
-                LifecycleEvent::Workflow(event) => self.process_workflow(event),
-                LifecycleEvent::RateLimit(event) => self.process_rate_limit(event),
-                _ => Err("unsupported native lifecycle event".to_owned()),
-            };
-            if let Err(error) = result {
+            if let Err(error) = self.map(event) {
                 self.transport
                     .accounting
                     .update(|stats| stats.failed_events += 1);
@@ -497,6 +552,16 @@ fn worker_resource(worker: &WorkerTelemetryContext) -> Resource {
     }
     Resource::builder_empty()
         .with_attributes(attributes)
+        .build()
+}
+
+/// What the metrics of a worker are about: its application and its host. The ids of the
+/// worker and its process are on logs and spans only: they are new at each start, and
+/// each one would begin a new time series for every task and outcome.
+fn metrics_resource(worker: &WorkerTelemetryContext) -> Resource {
+    Resource::builder_empty()
+        .with_attributes(gauges::app_attributes(&worker.app_id))
+        .with_attributes([KeyValue::new("host.name", worker.hostname.clone())])
         .build()
 }
 

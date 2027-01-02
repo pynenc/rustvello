@@ -19,7 +19,7 @@
   <path d="M600 504V552" class="line"/>
   <rect x="50" y="280" width="240" height="100" class="box" fill="#fff4e6" stroke="#b56d24"/>
   <text x="170" y="309" text-anchor="middle" class="t">Backend implementations</text>
-  <text x="170" y="333" text-anchor="middle" class="n">mem, sqlite, redis, postgres</text><text x="170" y="353" text-anchor="middle" class="n">mongo, mongo3, rabbitmq</text>
+  <text x="170" y="333" text-anchor="middle" class="n">mem, sqlite, redis, postgres</text><text x="170" y="353" text-anchor="middle" class="n">mongo, mongo3, rabbitmq, celler</text>
   <rect x="330" y="280" width="200" height="100" class="box" fill="#f3ecfa" stroke="#77559a"/>
   <text x="430" y="315" text-anchor="middle" class="t">rustvello-macros</text><text x="430" y="340" text-anchor="middle" class="n">typed task generation</text>
   <rect x="570" y="280" width="260" height="100" class="box" fill="#eaf7f6" stroke="#2f7f78"/>

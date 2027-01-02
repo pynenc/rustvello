@@ -9,6 +9,7 @@ use chrono::Utc;
 use rustvello_proto::trigger::{TriggerLogic, TriggerRunId, TriggerRunParticipant};
 
 use crate::routes::calls::{full_time, path_part, run_lines, RunLine};
+use crate::routes::runners::unread;
 use crate::runs::words;
 use crate::state::AppState;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
@@ -89,8 +90,7 @@ async fn detail(
         store
             .get_trigger_run(&TriggerRunId::from(run_id.clone()))
             .await
-            .ok()
-            .flatten()
+            .map_err(|error| unread("This trigger run", &error))?
     } else {
         None
     };

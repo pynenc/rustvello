@@ -34,6 +34,7 @@ feature flags (see below).
 | `mongodb3` | MongoDB-backed backend (driver v2 — legacy)                              | No      |
 | `rabbitmq` | RabbitMQ as the queue; needs `mongodb`, `mongodb3` or `mem` for the rest | No      |
 | `postgres` | PostgreSQL-backed distributed backend                                    | No      |
+| `celler`   | [Celler](celler.md), a store without a server; optional and new          | No      |
 | `rayon`    | Rayon thread-pool runner for CPU-bound tasks                             | No      |
 | `full`     | All backends enabled                                                     | No      |
 
@@ -68,6 +69,7 @@ For finer-grained control, depend on individual crates directly:
 | `rustvello-mongo3`     | MongoDB backend implementations (driver v2 — legacy)              |
 | `rustvello-rabbitmq`   | RabbitMQ broker implementation                                    |
 | `rustvello-postgres`   | PostgreSQL backend implementations                                |
+| `rustvello-celler`     | Celler store, optional and new                                    |
 | `rustvello-otel`       | Bounded OTLP lifecycle exporter                                   |
 | `rustvello-monitoring` | Axum web dashboard (timeline, runs, log explorer)                 |
 | `rustvello-test-suite` | Macro-generated backend compliance test suite                     |
@@ -89,7 +91,8 @@ pip install pynenc
 ```
 
 Add rustvello to get the Rust-powered backends (mem, sqlite, redis, postgres, mongo,
-mongo3, rabbitmq — all in one wheel):
+mongo3, rabbitmq, and the new celler, which only `rustvello.App` uses so far — all in one
+wheel):
 
 ```bash
 pip install pynenc pynenc-rustvello

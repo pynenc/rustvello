@@ -49,7 +49,7 @@ mod trigger_suite {
 
 mod payload_store_suite {
     use rustvello_mem::payload_store::MemPayloadStore;
-    rustvello_test_suite::payload_store_suite!(MemPayloadStore::new());
+    rustvello_test_suite::payload_store_suite!(in_process: MemPayloadStore::new());
 }
 
 mod concurrency_suite {
@@ -58,16 +58,29 @@ mod concurrency_suite {
 }
 
 fn make_triple() -> BackendTriple {
+    let orchestrator = MemOrchestrator::new();
+    let state_backend = MemStateBackend::new();
     BackendTriple {
-        broker: Arc::new(MemBroker::new()),
-        orchestrator: Arc::new(MemOrchestrator::new()),
-        state_backend: Arc::new(MemStateBackend::new()),
+        broker: Arc::new(MemBroker::beside(&orchestrator, &state_backend)),
+        orchestrator: Arc::new(orchestrator),
+        state_backend: Arc::new(state_backend),
     }
 }
 
 mod lifecycle_suite {
     use super::*;
     rustvello_test_suite::lifecycle_suite!(make_triple());
+}
+
+mod next_delivery_suite {
+    use super::*;
+    rustvello_test_suite::next_delivery_suite!(((), make_triple()));
+
+    /// The suite takes a broker that cannot for an answer; this one can.
+    #[test]
+    fn a_broker_beside_its_stores_picks_next() {
+        assert!(make_triple().broker.picks_next());
+    }
 }
 
 mod rate_suite {

@@ -1,27 +1,26 @@
 use std::sync::Arc;
 
 use mongodb::bson::DateTime;
-use rustvello_core::orchestrator::{OrchestratorStatus, PLACE_GRACE};
+use rustvello_core::orchestrator::{OrchestratorQuery, OrchestratorStatus, PLACE_GRACE};
 use rustvello_proto::call::CallDTO;
+use rustvello_test_suite::whole::WholeControl;
 
 use super::*;
 use crate::connection::testing;
+use crate::orchestrator::upgrade::adopt_listed_runs;
 
 #[test]
-fn a_place_is_read_from_both_collections() {
+fn a_place_has_its_task_and_its_token() {
     let token = ObjectId::new();
-    let documents = [
-        doc! { "_id": "rust::shop.order", "places": [{ "i": "run", "t": token }] },
-        doc! { "_id": "rust::shop.order\x1f\x1f" },
-    ];
-    let place = place_from("run", &documents).unwrap();
-    assert_eq!(place.taken, Some(("rust::shop.order".to_owned(), token)));
-    assert_eq!(place.listed, ["rust::shop.order\x1f\x1f"]);
-    assert!(place_from("run", &[]).is_none());
+    let held = doc! { "_id": "rust::shop.order", "places": [{ "i": "run", "t": token }] };
+    let place = read_place(&held).unwrap();
+    assert_eq!(place.task, "rust::shop.order");
+    assert_eq!(place.token, token);
+    assert!(read_place(&doc! { "_id": "rust::shop.order" }).is_none());
 }
 
 #[test]
-fn runs_listed_by_older_workers_use_up_the_limit() {
+fn listed_runs_use_up_the_limit() {
     let listed = HashSet::from(["old".to_owned()]);
     let update = take_update("run", &["\x1f".to_owned()], &listed, 3, ObjectId::new());
     let free = update
@@ -35,6 +34,21 @@ fn runs_listed_by_older_workers_use_up_the_limit() {
         .and_then(|smaller| smaller.get_array("$lt").ok())
         .and_then(|sides| sides[1].as_i64());
     assert_eq!(free, Some(2));
+}
+
+/// Or a run that holds a place for more arguments would count too, which the listed runs
+/// and the other stores do not do.
+#[test]
+fn places_count_together_only_with_the_same_arguments() {
+    let update = take_update(
+        "run",
+        &["\x1f".to_owned()],
+        &HashSet::new(),
+        1,
+        ObjectId::new(),
+    );
+    let update = update.to_string();
+    assert!(update.contains("$setEquals"), "{update}");
 }
 
 /// A task with one place, unless said otherwise.
@@ -148,7 +162,7 @@ async fn a_late_release_frees_only_the_place_it_read() {
 
 #[tokio::test]
 #[ignore = "requires Docker"]
-async fn places_of_older_workers_count_until_their_run_has_ended() {
+async fn a_listed_run_counts_while_a_worker_has_it() {
     let (_server, pool) = testing::pool().await;
     let f = Fixture::new(&pool);
     let old = f.run_in(InvocationStatus::Running).await;
@@ -159,19 +173,52 @@ async fn places_of_older_workers_count_until_their_run_has_ended() {
         .unwrap();
     let run = InvocationId::new();
     assert!(!f.take(&run).await);
-    assert!(f.take(&old).await, "in both collections, but one run");
+    assert!(f.take(&old).await, "listed and with a place, but one run");
     f.control.remove_from_concurrency_index(&old).await.unwrap();
-    assert!(f.take(&run).await, "one release cleans both");
+    assert!(f.take(&run).await, "one release ends both");
     f.control.remove_from_concurrency_index(&run).await.unwrap();
 
-    // Its worker was killed after the end was saved.
+    // Two that only wait must not keep each other out.
     f.control
         .index_for_concurrency_control(&old, &f.task, Some(&whole_task))
         .await
         .unwrap();
-    f.set(&old, InvocationStatus::Success).await;
+    f.set(&old, InvocationStatus::Registered).await;
     assert!(f.take(&run).await);
-    assert!(place_of(&pool, &old).await.unwrap().is_none());
+}
+
+/// Else the runs in flight at an upgrade start once more than the limit allows, or the
+/// same work is submitted twice.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn runs_listed_by_an_older_version_still_count() {
+    let (_server, pool) = testing::pool().await;
+    let f = Fixture::new(&pool);
+    let running = f.run_in(InvocationStatus::Running).await;
+    let waiting = f.run_in(InvocationStatus::Registered).await;
+    let ended = f.run_in(InvocationStatus::Success).await;
+    let db = pool.db().await.unwrap();
+    let arrays = db.collection::<Document>(super::super::CC_COL);
+    let task = &f.task;
+    let run_ids = [&running, &waiting, &ended].map(InvocationId::as_str);
+    let old = [
+        doc! { "_id": format!("{task}\x1f\x1f"), "invocations": run_ids.to_vec() },
+        doc! { "_id": format!("{task}\x1fx\x1fnobody"), "invocations": [] },
+    ];
+    arrays.insert_many(old).await.unwrap();
+
+    for _ in 0..2 {
+        adopt_listed_runs(&db).await.unwrap();
+        assert!(!f.take(&InvocationId::new()).await);
+        let whole_task = SerializedArguments::new();
+        let registered = [InvocationStatus::Registered];
+        let found = f
+            .control
+            .find_existing(task, Some(&whole_task), &registered);
+        assert_eq!(found.await.unwrap(), Some(waiting.clone()));
+    }
+    let left = arrays.count_documents(doc! { "invocations": { "$exists": true } });
+    assert_eq!(left.await.unwrap(), 0);
 }
 
 #[tokio::test]

@@ -1,11 +1,15 @@
 """Operational surfaces for scripts and probes: ``App.health()``, the monitor's options, the doctor and monitor launchers."""
 
+import _thread
 import json
 import os
 import signal
 import threading
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
 
@@ -21,6 +25,35 @@ def _get(url: str, timeout: float = 5.0) -> tuple[int, str]:
             return response.status, response.read().decode(errors="replace")
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode()
+
+
+@contextmanager
+def _sigterm_once_handled() -> Iterator[None]:
+    """Send SIGTERM to this process as soon as the block handles it; sent earlier it would end the test run."""
+    before = signal.getsignal(signal.SIGTERM)
+    over = threading.Event()
+    sent: list[bool] = []
+
+    def send() -> None:
+        deadline = time.monotonic() + 60
+        while signal.getsignal(signal.SIGTERM) is before:
+            if over.wait(0.01):
+                return
+            if time.monotonic() > deadline:
+                _thread.interrupt_main()  # ends the block, and the test fails below
+                return
+        sent.append(True)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    sender = threading.Thread(target=send)
+    sender.start()
+    try:
+        yield
+    finally:
+        over.set()
+        sender.join()
+    assert sent, "SIGTERM was never handled"
+    assert signal.getsignal(signal.SIGTERM) is before, "the previous handler is back"
 
 
 def _post(url: str, origin: str) -> tuple[int, str]:
@@ -160,20 +193,9 @@ class TestMonitorServer:
 
     def test_block_returns_on_sigterm(self) -> None:
         app = App(app_id="monitor_block")
-        holder: dict[str, MonitorServer] = {}
-
-        def fire() -> None:
-            os.kill(os.getpid(), signal.SIGTERM)
-
-        timer = threading.Timer(0.5, fire)
-        timer.start()
-        try:
-            holder["server"] = app.start_monitor(port=0, block=True)
-        finally:
-            timer.cancel()
-        assert not holder["server"].is_running()
-        # The previous SIGTERM disposition is restored.
-        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+        with _sigterm_once_handled():
+            server = app.start_monitor(port=0, block=True)
+        assert not server.is_running()
 
 
 class TestMongoDatabaseName:
@@ -220,12 +242,8 @@ class TestDoctor:
 
 class TestMonitorLauncher:
     def test_main_serves_until_sigterm(self, importable_app: str) -> None:
-        timer = threading.Timer(0.8, lambda: os.kill(os.getpid(), signal.SIGTERM))
-        timer.start()
-        try:
+        with _sigterm_once_handled():
             assert monitor_cli.main([importable_app, "--port", "0", "--read-only"]) == 0
-        finally:
-            timer.cancel()
 
     def test_main_fails_on_bad_import(self) -> None:
         assert monitor_cli.main(["no_such_module:app", "--port", "0"]) == 1

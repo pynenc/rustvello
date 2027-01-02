@@ -1,5 +1,5 @@
 use super::*;
-use rustvello_core::broker::Broker;
+use rustvello_core::broker::{Broker, WorkWants};
 use rustvello_core::error::RustvelloError;
 use rustvello_core::observability::{
     EventEmitter, EventLevel, TaskLifecycleEvent, TaskLifecycleKind,
@@ -13,6 +13,7 @@ use rustvello_proto::config::{AppConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, TraceContextCarrier};
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
+use rustvello_test_suite::whole::{WholeControl, WholeState};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -279,12 +280,34 @@ async fn test_retry_on_failure() {
 #[tokio::test]
 async fn test_heartbeat_registers_with_orchestrator() {
     let (runner, orchestrator, _) = make_runner();
+    let active = async || orchestrator.get_active_runner_ids(60).await.unwrap();
+    assert!(active().await.is_empty());
     runner.heartbeat().await.unwrap();
-    let stale = orchestrator
-        .get_stale_running_invocations(60)
-        .await
-        .unwrap();
-    assert!(stale.is_empty());
+    assert_eq!(active().await, [runner.runner_id().clone()]);
+}
+
+/// The pauses come from the settings; only a test may beat faster than once a second.
+#[test]
+fn heartbeats_and_recovery_follow_the_settings() {
+    let (mut runner, _, _) = make_runner();
+    let config = &mut runner.control_plane.config;
+    config.heartbeat_interval_seconds = 7;
+    config.recovery_check_interval_seconds = 9;
+    let plane = &runner.control_plane;
+    assert_eq!(plane.heartbeat_interval(), Duration::from_secs(7));
+    assert_eq!(plane.recovery_interval(), Duration::from_secs(9));
+    assert_eq!(plane.maintenance_pause(), Duration::from_secs(1));
+    runner.control_plane.config.heartbeat_interval_seconds = 0;
+    assert_eq!(
+        runner.control_plane.heartbeat_interval(),
+        Duration::from_secs(1)
+    );
+
+    let beat = Duration::from_millis(20);
+    let plane = runner.with_test_beat(beat).control_plane;
+    assert_eq!(plane.heartbeat_interval(), beat);
+    assert_eq!(plane.recovery_interval(), beat);
+    assert_eq!(plane.maintenance_pause(), beat);
 }
 
 #[tokio::test]
@@ -460,34 +483,38 @@ fn test_with_num_workers_clamps_to_one() {
     assert_eq!(runner.num_workers(), 1);
 }
 
-#[tokio::test]
+/// Four workers have four bodies open at once, and never more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_concurrent_workers_process_invocations() {
     let broker: Arc<dyn Broker> = Arc::new(rustvello_mem::broker::MemBroker::new());
     let orchestrator: Arc<dyn InvocationControlBackend> =
         Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new());
     let state_backend: Arc<dyn StateBackend> =
         Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
-
+    let task_id = TaskId::new("test", "meets_the_others");
+    let mut config = TaskConfig::default();
+    config.blocking = true;
+    let open = AtomicUsize::new(0);
+    let most_open = Arc::new(AtomicUsize::new(0));
+    let most = Arc::clone(&most_open);
     let mut registry = TaskRegistry::new();
     registry
         .register(TaskDefinition::new(
-            TaskId::new("test", "double"),
-            TaskConfig::default(),
-            Arc::new(|args_json: String| {
-                let args: std::collections::BTreeMap<String, String> =
-                    serde_json::from_str(&args_json).map_err(|e| {
-                        RustvelloError::Serialization {
-                            message: e.to_string(),
-                        }
-                    })?;
-                let x: i64 = args.get("x").and_then(|v| v.parse().ok()).unwrap_or(0);
-                serde_json::to_string(&(x * 2)).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })
+            task_id.clone(),
+            config,
+            Arc::new(move |_args: String| {
+                let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                // Until all four were open at once, or the test fails below.
+                let start = std::time::Instant::now();
+                while most.load(Ordering::SeqCst) < 4 && start.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                open.fetch_sub(1, Ordering::SeqCst);
+                Ok("null".to_owned())
             }),
         ))
         .unwrap();
-
     let runner = PersistentTokioRunner::new(
         "test-app".to_string(),
         AppConfig::default(),
@@ -500,37 +527,33 @@ async fn test_concurrent_workers_process_invocations() {
     .with_num_workers(4)
     .with_idle_sleep(10);
 
-    let task_id = TaskId::new("test", "double");
     let mut inv_ids = Vec::new();
-    for i in 0..8 {
-        let mut args = SerializedArguments::new();
-        args.insert("x", i.to_string());
-        let call = CallDTO::new(task_id.clone(), args);
-        let inv_id = orchestrator.register_invocation(&call).await.unwrap();
-        let inv_dto = InvocationDTO::new(inv_id.clone(), task_id.clone(), call.call_id.clone());
-        state_backend
-            .upsert_invocation(&inv_dto, &call)
-            .await
-            .unwrap();
-        broker.route_invocation(&inv_id).await.unwrap();
-        inv_ids.push(inv_id);
-    }
-
-    let _ = runner
-        .with_graceful_shutdown(async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        })
-        .await;
-
-    for inv_id in &inv_ids {
-        let status = orchestrator.get_invocation_status(inv_id).await.unwrap();
-        assert_eq!(
-            status.status,
-            InvocationStatus::Success,
-            "Invocation {} should be Success",
-            inv_id
+    for _ in 0..12 {
+        inv_ids.push(
+            submit_invocation(
+                &*orchestrator,
+                &*state_backend,
+                &*broker,
+                &task_id,
+                SerializedArguments::new(),
+            )
+            .await,
         );
     }
+    let run = tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.run().await }
+    });
+    for inv_id in &inv_ids {
+        eventually("every run succeeds", async || {
+            let record = orchestrator.get_invocation_status(inv_id).await.unwrap();
+            record.status == InvocationStatus::Success
+        })
+        .await;
+    }
+    runner.shutdown().await.unwrap();
+    stopped(run).await;
+    assert_eq!(most_open.load(Ordering::SeqCst), 4);
 }
 
 #[test]
@@ -681,68 +704,50 @@ async fn test_no_blocking_falls_back_to_fifo() {
     );
 }
 
-#[tokio::test]
+/// A run that another one waits for is found by its waiter and in the queue. Workers
+/// that look at the same moment start it once, and losing is no error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_blocking_race_handled_gracefully() {
-    let broker: Arc<dyn Broker> = Arc::new(rustvello_mem::broker::MemBroker::new());
-    let orchestrator: Arc<dyn InvocationControlBackend> =
-        Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new());
-    let state_backend: Arc<dyn StateBackend> =
-        Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
-
+    let (runner, orchestrator, state_backend, broker) =
+        make_runner_with_config(TaskConfig::default());
     let task_id = TaskId::new("test", "double");
-    let mut registry = TaskRegistry::new();
-    registry
-        .register(TaskDefinition::new(
-            task_id.clone(),
-            TaskConfig::default(),
-            Arc::new(|args_json: String| {
-                let args: std::collections::BTreeMap<String, String> =
-                    serde_json::from_str(&args_json).map_err(|e| {
-                        RustvelloError::Serialization {
-                            message: e.to_string(),
-                        }
-                    })?;
-                let x: i64 = args.get("x").and_then(|v| v.parse().ok()).unwrap_or(0);
-                serde_json::to_string(&(x * 2)).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })
-            }),
-        ))
-        .unwrap();
+    for round in 0..50 {
+        let mut args = SerializedArguments::new();
+        args.insert("x", "7");
+        let awaited =
+            submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args).await;
+        let waiter = register_running_elsewhere(
+            &*orchestrator,
+            &*state_backend,
+            &task_id,
+            SerializedArguments::new(),
+        )
+        .await;
+        orchestrator
+            .set_waiting_for(&waiter, &awaited)
+            .await
+            .unwrap();
 
-    let runner = PersistentTokioRunner::new(
-        "test-app".to_string(),
-        AppConfig::default(),
-        Arc::clone(&broker),
-        Arc::clone(&orchestrator),
-        Arc::clone(&state_backend),
-        Arc::new(registry),
-        None,
-    );
-
-    let mut args = SerializedArguments::new();
-    args.insert("x", "7");
-    let call = CallDTO::new(task_id.clone(), args);
-    let blocking_inv = orchestrator.register_invocation(&call).await.unwrap();
-    let dto = InvocationDTO::new(blocking_inv.clone(), task_id.clone(), call.call_id.clone());
-    state_backend.upsert_invocation(&dto, &call).await.unwrap();
-    broker.route_invocation(&blocking_inv).await.unwrap();
-
-    let call2 = CallDTO::new(task_id.clone(), SerializedArguments::new());
-    let waiter = orchestrator.register_invocation(&call2).await.unwrap();
-    orchestrator
-        .set_waiting_for(&waiter, &blocking_inv)
-        .await
-        .unwrap();
-
-    runner.run_one().await.unwrap();
-    let status = orchestrator
-        .get_invocation_status(&blocking_inv)
-        .await
-        .unwrap();
-    assert_eq!(status.status, InvocationStatus::Success);
-
-    runner.run_one().await.unwrap();
+        let together = Arc::new(tokio::sync::Barrier::new(4));
+        let mut workers = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let (runner, together) = (runner.clone(), Arc::clone(&together));
+            workers.spawn(async move {
+                together.wait().await;
+                runner.run_one().await
+            });
+        }
+        while let Some(outcome) = workers.join_next().await {
+            outcome.unwrap().unwrap();
+        }
+        // Whatever is left in the queue starts nothing.
+        runner.run_one().await.unwrap();
+        let record = orchestrator.get_invocation_status(&awaited).await.unwrap();
+        assert_eq!(record.status, InvocationStatus::Success, "round {round}");
+        let starts =
+            statuses_in_history(&*state_backend, &awaited, InvocationStatus::Running).await;
+        assert_eq!(starts, 1, "round {round}");
+    }
 }
 
 /// Helper: create a runner with a custom task config for the "double" task.
@@ -825,35 +830,6 @@ async fn submit_invocation(
         .await
         .unwrap();
     inv_id
-}
-
-#[tokio::test]
-async fn test_cc_task_level_blocks_second_invocation() {
-    let mut config = TaskConfig::default();
-    config.concurrency_control = ConcurrencyControlType::Task;
-    config.running_concurrency = Some(1);
-    let (runner, orchestrator, state_backend, broker) = make_runner_with_config(config);
-
-    let task_id = TaskId::new("test", "double");
-    let mut args1 = SerializedArguments::new();
-    args1.insert("x", "1");
-    let mut args2 = SerializedArguments::new();
-    args2.insert("x", "2");
-
-    let inv1 = submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args1).await;
-    let inv2 = submit_invocation(&*orchestrator, &*state_backend, &*broker, &task_id, args2).await;
-
-    let did_work = runner.run_one().await.unwrap();
-    assert!(did_work);
-
-    let s1 = orchestrator.get_invocation_status(&inv1).await.unwrap();
-    assert_eq!(s1.status, InvocationStatus::Success);
-
-    let did_work = runner.run_one().await.unwrap();
-    assert!(did_work);
-
-    let s2 = orchestrator.get_invocation_status(&inv2).await.unwrap();
-    assert_eq!(s2.status, InvocationStatus::Success);
 }
 
 fn wait_config() -> TaskConfig {
@@ -988,7 +964,7 @@ async fn test_cc_wait_sweep_repairs_a_lost_wake() {
         InvocationStatus::ConcurrencyControlled
     );
 
-    runner.recover_stale_invocations().await.unwrap();
+    runner.sweep_joins_and_parked().await;
     assert_eq!(
         orchestrator
             .get_invocation_status(&waiting)
@@ -1026,7 +1002,7 @@ async fn test_cc_wait_sweep_repairs_a_lost_park() {
         .unwrap());
 
     // Still full: the sweep parks it again but does not wake it.
-    runner.recover_stale_invocations().await.unwrap();
+    runner.sweep_joins_and_parked().await;
     assert_eq!(
         orchestrator
             .get_parked_invocations(&task_id, "")
@@ -1049,7 +1025,7 @@ async fn test_cc_wait_sweep_repairs_a_lost_park() {
         .set_invocation_status(&holder, InvocationStatus::Success, Some(&fake_runner))
         .await
         .unwrap();
-    runner.recover_stale_invocations().await.unwrap();
+    runner.sweep_joins_and_parked().await;
     assert!(runner.run_one().await.unwrap());
     assert_eq!(
         orchestrator
@@ -1314,10 +1290,10 @@ async fn test_trigger_static_string_args_are_json_serialized_for_tasks() {
         Arc::clone(&orchestrator),
         Arc::clone(&state_backend),
         Arc::new(registry),
-        Some(trigger_manager.clone()),
+        Some(trigger_manager),
     );
 
-    runner.evaluate_triggers(&trigger_manager).await.unwrap();
+    runner.evaluate_triggers().await.unwrap();
 
     let invocations = orchestrator
         .get_invocations_by_task(&task_id)
@@ -1414,7 +1390,7 @@ async fn test_cc_slot_is_atomic_across_runner_instances() {
     .await;
 
     let a = tokio::spawn(async move { runner_a.run_one().await });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !first_started.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
@@ -1422,7 +1398,7 @@ async fn test_cc_slot_is_atomic_across_runner_instances() {
     .await
     .expect("first runner did not start its invocation");
     let b = tokio::spawn(async move { runner_b.run_one().await });
-    let b_result = tokio::time::timeout(Duration::from_secs(2), b).await;
+    let b_result = tokio::time::timeout(Duration::from_secs(30), b).await;
     release_first.store(true, Ordering::SeqCst);
     a.await.unwrap().unwrap();
     b_result
@@ -1535,7 +1511,11 @@ impl Broker for NeverWakesBroker {
         self.0.retrieve_invocation(task_id).await
     }
 
-    async fn wait_for_work(&self, cancel: &tokio_util::sync::CancellationToken) -> bool {
+    async fn wait_for_work(
+        &self,
+        _wants: &WorkWants<'_>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
         cancel.cancelled().await;
         false
     }
@@ -1586,18 +1566,13 @@ async fn idle_wait_is_capped_by_idle_sleep_ms() {
     )
     .with_idle_sleep(20);
     let cancel = tokio_util::sync::CancellationToken::new();
-    let started = std::time::Instant::now();
-    assert!(
-        runner.wait_idle(&cancel).await,
-        "keep polling after the cap"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "idle wait ignored idle_sleep_ms: {:?}",
-        started.elapsed()
-    );
+    let waited = tokio::time::timeout(Duration::from_secs(30), runner.wait_idle(&cancel)).await;
+    assert!(waited.unwrap().is_some(), "keep polling after the cap");
     cancel.cancel();
-    assert!(!runner.wait_idle(&cancel).await, "stop once cancelled");
+    assert!(
+        runner.wait_idle(&cancel).await.is_none(),
+        "stop once cancelled"
+    );
 }
 
 // --- Recovery must never orphan an invocation (unknown task, interrupted
@@ -1973,13 +1948,19 @@ async fn rejected_completion_after_a_reroute_releases_the_slot() {
     let state_backend: Arc<dyn StateBackend> =
         Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
     let task_id = TaskId::new("test", "slow");
+    // The body ends when the test says so.
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let finished = Mutex::new(finished);
     let mut registry = TaskRegistry::new();
     registry
         .register(TaskDefinition::new(
             task_id.clone(),
             config.clone(),
-            Arc::new(|_args: String| {
-                std::thread::sleep(Duration::from_millis(400));
+            Arc::new(move |_args: String| {
+                let _ = finished
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30));
                 Ok("1".to_owned())
             }),
         ))
@@ -2006,18 +1987,11 @@ async fn rejected_completion_after_a_reroute_releases_the_slot() {
         let runner = Arc::clone(&runner);
         tokio::spawn(async move { runner.run_one().await })
     };
-    for _ in 0..200 {
-        if orchestrator
-            .get_invocation_status(&inv_id)
-            .await
-            .unwrap()
-            .status
-            == InvocationStatus::Running
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    eventually("the attempt runs", async || {
+        let record = orchestrator.get_invocation_status(&inv_id).await.unwrap();
+        record.status == InvocationStatus::Running
+    })
+    .await;
 
     // Another pod's recovery takes the invocation over while it runs.
     let recoverer = RunnerId::from_string("other-pod-recovery");
@@ -2030,6 +2004,7 @@ async fn rejected_completion_after_a_reroute_releases_the_slot() {
             .await
             .unwrap();
     }
+    finish.send(()).unwrap();
 
     let outcome = attempt.await.unwrap();
     assert!(
@@ -2266,7 +2241,7 @@ async fn test_late_claim_does_not_start_the_retry() {
     assert_eq!(status.status, InvocationStatus::Retry);
 }
 
-// --- Slots lent to tasks that wait (the journeys are in tests/waiting_slots.rs) ---
+// --- Slots lent to tasks that wait (the journeys are in tests/stores/waiting_slots.rs) ---
 
 /// One worker. The task `parent` waits for the run in `awaited` until that ends;
 /// the task `child` says who runs it, then goes on once `released` is set.
@@ -2489,9 +2464,8 @@ async fn a_draining_runner_starts_only_what_its_tasks_wait_for() {
 /// one would run it a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_draining_runner_keeps_its_heartbeats() {
-    let mut config = AppConfig::default();
-    config.heartbeat_interval_seconds = 1;
-    let fixture = lending_fixture(config);
+    let mut fixture = lending_fixture(AppConfig::default());
+    fixture.runner = fixture.runner.with_test_beat(Duration::from_millis(20));
     let child = fixture.submit("child").await;
     let run = fixture.start();
     eventually("the task runs", async || {

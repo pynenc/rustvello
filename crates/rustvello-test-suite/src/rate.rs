@@ -36,6 +36,7 @@ use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
 
 use crate::helpers::test_task_id;
 use crate::lifecycle::BackendTriple;
+use crate::whole::WholeState;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -1249,6 +1250,24 @@ pub async fn test_a_lost_call_is_repeated(line: Arc<Line>) {
     assert_eq!(line.run_due().await, ids[..1]);
 }
 
+/// A run that waits is offered all the same when somebody waits for it. It does not start
+/// before its turn, also while a start is free for the run that was called.
+pub async fn test_a_waiting_run_keeps_its_place(line: Arc<Line>) {
+    let limit = request("offered_early", "", "1/h", 1);
+    let ids = line.submit(&limit, 2).await;
+    for _ in 0..2 {
+        let answer = line.store.take_start(&ids[1], &limit).await.unwrap();
+        let RateAnswer::Wait { calls } = answer else {
+            panic!("it started before the run that was called");
+        };
+        assert!(calls.iter().all(|call| call.invocation_id != ids[1]));
+    }
+    assert_eq!(line.view(&limit).await.waiting, 2);
+    assert_eq!(line.run_due().await, ids[..1]);
+    line.cancel(&ids[1]).await;
+    assert_eq!(line.view(&limit).await.waiting, 0, "it stood there once");
+}
+
 /// Joining twice and leaving without a place in a line do nothing.
 pub async fn test_join_and_leave_are_idempotent(line: Arc<Line>) {
     let limit = request("idempotent", "", "1/h", 1);
@@ -1351,6 +1370,7 @@ macro_rules! __rate_store_tests {
     ([$($attr:meta)?] $setup:expr) => {
         $crate::__rate_tests!([$($attr)?] $setup, with_store);
         $crate::__suite_test!([$($attr)?] $setup, suite_rate_lost_call_is_repeated, b => $crate::rate::test_a_lost_call_is_repeated($crate::rate::Line::with_store(b)));
+        $crate::__suite_test!([$($attr)?] $setup, suite_rate_waiting_run_keeps_its_place, b => $crate::rate::test_a_waiting_run_keeps_its_place($crate::rate::Line::with_store(b)));
         $crate::__suite_test!([$($attr)?] $setup, suite_rate_join_and_leave_are_idempotent, b => $crate::rate::test_join_and_leave_are_idempotent($crate::rate::Line::with_store(b)));
     };
 }

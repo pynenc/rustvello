@@ -18,6 +18,7 @@ use tokio::time::{sleep, Duration};
 
 use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::failpoints::grace;
 use rustvello_proto::config::{MAX_PRIORITY, MIN_PRIORITY};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
@@ -641,7 +642,7 @@ impl Broker for RabbitMqBroker {
         queue_name: &str,
     ) -> RustvelloResult<Option<Delivery>> {
         validate_routing(queue_name, 0.0)?;
-        self.return_unsettled(DELIVERY_LEASE).await;
+        self.return_unsettled(grace(DELIVERY_LEASE)).await;
         self.take_matching(queue_name, language, Take::Lease, |_| true)
             .await
     }

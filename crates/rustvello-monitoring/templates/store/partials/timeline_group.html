@@ -1,0 +1,13 @@
+{# The store above the workers of the timeline. Needs `group`: a `store_view::Group`. #}
+<details class="sv-group" id="timeline-store" open>
+  <summary class="ln">
+    <div class="l" title="{{ group.store }}, answers stand {{ group.stands }}. {{ group.risk }}. Click to fold"><b class="fold" aria-hidden="true"></b><b>Store</b><i class="sv-risk {{ group.risk_class }}" title="{{ group.risk }}"></i><span class="facts"><span class="q">{{ group.stands }}</span></span></div>
+    <div class="p">{% for shade in group.shades %}<i class="sv-all {{ shade.class }}" style="{{ shade.style() }}" title="{{ shade.title }}"></i>{% endfor %}{% let marks = group.signs %}{% include "invocations/partials/timeline_marks.html" %}</div>
+  </summary>
+  {% for lane in group.lanes %}
+  <div class="ln sv-thin" data-keeper="{{ lane.name }}">
+    <div class="l" title="{{ lane.title }}"><a class="name" href="{{ group.href }}&amp;keeper={{ lane.name|urlencode_strict }}">{{ lane.short }}</a><span class="facts"><span class="q">{{ lane.role }}</span><span class="q">{{ lane.footing }}</span></span></div>
+    <div class="p">{% let bands = lane.bands %}{% include "store/partials/bands.html" %}</div>
+  </div>
+  {% endfor %}
+</details>

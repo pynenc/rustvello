@@ -1,31 +1,39 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use mongodb::bson::{doc, Document};
-use mongodb::error::{ErrorKind, WriteFailure};
+use mongodb::bson::{doc, Bson, Document};
+use mongodb::options::{FindOptions, UpdateOptions};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::page::{
+    EventCursor, EventFilter, Order, Page, PageSize, TriggerRunCursor, TriggerRunFilter,
+};
 use rustvello_core::trigger::{ReportNote, TriggerStore};
-use rustvello_proto::identifiers::TaskId;
+use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::trigger::{
-    ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
-    TriggerDefinitionId, TriggerRunId, TriggerRunQuery, TriggerRunRecord, ValidCondition,
+    ConditionId, EventRecord, TriggerCondition, TriggerDefinitionDTO, TriggerDefinitionId,
+    TriggerRunId, TriggerRunRecord, ValidCondition,
 };
 
 use crate::connection::{is_duplicate_key, mongo_err, MongoPool};
+use crate::indexes;
+use crate::orchestrator::blocking;
+use crate::page::{self, date, Lines};
 
 const COND_COL: &str = "trg_conditions";
 const TRIGGER_COL: &str = "trg_definitions";
-const VALID_COL: &str = "trg_valid_conditions";
+pub(crate) const VALID_COL: &str = "trg_valid_conditions";
 const CRON_EXEC_COL: &str = "trg_cron_executions";
 const RUN_COL: &str = "trg_runs";
-const EVENT_RECORD_COL: &str = "trg_event_records";
-const TRIGGER_RUN_RECORD_COL: &str = "trg_trigger_run_records";
+pub(crate) const EVENT_RECORD_COL: &str = "trg_event_records";
+pub(crate) const TRIGGER_RUN_RECORD_COL: &str = "trg_trigger_run_records";
 const REPORT_COL: &str = "trg_report_notes";
 
 /// Not consumed yet. A consumed condition keeps its document for a while, without
-/// the data, so recording the id again does nothing.
+/// the data, so recording the id again does nothing. It is no longer listed under its
+/// condition: its `condition_id` is empty.
 fn unconsumed() -> Document {
     doc! { "consumed_at": { "$exists": false } }
 }
@@ -35,14 +43,10 @@ fn consume(ids: &[String]) -> (Document, Document) {
     let mut filter = unconsumed();
     filter.insert("_id", doc! { "$in": ids });
     let update = doc! {
-        "$set": { "consumed_at": mongodb::bson::DateTime::now() },
+        "$set": { "consumed_at": mongodb::bson::DateTime::now(), "condition_id": "" },
         "$unset": { "data": "" },
     };
     (filter, update)
-}
-
-fn bson_time(at: DateTime<Utc>) -> mongodb::bson::DateTime {
-    mongodb::bson::DateTime::from_millis(at.timestamp_millis())
 }
 
 /// MongoDB-backed trigger store.
@@ -55,6 +59,249 @@ impl Mongo3TriggerStore {
     pub fn new(pool: Arc<MongoPool>) -> Self {
         Self { pool }
     }
+
+    /// Delete these lines, and before them what the collections in `also` have under the
+    /// same ids. Returns how many lines.
+    async fn forget(&self, lines: Lines, also: &[&str]) -> RustvelloResult<usize> {
+        let collection = lines.collection;
+        let old = lines.read(&self.pool).await?;
+        let ids: Vec<&str> = old
+            .iter()
+            .filter_map(|line| line.get_str("_id").ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let db = self.pool.db().await?;
+        for name in also.iter().copied().chain([collection]) {
+            db.collection::<Document>(name)
+                .delete_many(doc! { "_id": { "$in": &ids } }, None)
+                .await
+                .map_err(mongo_err)?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Give the events or trigger runs of an older version the date they are listed and
+    /// forgotten by. It had their time as text in the field `said`. One call does a
+    /// bounded part, so every pass calls it again.
+    async fn adopt_dates(&self, collection: &'static str, said: &str) -> RustvelloResult<()> {
+        let undated = Lines {
+            collection,
+            filter: doc! { "at": Bson::Null },
+            index: indexes::by_moment(),
+            fields: doc! { said: 1 },
+            most: PageSize::MAX.get(),
+            ..Lines::default()
+        };
+        let undated = undated.read(&self.pool).await?;
+        if undated.is_empty() {
+            return Ok(());
+        }
+        let updates: Vec<Document> = undated
+            .iter()
+            .filter_map(|line| {
+                let same = doc! { "_id": line.get("_id")?.clone(), "at": Bson::Null };
+                Some(doc! { "q": same, "u": { "$set": { "at": date(said_time(line, said)) } } })
+            })
+            .collect();
+        let command = doc! { "update": collection, "updates": updates, "ordered": false };
+        let db = self.pool.db().await?;
+        // Without upserts there is nothing to repeat.
+        blocking::update_all(&db, command, "dating the lines of an older version").await?;
+        Ok(())
+    }
+
+    async fn page_of_trigger_runs(
+        &self,
+        mut lines: Lines,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>> {
+        lines.most = size.and_one();
+        let page = Page::of(lines.read(&self.pool).await?, size, |last| {
+            let id = last.get_str("_id").unwrap_or_default();
+            TriggerRunCursor::new(page::time(last, "at"), id.into())
+        });
+        let items = page.items.iter().map(page::from_data);
+        Ok(Page {
+            items: items.collect::<RustvelloResult<_>>()?,
+            next: page.next,
+        })
+    }
+
+    /// Give the conditions of an older version the field they are listed by.
+    async fn adopt_conditions(&self) -> RustvelloResult<()> {
+        let mut filter = unconsumed();
+        filter.insert("condition_id", Bson::Null);
+        let old = Lines {
+            collection: VALID_COL,
+            filter,
+            index: indexes::valid_by_condition(),
+            most: PageSize::MAX.get(),
+            ..Lines::default()
+        };
+        let mut found: HashMap<ConditionId, Vec<String>> = HashMap::new();
+        for document in old.read(&self.pool).await? {
+            let valid: ValidCondition = page::from_data(&document)?;
+            let same = found.entry(valid.condition_id).or_default();
+            same.push(valid.valid_condition_id);
+        }
+        let db = self.pool.db().await?;
+        for (condition, ids) in found {
+            let mut these = unconsumed();
+            these.insert("_id", doc! { "$in": ids });
+            let listed = doc! { "$set": { "condition_id": condition.as_str() } };
+            db.collection::<Document>(VALID_COL)
+                .update_many(these, listed, None)
+                .await
+                .map_err(mongo_err)?;
+        }
+        Ok(())
+    }
+}
+
+/// The time that an older version wrote as text. One that cannot be read is the oldest.
+fn said_time(line: &Document, field: &str) -> DateTime<Utc> {
+    line.get_str(field)
+        .ok()
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map_or(page::OLDEST, |at| at.with_timezone(&Utc))
+}
+
+/// The ids of the oldest events from before `before`.
+fn old_events(before: DateTime<Utc>, most: usize) -> Lines {
+    Lines {
+        collection: EVENT_RECORD_COL,
+        filter: doc! { "at": { "$lt": date(before) } },
+        index: indexes::by_moment(),
+        sort: page::sorted_by("at", Order::OldestFirst),
+        fields: doc! { "_id": 1 },
+        most,
+        ..Lines::default()
+    }
+}
+
+/// The ids of the oldest trigger runs from before `before`. The pending ones stay, and
+/// the index has them apart: however many there are, they are not read.
+fn old_trigger_runs(before: DateTime<Utc>, most: usize) -> Lines {
+    Lines {
+        collection: TRIGGER_RUN_RECORD_COL,
+        filter: doc! { "pending": false, "at": { "$lt": date(before) } },
+        index: indexes::by_moment_with("pending"),
+        sort: page::sorted_by("at", Order::OldestFirst),
+        fields: doc! { "_id": 1 },
+        most,
+        ..Lines::default()
+    }
+}
+
+/// Claimed trigger runs whose run is not submitted yet, the first claimed first; the
+/// caller says how many.
+fn pending_runs(after: Option<&TriggerRunCursor>) -> Lines {
+    let order = Order::OldestFirst;
+    let after = after.map(|after| (after.claimed, after.id.as_str().into()));
+    let mut filter = page::part("at", (None, None), after, order);
+    filter.insert("pending", true);
+    Lines {
+        collection: TRIGGER_RUN_RECORD_COL,
+        filter,
+        index: indexes::by_moment_with("pending"),
+        sort: page::sorted_by("at", order),
+        ..Lines::default()
+    }
+}
+
+/// The events that fit, the newest first; the caller says how many.
+///
+/// The index is in the order of the time only below one value of each field before it,
+/// so a flag that nobody asked for gets all its values. An event of an older version
+/// has no flags: it is in the list, but not when somebody asks for a flag.
+fn events(wanted: &EventFilter, after: Option<&EventCursor>) -> Lines {
+    const EMITTED_BY: &str = "emitted_by_invocation_id";
+    let order = Order::NewestFirst;
+    let after = after.map(|after| (after.at, after.id.as_str().into()));
+    let mut filter = page::part("at", (wanted.start, wanted.end), after, order);
+    let mut index = indexes::by_moment();
+    if let Some(run) = &wanted.emitted_by {
+        filter.insert(EMITTED_BY, run.as_str());
+        index = indexes::by_moment_with(EMITTED_BY);
+    } else if wanted.event_code.is_some() {
+        let any = doc! { "$in": [Bson::Null, false, true] };
+        filter.extend(doc! { "matched": any.clone(), "triggered": any });
+        index = indexes::events_by_code();
+    } else if wanted.matched.is_some() || wanted.triggered.is_some() {
+        let any = doc! { "$in": [false, true] };
+        filter.extend(doc! { "matched": any.clone(), "triggered": any });
+        index = indexes::events_by_use();
+    }
+    if let Some(code) = &wanted.event_code {
+        filter.insert("event_code", code.as_str());
+    }
+    for (flag, value) in [("matched", wanted.matched), ("triggered", wanted.triggered)] {
+        if let Some(value) = value {
+            filter.insert(flag, value);
+        }
+    }
+    Lines {
+        collection: EVENT_RECORD_COL,
+        filter,
+        index,
+        sort: page::sorted_by("at", order),
+        ..Lines::default()
+    }
+}
+
+/// The trigger runs that fit, the last claimed first; the caller says how many.
+fn trigger_runs(wanted: &TriggerRunFilter, after: Option<&TriggerRunCursor>) -> Lines {
+    let order = Order::NewestFirst;
+    let after = after.map(|after| (after.claimed, after.id.as_str().into()));
+    let mut filter = page::part("at", (wanted.start, wanted.end), after, order);
+    let mut index = indexes::by_moment();
+    let fields = [
+        (
+            "triggered_invocation_id",
+            wanted.started.as_ref().map(InvocationId::as_str),
+        ),
+        (
+            "source_ids",
+            wanted.source.as_ref().map(InvocationId::as_str),
+        ),
+        ("event_ids", wanted.event_id.as_deref()),
+    ];
+    for (field, value) in fields {
+        if let Some(value) = value {
+            filter.insert(field, value);
+            index = indexes::by_moment_with(field);
+        }
+    }
+    Lines {
+        collection: TRIGGER_RUN_RECORD_COL,
+        filter,
+        index,
+        sort: page::sorted_by("at", order),
+        ..Lines::default()
+    }
+}
+
+/// What is stored of a trigger run beside its `_id`.
+fn trigger_run_fields(run: &TriggerRunRecord) -> RustvelloResult<Document> {
+    let json = serde_json::to_string(run).map_err(|e| RustvelloError::Serialization {
+        message: e.to_string(),
+    })?;
+    let sources = run.source_invocation_ids().into_iter();
+    let sources: Vec<&str> = sources.map(InvocationId::as_str).collect();
+    Ok(doc! {
+        "data": json,
+        "at": date(run.claimed_at),
+        "event_ids": run.event_ids(),
+        "source_ids": sources,
+        "triggered_invocation_id": run.triggered_invocation_id.as_ref().map(ToString::to_string),
+        "pending": run.is_pending(),
+    })
+}
+
+fn upsert() -> UpdateOptions {
+    UpdateOptions::builder().upsert(true).build()
 }
 
 #[async_trait]
@@ -101,17 +348,9 @@ impl TriggerStore for Mongo3TriggerStore {
         let update_doc = doc! { "$set": set_fields };
 
         let filter = doc! { "_id": cond_id.as_str().to_owned() };
-        col.update_one(
-            filter,
-            update_doc,
-            Some(
-                mongodb::options::UpdateOptions::builder()
-                    .upsert(true)
-                    .build(),
-            ),
-        )
-        .await
-        .map_err(mongo_err)?;
+        col.update_one(filter, update_doc, upsert())
+            .await
+            .map_err(mongo_err)?;
 
         Ok(cond_id)
     }
@@ -235,17 +474,9 @@ impl TriggerStore for Mongo3TriggerStore {
                 "condition_ids": &cond_ids,
             }
         };
-        col.update_one(
-            filter,
-            update,
-            Some(
-                mongodb::options::UpdateOptions::builder()
-                    .upsert(true)
-                    .build(),
-            ),
-        )
-        .await
-        .map_err(mongo_err)?;
+        col.update_one(filter, update, upsert())
+            .await
+            .map_err(mongo_err)?;
         Ok(())
     }
 
@@ -311,11 +542,9 @@ impl TriggerStore for Mongo3TriggerStore {
             message: e.to_string(),
         })?;
         let filter = doc! { "_id": &vc.valid_condition_id };
-        let update = doc! { "$setOnInsert": { "data": &json } };
-        let options = mongodb::options::UpdateOptions::builder()
-            .upsert(true)
-            .build();
-        match col.update_one(filter, update, options).await {
+        let condition = vc.condition_id.as_str();
+        let update = doc! { "$setOnInsert": { "data": &json, "condition_id": condition } };
+        match col.update_one(filter, update, upsert()).await {
             Ok(_) => Ok(()),
             // Another process recorded it at the same time.
             Err(e) if is_duplicate_key(&e) => Ok(()),
@@ -323,24 +552,54 @@ impl TriggerStore for Mongo3TriggerStore {
         }
     }
 
-    async fn get_valid_conditions(&self) -> RustvelloResult<Vec<ValidCondition>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(VALID_COL);
-        let mut cursor = col.find(unconsumed(), None).await.map_err(mongo_err)?;
-
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let Ok(s) = d.get_str("data") {
-                let vc: ValidCondition =
-                    serde_json::from_str(s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                result.push(vc);
-            }
+    async fn satisfied_conditions(
+        &self,
+        after: Option<&ConditionId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ConditionId, ConditionId>> {
+        if after.is_none() {
+            self.adopt_conditions().await?;
         }
-        Ok(result)
+        // Those that were consumed are under the empty id.
+        let after = after.map_or("", ConditionId::as_str);
+        let db = self.pool.db().await?;
+        let listed = doc! { "condition_id": { "$gt": after } };
+        let found = db
+            .collection::<Document>(VALID_COL)
+            .distinct("condition_id", listed, None)
+            .await
+            .map_err(mongo_err)?;
+        let found = found.iter().filter_map(Bson::as_str);
+        let mut ids: Vec<ConditionId> = found.map(ConditionId::from).collect();
+        ids.sort_unstable();
+        Ok(Page::of(ids, size, ConditionId::clone))
+    }
+
+    async fn valid_conditions(
+        &self,
+        condition: &ConditionId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ValidCondition, String>> {
+        let mut filter = unconsumed();
+        filter.insert("condition_id", condition.as_str());
+        if let Some(after) = after {
+            filter.insert("_id", doc! { "$gt": after });
+        }
+        let valid = Lines {
+            collection: VALID_COL,
+            filter,
+            index: indexes::valid_by_condition(),
+            sort: indexes::by_id(),
+            most: size.and_one(),
+            ..Lines::default()
+        };
+        let valid = valid.read(&self.pool).await?;
+        let valid = valid.iter().map(page::from_data);
+        let valid: Vec<ValidCondition> = valid.collect::<RustvelloResult<_>>()?;
+        Ok(Page::of(valid, size, |last| {
+            last.valid_condition_id.clone()
+        }))
     }
 
     async fn clear_valid_conditions(&self, ids: &[String]) -> RustvelloResult<()> {
@@ -362,9 +621,21 @@ impl TriggerStore for Mongo3TriggerStore {
     ) -> RustvelloResult<u64> {
         let db = self.pool.db().await?;
         let col = db.collection::<Document>(VALID_COL);
-        let filter = doc! { "consumed_at": { "$lt": bson_time(consumed_before) } };
+        let filter = doc! { "consumed_at": { "$lt": date(consumed_before) } };
         let forgotten = col.delete_many(filter, None).await.map_err(mongo_err)?;
         Ok(forgotten.deleted_count)
+    }
+
+    async fn forget_events(&self, before: DateTime<Utc>, limit: usize) -> RustvelloResult<usize> {
+        self.adopt_dates(EVENT_RECORD_COL, "timestamp").await?;
+        self.adopt_dates(TRIGGER_RUN_RECORD_COL, "claimed_at")
+            .await?;
+        let events = self.forget(old_events(before, limit), &[]).await?;
+        // The claims first: what a kill leaves is a run that the next pass still finds.
+        let runs = self
+            .forget(old_trigger_runs(before, limit - events), &[RUN_COL])
+            .await?;
+        Ok(events + runs)
     }
 
     async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
@@ -375,7 +646,7 @@ impl TriggerStore for Mongo3TriggerStore {
         let col = db.collection::<Document>(REPORT_COL);
         let document = doc! {
             "_id": &note.note_id,
-            "noted_at": bson_time(note.noted_at),
+            "noted_at": date(note.noted_at),
             "data": json,
         };
         col.insert_one(document, None).await.map_err(mongo_err)?;
@@ -403,18 +674,13 @@ impl TriggerStore for Mongo3TriggerStore {
         }
         let db = self.pool.db().await?;
         let col = db.collection::<Document>(REPORT_COL);
-        let options = mongodb::options::FindOptions::builder()
+        let before = doc! { "noted_at": { "$lte": date(noted_before) } };
+        let options = FindOptions::builder()
             .sort(doc! { "noted_at": 1, "_id": 1 })
             .skip(skip as u64)
             .limit(i64::try_from(limit).unwrap_or(i64::MAX))
             .build();
-        let mut cursor = col
-            .find(
-                doc! { "noted_at": { "$lte": bson_time(noted_before) } },
-                options,
-            )
-            .await
-            .map_err(mongo_err)?;
+        let mut cursor = col.find(before, options).await.map_err(mongo_err)?;
         let mut notes = Vec::new();
         use futures_util::StreamExt;
         while let Some(item) = StreamExt::next(&mut cursor).await {
@@ -471,30 +737,14 @@ impl TriggerStore for Mongo3TriggerStore {
         };
         let update = doc! { "$set": { "timestamp": time.to_rfc3339() } };
 
-        let result = col
-            .update_one(
-                filter,
-                update,
-                Some(
-                    mongodb::options::UpdateOptions::builder()
-                        .upsert(expected_last.is_none())
-                        .build(),
-                ),
-            )
-            .await;
-
-        match result {
+        let options = UpdateOptions::builder()
+            .upsert(expected_last.is_none())
+            .build();
+        match col.update_one(filter, update, options).await {
             Ok(r) => Ok(r.matched_count > 0 || r.upserted_id.is_some()),
-            Err(e) => {
-                // Duplicate key error (code 11000) means another runner raced us
-                // on the first execution — treat as "not claimed"
-                if matches!(*e.kind, ErrorKind::Write(WriteFailure::WriteError(ref we)) if we.code == 11000)
-                {
-                    Ok(false)
-                } else {
-                    Err(mongo_err(e))
-                }
-            }
+            // Another runner was faster on the first execution.
+            Err(e) if is_duplicate_key(&e) => Ok(false),
+            Err(e) => Err(mongo_err(e)),
         }
     }
 
@@ -504,15 +754,8 @@ impl TriggerStore for Mongo3TriggerStore {
         let doc = doc! { "_id": run_id.as_str().to_owned(), "claimed": true };
         match col.insert_one(doc, None).await {
             Ok(_) => Ok(true),
-            Err(e) => {
-                // Duplicate key error (code 11000) means already claimed
-                if matches!(*e.kind, ErrorKind::Write(WriteFailure::WriteError(ref we)) if we.code == 11000)
-                {
-                    Ok(false)
-                } else {
-                    Err(mongo_err(e))
-                }
-            }
+            Err(e) if is_duplicate_key(&e) => Ok(false),
+            Err(e) => Err(mongo_err(e)),
         }
     }
 
@@ -528,11 +771,13 @@ impl TriggerStore for Mongo3TriggerStore {
                 "$set": {
                     "data": json,
                     "event_code": &event.event_code,
-                    "timestamp": event.timestamp.to_rfc3339(),
+                    "at": date(event.timestamp),
+                    "matched": event.is_matched(),
+                    "triggered": event.is_triggered(),
                     "emitted_by_invocation_id": event.emitted_by_invocation_id.as_ref().map(ToString::to_string),
                 }
             },
-            Some(mongodb::options::UpdateOptions::builder().upsert(true).build()),
+            upsert(),
         )
         .await
         .map_err(mongo_err)?;
@@ -558,97 +803,44 @@ impl TriggerStore for Mongo3TriggerStore {
             .transpose()
     }
 
-    async fn get_events(&self, query: &EventQuery) -> RustvelloResult<Vec<EventRecord>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(EVENT_RECORD_COL);
-        let mut cursor = col.find(doc! {}, None).await.map_err(mongo_err)?;
-        let mut events = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(item) = StreamExt::next(&mut cursor).await {
-            let document = item.map_err(mongo_err)?;
-            let json = document
-                .get_str("data")
-                .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-            let event: EventRecord =
-                serde_json::from_str(json).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            if query
-                .event_code
-                .as_ref()
-                .is_some_and(|code| code != &event.event_code)
-                || query
-                    .emitted_by_invocation_id
-                    .as_ref()
-                    .is_some_and(|id| event.emitted_by_invocation_id.as_ref() != Some(id))
-                || query.start.is_some_and(|start| event.timestamp < start)
-                || query.end.is_some_and(|end| event.timestamp > end)
-            {
-                continue;
-            }
-            events.push(event);
-        }
-        events.sort_by_key(|left| std::cmp::Reverse(left.timestamp));
-        if let Some(limit) = query.limit {
-            events.truncate(limit);
-        }
-        Ok(events)
+    async fn list_events(
+        &self,
+        filter: &EventFilter,
+        after: Option<&EventCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<EventRecord, EventCursor>> {
+        let mut lines = events(filter, after);
+        lines.most = size.and_one();
+        let page = Page::of(lines.read(&self.pool).await?, size, |last| {
+            let id = last.get_str("_id").unwrap_or_default();
+            EventCursor::new(page::time(last, "at"), id.to_owned())
+        });
+        let items = page.items.iter().map(page::from_data);
+        Ok(Page {
+            items: items.collect::<RustvelloResult<_>>()?,
+            next: page.next,
+        })
     }
 
     async fn store_trigger_run(&self, run: &TriggerRunRecord) -> RustvelloResult<()> {
         let db = self.pool.db().await?;
         let col = db.collection::<mongodb::bson::Document>(TRIGGER_RUN_RECORD_COL);
-        let json = serde_json::to_string(run).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
         col.update_one(
             doc! { "_id": run.trigger_run_id.as_str() },
-            doc! {
-                "$set": {
-                    "data": json,
-                    "claimed_at": run.claimed_at.to_rfc3339(),
-                    "triggered_invocation_id": run.triggered_invocation_id.as_ref().map(ToString::to_string),
-                    "pending": run.is_pending(),
-                }
-            },
-            Some(mongodb::options::UpdateOptions::builder().upsert(true).build()),
+            doc! { "$set": trigger_run_fields(run)? },
+            upsert(),
         )
         .await
         .map_err(mongo_err)?;
         Ok(())
     }
 
-    async fn get_pending_trigger_runs(
+    async fn pending_trigger_runs(
         &self,
-        limit: usize,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(TRIGGER_RUN_RECORD_COL);
-        let options = mongodb::options::FindOptions::builder()
-            .sort(doc! { "claimed_at": 1 })
-            .limit(i64::try_from(limit).unwrap_or(i64::MAX))
-            .build();
-        let mut cursor = col
-            .find(doc! { "pending": true }, options)
-            .await
-            .map_err(mongo_err)?;
-        let mut runs = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(item) = StreamExt::next(&mut cursor).await {
-            let document = item.map_err(mongo_err)?;
-            let json = document
-                .get_str("data")
-                .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-            let run: TriggerRunRecord =
-                serde_json::from_str(json).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            runs.push(run);
-        }
-        Ok(runs)
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>> {
+        self.page_of_trigger_runs(pending_runs(after), size).await
     }
 
     async fn get_trigger_run(
@@ -673,52 +865,14 @@ impl TriggerStore for Mongo3TriggerStore {
             .transpose()
     }
 
-    async fn get_trigger_runs(
+    async fn list_trigger_runs(
         &self,
-        query: &TriggerRunQuery,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(TRIGGER_RUN_RECORD_COL);
-        let mut cursor = col.find(doc! {}, None).await.map_err(mongo_err)?;
-        let mut runs = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(item) = StreamExt::next(&mut cursor).await {
-            let document = item.map_err(mongo_err)?;
-            let json = document
-                .get_str("data")
-                .map_err(|e| RustvelloError::state_backend(e.to_string()))?;
-            let run: TriggerRunRecord =
-                serde_json::from_str(json).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            if query
-                .event_id
-                .as_ref()
-                .is_some_and(|event_id| !run.event_ids().contains(&event_id.as_str()))
-                || query
-                    .source_invocation_id
-                    .as_ref()
-                    .is_some_and(|invocation_id| {
-                        !run.source_invocation_ids().contains(&invocation_id)
-                    })
-                || query
-                    .triggered_invocation_id
-                    .as_ref()
-                    .is_some_and(|invocation_id| {
-                        run.triggered_invocation_id.as_ref() != Some(invocation_id)
-                    })
-                || query.start.is_some_and(|start| run.claimed_at < start)
-                || query.end.is_some_and(|end| run.claimed_at > end)
-            {
-                continue;
-            }
-            runs.push(run);
-        }
-        runs.sort_by_key(|left| std::cmp::Reverse(left.claimed_at));
-        if let Some(limit) = query.limit {
-            runs.truncate(limit);
-        }
-        Ok(runs)
+        filter: &TriggerRunFilter,
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>> {
+        self.page_of_trigger_runs(trigger_runs(filter, after), size)
+            .await
     }
 
     async fn purge(&self) -> RustvelloResult<()> {
@@ -737,25 +891,5 @@ impl TriggerStore for Mongo3TriggerStore {
             col.delete_many(doc! {}, None).await.map_err(mongo_err)?;
         }
         Ok(())
-    }
-
-    async fn get_all_conditions(&self) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>> {
-        let db = self.pool.db().await?;
-        let col = db.collection::<mongodb::bson::Document>(COND_COL);
-        let mut cursor = col.find(doc! {}, None).await.map_err(mongo_err)?;
-
-        let mut result = Vec::new();
-        use futures_util::StreamExt;
-        while let Some(doc_result) = StreamExt::next(&mut cursor).await {
-            let d = doc_result.map_err(mongo_err)?;
-            if let (Ok(id), Ok(data)) = (d.get_str("_id"), d.get_str("data")) {
-                let cond: TriggerCondition =
-                    serde_json::from_str(data).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                result.push((ConditionId::from(id.to_string()), cond));
-            }
-        }
-        Ok(result)
     }
 }

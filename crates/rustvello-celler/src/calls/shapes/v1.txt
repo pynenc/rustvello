@@ -1,0 +1,469 @@
+# What the bodies of messages look like: the calls of a store by name, and the types in
+# them. An older program sends and reads them like this. The test in ../shapes.rs compares
+# the program of today with these lines, and says what to do when they differ. It also
+# writes them: CELLER_WRITE_SHAPES=1 cargo test -p rustvello-celler --lib shapes
+#
+# `name?:` may be missing. `T?` may be nothing. `[T]` is a list, `[K to V]` a map and
+# `Name::Variant` one variant of an enum.
+call AddHistory: Write {entry: InvocationHistory} -> nothing
+call AddJoinMembers: Write {ended: [u8], join: Id, members: [InvocationId], no: u32} -> bool
+call AddRetry: Write {run: InvocationId} -> u32
+call AgeRate: Write {by: Duration, key: RateKey} -> nothing
+call BeginExecution: Write {fresh: TraceContextCarrier, incoming: TraceContextCarrier, retries: u32, run: InvocationId, runner: RunnerId} -> ExecutionAttemptIdentity
+call CancelJoinStep: Write {join: Id, step: InvocationId} -> bool
+call Change: Write {auto_purge: bool, change: PublicationChange, run: InvocationId, runner: RunnerId} -> InvocationStatusRecord?
+call Claim: Write {delivery?: i64?, run: InvocationId, runner: RunnerId} -> InvocationStatusRecord
+call ClaimAndBegin: Write {delivery: i64, fresh: TraceContextCarrier, incoming: TraceContextCarrier, retries: u32, run: InvocationId, runner: RunnerId, start: u32} -> (InvocationStatusRecord, ExecutionAttemptIdentity)
+call ClaimFiring: Write {id: str} -> bool
+call ClaimFirings: Write {consumed: [str], runs: [NewFiring]} -> [bool]
+call ClaimJoin: Write {join: Id, stale_after_seconds: u64} -> (bool, JoinRecord?)
+call ClaimRated: Write {delivery?: i64?, request: RateRequest, run: InvocationId, runner: RunnerId} -> RatedClaim
+call ClearIntent: Write {run: Id, token: i64} -> nothing
+call ClearReport: Write {id: str} -> nothing
+call ContextsAlone: Read {after?: Id?, older: i64} -> ([Id], Id?)
+call CountActive: Read {arguments?: SerializedArguments?, enough: u64, task: TaskId} -> u64
+call CountAttempts: Read {most: u64, runner: Id} -> Count
+call CountFlowRuns: Read {kind: TaskId, most: u64} -> Count
+call CountQueued: Read {queues: [str], task?: TaskId?} -> u64
+call CountRelated: Read {most: u64, of: RunsOf} -> Count
+call CountRuns: Read {filter: RunFilter, most: u64} -> Count
+call CountWorkers: Read {after?: (i64, Id)?, within: Duration} -> (u64, (i64, Id)?)
+call CreateJoin: Write {ended: [u8], join: JoinRecord, more: bool} -> Made
+call Deliver: Write {language?: TaskLanguage?, numbered: bool, queue: str, task?: TaskId?} -> Delivery?
+call DeliverNext: Write {language: TaskLanguage, queues: [str]} -> Delivery?
+call DeliverWaited: Write {language: TaskLanguage, queues: [str], runs: [InvocationId]} -> Delivery?
+call DropApp: Write {app: str} -> u64
+call DueForPurge: Read {limit: u64, older_than: DateTime<Utc>} -> [InvocationId]
+call EndJoinMember: Write {join: Id, member: InvocationId} -> JoinProgress?
+call Events: Read {after?: (i64, Id)?, code?: str?, emitter?: Id?, end?: i64?, limit: u64, matched?: bool?, start?: i64?, triggered?: bool?} -> Texts<(i64, Id)>
+call FindExisting: Read {after?: Id?, arguments?: SerializedArguments?, statuses: [InvocationStatus], task: TaskId} -> ((i64, Id)?, Id?)
+call FindPayload: Read {digest: str} -> (PayloadRef, str)?
+call FinishJoin: Write {failed?: InvocationId?, join: Id, state: JoinState} -> nothing
+call Firings: Read {after?: (i64, [u8; 16])?, end?: i64?, event?: str?, limit: u64, source?: Id?, start?: i64?, started?: Id?} -> Texts<(i64, [u8; 16])>
+call FlowTypes: Read {after?: TaskId?, size: PageSize} -> Page<TaskId, TaskId>
+call Forget: Write {run: InvocationId} -> nothing
+call ForgetConsumed: Write {before: i64} -> u64
+call ForgetEvents: Write {before: i64, limit: u64} -> u64
+call ForgetIdleRates: Write {idle: Duration, limit: u64} -> u64
+call ForgetWorkers: Write {older: i64, workers: [Id]} -> u64
+call GetAppInfos: Read {app?: str?} -> [(str, str)]
+call GetCall: Read {id: CallId} -> CallDTO
+call GetCalls: Read {ids: [CallId]} -> Batch<CallDTO>
+call GetCare: Read {} -> (i64, str?)
+call GetCarry: Read {run: Id} -> Payload?
+call GetCondition: Read {id: str} -> str?
+call GetError: Read {run: Id} -> TaskError?
+call GetErrors: Read {runs: [Id]} -> Batch<(InvocationId, TaskError)>
+call GetEvent: Read {id: str} -> str?
+call GetFiring: Read {id: str} -> str?
+call GetFlowData: Read {flow: Id, name: str} -> Payload?
+call GetHistory: Read {after?: HistoryCursor?, order: Order, run: Id, size: PageSize} -> Page<InvocationHistory, HistoryCursor>
+call GetJoin: Read {from: u32, join: Id} -> (JoinRecord, u32?)?
+call GetRate: Read {key: RateKey} -> RateLimitView?
+call GetResult: Read {run: Id} -> Payload?
+call GetRetries: Read {run: InvocationId} -> u32
+call GetRun: Read {id: Id} -> InvocationDTO
+call GetRunner: Read {runner: Id} -> StoredRunnerContext?
+call GetRunners: Read {runners: [str]} -> [StoredRunnerContext]
+call GetRuns: Read {ids: [Id]} -> [InvocationDTO]
+call GetStatus: Read {run: InvocationId} -> InvocationStatusRecord
+call GetTrigger: Read {id: str} -> str?
+call GiveBack: Write {delivery: i64, run: InvocationId} -> nothing
+call GiveBackPlace: Write {run: InvocationId} -> nothing
+call Heartbeat: Write {runners: [RunnerId], runs_service: bool} -> nothing
+call HoldPayloads: Write {digests: [str], holder: Id} -> nothing
+call IndexPlace: Write {arguments: SerializedArguments, run: InvocationId, task: TaskId} -> nothing
+call JoinLine: Write {request: RateRequest, run: InvocationId} -> [RateCall]
+call JoinsOf: Read {after?: (i64, Id)?, key: Id} -> [(i64, Id)]
+call KeepCare: Write {after: u64, json: str} -> bool
+call LastCron: Read {condition: str} -> i64?
+call LastHistory: Read {most: PageSize, runs: [Id]} -> Batch<(InvocationId, Vec<InvocationHistory>)>
+call Leave: Write {runners: [RunnerId]} -> nothing
+call LeaveLine: Write {run: InvocationId} -> [RateCall]
+call ListAttempts: Read {after?: HistoryCursor?, runner: Id, size: PageSize} -> Page<InvocationHistory, HistoryCursor>
+call ListConditions: Read {after?: str?, which: Which} -> [(str, str)]
+call ListFlowData: Read {after?: str?, flow: Id, size: PageSize} -> Page<String, String>
+call ListFlowRuns: Read {after?: WorkflowRunCursor?, kind: TaskId, size: PageSize} -> Page<WorkflowRun, WorkflowRunCursor>
+call ListHistory: Read {after?: HistoryCursor?, order: Order, range: TimeRange, size: PageSize} -> Page<InvocationHistory, HistoryCursor>
+call ListParked: Read {after?: SinceCursor?, key: str, size: PageSize, task: TaskId} -> Page<ParkedInvocation, SinceCursor>
+call ListRates: Read {query: RateLimitQuery} -> RateLimitPage
+call ListRelated: Read {after?: RunCursor?, of: RunsOf, size: PageSize} -> Page<InvocationDTO, RunCursor>
+call ListRunners: Read {after?: RunnerId?, filter: RunnerFilter, size: PageSize} -> Page<StoredRunnerContext, RunnerId>
+call ListRuns: Read {after?: RunCursor?, filter: RunFilter, size: PageSize} -> Page<RunRow, RunCursor>
+call ListSetAside: Read {} -> [SetAside]
+call ListStale: Read {after?: SinceCursor?, older: Duration, size: PageSize, status: InvocationStatus} -> Page<StaleRun, SinceCursor>
+call ListTurns: Read {after?: TurnCursor?, runner?: RunnerId?, size: PageSize} -> Page<AtomicServiceExecution, TurnCursor>
+call ListWorkers: Read {after?: RunnerId?, filter: ActiveRunnerFilter, size: PageSize} -> Page<ActiveRunnerInfo, RunnerId>
+call NamePayload: Write {file: str, meta: PayloadRef} -> bool
+call NotStarted: Write {history: bool, run: InvocationId, runner: RunnerId, start: u32} -> bool
+call NoteIntent: Write {intent: QueueIntent} -> nothing
+call NoteReport: Write {at: i64, id: str, json: str} -> nothing
+call NoteStory: Write {by?: Card?, quiet_until: i64, seen: i64, told: [Told]} -> nothing
+call OldestWaiting: Read {queue: str} -> Duration
+call OpenIntents: Read {after?: (i64, Id)?, before: i64, limit: u64} -> [QueueIntent]
+call OpenJoin: Write {join: Id, members: u64, state: JoinState} -> bool
+call OpenJoins: Read {limit: u64} -> [Id]
+call OpenReports: Read {after?: (i64, str)?, before: i64, limit: u64, skip: u64} -> ([str], u64, (i64, str)?)
+call Park: Write {parked: ParkedInvocation} -> nothing
+call ParkedAmong: Read {runs: [InvocationId]} -> [InvocationId]
+call ParkedKeys: Read {after?: (TaskId, str)?, size: PageSize, task?: TaskId?} -> Page<(TaskId, String), (TaskId, String)>
+call PayloadStats: Read {} -> (u64, u64)
+call PendingFirings: Read {after?: (i64, [u8; 16])?, limit: u64} -> Texts<(i64, [u8; 16])>
+call PurgeControl: Write {} -> bool
+call PurgePayloads: Write {} -> bool
+call PurgeQueue: Write {after?: (u64, u64)?, task?: TaskId?} -> (u64, u64)?
+call PurgeRun: Write {run: Id} -> bool
+call PurgeState: Write {} -> bool
+call PurgeTriggers: Write {} -> bool
+call RaiseParked: Write {key: str, limit: u32, most: u64, task: TaskId} -> u64
+call RateLines: Read {after?: RateKey?, limit: u64} -> [RateKey]
+call RateWaits: Read {runs: [InvocationId]} -> [RateWait]
+call RatedTasks: Read {limit: u64} -> [(TaskId, u64)]
+call ReadSamples: Read {after?: (i64, u64)?, from: i64, to: i64, width: i64} -> ([(u64, i64, KeeperSample)], (i64, u64)?)
+call ReadStory: Read {from: i64, max_events: u64, max_samples: u64, to: i64} -> Page?
+call ReadyJoins: Read {from?: (i64, Id, u32)?, limit: u64} -> ([Id], (i64, Id, u32)?)
+call RecordService: Write {end: DateTime<Utc>, runner: RunnerId, start: DateTime<Utc>} -> nothing
+call RecordValid: Write {condition: str, context: str, id: str} -> nothing
+call RegisterRun: Submit {call: CallId, run: InvocationId, runner?: RunnerId?, task: TaskId} -> InvocationStatusRecord
+call Release: Write {hash: str} -> bool
+call ReleasePayloads: Write {holder: Id} -> bool
+call ReleaseStale: Write {after?: (i64, Id)?, held_for: Duration, limit: u64} -> ([TaskId], (i64, Id)?)
+call ReleaseWaiters: Write {run: InvocationId} -> bool
+call RemoveEndedJoins: Write {member: Id} -> (u64, bool)
+call RemoveRun: Write {run: InvocationId} -> bool
+call RemoveRunner: Write {runner: Id} -> nothing
+call RemoveTriggers: Write {task: TaskId} -> u32
+call RepairLine: Write {key: RateKey, policy?: RatePolicy?} -> [RateCall]
+call Route: Write {delay?: Duration?, priority: f64, queue: str, run: InvocationId, task?: TaskId?} -> nothing
+call RouteMany: Write {runs: [InvocationId]} -> nothing
+call RunnerIsNamed: Read {runner: Id} -> bool
+call Satisfied: Read {after?: str?, size: PageSize} -> Page<String, String>
+call SaveAppInfo: Write {app: str, json: str} -> nothing
+call SaveCondition: Write {code?: str?, cron: bool, id: str, json: str, tasks: [TaskId]} -> nothing
+call SaveCron: Write {at: i64, condition: str, expected?: i64?} -> bool
+call SaveError: Write {error: TaskError, owner?: RunnerId?, run: Id} -> nothing
+call SaveEvent: Write {at: i64, code: str, emitter?: Id?, id: str, matched: bool, record: str, triggered: bool} -> nothing
+call SaveFiring: Write {run: NewFiring} -> nothing
+call SaveFlow: Write {flow: WorkflowIdentity} -> nothing
+call SaveResult: Write {owner?: RunnerId?, result: Payload, run: Id} -> nothing
+call SaveRun: Submit {call: CallDTO, run: InvocationDTO} -> nothing
+call SaveRunner: Write {runner: StoredRunnerContext} -> nothing
+call SaveTrigger: Write {conditions: [str], id: str, json: str, task: TaskId} -> nothing
+call SchedulePurge: Write {run: InvocationId} -> nothing
+call SendSignal: Write {name: str, run: InvocationId, value: Payload} -> SignalOutcome
+call SetCarry: Write {carry?: Payload?, run: Id} -> nothing
+call SetFlowData: Write {flow: Id, guard?: (str, Payload)?, name: str, value: Payload} -> bool
+call SetStatus: Write {not_started: bool, run: InvocationId, runner?: RunnerId?, status: InvocationStatus} -> InvocationStatusRecord
+call Settle: Write {delivery: i64, run: InvocationId} -> nothing
+call SignsOfLife: Read {runners: [RunnerId]} -> [ActiveRunnerInfo]
+call SilentWorkers: Read {after?: (i64, Id)?, older: i64} -> ([Id], (i64, Id)?)
+call Start: Write {history: bool, run: InvocationId, runner: RunnerId, start: u32} -> InvocationStatusRecord
+call StateSizes: Read {} -> Sizes
+call StatusCounts: Read {most: u64, task?: TaskId?} -> [(InvocationStatus, Count)]
+call StatusesOf: Read {runs: [InvocationId]} -> [(InvocationId, InvocationStatus)]
+call StopWaiting: Write {waiter: InvocationId} -> bool
+call StoreStats: Read {} -> StoreStatsAnswer
+call Submit: Submit {runs: [(u128, SubmissionPublication)]} -> [bool]
+call SweepPayloads: Write {before: i64} -> u64
+call TakeIntent: Write {new: QueueIntent, token: i64} -> bool
+call TakePlace: Write {arguments: SerializedArguments, limit: u32, run: InvocationId, task: TaskId} -> bool
+call TakeStart: Write {request: RateRequest, run: InvocationId} -> RateAnswer
+call TakeTurn: Write {hold: i64, runner: Id, service: str} -> bool
+call TriggersOf: Read {after?: str?, condition: str} -> [(str, str)]
+call Unpark: Write {run: InvocationId} -> bool
+call UseConditions: Write {ids: [str]} -> nothing
+call ValidConditions: Read {after?: str?, condition: str, size: PageSize} -> Page<(String, String), String>
+call WaitFor: Write {runs: [InvocationId], waiter: InvocationId} -> nothing
+call WaitedFor: Read {after?: InvocationId?, limit: u64, retries: bool} -> ([InvocationId], InvocationId?)
+call Waiters: Read {after?: InvocationId?, run: InvocationId, size: PageSize} -> Page<InvocationId, InvocationId>
+call WakeNext: Write {key: str, task: TaskId} -> ParkedInvocation?
+call WakeParked: Write {after?: str?, runner: RunnerId, task: TaskId} -> ([InvocationId], str?)
+type ActiveRunnerFilter: {can_run_atomic_service?: bool?, seen_within: Duration}
+type ActiveRunnerInfo: {can_run_atomic_service: bool, creation_time: DateTime<Utc>, last_heartbeat: DateTime<Utc>, last_service_end?: DateTime<Utc>?, last_service_start?: DateTime<Utc>?, runner_id: RunnerId}
+type AdminAsk::AcceptLoss: {note: str}
+type AdminAsk::Finalize: {note: str}
+type AdminAsk::HandOver: {note: str, to: str}
+type AdminAsk::TakeOver: {note: str}
+type AppStats: {name: str, payload_bytes: u64, payloads: u64, rows: u64, tables: [(str, u64)]}
+type AtomicServiceExecution: {end: DateTime<Utc>, runner_id: str, start: DateTime<Utc>}
+type Batch<(InvocationId, TaskError)>: {asked: u64, found: [(InvocationId, TaskError)]}
+type Batch<(InvocationId, Vec<InvocationHistory>)>: {asked: u64, found: [(InvocationId, [InvocationHistory])]}
+type Batch<CallDTO>: {asked: u64, found: [CallDTO]}
+type CallDTO: {call_id: CallId, serialized_arguments: SerializedArguments, task_id: TaskId}
+type CallId: {args_id: str, task_id: TaskId}
+type CanaryStatus: {age_ms?: u64, took_micros?: u64?}
+type Card: {folder: str, host: str, life: i64, name: str, pid: u32}
+type Codec::none: only its name
+type Codec::zstd: only its name
+type CompositeCondition: {children: [TriggerCondition], logic: CompositeLogic}
+type CompositeLogic::And: only its name
+type CompositeLogic::Or: only its name
+type ConditionContext::Cron: (CronContext)
+type ConditionContext::Event: (EventContext)
+type ConditionContext::Exception: (ExceptionContext)
+type ConditionContext::Result: (ResultContext)
+type ConditionContext::Status: (StatusContext)
+type ConditionId: str
+type Count::AtLeast: (u64)
+type Count::Exact: (u64)
+type CronCondition: {cron_expression: str, min_interval_seconds: u64}
+type CronContext: {last_execution?: DateTime<Utc>?, timestamp: DateTime<Utc>}
+type DateTime<Utc>: str
+type DeliveredRun: {call: CallDTO, invocation: InvocationDTO, retries: u32}
+type Delivery: {entry?: i64?, invocation_id: InvocationId, run?: DeliveredRun?}
+type Duration: {nanos: u32, secs: u64}
+type End: {hash: [u8; 16], position: u64}
+type EventCondition: {event_code: str, payload_filter?: [str to Value]?}
+type EventContext: {event_code: str, event_id: str, payload: Value}
+type EventRecord: {emitted_by_invocation_id?: InvocationId?, emitted_by_runner_id?: RunnerId?, emitted_by_task_id?: TaskId?, event_code: str, event_id: str, matched_condition_ids: [ConditionId], payload: Value, timestamp: DateTime<Utc>, triggered_invocation_ids: [InvocationId], valid_condition_ids: [str]}
+type ExceptionCondition: {argument_filter?: [str to Value]?, exception_types: [str], task_id: TaskId}
+type ExceptionContext: {arguments?: [str to Payload], error_message: str, error_type: str, invocation_id: InvocationId, task_id: TaskId}
+type ExecutionAttemptIdentity: {attempt: u32, execution_trace_context: TraceContextCarrier, previous_attempt_trace_context?: TraceContextCarrier}
+type ExecutorKind::python: only its name
+type ExecutorKind::rayon: only its name
+type ExecutorKind::tokio: only its name
+type ExecutorKind::tokio_blocking: only its name
+type FileInfo: {hash: [u8; 16], kind: WireKind, name: str, note: [u8], proven: bool, size: u64}
+type FlowStatus: {callers_waiting?: u64, calls?: [(str, u64)], dropped?: u64, long_steps?: [LongSteps], stages?: [StageStatus], workers_waiting?: [QueueWaiting]}
+type FolderInfo: {accepted: u64, before: End, files: [FileInfo], format: u32, store?: [u8; 16]?}
+type Footing::catching_up: only its name
+type Footing::disk: only its name
+type Footing::memory: only its name
+type Footing::nothing: only its name
+type HistoryCursor: {at: DateTime<Utc>, entry: str}
+type Id::Text: (str)
+type Id::Uuid: ([u8; 16])
+type InvocationDTO: {call_id: CallId, created_at: DateTime<Utc>, invocation_id: InvocationId, parent_invocation_id?: InvocationId?, status: InvocationStatus, task_id: TaskId, trace_context?: TraceContextCarrier, updated_at: DateTime<Utc>, workflow?: WorkflowIdentity?}
+type InvocationHistory: {history_timestamp?: DateTime<Utc>?, invocation_id: InvocationId, message?: str?, registered_by_inv_id?: InvocationId?, runner_id?: RunnerId?, status_record: InvocationStatusRecord}
+type InvocationId: str
+type InvocationStatus::Cancelled: only its name
+type InvocationStatus::ConcurrencyControlled: only its name
+type InvocationStatus::ConcurrencyControlledFinal: only its name
+type InvocationStatus::Failed: only its name
+type InvocationStatus::Killed: only its name
+type InvocationStatus::Paused: only its name
+type InvocationStatus::Pending: only its name
+type InvocationStatus::PendingRecovery: only its name
+type InvocationStatus::Registered: only its name
+type InvocationStatus::Rerouted: only its name
+type InvocationStatus::Retry: only its name
+type InvocationStatus::Running: only its name
+type InvocationStatus::RunningRecovery: only its name
+type InvocationStatus::Success: only its name
+type InvocationStatusRecord: {runner_id?: RunnerId?, status: InvocationStatus, timestamp: DateTime<Utc>}
+type JoinFailurePolicy::call: only its name
+type JoinFailurePolicy::fail: only its name
+type JoinId: str
+type JoinProgress: {all_finished: bool, open: bool}
+type JoinRecord: {callback: JoinStep, cancelled_steps?: [InvocationId], claimed_at?: DateTime<Utc>?, created_at: DateTime<Utc>, failed_member?: InvocationId?, finished?: [InvocationId], join_id: JoinId, members: [InvocationId], on_member_failure?: JoinFailurePolicy, remaining_steps?: [JoinStep], state: JoinState}
+type JoinState::claimed: only its name
+type JoinState::completed: only its name
+type JoinState::failed: only its name
+type JoinState::waiting: only its name
+type JoinStep: {arg_name: str, kwargs?: [str to Payload], priority: f64, queue: str, single_result?: bool, task_id: TaskId, workflow_root?: bool}
+type KeeperRole::away: only its name
+type KeeperRole::copy: only its name
+type KeeperRole::starting: only its name
+type KeeperRole::stopped: only its name
+type KeeperRole::writer: only its name
+type KeeperSample: {at?: DateTime<Utc>, behind?: u64, calls?: u64, disk_bytes?: u64, disk_free?: u64?, flush_micros?: u64?, flushes?: u64, lines?: [StateLine], machine_free_permille?: u16?, memory_budget?: u64, memory_bytes?: u64, refuge_bytes?: u64, waiting_calls?: u64, worst_flush_micros?: u64?}
+type KeeperSpan: {epoch: u64, footing: Footing, from: DateTime<Utc>, role: StoryRole, to?: DateTime<Utc>?}
+type KeeperStatus: {address?: str, age_ms?: u64?, behind?: u64, canary?: CanaryStatus?, clients?: u64, epoch?: u64, flow?: FlowStatus, id?: str, lines?: [Line], places?: [PlaceStatus], referee?: str, role?: KeeperRole, silent_ms?: u64, store?: StoreStatus, store_id?: str, version?: str, writer?: str?}
+type KeeperTrack: {folder: str, host: str, lines?: [StateLine], name: str, pid?: u32?, samples: [KeeperSample], spans: [KeeperSpan]}
+type Line::cannot_serve: {state: str, why: str}
+type Line::clock_off: {state: str, why: str}
+type Line::damage: {state: str, what: str}
+type Line::hash_difference: {state: str, what: str}
+type Line::in_memory: {bytes: number, state: str, why: str}
+type Line::lost_memory: {state: str, what: str}
+type Line::not_answering: {seconds: number, state: str}
+type Line::not_reached: {state: str, why: str}
+type Line::nothing_gets_through: {seconds: number, state: str, why: str}
+type Line::ok: {state: str}
+type Line::one_copy: {state: str}
+type Line::own_work_fails: {state: str, why: str, work: str}
+type Line::referee_away: {state: str}
+type Line::seat_lost: {state: str, what: str}
+type Line::set_aside: {calls: number, state: str}
+type Line::slow_copy: {address: str, listed: bool, others_ms: number, state: str, takes_ms: number}
+type Line::slowed: {state: str, submits_per_second: number}
+type Line::starting: {state: str}
+type Line::stopped: {state: str, why: str}
+type Line::store_full_disk: {state: str}
+type Line::store_full_memory: {state: str}
+type Line::waiting_for: {places: [str], state: str}
+type LongSteps: {micros?: u64, step?: str, times?: u64}
+type Made::Before: only its name
+type Made::Now: only its name
+type Made::Part: only its name
+type NewFiring: {at: i64, events: [Id], id: str, pending: bool, record: str, sources: [Id], started?: Id?}
+type NotedReport: {condition_ids: [ConditionId], context: ConditionContext}
+type Order::NewestFirst: only its name
+type Order::OldestFirst: only its name
+type Page: {at: DateTime<Utc>, cut: bool, events: [StoryEvent], keepers: [Track], rest?: ReadSamples?, samples: [(u64, i64, KeeperSample)]}
+type Page<(String, String), String>: {items: [(str, str)], next?: str?}
+type Page<(TaskId, String), (TaskId, String)>: {items: [(TaskId, str)], next?: (TaskId, str)?}
+type Page<ActiveRunnerInfo, RunnerId>: {items: [ActiveRunnerInfo], next?: RunnerId?}
+type Page<AtomicServiceExecution, TurnCursor>: {items: [AtomicServiceExecution], next?: TurnCursor?}
+type Page<InvocationDTO, RunCursor>: {items: [InvocationDTO], next?: RunCursor?}
+type Page<InvocationHistory, HistoryCursor>: {items: [InvocationHistory], next?: HistoryCursor?}
+type Page<InvocationId, InvocationId>: {items: [InvocationId], next?: InvocationId?}
+type Page<ParkedInvocation, SinceCursor>: {items: [ParkedInvocation], next?: SinceCursor?}
+type Page<RunRow, RunCursor>: {items: [RunRow], next?: RunCursor?}
+type Page<StaleRun, SinceCursor>: {items: [StaleRun], next?: SinceCursor?}
+type Page<StoredRunnerContext, RunnerId>: {items: [StoredRunnerContext], next?: RunnerId?}
+type Page<String, String>: {items: [str], next?: str?}
+type Page<TaskId, TaskId>: {items: [TaskId], next?: TaskId?}
+type Page<WorkflowRun, WorkflowRunCursor>: {items: [WorkflowRun], next?: WorkflowRunCursor?}
+type PageSize: u64
+type ParkedInvocation: {cc_args: SerializedArguments, cc_key: str, invocation_id: InvocationId, limit: u32, parked_at: DateTime<Utc>, priority: f64, queue: str, task_id: TaskId}
+type Payload::inline: str
+type Payload::stored: {codec: str, digest: str, size: number, stored_size: number}
+type PayloadRef: {codec: Codec, digest: str, size: u64, stored_size: u64}
+type PlaceStatus: {address?: str, behind?: u64?, id?: str, kind?: str, position?: u64?}
+type PublicationChange::DelayedRetry: {delay: Duration, error?: TaskError?, route: PublicationRoute}
+type PublicationChange::Failure: (TaskError)
+type PublicationChange::GiveUp: {error: TaskError, stale_after_seconds: u64, status: InvocationStatus}
+type PublicationChange::Park: (ParkedInvocation)
+type PublicationChange::Recover: {route: PublicationRoute, stale_after_seconds: u64, status: InvocationStatus}
+type PublicationChange::Reroute: (PublicationRoute)
+type PublicationChange::Retry: {error?: TaskError?, route: PublicationRoute}
+type PublicationChange::Status: (InvocationStatus)
+type PublicationChange::Success: (Payload)
+type PublicationChange::Suspend: (SuspendPublication)
+type PublicationRoute: {priority: f64, queue: str}
+type QueueIntent: {due?: DateTime<Utc>?, invocation_id: InvocationId, noted_at: DateTime<Utc>, priority: f64, queue: str, task_id: TaskId, token: i64}
+type QueueWaiting: {app: str, language: TaskLanguage, queue: str, workers: u64}
+type RateAnswer::Start: {calls: [RateCall], waited?: Duration?}
+type RateAnswer::Wait: {calls: [RateCall]}
+type RateCall: {delay: Duration, invocation_id: InvocationId, route: PublicationRoute, task_id: TaskId}
+type RateKey: {key: str, task_id: TaskId}
+type RateLimit: str
+type RateLimitPage: {has_more: bool, rate_limits: [RateLimitView]}
+type RateLimitQuery: {limit: u64, offset: u64, task_id?: TaskId?}
+type RateLimitView: {burst: u32, label: str, last_start?: DateTime<Utc>?, limit: str, next_start?: DateTime<Utc>?, partition_key: str, quota: u32, remaining: u32, reset: DateTime<Utc>, starts: [RateWindow], task_id: str, used: u64, waiting: u64, window: u32}
+type RatePolicy: {burst: u32, limit: RateLimit}
+type RateRequest: {key: RateKey, label: str, policy: RatePolicy, route: PublicationRoute}
+type RateWait: {due?: DateTime<Utc>?, invocation_id: InvocationId, key: RateKey, label: str, policy: RatePolicy, since: DateTime<Utc>}
+type RateWindow: {start: DateTime<Utc>, starts: u64}
+type RatedClaim::Started: {record: InvocationStatusRecord, waited?: Duration?}
+type RatedClaim::Waiting: {due?: DateTime<Utc>?}
+type ReadSamples: {after?: (i64, u64)?, from: i64, to: i64, width: i64}
+type ReportNote: {invocation_id: InvocationId, note_id: str, noted_at: DateTime<Utc>, reports: [NotedReport], runner_id: RunnerId, status: InvocationStatus}
+type ResultCondition: {argument_filter?: [str to Value]?, result_filter?: Value?, task_id: TaskId}
+type ResultContext: {arguments?: [str to Payload], invocation_id: InvocationId, result: Payload, task_id: TaskId}
+type Risk::high: only its name
+type Risk::none: only its name
+type Risk::watch: only its name
+type RunCursor: {id: InvocationId, submitted: DateTime<Utc>}
+type RunFilter: {call?: CallId?, statuses: [InvocationStatus], task?: TaskId?}
+type RunRow: {call_id: CallId, invocation_id: InvocationId, runner_id?: RunnerId?, since: DateTime<Utc>, status: InvocationStatus, submitted: DateTime<Utc>, task_id: TaskId}
+type RunnerFilter: {id_prefix?: str?, parent?: str?}
+type RunnerId: str
+type RunsOf::Parent: (InvocationId)
+type RunsOf::Workflow: (InvocationId)
+type SerializedArguments: [str to Payload]
+type SetAside: {app?: str?, at: i64, call: str, hash: str, reason: str, stopped: bool}
+type SignalOutcome::Accepted: only its name
+type SignalOutcome::AlreadySent: only its name
+type SignalOutcome::Finished: only its name
+type SinceCursor: {id: InvocationId, since: DateTime<Utc>}
+type Sizes: {calls: u64, cold_bytes: u64, cold_files: u64, cold_runs: u64, errors: u64, first?: i64?, history: u64, joins: u64, last?: i64?, open_joins: u64, results: u64, runners: u64, runs: u64, workflows: u64}
+type SnapshotStatus: {begin?: u64, end?: u64, made?: i64, proven?: bool}
+type StageStatus: {calls?: [u64], micros?: u64, stage?: str}
+type StaleRun: {invocation_id: InvocationId, since: DateTime<Utc>}
+type StateLine: {risk: Risk, text: str, what_to_do: str}
+type StatusCondition: {argument_filter?: [str to Value]?, statuses: [InvocationStatus], task_id: TaskId}
+type StatusContext: {arguments?: [str to Payload], invocation_id: InvocationId, status: InvocationStatus, task_id: TaskId}
+type StoreStatsAnswer: {apps: [AppStats], format: u32, payload_bytes: u64, payloads: u64, rows: u64, set_aside: u64}
+type StoreStatus: {accepted?: u64, answers_waiting?: u64, calls_answered?: u64, calls_waiting?: u64, disk_budget?: u64, disk_bytes?: u64, disk_free?: u64, flush_micros?: u64, flushes?: u64, lines?: [Line], log_since_snapshot?: u64, machine_free_permille?: u16?, memory_budget?: u64, memory_bytes?: u64, payload_bytes?: u64, position?: u64, recounted?: i64?, refuge_budget?: u64, restore_from?: i64?, rows?: [(str, u64)], scrubbed?: i64?, snapshot?: SnapshotStatus?, snapshot_log_bytes?: u64, state?: str, store_time?: i64, submits?: u64, trouble?: str?, wall_time?: i64}
+type StoredRunnerContext: {executor_kind?: ExecutorKind, hostname: str, parent_runner_cls?: str?, parent_runner_id?: str?, pid: u32, runner_cls: str, runner_id: str, runner_language?: TaskLanguage, started_at: DateTime<Utc>, thread_id: u64}
+type StoryEvent: {at: DateTime<Utc>, facts: [(str, str)], keeper?: str?, kind: StoryKind, risk: Risk, text: str}
+type StoryKind::care: only its name
+type StoryKind::copies_back: only its name
+type StoryKind::damage: only its name
+type StoryKind::disk_back: only its name
+type StoryKind::keeper_listed: only its name
+type StoryKind::keeper_started: only its name
+type StoryKind::keeper_stopped: only its name
+type StoryKind::keeper_unlisted: only its name
+type StoryKind::memory_lost: only its name
+type StoryKind::on_memory: only its name
+type StoryKind::one_copy: only its name
+type StoryKind::other: only its name
+type StoryKind::reconciled: only its name
+type StoryKind::referee_away: only its name
+type StoryKind::referee_back: only its name
+type StoryKind::snapshot_made: only its name
+type StoryKind::store_full: only its name
+type StoryKind::submits_normal: only its name
+type StoryKind::submits_slowed: only its name
+type StoryKind::writer_changed: only its name
+type StoryRole::away: only its name
+type StoryRole::copy: only its name
+type StoryRole::standby: only its name
+type StoryRole::starting: only its name
+type StoryRole::stopped: only its name
+type StoryRole::writer: only its name
+type SubmissionPublication: {call: CallDTO, cc_arguments?: SerializedArguments?, invocation: InvocationDTO, rate?: RateRequest?, route: PublicationRoute, runner_context?: StoredRunnerContext?, runner_id: RunnerId, workflow_root: bool}
+type SuspendPublication: {delay: Duration, route: PublicationRoute, signal_key?: str?, waiting: Payload}
+type TaskError: {error_type: str, message: str, traceback?: str?}
+type TaskId: {language?: TaskLanguage?, module: str, name: str}
+type TaskLanguage::Python: only its name
+type TaskLanguage::Rust: only its name
+type TaskLanguage::python: only its name
+type TaskLanguage::rust: only its name
+type TaskLanguage::unknown: only its name
+type Texts<(i64, Id)>: {next?: (i64, Id)?, texts: [str]}
+type Texts<(i64, [u8; 16])>: {next?: (i64, [u8; 16])?, texts: [str]}
+type TimeRange: {end: DateTime<Utc>, start: DateTime<Utc>}
+type Told::Event: {event: StoryEvent, no: u32}
+type Told::Sample: (KeeperSample)
+type Told::Span: {epoch: u64, footing: Footing, from: i64, role: StoryRole}
+type TraceContextCarrier: {traceparent?: str?, tracestate?: str?}
+type Track: {no: u64, quiet_until: i64, seen: i64, since: i64, track: KeeperTrack}
+type TriggerCondition::Composite: (CompositeCondition)
+type TriggerCondition::Cron: (CronCondition)
+type TriggerCondition::Event: (EventCondition)
+type TriggerCondition::Exception: (ExceptionCondition)
+type TriggerCondition::Result: (ResultCondition)
+type TriggerCondition::Status: (StatusCondition)
+type TriggerDefinitionDTO: {argument_template?: Value?, condition_ids: [ConditionId], logic: TriggerLogic, skip_if_running?: bool, task_id: TaskId, trigger_id: TriggerDefinitionId}
+type TriggerDefinitionId: str
+type TriggerLogic::And: only its name
+type TriggerLogic::Or: only its name
+type TriggerRunId: str
+type TriggerRunParticipant: {condition_id: ConditionId, context_summary: str, context_type: str, event_id?: str?, source_invocation_id?: InvocationId?, valid_condition_id: str}
+type TriggerRunRecord: {arguments: Value, atomic_service_run_id?: str?, atomic_service_runner_id?: RunnerId?, claimed_at: DateTime<Utc>, executed_at?: DateTime<Utc>?, logic: TriggerLogic, participants: [TriggerRunParticipant], planned_invocation_id?: InvocationId?, skipped_reason?: str?, task_id: TaskId, trigger_id: TriggerDefinitionId, trigger_run_id: TriggerRunId, triggered_invocation_id?: InvocationId?}
+type TurnCursor: {runner: RunnerId, started: DateTime<Utc>}
+type Value: anything
+type Wants: {app: str, language?: TaskLanguage?, queues: [str], runs: [InvocationId]}
+type Which::All: only its name
+type Which::Cron: only its name
+type Which::Event: (str)
+type Which::Task: (TaskId)
+type WireError::ConcurrencyRetry: {reason: str, task_id: TaskId}
+type WireError::Configuration: {message: str}
+type WireError::Infrastructure: {kind: str, message: str}
+type WireError::Internal: {message: str}
+type WireError::InvalidStatusTransition: {allowed_statuses: [InvocationStatus], from_status: InvocationStatus, invocation_id: InvocationId, to_status: InvocationStatus}
+type WireError::InvocationCancelled: {invocation_id: InvocationId}
+type WireError::InvocationNotFound: {invocation_id: InvocationId}
+type WireError::NotSupported: {backend: str, method: str}
+type WireError::OwnershipViolation: {attempted_owner: str, current_owner: str, from_status: InvocationStatus, invocation_id: InvocationId, reason: str, to_status: InvocationStatus}
+type WireError::PartialSubmission: {source: WireError, submitted: u64, total: u64}
+type WireError::PayloadTooLarge: {limit: u64, size: u64, what: str}
+type WireError::Serialization: {message: str}
+type WireError::StatusRaceCondition: {actual_status: InvocationStatus, expected_status: InvocationStatus, invocation_id: InvocationId, previous_status: InvocationStatus}
+type WireError::TaskNotFound: {task_id: TaskId}
+type WireError::TaskNotRegistered: {task_id: TaskId}
+type WireError::WorkflowAttemptReplaced: {workflow_id: InvocationId}
+type WireError::WorkflowMembershipRequired: {invocation_id: InvocationId}
+type WireError::WorkflowRootRequired: {invocation_id: InvocationId, workflow_id: InvocationId}
+type WireError::WorkflowStepMismatch: {asked: str, position: u64, saved: str, workflow_id: InvocationId}
+type WireKind::Cold: only its name
+type WireKind::Payload: only its name
+type WireKind::Snapshot: only its name
+type WorkflowIdentity: {depth: u32, parent_id?: InvocationId?, workflow_id: InvocationId, workflow_type: TaskId}
+type WorkflowRun: {started: DateTime<Utc>, workflow: WorkflowIdentity}
+type WorkflowRunCursor: {id: InvocationId, started: DateTime<Utc>}

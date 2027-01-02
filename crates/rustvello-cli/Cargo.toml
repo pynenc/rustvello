@@ -18,15 +18,25 @@ name = "rustvello"
 path = "src/main.rs"
 doc = false
 
+[features]
+default = ["celler-kubernetes", "celler-bucket"]
+# What the keepers of a Celler store can agree through, besides a file.
+celler-kubernetes = ["rustvello-celler/kubernetes"]
+celler-bucket = ["rustvello-celler/bucket"]
+
 [dependencies]
 rustvello = { workspace = true, features = ["full"] }
+rustvello-celler = { workspace = true }
 rustvello-core = { workspace = true }
+rustvello-otel = { workspace = true }
 rustvello-proto = { workspace = true }
 rustvello-sqlite = { workspace = true }
 
 clap = { version = "4.6.7", features = ["derive"] }
+rusqlite = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+toml = { workspace = true }
 uuid = { workspace = true }
 
 [lints]

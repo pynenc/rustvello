@@ -7,7 +7,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Duration, Utc};
-use futures_util::{stream, StreamExt};
 use rustvello_core::state_backend::StoredRunnerContext;
 use rustvello_proto::status::{InvocationStatus, ALL_STATUSES};
 
@@ -21,6 +20,7 @@ use crate::runs::words;
 use crate::svg::data::TimelineData;
 use crate::svg::runner_info::RunnerInfo;
 use crate::svg::{render_elements, render_lanes, TimelineConfig, TimelineDataBuilder};
+use crate::util::workers;
 use crate::AppInstance;
 
 /// Most workers whose names are read for the rows.
@@ -394,32 +394,17 @@ async fn load_contexts(
     runs: &[&KnownRun],
 ) -> HashMap<String, StoredRunnerContext> {
     let mut contexts = HashMap::new();
-    let mut seen = HashSet::new();
-    let mut unread = Vec::new();
+    let mut unread = HashSet::new();
     for entry in runs.iter().flat_map(|run| &run.history) {
         let ids = [&entry.runner_id, &entry.status_record.runner_id];
         for id in ids.into_iter().flatten() {
-            if !seen.insert(id.as_str()) {
-                continue;
-            }
             if let Some(context) = known.runner(id.as_str()) {
                 contexts.insert(id.to_string(), context.clone());
             } else if unread.len() < MAX_ROWS {
-                unread.push(id.to_string());
+                unread.insert(id.to_string());
             }
         }
     }
-    let read: Vec<_> = stream::iter(unread.into_iter().map(|id| async move {
-        let context = app.state_backend.get_runner_context(&id).await;
-        (id, context)
-    }))
-    .buffer_unordered(16)
-    .collect()
-    .await;
-    for (id, context) in read {
-        if let Ok(Some(context)) = context {
-            contexts.insert(id, context);
-        }
-    }
+    contexts.extend(workers::load_contexts(app, unread).await);
     contexts
 }

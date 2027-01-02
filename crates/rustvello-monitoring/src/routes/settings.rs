@@ -10,9 +10,9 @@ use rustvello_proto::config::{
 };
 
 use crate::health::{health_report, HealthReport};
+use crate::routes::runners::minutes;
 use crate::runs::overview::length;
 use crate::state::AppState;
-use crate::util::formatting::cron_to_human;
 use crate::util::view_helpers::{get_active_app, AppResult, HtmlTemplate};
 use crate::AppInstance;
 
@@ -130,14 +130,6 @@ fn seconds(value: f64, zero: &str) -> String {
     }
 }
 
-fn cron(expression: &str) -> String {
-    if expression.trim().is_empty() {
-        "off".to_owned()
-    } else {
-        cron_to_human(expression)
-    }
-}
-
 fn list(values: &[String], none: &str) -> String {
     if values.is_empty() {
         none.to_owned()
@@ -151,7 +143,7 @@ fn list(values: &[String], none: &str) -> String {
 fn sides(groups: Vec<Group>) -> [Vec<Group>; 2] {
     let (left, right) = groups
         .into_iter()
-        .partition(|group| ["Workers", "Logs"].contains(&group.title));
+        .partition(|group| ["Workers", "Runs"].contains(&group.title));
     [left, right]
 }
 
@@ -178,16 +170,6 @@ fn groups(config: &AppConfig) -> Vec<Group> {
                     "Runs in the calling process, without a worker",
                     "dev_mode_force_sync",
                     on_off(config.dev_mode_force_sync),
-                ),
-                set(
-                    "Blocking control, for runs that wait for others",
-                    "blocking_control",
-                    on_off(config.blocking_control),
-                ),
-                set(
-                    "Status kept in memory for",
-                    "cached_status_time_seconds",
-                    seconds(config.cached_status_time_seconds, "always read again"),
                 ),
             ],
         },
@@ -229,8 +211,12 @@ fn groups(config: &AppConfig) -> Vec<Group> {
             ],
         },
         Group {
-            title: "Triggers and shared services",
-            settings: service_settings(config),
+            title: "Triggers, purge and other shared work",
+            settings: vec![set(
+                "A worker asks for its turn every",
+                "atomic_service_check_interval_minutes",
+                minutes(config.atomic_service_check_interval_minutes),
+            )],
         },
         Group {
             title: "Logs",
@@ -295,52 +281,6 @@ fn worker_settings(config: &AppConfig) -> Vec<Setting> {
     ]
 }
 
-fn service_settings(config: &AppConfig) -> Vec<Setting> {
-    let set = |name, option, value| Setting {
-        name,
-        value,
-        option,
-    };
-    let minutes = |value: f64| seconds(value * 60.0, "0 s");
-    vec![
-        set(
-            "Scheduler",
-            "enable_scheduler",
-            on_off(config.enable_scheduler),
-        ),
-        set(
-            "Scheduler looks every",
-            "scheduler_interval_seconds",
-            length(config.scheduler_interval_seconds as f64),
-        ),
-        set(
-            "Shared services, one round in",
-            "atomic_service_interval_minutes",
-            minutes(config.atomic_service_interval_minutes),
-        ),
-        set(
-            "Pause between two workers",
-            "atomic_service_spread_margin_minutes",
-            minutes(config.atomic_service_spread_margin_minutes),
-        ),
-        set(
-            "A worker checks its turn every",
-            "atomic_service_check_interval_minutes",
-            minutes(config.atomic_service_check_interval_minutes),
-        ),
-        set(
-            "Recovers taken runs",
-            "recover_pending_cron",
-            cron(&config.recover_pending_cron),
-        ),
-        set(
-            "Recovers runs of dead workers",
-            "recover_running_cron",
-            cron(&config.recover_running_cron),
-        ),
-    ]
-}
-
 fn log_settings(config: &AppConfig) -> Vec<Setting> {
     let set = |name, option, value| Setting {
         name,
@@ -359,21 +299,9 @@ fn log_settings(config: &AppConfig) -> Vec<Setting> {
             },
         ),
         set(
-            "Colours",
-            "log_use_colors",
-            config
-                .log_use_colors
-                .map_or_else(|| "in a terminal".to_owned(), on_off),
-        ),
-        set(
             "Short names and ids",
             "compact_log_context",
             on_off(config.compact_log_context),
-        ),
-        set(
-            "Arguments in logs",
-            "print_arguments",
-            on_off(config.print_arguments),
         ),
         set(
             "Arguments are shown",
@@ -407,7 +335,8 @@ mod tests {
     #[test]
     fn both_sides_are_about_as_long() {
         let [left, right] = sides(groups(&AppConfig::new("shop")));
-        let rows = |side: &[Group]| -> usize { side.iter().map(|g| g.settings.len()).sum() };
+        // Each group has a line for its title.
+        let rows = |side: &[Group]| -> usize { side.iter().map(|g| g.settings.len() + 1).sum() };
         // Five components at the left, three facts at the right.
         assert!((rows(&left) + 5).abs_diff(rows(&right) + 3) <= 1);
     }
@@ -417,15 +346,13 @@ mod tests {
         let mut config = AppConfig::new("shop");
         config.runner_dead_after_seconds = 16;
         config.atomic_service_check_interval_minutes = 0.05;
-        config.atomic_service_interval_minutes = 1.0 / 3.0;
         for (option, expected) in [
             ("runner_dead_after_seconds", "16 s of silence"),
             ("heartbeat_interval_seconds", "30 s"),
             ("max_pending_seconds", "5 min"),
             ("atomic_service_check_interval_minutes", "3 s"),
-            ("atomic_service_interval_minutes", "20 s"),
             ("auto_final_invocation_purge_hours", "deleted after 7 d"),
-            ("recover_running_cron", "every 15 min"),
+            ("recovery_check_interval_seconds", "1 min"),
             ("max_invocation_recoveries", "at most 3"),
             ("runner_queues", "all queues"),
             ("argument_print_mode", "cut after 32 characters"),
@@ -434,12 +361,10 @@ mod tests {
         }
         config.auto_final_invocation_purge_hours = 0.0;
         config.cancellation_check_interval_seconds = 0.0;
-        config.recover_pending_cron = String::new();
         assert_eq!(
             value(&config, "auto_final_invocation_purge_hours"),
             "kept for ever"
         );
         assert_eq!(value(&config, "cancellation_check_interval_seconds"), "off");
-        assert_eq!(value(&config, "recover_pending_cron"), "off");
     }
 }

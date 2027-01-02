@@ -20,7 +20,7 @@ the calls shown here exist in the version below.
 - SQLite needs nothing else. Other backends need their server (PostgreSQL,
   Redis, MongoDB, RabbitMQ).
 - Optional: the Rust CLI (`cargo install rustvello-cli`) for `rustvello
-investigate|status|list|cancel` against a SQLite file.
+investigate|status|list|cancel` against a SQLite file or a Celler store.
 
 ## How it fits together
 
@@ -334,13 +334,14 @@ keep running but their result is discarded). `result()` then raises
 
 ## 6. Choose a backend
 
-| Need                              | Use                                                                                         |
-| --------------------------------- | ------------------------------------------------------------------------------------------- |
-| One machine, durable, no server   | `backend="sqlite"` (a file on local disk, WAL)                                              |
-| Several machines, durable         | `backend="postgres"`                                                                        |
-| Tests, throwaway scripts          | `backend="memory"` (nothing survives the process)                                           |
-| MongoDB already in place          | `backend="mongo"`; as a replica set it has every guarantee                                  |
-| Redis / RabbitMQ already in place | allowed; no accepted run is lost there either, but several other guarantees are best effort |
+| Need                                  | Use                                                                                         |
+| ------------------------------------- | ------------------------------------------------------------------------------------------- |
+| One machine, durable, no server       | `backend="sqlite"` (a file on local disk, WAL)                                              |
+| Several machines, durable             | `backend="postgres"`                                                                        |
+| Tests, throwaway scripts              | `backend="memory"` (nothing survives the process)                                           |
+| MongoDB already in place              | `backend="mongo"`; as a replica set it has every guarantee                                  |
+| Redis / RabbitMQ already in place     | allowed; no accepted run is lost there either, but several other guarantees are best effort |
+| A store without a server, for a trial | `backend="celler"`, optional and new: not yet used in production, never pick it unasked     |
 
 Only SQLite, PostgreSQL and MongoDB as a replica set carry every guarantee (atomic publication, trigger
 atomicity, stale-owner recovery, ordering, durability), each proven by

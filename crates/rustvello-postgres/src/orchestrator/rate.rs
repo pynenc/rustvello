@@ -5,7 +5,7 @@
 //!
 //! A run in the line keeps its `broker_queue` row, with `rate_key` set. A waiting
 //! one has the queue `~rate`; a called one is in its real queue, and
-//! `reserved_until` is its not-before time.
+//! `reserved_until` is its not-before time, NULL when a claim found it due.
 //!
 //! # Lock order
 //!
@@ -623,11 +623,12 @@ const RECOUNT: &str = "UPDATE rate_limits r SET called=c.called, waiting=c.waiti
 
 /// Called runs that are due later than their place in the line, after the limit
 /// was raised or the clock went back. One that is due and hidden for no longer
-/// than a delivery lease ($3, in milliseconds) may be with a worker right now.
+/// than a delivery lease ($3, in milliseconds) may be with a worker right now. Without
+/// a time it is due, and shown already (`broker::SHOW_DUE`).
 pub(crate) const BRING_FORWARD: &str = concat!(
     "WITH called AS (\
        SELECT q.id, q.reserved_until, l.now_us, GREATEST(GREATEST(l.next_at,l.now_us) + \
-         (row_number() OVER (ORDER BY q.reserved_until, q.id) - l.burst) * l.gap_us, l.now_us) AS due \
+         (row_number() OVER (ORDER BY q.reserved_until NULLS FIRST, q.id) - l.burst) * l.gap_us, l.now_us) AS due \
        FROM (SELECT r.burst, r.gap_us, r.next_at, c.now_us FROM rate_limits r CROSS JOIN (SELECT ",
     clock_us!(),
     " AS now_us) c WHERE r.task_id=$1 AND r.rate_key=$2) l \

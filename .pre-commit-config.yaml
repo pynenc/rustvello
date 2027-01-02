@@ -1,4 +1,6 @@
 fail_fast: false
+# The bytes of a store that an old version wrote: no hook may change them.
+exclude: ^crates/rustvello-celler/tests/old/
 
 repos:
   - repo: https://github.com/abravalheri/validate-pyproject
@@ -88,7 +90,7 @@ repos:
         pass_filenames: false
       - id: cargo-clippy
         name: cargo clippy
-        entry: cargo clippy --workspace --all-targets -- -D warnings
+        entry: cargo clippy --workspace --all-targets --all-features -- -D warnings
         language: system
         types: [rust]
         pass_filenames: false

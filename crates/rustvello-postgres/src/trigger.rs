@@ -1,5 +1,7 @@
 //! PostgreSQL trigger store implementation.
 
+pub(crate) mod lists;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -7,12 +9,14 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::page::{
+    EventCursor, EventFilter, Page, PageSize, TriggerRunCursor, TriggerRunFilter,
+};
 use rustvello_core::trigger::{ReportNote, TriggerStore};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::trigger::{
-    ConditionContext, ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
-    TriggerDefinitionId, TriggerLogic, TriggerRunId, TriggerRunQuery, TriggerRunRecord,
-    ValidCondition,
+    ConditionId, EventRecord, TriggerCondition, TriggerDefinitionDTO, TriggerDefinitionId,
+    TriggerLogic, TriggerRunId, TriggerRunRecord, ValidCondition,
 };
 
 use crate::db::{pg_err, Database};
@@ -21,6 +25,22 @@ use crate::failpoints::boundary;
 /// Mark conditions as consumed. The row stays, so recording the id again does nothing.
 const CONSUME: &str = "UPDATE trg_valid_conditions SET consumed_at = $2, context_json = ''
      WHERE valid_condition_id = ANY($1) AND consumed_at IS NULL";
+
+/// Remove the `$2` oldest trigger runs from before `$1` that are not pending, in one
+/// statement: a run never stays without its claim. Its index has no pending run, as there
+/// may be many old ones that nobody takes.
+pub(crate) const FORGET_RUNS: &str = "WITH old AS (
+         SELECT trigger_run_id AS id FROM trg_trigger_runs
+         WHERE claimed_at < $1
+           AND (triggered_invocation_id IS NOT NULL OR planned_invocation_id IS NULL)
+         ORDER BY claimed_at LIMIT $2),
+     events AS (
+         DELETE FROM trg_trigger_run_events USING old WHERE trigger_run_id = old.id),
+     sources AS (
+         DELETE FROM trg_trigger_run_sources USING old WHERE trigger_run_id = old.id),
+     claims AS (
+         DELETE FROM trg_trigger_run_claims USING old WHERE trigger_run_id = old.id)
+     DELETE FROM trg_trigger_runs USING old WHERE trigger_run_id = old.id";
 
 /// PostgreSQL-backed trigger store implementation.
 pub struct PostgresTriggerStore {
@@ -388,34 +408,21 @@ impl TriggerStore for PostgresTriggerStore {
         Ok(())
     }
 
-    async fn get_valid_conditions(&self) -> RustvelloResult<Vec<ValidCondition>> {
-        let client = self.db.conn().await?;
+    async fn satisfied_conditions(
+        &self,
+        after: Option<&ConditionId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ConditionId, ConditionId>> {
+        lists::list_satisfied(&self.db, after, size).await
+    }
 
-        let rows = client
-            .query(
-                "SELECT valid_condition_id, condition_id, context_json FROM trg_valid_conditions
-                 WHERE consumed_at IS NULL",
-                &[],
-            )
-            .await
-            .map_err(pg_err)?;
-
-        let mut result = Vec::new();
-        for row in &rows {
-            let vc_id: String = row.get(0);
-            let cond_id: String = row.get(1);
-            let ctx_json: String = row.get(2);
-            let context: ConditionContext =
-                serde_json::from_str(&ctx_json).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            result.push(ValidCondition {
-                valid_condition_id: vc_id,
-                condition_id: ConditionId::from(cond_id),
-                context,
-            });
-        }
-        Ok(result)
+    async fn valid_conditions(
+        &self,
+        condition: &ConditionId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ValidCondition, String>> {
+        lists::list_valid(&self.db, condition, after, size).await
     }
 
     async fn clear_valid_conditions(&self, ids: &[String]) -> RustvelloResult<()> {
@@ -444,6 +451,26 @@ impl TriggerStore for PostgresTriggerStore {
             .await
             .map_err(pg_err)?;
         Ok(forgotten)
+    }
+
+    async fn forget_events(&self, before: DateTime<Utc>, limit: usize) -> RustvelloResult<usize> {
+        let most = |left: usize| i64::try_from(left).unwrap_or(i64::MAX);
+        let client = self.db.conn().await?;
+        let events = client
+            .execute(
+                "DELETE FROM trg_events WHERE event_id IN
+                 (SELECT event_id FROM trg_events WHERE event_timestamp < $1
+                  ORDER BY event_timestamp LIMIT $2)",
+                &[&before, &most(limit)],
+            )
+            .await
+            .map_err(pg_err)?;
+        let events = usize::try_from(events).unwrap_or(limit).min(limit);
+        let runs = client
+            .execute(FORGET_RUNS, &[&before, &most(limit - events)])
+            .await
+            .map_err(pg_err)?;
+        Ok(events + usize::try_from(runs).unwrap_or(0))
     }
 
     async fn note_report(&self, note: &ReportNote) -> RustvelloResult<()> {
@@ -576,10 +603,12 @@ impl TriggerStore for PostgresTriggerStore {
         client
             .execute(
                 "INSERT INTO trg_events
-                 (event_id, event_code, event_timestamp, emitted_by_invocation_id, event_json)
-                 VALUES ($1, $2, $3, $4, $5)
+                 (event_id, event_code, event_timestamp, emitted_by_invocation_id, event_json,
+                  matched, triggered)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (event_id) DO UPDATE SET event_code = $2,
-                   event_timestamp = $3, emitted_by_invocation_id = $4, event_json = $5",
+                   event_timestamp = $3, emitted_by_invocation_id = $4, event_json = $5,
+                   matched = $6, triggered = $7",
                 &[
                     &event.event_id,
                     &event.event_code,
@@ -589,11 +618,35 @@ impl TriggerStore for PostgresTriggerStore {
                         .as_ref()
                         .map(ToString::to_string),
                     &json,
+                    &event.is_matched(),
+                    &event.is_triggered(),
                 ],
             )
             .await
             .map_err(pg_err)?;
         Ok(())
+    }
+
+    async fn list_events(
+        &self,
+        filter: &EventFilter,
+        after: Option<&EventCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<EventRecord, EventCursor>> {
+        lists::list_events(&self.db, filter, after, size).await
+    }
+
+    async fn list_trigger_runs(
+        &self,
+        filter: &TriggerRunFilter,
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>> {
+        lists::read_runs(&self.db, lists::trigger_runs(filter, after, size), size).await
+    }
+
+    async fn ping(&self) -> RustvelloResult<()> {
+        self.db.ping().await
     }
 
     async fn get_event(&self, event_id: &str) -> RustvelloResult<Option<EventRecord>> {
@@ -613,49 +666,6 @@ impl TriggerStore for PostgresTriggerStore {
             })
         })
         .transpose()
-    }
-
-    async fn get_events(&self, query: &EventQuery) -> RustvelloResult<Vec<EventRecord>> {
-        let client = self.db.conn().await?;
-        let rows = client
-            .query("SELECT event_json FROM trg_events", &[])
-            .await
-            .map_err(pg_err)?;
-        let mut events = Vec::new();
-        for row in rows {
-            let event: EventRecord = serde_json::from_str(row.get::<_, String>(0).as_str())
-                .map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            if query
-                .event_code
-                .as_ref()
-                .is_some_and(|code| code != &event.event_code)
-                || query
-                    .emitted_by_invocation_id
-                    .as_ref()
-                    .is_some_and(|id| event.emitted_by_invocation_id.as_ref() != Some(id))
-                || query.start.is_some_and(|start| event.timestamp < start)
-                || query.end.is_some_and(|end| event.timestamp > end)
-                || query
-                    .matched
-                    .is_some_and(|matched| event.is_matched() != matched)
-                || query
-                    .triggered
-                    .is_some_and(|triggered| event.is_triggered() != triggered)
-            {
-                continue;
-            }
-            events.push(event);
-        }
-        events.sort_by_key(|left| std::cmp::Reverse(left.timestamp));
-        if let Some(offset) = query.offset {
-            events = events.into_iter().skip(offset).collect();
-        }
-        if let Some(limit) = query.limit {
-            events.truncate(limit);
-        }
-        Ok(events)
     }
 
     async fn store_trigger_run(&self, run: &TriggerRunRecord) -> RustvelloResult<()> {
@@ -718,30 +728,12 @@ impl TriggerStore for PostgresTriggerStore {
         true
     }
 
-    async fn get_pending_trigger_runs(
+    async fn pending_trigger_runs(
         &self,
-        limit: usize,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        let client = self.db.conn().await?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = client
-            .query(
-                "SELECT run_json FROM trg_trigger_runs
-                 WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL
-                 ORDER BY claimed_at ASC LIMIT $1",
-                &[&limit],
-            )
-            .await
-            .map_err(pg_err)?;
-        rows.iter()
-            .map(|row| {
-                serde_json::from_str(row.get::<_, String>(0).as_str()).map_err(|e| {
-                    RustvelloError::Serialization {
-                        message: e.to_string(),
-                    }
-                })
-            })
-            .collect()
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>> {
+        lists::read_runs(&self.db, lists::pending_runs(after, size), size).await
     }
 
     async fn get_trigger_run(
@@ -766,51 +758,6 @@ impl TriggerStore for PostgresTriggerStore {
         .transpose()
     }
 
-    async fn get_trigger_runs(
-        &self,
-        query: &TriggerRunQuery,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        let client = self.db.conn().await?;
-        let rows = client
-            .query("SELECT run_json FROM trg_trigger_runs", &[])
-            .await
-            .map_err(pg_err)?;
-        let mut runs = Vec::new();
-        for row in rows {
-            let run: TriggerRunRecord = serde_json::from_str(row.get::<_, String>(0).as_str())
-                .map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            if query
-                .event_id
-                .as_ref()
-                .is_some_and(|event_id| !run.event_ids().contains(&event_id.as_str()))
-                || query
-                    .source_invocation_id
-                    .as_ref()
-                    .is_some_and(|invocation_id| {
-                        !run.source_invocation_ids().contains(&invocation_id)
-                    })
-                || query
-                    .triggered_invocation_id
-                    .as_ref()
-                    .is_some_and(|invocation_id| {
-                        run.triggered_invocation_id.as_ref() != Some(invocation_id)
-                    })
-                || query.start.is_some_and(|start| run.claimed_at < start)
-                || query.end.is_some_and(|end| run.claimed_at > end)
-            {
-                continue;
-            }
-            runs.push(run);
-        }
-        runs.sort_by_key(|left| std::cmp::Reverse(left.claimed_at));
-        if let Some(limit) = query.limit {
-            runs.truncate(limit);
-        }
-        Ok(runs)
-    }
-
     async fn purge(&self) -> RustvelloResult<()> {
         let client = self.db.conn().await?;
         client
@@ -831,30 +778,6 @@ impl TriggerStore for PostgresTriggerStore {
             .await
             .map_err(pg_err)?;
         Ok(())
-    }
-
-    async fn get_all_conditions(&self) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>> {
-        let client = self.db.conn().await?;
-
-        let rows = client
-            .query(
-                "SELECT condition_id, condition_json FROM trg_conditions",
-                &[],
-            )
-            .await
-            .map_err(pg_err)?;
-
-        let mut result = Vec::new();
-        for row in &rows {
-            let id: String = row.get(0);
-            let json: String = row.get(1);
-            let cond: TriggerCondition =
-                serde_json::from_str(&json).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })?;
-            result.push((ConditionId::from(id), cond));
-        }
-        Ok(result)
     }
 }
 

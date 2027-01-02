@@ -308,8 +308,17 @@ impl DeterministicExecutor {
 #[cfg(test)]
 #[allow(clippy::clone_on_ref_ptr)]
 mod tests {
+    use rustvello_proto::identifiers::{RunnerId, TaskId};
+    use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
+
     use super::*;
-    use crate::state_backend::{StateBackendCore, StateBackendQuery, StateBackendRunner};
+    use crate::page::{
+        Count, HistoryCursor, Order, Page, PageSize, RunCursor, RunnerFilter, RunsOf, TimeRange,
+        WorkflowRun, WorkflowRunCursor,
+    };
+    use crate::state_backend::{
+        StateBackendCore, StateBackendQuery, StateBackendRunner, StoredRunnerContext,
+    };
 
     // Helper to create an in-memory state backend for testing.
     // We use a simple inline implementation to avoid depending on rustvello-mem
@@ -328,6 +337,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl StateBackendCore for TestStateBackend {
+        async fn list_history(
+            &self,
+            _invocation_id: &InvocationId,
+            _after: Option<&HistoryCursor>,
+            _size: PageSize,
+            _order: Order,
+        ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+            unimplemented!("no test of workflows asks this")
+        }
         async fn upsert_invocation(
             &self,
             _inv: &rustvello_proto::invocation::InvocationDTO,
@@ -376,12 +394,6 @@ mod tests {
         ) -> RustvelloResult<()> {
             Ok(())
         }
-        async fn get_history(
-            &self,
-            _id: &InvocationId,
-        ) -> RustvelloResult<Vec<rustvello_proto::invocation::InvocationHistory>> {
-            Ok(Vec::new())
-        }
         async fn set_retry_carry(
             &self,
             _id: &InvocationId,
@@ -406,6 +418,39 @@ mod tests {
 
     #[async_trait::async_trait]
     impl StateBackendQuery for TestStateBackend {
+        async fn list_related(
+            &self,
+            _of: &RunsOf,
+            _after: Option<&RunCursor>,
+            _size: PageSize,
+        ) -> RustvelloResult<Page<InvocationDTO, RunCursor>> {
+            unimplemented!("no test of workflows asks this")
+        }
+        async fn count_related(&self, _of: &RunsOf, _most: u64) -> RustvelloResult<Count> {
+            unimplemented!("no test of workflows asks this")
+        }
+        async fn workflow_types(
+            &self,
+            _after: Option<&TaskId>,
+            _size: PageSize,
+        ) -> RustvelloResult<Page<TaskId, TaskId>> {
+            unimplemented!("no test of workflows asks this")
+        }
+        async fn list_workflow_runs(
+            &self,
+            _workflow_type: &TaskId,
+            _after: Option<&WorkflowRunCursor>,
+            _size: PageSize,
+        ) -> RustvelloResult<Page<WorkflowRun, WorkflowRunCursor>> {
+            unimplemented!("no test of workflows asks this")
+        }
+        async fn count_runs_of_type(
+            &self,
+            _workflow_type: &TaskId,
+            _most: u64,
+        ) -> RustvelloResult<Count> {
+            unimplemented!("no test of workflows asks this")
+        }
         async fn set_workflow_data(
             &self,
             workflow_id: &InvocationId,
@@ -433,24 +478,13 @@ mod tests {
                 .get(&workflow_id.as_str().to_string())
                 .and_then(|m| m.get(key).cloned()))
         }
-
-        async fn get_workflow_invocations(
+        async fn list_workflow_data(
             &self,
             _workflow_id: &InvocationId,
-        ) -> RustvelloResult<Vec<InvocationId>> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "get_workflow_invocations".into(),
-            })
-        }
-        async fn get_child_invocations(
-            &self,
-            _parent_invocation_id: &InvocationId,
-        ) -> RustvelloResult<Vec<InvocationId>> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "get_child_invocations".into(),
-            })
+            _after: Option<&str>,
+            _size: PageSize,
+        ) -> RustvelloResult<Page<String, String>> {
+            unimplemented!("no test of workflows asks this")
         }
         async fn store_workflow_run(
             &self,
@@ -459,23 +493,6 @@ mod tests {
             Err(crate::error::RustvelloError::NotSupported {
                 backend: "TestStateBackend".into(),
                 method: "store_workflow_run".into(),
-            })
-        }
-        async fn get_all_workflow_types(
-            &self,
-        ) -> RustvelloResult<Vec<rustvello_proto::identifiers::TaskId>> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "get_all_workflow_types".into(),
-            })
-        }
-        async fn get_workflow_runs(
-            &self,
-            _workflow_type: &rustvello_proto::identifiers::TaskId,
-        ) -> RustvelloResult<Vec<rustvello_proto::invocation::WorkflowIdentity>> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "get_workflow_runs".into(),
             })
         }
         async fn store_app_info(&self, _app_id: &str, _info_json: &str) -> RustvelloResult<()> {
@@ -496,29 +513,41 @@ mod tests {
                 method: "get_all_app_infos".into(),
             })
         }
-        async fn store_workflow_sub_invocation(
-            &self,
-            _workflow_id: &InvocationId,
-            _sub_inv_id: &InvocationId,
-        ) -> RustvelloResult<()> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "store_workflow_sub_invocation".into(),
-            })
-        }
-        async fn get_workflow_sub_invocations(
-            &self,
-            _workflow_id: &InvocationId,
-        ) -> RustvelloResult<Vec<InvocationId>> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "get_workflow_sub_invocations".into(),
-            })
-        }
     }
 
     #[async_trait::async_trait]
     impl StateBackendRunner for TestStateBackend {
+        async fn list_runner_contexts(
+            &self,
+            _filter: &RunnerFilter,
+            _after: Option<&RunnerId>,
+            _size: PageSize,
+        ) -> RustvelloResult<Page<StoredRunnerContext, RunnerId>> {
+            unimplemented!("no test of workflows asks this")
+        }
+        async fn list_attempts(
+            &self,
+            _runner_id: &str,
+            _after: Option<&HistoryCursor>,
+            _size: PageSize,
+        ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+            unimplemented!("no test of workflows asks this")
+        }
+        async fn count_attempts(&self, _runner_id: &str, _most: u64) -> RustvelloResult<Count> {
+            unimplemented!("no test of workflows asks this")
+        }
+        async fn runner_is_referenced(&self, _runner_id: &str) -> RustvelloResult<bool> {
+            unimplemented!("no test of workflows asks this")
+        }
+        async fn history_page(
+            &self,
+            _range: TimeRange,
+            _after: Option<&HistoryCursor>,
+            _size: PageSize,
+            _order: Order,
+        ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+            unimplemented!("no test of workflows asks this")
+        }
         async fn store_runner_context(
             &self,
             _context: &crate::state_backend::StoredRunnerContext,
@@ -539,53 +568,6 @@ mod tests {
         }
         async fn remove_runner_context(&self, _runner_id: &str) -> RustvelloResult<()> {
             Ok(())
-        }
-        async fn get_runner_contexts_by_parent(
-            &self,
-            _parent_runner_id: &str,
-        ) -> RustvelloResult<Vec<crate::state_backend::StoredRunnerContext>> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "get_runner_contexts_by_parent".into(),
-            })
-        }
-        async fn get_invocation_ids_by_runner(
-            &self,
-            _runner_id: &str,
-            _limit: usize,
-            _offset: usize,
-        ) -> RustvelloResult<Vec<InvocationId>> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "get_invocation_ids_by_runner".into(),
-            })
-        }
-        async fn count_invocations_by_runner(&self, _runner_id: &str) -> RustvelloResult<usize> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "count_invocations_by_runner".into(),
-            })
-        }
-        async fn get_history_in_timerange(
-            &self,
-            _start: chrono::DateTime<chrono::Utc>,
-            _end: chrono::DateTime<chrono::Utc>,
-            _limit: usize,
-            _offset: usize,
-        ) -> RustvelloResult<Vec<rustvello_proto::invocation::InvocationHistory>> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "get_history_in_timerange".into(),
-            })
-        }
-        async fn get_matching_runner_contexts(
-            &self,
-            _partial_id: &str,
-        ) -> RustvelloResult<Vec<crate::state_backend::StoredRunnerContext>> {
-            Err(crate::error::RustvelloError::NotSupported {
-                backend: "TestStateBackend".into(),
-                method: "get_matching_runner_contexts".into(),
-            })
         }
     }
 
@@ -612,6 +594,13 @@ mod tests {
         ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
             Ok(Vec::new())
         }
+        async fn first_member_joins(
+            &self,
+            _member: &InvocationId,
+            _limit: usize,
+        ) -> RustvelloResult<Vec<rustvello_proto::join::JoinId>> {
+            Ok(Vec::new())
+        }
         async fn cancel_join_step(
             &self,
             _join_id: &rustvello_proto::join::JoinId,
@@ -623,7 +612,7 @@ mod tests {
             &self,
             _join_id: &rustvello_proto::join::JoinId,
             _member: &InvocationId,
-        ) -> RustvelloResult<Option<rustvello_proto::join::JoinRecord>> {
+        ) -> RustvelloResult<Option<crate::join::JoinProgress>> {
             Ok(None)
         }
         async fn claim_join(

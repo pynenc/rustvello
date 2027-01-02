@@ -5,17 +5,22 @@ use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::page::{
+    EventCursor, EventFilter, Page, PageSize, TriggerRunCursor, TriggerRunFilter,
+};
 use rustvello_core::trigger::{ReportNote, TriggerStore};
 use rustvello_proto::identifiers::TaskId;
 use rustvello_proto::trigger::{
-    ConditionContext, ConditionId, EventQuery, EventRecord, TriggerCondition, TriggerDefinitionDTO,
-    TriggerDefinitionId, TriggerRunId, TriggerRunQuery, TriggerRunRecord, ValidCondition,
+    ConditionId, EventRecord, TriggerCondition, TriggerDefinitionDTO, TriggerDefinitionId,
+    TriggerRunId, TriggerRunRecord, ValidCondition,
 };
 
-use crate::db::{blocking, lock_err, sql_err};
+use crate::db::{blocking, id_list, lock_err, sql_err};
 use crate::failpoints::boundary;
 
-use super::{condition_type_tag, get_condition_ids_for_trigger, parse_logic, SqliteTriggerStore};
+use super::{
+    condition_type_tag, get_condition_ids_for_trigger, lists, parse_logic, SqliteTriggerStore,
+};
 
 #[async_trait]
 impl TriggerStore for SqliteTriggerStore {
@@ -159,36 +164,6 @@ impl TriggerStore for SqliteTriggerStore {
             }
             Ok(result)
 
-        })
-        .await
-    }
-
-    async fn get_all_conditions(&self) -> RustvelloResult<Vec<(ConditionId, TriggerCondition)>> {
-        let db = Arc::clone(&self.db);
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let mut stmt = conn
-                .prepare("SELECT condition_id, condition_json FROM trg_conditions")
-                .map_err(sql_err)?;
-
-            let rows = stmt
-                .query_map([], |row| {
-                    let id: String = row.get(0)?;
-                    let json: String = row.get(1)?;
-                    Ok((id, json))
-                })
-                .map_err(sql_err)?;
-
-            let mut result = Vec::new();
-            for row in rows {
-                let (id, json) = row.map_err(sql_err)?;
-                let cond: TriggerCondition =
-                    serde_json::from_str(&json).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                result.push((ConditionId::from(id), cond));
-            }
-            Ok(result)
         })
         .await
     }
@@ -395,29 +370,21 @@ impl TriggerStore for SqliteTriggerStore {
             let tx = conn.unchecked_transaction().map_err(sql_err)?;
             let task_str = task_id.to_string();
 
-            let mut stmt = tx
-                .prepare("SELECT trigger_id FROM trg_triggers WHERE task_id = ?1")
-                .map_err(sql_err)?;
-            let ids: Vec<String> = stmt
-                .query_map(rusqlite::params![&task_str], |row| row.get(0))
-                .map_err(sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql_err)?;
-            drop(stmt);
-
-            let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-            for id in &ids {
-                tx.execute(
-                    "DELETE FROM trg_condition_triggers WHERE trigger_id = ?1",
-                    rusqlite::params![id],
+            // Both write from their start: a read first would fail as "locked" when
+            // another process wrote in between.
+            tx.execute(
+                "DELETE FROM trg_condition_triggers WHERE trigger_id IN
+                 (SELECT trigger_id FROM trg_triggers WHERE task_id = ?1)",
+                rusqlite::params![&task_str],
+            )
+            .map_err(sql_err)?;
+            let removed = tx
+                .execute(
+                    "DELETE FROM trg_triggers WHERE task_id = ?1",
+                    rusqlite::params![&task_str],
                 )
                 .map_err(sql_err)?;
-                tx.execute(
-                    "DELETE FROM trg_triggers WHERE trigger_id = ?1",
-                    rusqlite::params![id],
-                )
-                .map_err(sql_err)?;
-            }
+            let count = u32::try_from(removed).unwrap_or(u32::MAX);
 
             tx.commit().map_err(sql_err)?;
             Ok(count)
@@ -447,42 +414,27 @@ impl TriggerStore for SqliteTriggerStore {
         .await
     }
 
-    async fn get_valid_conditions(&self) -> RustvelloResult<Vec<ValidCondition>> {
-        let db = Arc::clone(&self.db);
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT valid_condition_id, condition_id, context_json FROM trg_valid_conditions
-                     WHERE consumed_at IS NULL",
-                )
-                .map_err(sql_err)?;
+    async fn satisfied_conditions(
+        &self,
+        after: Option<&ConditionId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ConditionId, ConditionId>> {
+        let after = after.cloned();
+        self.db
+            .read(move |conn| lists::satisfied(conn, after.as_ref(), size))
+            .await
+    }
 
-            let rows = stmt
-                .query_map([], |row| {
-                    let vc_id: String = row.get(0)?;
-                    let cond_id: String = row.get(1)?;
-                    let ctx_json: String = row.get(2)?;
-                    Ok((vc_id, cond_id, ctx_json))
-                })
-                .map_err(sql_err)?;
-
-            let mut result = Vec::new();
-            for row in rows {
-                let (vc_id, cond_id, ctx_json) = row.map_err(sql_err)?;
-                let context: ConditionContext =
-                    serde_json::from_str(&ctx_json).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                result.push(ValidCondition {
-                    valid_condition_id: vc_id,
-                    condition_id: ConditionId::from(cond_id),
-                    context,
-                });
-            }
-            Ok(result)
-        })
-        .await
+    async fn valid_conditions(
+        &self,
+        condition: &ConditionId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<ValidCondition, String>> {
+        let (condition, after) = (condition.clone(), after.map(str::to_owned));
+        self.db
+            .read(move |conn| lists::valid(conn, &condition, after.as_deref(), size))
+            .await
     }
 
     async fn clear_valid_conditions(&self, ids: &[String]) -> RustvelloResult<()> {
@@ -510,6 +462,18 @@ impl TriggerStore for SqliteTriggerStore {
                 )
                 .map_err(sql_err)?;
             Ok(forgotten as u64)
+        })
+        .await
+    }
+
+    async fn forget_events(&self, before: DateTime<Utc>, limit: usize) -> RustvelloResult<usize> {
+        let db = Arc::clone(&self.db);
+        blocking(move || {
+            let mut conn = db.conn.lock().map_err(lock_err)?;
+            let tx = conn.transaction().map_err(sql_err)?;
+            let forgotten = forget_events(&tx, before, limit)?;
+            tx.commit().map_err(sql_err)?;
+            Ok(forgotten)
         })
         .await
     }
@@ -683,8 +647,9 @@ impl TriggerStore for SqliteTriggerStore {
                 })?;
             conn.execute(
                 "INSERT OR REPLACE INTO trg_events
-                 (event_id, event_code, event_timestamp, emitted_by_invocation_id, event_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (event_id, event_code, event_timestamp, emitted_by_invocation_id, event_json,
+                  matched, triggered)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
                     event.event_id,
                     event.event_code,
@@ -694,12 +659,42 @@ impl TriggerStore for SqliteTriggerStore {
                         .as_ref()
                         .map(ToString::to_string),
                     json,
+                    event.is_matched(),
+                    event.is_triggered(),
                 ],
             )
             .map_err(sql_err)?;
             Ok(())
         })
         .await
+    }
+
+    async fn list_events(
+        &self,
+        filter: &EventFilter,
+        after: Option<&EventCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<EventRecord, EventCursor>> {
+        let (filter, after) = (filter.clone(), after.cloned());
+        self.db
+            .read(move |conn| lists::events(conn, &filter, after.as_ref(), size))
+            .await
+    }
+
+    async fn list_trigger_runs(
+        &self,
+        filter: &TriggerRunFilter,
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>> {
+        let (filter, after) = (filter.clone(), after.cloned());
+        self.db
+            .read(move |conn| lists::trigger_runs(conn, &filter, after.as_ref(), size))
+            .await
+    }
+
+    async fn ping(&self) -> RustvelloResult<()> {
+        self.db.ping().await
     }
 
     async fn get_event(&self, event_id: &str) -> RustvelloResult<Option<EventRecord>> {
@@ -721,71 +716,6 @@ impl TriggerStore for SqliteTriggerStore {
                 })
             })
             .transpose()
-        })
-        .await
-    }
-
-    async fn get_events(&self, query: &EventQuery) -> RustvelloResult<Vec<EventRecord>> {
-        let db = Arc::clone(&self.db);
-        let query = query.clone();
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT event_json FROM trg_events
-                     WHERE (?1 IS NULL OR event_code = ?1)
-                       AND (?2 IS NULL OR emitted_by_invocation_id = ?2)
-                       AND (?3 IS NULL OR event_timestamp >= ?3)
-                       AND (?4 IS NULL OR event_timestamp <= ?4)
-                     ORDER BY event_timestamp DESC LIMIT ?5",
-                )
-                .map_err(sql_err)?;
-            let emitter = query
-                .emitted_by_invocation_id
-                .as_ref()
-                .map(ToString::to_string);
-            let start = query.start.map(|value| value.to_rfc3339());
-            let end = query.end.map(|value| value.to_rfc3339());
-            let limit = if query.matched.is_some() || query.triggered.is_some() {
-                i64::MAX
-            } else {
-                i64::try_from(
-                    query
-                        .offset
-                        .unwrap_or(0)
-                        .saturating_add(query.limit.unwrap_or(1000)),
-                )
-                .unwrap_or(i64::MAX)
-            };
-            let rows = stmt
-                .query_map(
-                    rusqlite::params![query.event_code, emitter, start, end, limit],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(sql_err)?;
-            let mut events = rows
-                .map(|row| {
-                    let json = row.map_err(sql_err)?;
-                    serde_json::from_str(&json).map_err(|error| RustvelloError::Serialization {
-                        message: error.to_string(),
-                    })
-                })
-                .collect::<RustvelloResult<Vec<EventRecord>>>()?;
-            events.retain(|event| {
-                query
-                    .matched
-                    .is_none_or(|matched| event.is_matched() == matched)
-                    && query
-                        .triggered
-                        .is_none_or(|triggered| event.is_triggered() == triggered)
-            });
-            if let Some(offset) = query.offset {
-                events = events.into_iter().skip(offset).collect();
-            }
-            if let Some(limit) = query.limit {
-                events.truncate(limit);
-            }
-            Ok(events)
         })
         .await
     }
@@ -857,33 +787,15 @@ impl TriggerStore for SqliteTriggerStore {
         true
     }
 
-    async fn get_pending_trigger_runs(
+    async fn pending_trigger_runs(
         &self,
-        limit: usize,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        let db = Arc::clone(&self.db);
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT run_json FROM trg_trigger_runs
-                     WHERE triggered_invocation_id IS NULL AND planned_invocation_id IS NOT NULL
-                     ORDER BY claimed_at ASC LIMIT ?1",
-                )
-                .map_err(sql_err)?;
-            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-            let rows = stmt
-                .query_map([limit], |row| row.get::<_, String>(0))
-                .map_err(sql_err)?;
-            rows.map(|row| {
-                let json = row.map_err(sql_err)?;
-                serde_json::from_str(&json).map_err(|error| RustvelloError::Serialization {
-                    message: error.to_string(),
-                })
-            })
-            .collect()
-        })
-        .await
+        after: Option<&TriggerRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TriggerRunRecord, TriggerRunCursor>> {
+        let after = after.cloned();
+        self.db
+            .read(move |conn| lists::pending_runs(conn, after.as_ref(), size))
+            .await
     }
 
     async fn get_trigger_run(
@@ -908,54 +820,6 @@ impl TriggerStore for SqliteTriggerStore {
                 })
             })
             .transpose()
-        })
-        .await
-    }
-
-    async fn get_trigger_runs(
-        &self,
-        query: &TriggerRunQuery,
-    ) -> RustvelloResult<Vec<TriggerRunRecord>> {
-        let db = Arc::clone(&self.db);
-        let query = query.clone();
-        blocking(move || {
-            let conn = db.conn.lock().map_err(lock_err)?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT r.run_json FROM trg_trigger_runs r
-                     WHERE (?1 IS NULL OR EXISTS (
-                         SELECT 1 FROM trg_trigger_run_events e
-                         WHERE e.trigger_run_id = r.trigger_run_id AND e.event_id = ?1))
-                       AND (?2 IS NULL OR EXISTS (
-                         SELECT 1 FROM trg_trigger_run_sources s
-                         WHERE s.trigger_run_id = r.trigger_run_id AND s.invocation_id = ?2))
-                       AND (?3 IS NULL OR r.triggered_invocation_id = ?3)
-                       AND (?4 IS NULL OR r.claimed_at >= ?4)
-                       AND (?5 IS NULL OR r.claimed_at <= ?5)
-                     ORDER BY r.claimed_at DESC LIMIT ?6",
-                )
-                .map_err(sql_err)?;
-            let source = query.source_invocation_id.as_ref().map(ToString::to_string);
-            let triggered = query
-                .triggered_invocation_id
-                .as_ref()
-                .map(ToString::to_string);
-            let start = query.start.map(|value| value.to_rfc3339());
-            let end = query.end.map(|value| value.to_rfc3339());
-            let limit = i64::try_from(query.limit.unwrap_or(1000)).unwrap_or(i64::MAX);
-            let rows = stmt
-                .query_map(
-                    rusqlite::params![query.event_id, source, triggered, start, end, limit],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(sql_err)?;
-            rows.map(|row| {
-                let json = row.map_err(sql_err)?;
-                serde_json::from_str(&json).map_err(|error| RustvelloError::Serialization {
-                    message: error.to_string(),
-                })
-            })
-            .collect()
         })
         .await
     }
@@ -987,16 +851,64 @@ impl TriggerStore for SqliteTriggerStore {
 
 /// Mark conditions as consumed. The row stays, so recording the id again does nothing.
 fn consume(conn: &rusqlite::Connection, ids: &[String]) -> RustvelloResult<()> {
-    let now = Utc::now().timestamp_micros();
-    for id in ids {
-        conn.execute(
-            "UPDATE trg_valid_conditions SET consumed_at = ?2, context_json = ''
-             WHERE valid_condition_id = ?1 AND consumed_at IS NULL",
-            rusqlite::params![id, now],
+    if ids.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE trg_valid_conditions SET consumed_at = ?2, context_json = ''
+         WHERE valid_condition_id IN (SELECT value FROM json_each(?1)) AND consumed_at IS NULL",
+        rusqlite::params![id_list(ids)?, Utc::now().timestamp_micros()],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+/// The events first, then as many trigger runs as `limit` still allows. Its index has no
+/// pending run, as there may be many old ones that nobody takes.
+fn forget_events(
+    tx: &rusqlite::Transaction<'_>,
+    before: DateTime<Utc>,
+    limit: usize,
+) -> RustvelloResult<usize> {
+    let before = before.to_rfc3339();
+    let events = tx
+        .execute(
+            "DELETE FROM trg_events WHERE event_id IN
+             (SELECT event_id FROM trg_events WHERE event_timestamp < ?1
+              ORDER BY event_timestamp LIMIT ?2)",
+            rusqlite::params![before, i64::try_from(limit).unwrap_or(i64::MAX)],
+        )
+        .map_err(sql_err)?;
+    let left = i64::try_from(limit - events).unwrap_or(i64::MAX);
+    let runs: Vec<String> = tx
+        .prepare_cached(
+            "SELECT trigger_run_id FROM trg_trigger_runs INDEXED BY idx_trg_runs_closed
+             WHERE claimed_at < ?1
+               AND (triggered_invocation_id IS NOT NULL OR planned_invocation_id IS NULL)
+             ORDER BY claimed_at LIMIT ?2",
+        )
+        .and_then(|mut query| {
+            let runs = query.query_map(rusqlite::params![before, left], |row| row.get(0))?;
+            runs.collect()
+        })
+        .map_err(sql_err)?;
+    let ids = id_list(&runs)?;
+    for table in [
+        "trg_trigger_run_events",
+        "trg_trigger_run_sources",
+        "trg_trigger_run_claims",
+        "trg_trigger_runs",
+    ] {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table}
+                 WHERE trigger_run_id IN (SELECT value FROM json_each(?1))"
+            ),
+            [&ids],
         )
         .map_err(sql_err)?;
     }
-    Ok(())
+    Ok(events + runs.len())
 }
 
 /// Upsert one run record and its lookup rows inside the caller's transaction.

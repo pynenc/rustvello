@@ -12,7 +12,7 @@ Every system runs the same phases with 4 worker slots:
 
 1. **latency**: ``--latency-tasks`` tasks, one in flight at a time, at most
    ``--rate`` per second; end-to-end = submit call -> result returned by the
-   client's blocking wait (``--poll-ms`` where the client API polls). The task body
+   client's blocking wait. The task body
    stamps its finish time, which gives the submit -> executed part. Systems whose
    workers poll get a random pause of up to one poll interval before each submit;
    without it the submits line up with the polls and the result depends on luck.
@@ -206,7 +206,6 @@ class Client:
 
     def __init__(self, tasks: Any, args: argparse.Namespace) -> None:
         self.tasks = tasks
-        self.poll = args.poll_ms / 1000
 
     def submit_stamp(self) -> tuple[float, Any]:
         sent = time.time()
@@ -222,7 +221,7 @@ class Client:
         raise NotImplementedError
 
     def wait(self, handle: Any, timeout: float = 300) -> Any:
-        """Block for the result the way an application would (``--poll-ms`` where the API polls)."""
+        """Block for the result the way an application would."""
         raise NotImplementedError
 
 
@@ -244,7 +243,7 @@ class RustvelloClient(Client):
         return bool(handle.status.is_terminal())
 
     def wait(self, handle: Any, timeout: float = 300) -> Any:
-        return handle.result(timeout=timeout, poll_interval=self.poll)
+        return handle.result(timeout=timeout)
 
 
 class CeleryClient(Client):
@@ -625,10 +624,9 @@ def add_measurement_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--burst-tasks", type=int, default=300)
     parser.add_argument("--recovery-trials", type=int, default=3)
     parser.add_argument("--recover-after", type=int, default=5, help="dead-worker / visibility timeout (s)")
-    parser.add_argument("--poll-ms", type=float, default=5.0, help="client result polling interval")
 
 
-MEASUREMENT_OPTIONS = ["rate", "latency_tasks", "burst_tasks", "recovery_trials", "recover_after", "poll_ms"]
+MEASUREMENT_OPTIONS = ["rate", "latency_tasks", "burst_tasks", "recovery_trials", "recover_after"]
 
 
 def cell_command(python: str, system: str, target: Path, settings: dict[str, Any], *extra: str) -> list[str]:

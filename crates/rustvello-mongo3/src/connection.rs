@@ -1,16 +1,12 @@
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mongodb::bson::{doc, Document};
-use mongodb::options::IndexOptions;
-use mongodb::{Client, Database, IndexModel};
+use mongodb::{Client, Database};
 use tokio::sync::OnceCell;
 
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 
-use crate::join::JOIN_COL;
-use crate::orchestrator::{rate, INTENTS_COL, PLACES_COL};
-use crate::payload_store::{CHUNKS_COL, HOLDERS_COL, PAYLOADS_COL};
+use crate::indexes::ensure_indexes;
+use crate::orchestrator::upgrade::adopt_listed_runs;
 
 /// Shared MongoDB connection pool.
 ///
@@ -99,6 +95,7 @@ impl MongoPool {
                     Ok(()) => self.indexed.store(true, Ordering::Relaxed),
                     Err(e) => tracing::warn!("MongoDB index creation failed (non-fatal): {e}"),
                 }
+                adopt_listed_runs(&c.database(&self.db_name)).await?;
                 Ok::<_, RustvelloError>(c)
             })
             .await?;
@@ -120,115 +117,6 @@ impl MongoPool {
     }
 }
 
-/// The keys of every index, by collection, and which documents it has (`None`: all).
-/// A collection may be listed more than once.
-fn indexes() -> Vec<(&'static str, Document, Option<Document>)> {
-    let all = [
-        // Claims sort by priority, then arrival, within one queue. `not_before`
-        // comes last so the scan skips delayed entries on the index keys alone,
-        // without fetching their documents.
-        (
-            "broker_queue",
-            doc! { "queue_name": 1, "priority": -1, "_id": 1, "not_before": 1 },
-        ),
-        (
-            "broker_queue",
-            doc! { "queue_name": 1, "task_id": 1, "priority": -1, "_id": 1, "not_before": 1 },
-        ),
-        // Removes the entries of one invocation (`forget_invocation`).
-        ("broker_queue", doc! { "invocation_id": 1 }),
-        ("orch_status", doc! { "task_id": 1 }),
-        ("orch_status", doc! { "call_id": 1 }),
-        ("orch_status", doc! { "status_name": 1 }),
-        // What a run waits for, and the runs somebody waits for.
-        ("orch_waiters", doc! { "waiters": 1 }),
-        ("orch_atomic_service_timeline", doc! { "start": -1 }),
-        ("orch_auto_purge", doc! { "scheduled_at": 1 }),
-        // Notes of runs about to be queued, in the order of their pages; places by age.
-        (INTENTS_COL, doc! { "noted_at": 1, "_id": 1 }),
-        (PLACES_COL, doc! { "at": 1 }),
-        ("trg_conditions", doc! { "condition_type": 1 }),
-        ("trg_conditions", doc! { "event_code": 1 }),
-        ("trg_conditions", doc! { "task_ids": 1 }),
-        ("trg_definitions", doc! { "task_id": 1 }),
-        ("trg_definitions", doc! { "condition_ids": 1 }),
-        (
-            "trg_event_records",
-            doc! { "event_code": 1, "timestamp": -1 },
-        ),
-        (
-            "trg_event_records",
-            doc! { "emitted_by_invocation_id": 1, "timestamp": -1 },
-        ),
-        ("trg_trigger_run_records", doc! { "claimed_at": -1 }),
-        (
-            "trg_trigger_run_records",
-            doc! { "triggered_invocation_id": 1 },
-        ),
-        // Conditions still to use, and old used ones; notes of reports by age.
-        ("trg_valid_conditions", doc! { "consumed_at": 1 }),
-        ("trg_report_notes", doc! { "noted_at": 1, "_id": 1 }),
-        // History by runner, by time range and by invocation.
-        ("state_history", doc! { "runner_id": 1 }),
-        ("state_history", doc! { "timestamp": 1 }),
-        ("state_history", doc! { "invocation_id": 1 }),
-        ("state_runner_contexts", doc! { "parent_runner_id": 1 }),
-        // Retention purge looks up the users of a call and the records owned by an
-        // invocation; the longer keys give the pages a stable order without a scan.
-        ("state_invocations", doc! { "call_id": 1 }),
-        ("state_invocations", doc! { "workflow_id": 1, "_id": 1 }),
-        ("state_workflow_data", doc! { "workflow_id": 1 }),
-        ("state_workflow_sub_invocations", doc! { "workflow_id": 1 }),
-        (
-            "state_workflow_sub_invocations",
-            doc! { "sub_invocation_id": 1 },
-        ),
-        (
-            "state_workflow_runs",
-            doc! { "workflow_type": 1, "_id": -1 },
-        ),
-        ("state_workflow_runs", doc! { "workflow_type": 1 }),
-        // Payloads: last use for the sweep; chunks in order, and by age for orphan
-        // cleanup; holders by holder (release) and by payload (sweep).
-        (PAYLOADS_COL, doc! { "used_at": 1 }),
-        (CHUNKS_COL, doc! { "d": 1, "n": 1 }),
-        (CHUNKS_COL, doc! { "at": 1 }),
-        (HOLDERS_COL, doc! { "h": 1 }),
-        (HOLDERS_COL, doc! { "d": 1 }),
-        (JOIN_COL, doc! { "members": 1 }),
-        (JOIN_COL, doc! { "state": 1, "created_at": 1 }),
-    ];
-    all.into_iter()
-        .map(|(collection, keys)| (collection, keys, None))
-        .chain(rate::indexes())
-        .collect()
-}
-
-/// [`indexes`] by collection: what one command creates.
-fn index_models() -> BTreeMap<&'static str, Vec<IndexModel>> {
-    let mut models: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for (collection, keys, filter) in indexes() {
-        let options = filter.map(|filter| {
-            IndexOptions::builder()
-                .partial_filter_expression(filter)
-                .build()
-        });
-        let model = IndexModel::builder().keys(keys).options(options).build();
-        models.entry(collection).or_default().push(model);
-    }
-    models
-}
-
-/// One command per collection: on a slow disk each command can take a second.
-async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
-    for (collection, models) in index_models() {
-        db.collection::<Document>(collection)
-            .create_indexes(models, None)
-            .await?;
-    }
-    Ok(())
-}
-
 /// Whether a document with this `_id` exists already.
 pub(crate) fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
     error.to_string().contains("E11000")
@@ -247,9 +135,27 @@ pub(crate) mod testing {
     use testcontainers::{ContainerAsync, GenericImage};
 
     use super::MongoPool;
+    use crate::databases::TestDatabase;
 
-    /// A pool on a new MongoDB 3.6. Keep the first value as long as the pool.
-    pub(crate) async fn pool() -> (ContainerAsync<GenericImage>, Arc<MongoPool>) {
+    /// Keeps the database of a test from other tests, and its container alive.
+    pub(crate) type Guard = (TestDatabase, Option<ContainerAsync<GenericImage>>);
+
+    /// A pool with a database of its own, on the MongoDB 3.6 that
+    /// `RUSTVELLO_MONGODB3_URI` names, or on a new one. Keep the first value as long
+    /// as the pool.
+    pub(crate) async fn pool() -> (Guard, Arc<MongoPool>) {
+        let (container, uri) = if let Ok(uri) = std::env::var("RUSTVELLO_MONGODB3_URI") {
+            (None, uri)
+        } else {
+            let (container, uri) = start().await;
+            (Some(container), uri)
+        };
+        let database = TestDatabase::lease(&uri).await;
+        let pool = MongoPool::with_exact_database(&uri, &database.name, None);
+        ((database, container), Arc::new(pool))
+    }
+
+    async fn start() -> (ContainerAsync<GenericImage>, String) {
         let container = GenericImage::new("mongo", "3.6")
             .with_exposed_port(ContainerPort::Tcp(27017))
             .with_wait_for(WaitFor::message_on_stdout(
@@ -260,20 +166,12 @@ pub(crate) mod testing {
             .unwrap();
         let host = container.get_host().await.unwrap();
         let port = container.get_host_port_ipv4(27017).await.unwrap();
-        let uri = format!("mongodb://{host}:{port}/");
-        let pool = Arc::new(MongoPool::new(&uri, "unit", "test"));
-        (container, pool)
+        (container, format!("mongodb://{host}:{port}/"))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::Arc;
-
-    use mongodb::event::command::{CommandEventHandler, CommandStartedEvent};
-    use mongodb::options::ClientOptions;
-
     use super::*;
 
     #[test]
@@ -293,41 +191,5 @@ mod tests {
             "expected Infrastructure, got {:?}",
             mapped
         );
-    }
-
-    /// Counts the `createIndexes` commands that a client sends.
-    #[derive(Default)]
-    struct IndexCommands(AtomicUsize);
-
-    impl CommandEventHandler for IndexCommands {
-        fn handle_command_started_event(&self, event: CommandStartedEvent) {
-            if event.command_name == "createIndexes" {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires Docker"]
-    async fn one_command_creates_all_indexes_of_a_collection() {
-        let (_server, pool) = testing::pool().await;
-        let sent = Arc::new(IndexCommands::default());
-        let mut options = ClientOptions::parse(&pool.uri).await.unwrap();
-        options.command_event_handler = Some(Arc::clone(&sent) as Arc<dyn CommandEventHandler>);
-        let db = Client::with_options(options).unwrap().database("counted");
-
-        ensure_indexes(&db).await.unwrap();
-        let models = index_models();
-        assert!(models["broker_queue"].len() > 1);
-        assert_eq!(sent.0.load(Ordering::Relaxed), models.len());
-        for (collection, expected) in &models {
-            let found = db
-                .collection::<Document>(collection)
-                .list_index_names()
-                .await
-                .unwrap();
-            // And the one of `_id`.
-            assert_eq!(found.len(), expected.len() + 1, "{collection}: {found:?}");
-        }
     }
 }

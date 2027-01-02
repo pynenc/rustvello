@@ -1,6 +1,8 @@
 use chrono::TimeZone;
 
-use super::panel::{count_step, elapsed_marks, shown_tasks};
+use rustvello_proto::status::ALL_STATUSES;
+
+use super::panel::{count_step, elapsed_marks, exact_statuses, shown_tasks};
 use super::*;
 
 fn start() -> DateTime<Utc> {
@@ -452,6 +454,20 @@ fn links_use_matching_status_scope_without_duplicate_invocation_ids() {
         .iter()
         .all(|column| column.href.contains("histogram_status=running")
             && column.href.matches("inv_ids=").count() == 1));
+}
+
+/// The list of runs shows exact statuses, the histogram groups of them: a link has to
+/// name every status of its group, or the list shows fewer runs than the column.
+#[test]
+fn a_link_names_every_status_of_its_group() {
+    for status in ALL_STATUSES {
+        let Some(category) = category_for_status(*status) else {
+            continue;
+        };
+        let names = exact_statuses(&only(category));
+        let own = format!("{status:?}");
+        assert!(names.split(',').any(|name| name == own), "{own}: {names}");
+    }
 }
 
 #[test]

@@ -77,6 +77,10 @@ pub use rustvello_mongo3 as mongodb3;
 #[cfg_attr(docsrs, doc(cfg(feature = "rabbitmq")))]
 pub use rustvello_rabbitmq as rabbitmq;
 
+#[cfg(feature = "celler")]
+#[cfg_attr(docsrs, doc(cfg(feature = "celler")))]
+pub use rustvello_celler as celler;
+
 #[allow(unused_imports)]
 pub mod prelude {
     pub use crate::app::{JoinStepSpec, Steps, WhenAll};

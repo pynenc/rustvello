@@ -4,17 +4,18 @@
 //! Backend crates call these with their concrete implementation.
 
 use chrono::{DateTime, Duration, SubsecRound, Utc};
+use rustvello_core::page::{EventFilter, PageSize, TriggerRunFilter};
 use rustvello_core::trigger::{NotedReport, ReportNote, TriggerStore};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId};
 use rustvello_proto::status::InvocationStatus;
 use rustvello_proto::trigger::{
-    ConditionContext, ConditionId, CronCondition, EventCondition, EventContext, EventQuery,
-    EventRecord, ExceptionCondition, ResultCondition, StatusCondition, StatusContext,
-    TriggerCondition, TriggerDefinitionDTO, TriggerDefinitionId, TriggerLogic, TriggerRunId,
-    TriggerRunParticipant, TriggerRunQuery, TriggerRunRecord, ValidCondition,
+    ConditionContext, ConditionId, CronCondition, EventCondition, EventContext, EventRecord,
+    StatusCondition, StatusContext, TriggerCondition, TriggerDefinitionDTO, TriggerDefinitionId,
+    TriggerLogic, TriggerRunId, TriggerRunParticipant, TriggerRunRecord, ValidCondition,
 };
 
 use crate::helpers::test_task_id;
+use crate::whole::WholeTriggers;
 
 /// Register a condition and retrieve it by ID.
 pub async fn test_register_and_get_condition(store: &dyn TriggerStore) {
@@ -97,7 +98,7 @@ pub async fn test_register_and_get_trigger(store: &dyn TriggerStore) {
     assert!(got.argument_template.is_some());
 }
 
-/// Query triggers linked to a condition.
+/// Query triggers linked to a condition; one registered twice is found once.
 pub async fn test_get_triggers_for_condition(store: &dyn TriggerStore) {
     let cond_id = ConditionId::from("c1".to_string());
     let task_id = test_task_id("target");
@@ -113,6 +114,7 @@ pub async fn test_get_triggers_for_condition(store: &dyn TriggerStore) {
         argument_template: None,
         skip_if_running: false,
     };
+    store.register_trigger(&trigger).await.unwrap();
     store.register_trigger(&trigger).await.unwrap();
 
     let triggers = store.get_triggers_for_condition(&cond_id).await.unwrap();
@@ -465,72 +467,6 @@ pub async fn test_trigger_and_logic(store: &dyn TriggerStore) {
     assert_eq!(triggers1[0].condition_ids.len(), 2);
 }
 
-/// `get_all_conditions` returns every condition type, not just cron.
-pub async fn test_get_all_conditions(store: &dyn TriggerStore) {
-    // Register one condition per type (Cron, Event, Status, Result, Exception)
-    let task_id = test_task_id("all_cond_task");
-
-    let cron = TriggerCondition::Cron(CronCondition {
-        cron_expression: "0 0 * * *".to_string(),
-        min_interval_seconds: 50,
-    });
-    let event = TriggerCondition::Event(EventCondition {
-        event_code: "all_evt".to_string(),
-        payload_filter: None,
-    });
-    let status = TriggerCondition::Status(StatusCondition {
-        task_id: task_id.clone(),
-        statuses: vec![InvocationStatus::Success],
-        argument_filter: None,
-    });
-    let result = TriggerCondition::Result(ResultCondition {
-        task_id: task_id.clone(),
-        argument_filter: None,
-        result_filter: None,
-    });
-    let exception = TriggerCondition::Exception(ExceptionCondition {
-        task_id: task_id.clone(),
-        exception_types: vec!["ValueError".to_string()],
-        argument_filter: None,
-    });
-
-    let id_cron = store.register_condition(&cron).await.unwrap();
-    let id_event = store.register_condition(&event).await.unwrap();
-    let id_status = store.register_condition(&status).await.unwrap();
-    let id_result = store.register_condition(&result).await.unwrap();
-    let id_exception = store.register_condition(&exception).await.unwrap();
-
-    let all = store.get_all_conditions().await.unwrap();
-    let all_ids: std::collections::HashSet<String> =
-        all.iter().map(|(id, _)| id.as_str().to_owned()).collect();
-
-    assert!(
-        all_ids.contains(id_cron.as_str()),
-        "get_all_conditions must include Cron conditions"
-    );
-    assert!(
-        all_ids.contains(id_event.as_str()),
-        "get_all_conditions must include Event conditions"
-    );
-    assert!(
-        all_ids.contains(id_status.as_str()),
-        "get_all_conditions must include Status conditions"
-    );
-    assert!(
-        all_ids.contains(id_result.as_str()),
-        "get_all_conditions must include Result conditions"
-    );
-    assert!(
-        all_ids.contains(id_exception.as_str()),
-        "get_all_conditions must include Exception conditions"
-    );
-    assert!(
-        all.len() >= 5,
-        "Expected at least 5 conditions, got {}",
-        all.len()
-    );
-}
-
 /// Monitoring-capable stores preserve and query event/run relationships.
 pub async fn test_monitoring_records(store: &dyn TriggerStore) {
     let event = EventRecord {
@@ -541,8 +477,8 @@ pub async fn test_monitoring_records(store: &dyn TriggerStore) {
         matched_condition_ids: vec![ConditionId::from("suite-condition")],
         valid_condition_ids: vec!["suite-valid".into()],
         triggered_invocation_ids: Vec::new(),
-        emitted_by_invocation_id: None,
-        emitted_by_task_id: None,
+        emitted_by_invocation_id: Some(InvocationId::from_string("suite-source")),
+        emitted_by_task_id: Some(test_task_id("suite-source")),
         emitted_by_runner_id: None,
     };
     store.store_event(&event).await.unwrap();
@@ -570,26 +506,20 @@ pub async fn test_monitoring_records(store: &dyn TriggerStore) {
     };
     store.store_trigger_run(&run).await.unwrap();
 
-    assert_eq!(
-        store
-            .get_events(&EventQuery {
-                event_code: Some("suite-code".into()),
-                ..EventQuery::default()
-            })
-            .await
-            .unwrap(),
-        vec![event]
-    );
-    assert_eq!(
-        store
-            .get_trigger_runs(&TriggerRunQuery {
-                event_id: Some("suite-event".into()),
-                ..TriggerRunQuery::default()
-            })
-            .await
-            .unwrap(),
-        vec![run]
-    );
+    let of_code = EventFilter {
+        event_code: Some("suite-code".into()),
+        ..EventFilter::default()
+    };
+    let events = store.list_events(&of_code, None, PageSize::MAX).await;
+    assert_eq!(events.unwrap().items, [event]);
+    let of_event = TriggerRunFilter {
+        event_id: Some("suite-event".into()),
+        ..TriggerRunFilter::default()
+    };
+    let runs = store
+        .list_trigger_runs(&of_event, None, PageSize::MAX)
+        .await;
+    assert_eq!(runs.unwrap().items, [run]);
 }
 
 /// The trigger outbox: a claim records the run with its planned invocation,
@@ -642,7 +572,7 @@ pub async fn test_trigger_run_outbox(store: &dyn TriggerStore) {
         vec![true]
     );
     assert!(store.get_valid_conditions().await.unwrap().is_empty());
-    let pending = store.get_pending_trigger_runs(10).await.unwrap();
+    let pending = store.get_pending_trigger_runs().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].planned_invocation_id.as_ref(), Some(&planned));
 
@@ -656,14 +586,14 @@ pub async fn test_trigger_run_outbox(store: &dyn TriggerStore) {
         vec![false]
     );
     assert!(store.get_valid_conditions().await.unwrap().is_empty());
-    assert_eq!(store.get_pending_trigger_runs(10).await.unwrap().len(), 1);
+    assert_eq!(store.get_pending_trigger_runs().await.unwrap().len(), 1);
 
     // Completion drains the outbox; a late duplicate claim does not reset it.
     let mut completed = record.clone();
     completed.triggered_invocation_id = Some(planned.clone());
     completed.executed_at = Some(Utc::now());
     store.store_trigger_run(&completed).await.unwrap();
-    assert!(store.get_pending_trigger_runs(10).await.unwrap().is_empty());
+    assert!(store.get_pending_trigger_runs().await.unwrap().is_empty());
     assert_eq!(
         store
             .claim_trigger_runs_with_records(std::slice::from_ref(&record), &consumed)
@@ -671,7 +601,7 @@ pub async fn test_trigger_run_outbox(store: &dyn TriggerStore) {
             .unwrap(),
         vec![false]
     );
-    assert!(store.get_pending_trigger_runs(10).await.unwrap().is_empty());
+    assert!(store.get_pending_trigger_runs().await.unwrap().is_empty());
     assert_eq!(
         store
             .get_trigger_run(&run_id)
@@ -687,7 +617,109 @@ pub async fn test_trigger_run_outbox(store: &dyn TriggerStore) {
     legacy.trigger_run_id = TriggerRunId::from("outbox-legacy");
     legacy.planned_invocation_id = None;
     store.store_trigger_run(&legacy).await.unwrap();
-    assert!(store.get_pending_trigger_runs(10).await.unwrap().is_empty());
+    assert!(store.get_pending_trigger_runs().await.unwrap().is_empty());
+}
+
+/// Old events and trigger runs go, in batches of any size; newer ones and a run that is
+/// still pending stay, and the id of a run that is gone can be claimed again.
+pub async fn test_forget_events(store: &dyn TriggerStore) {
+    use rustvello_core::trigger::trigger_run_invocation_id;
+
+    let now = Utc::now();
+    let (old, new) = (now - Duration::days(9), now - Duration::days(1));
+    for (id, at) in [("old-1", old), ("old-2", old), ("old-3", old), ("new", new)] {
+        let triggered = (id == "old-2").then(|| InvocationId::from_string("started"));
+        let event = EventRecord {
+            event_id: id.into(),
+            event_code: "forgotten".into(),
+            payload: serde_json::json!({}),
+            timestamp: at,
+            matched_condition_ids: triggered.iter().map(|_| "condition".into()).collect(),
+            valid_condition_ids: Vec::new(),
+            triggered_invocation_ids: triggered.into_iter().collect(),
+            emitted_by_invocation_id: Some(InvocationId::from_string("emitter")),
+            emitted_by_task_id: None,
+            emitted_by_runner_id: None,
+        };
+        store.store_event(&event).await.unwrap();
+    }
+    let run = |id: &str, at, pending: bool| {
+        let run_id = TriggerRunId::from(id);
+        let planned = trigger_run_invocation_id(&run_id);
+        TriggerRunRecord {
+            trigger_run_id: run_id,
+            trigger_id: TriggerDefinitionId::from("forgotten"),
+            task_id: test_task_id("forgotten"),
+            logic: TriggerLogic::Or,
+            arguments: serde_json::json!({}),
+            participants: vec![TriggerRunParticipant {
+                context_type: "event".into(),
+                condition_id: ConditionId::from("condition"),
+                valid_condition_id: format!("valid-{id}"),
+                event_id: Some("old-2".into()),
+                source_invocation_id: Some(InvocationId::from_string("source")),
+                context_summary: String::new(),
+            }],
+            claimed_at: at,
+            executed_at: None,
+            triggered_invocation_id: (!pending).then(|| planned.clone()),
+            planned_invocation_id: Some(planned),
+            atomic_service_run_id: None,
+            atomic_service_runner_id: None,
+            skipped_reason: None,
+        }
+    };
+    let runs = [
+        run("old-pending", old, true),
+        run("old-done-1", old, false),
+        run("old-done-2", old, false),
+        run("new-done", new, false),
+    ];
+    let claimed = store.claim_trigger_runs_with_records(&runs, &[]).await;
+    assert_eq!(claimed.unwrap(), [true; 4]);
+
+    let week = now - Duration::days(7);
+    assert_eq!(store.forget_events(week, 0).await.unwrap(), 0);
+    assert_eq!(store.forget_events(week, 2).await.unwrap(), 2);
+    assert_eq!(store.forget_events(week, 2).await.unwrap(), 2);
+    assert_eq!(store.forget_events(week, 2).await.unwrap(), 1);
+    assert_eq!(store.forget_events(week, 2).await.unwrap(), 0);
+
+    let of_code = EventFilter {
+        event_code: Some("forgotten".into()),
+        ..EventFilter::default()
+    };
+    let of_emitter = EventFilter {
+        emitted_by: Some(InvocationId::from_string("emitter")),
+        ..EventFilter::default()
+    };
+    for filter in [of_code, of_emitter, EventFilter::default()] {
+        let events = store.list_events(&filter, None, PageSize::MAX).await;
+        let ids = events
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|event| event.event_id);
+        assert_eq!(ids.collect::<Vec<_>>(), ["new"]);
+    }
+    assert!(store.get_event("old-2").await.unwrap().is_none());
+    let of_event = TriggerRunFilter {
+        event_id: Some("old-2".into()),
+        ..TriggerRunFilter::default()
+    };
+    let of_source = TriggerRunFilter {
+        source: Some(InvocationId::from_string("source")),
+        ..TriggerRunFilter::default()
+    };
+    for filter in [of_event, of_source, TriggerRunFilter::default()] {
+        let left = store.list_trigger_runs(&filter, None, PageSize::MAX).await;
+        assert_eq!(left.unwrap().items, [runs[3].clone(), runs[0].clone()]);
+    }
+    let pending = store.get_pending_trigger_runs().await.unwrap();
+    assert_eq!(pending, [runs[0].clone()]);
+    // Redis forgets the claim itself on its own; what counts is that no record is left.
+    let gone = store.get_trigger_run(&runs[1].trigger_run_id).await;
+    assert!(gone.unwrap().is_none());
 }
 
 /// A backend's declared guarantees match what its ports actually provide.
@@ -738,125 +770,7 @@ pub fn test_declared_guarantees(
 #[macro_export]
 macro_rules! trigger_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        async fn suite_trigger_register_and_get_condition() {
-            let store = $setup;
-            $crate::trigger::test_register_and_get_condition(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_get_conditions_for_task() {
-            let store = $setup;
-            $crate::trigger::test_get_conditions_for_task(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_get_event_conditions() {
-            let store = $setup;
-            $crate::trigger::test_get_event_conditions(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_get_cron_conditions() {
-            let store = $setup;
-            $crate::trigger::test_get_cron_conditions(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_register_and_get_trigger() {
-            let store = $setup;
-            $crate::trigger::test_register_and_get_trigger(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_get_triggers_for_condition() {
-            let store = $setup;
-            $crate::trigger::test_get_triggers_for_condition(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_remove_triggers_for_task() {
-            let store = $setup;
-            $crate::trigger::test_remove_triggers_for_task(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_valid_condition_lifecycle() {
-            let store = $setup;
-            $crate::trigger::test_valid_condition_lifecycle(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_cron_execution_optimistic_lock() {
-            let store = $setup;
-            $crate::trigger::test_cron_execution_optimistic_lock(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_claim_trigger_run_dedup() {
-            let store = $setup;
-            $crate::trigger::test_claim_trigger_run_dedup(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_purge_clears_all() {
-            let store = $setup;
-            $crate::trigger::test_purge_clears_all(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_multiple_cron_conditions() {
-            let store = $setup;
-            $crate::trigger::test_multiple_cron_conditions(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_cron_execution_history() {
-            let store = $setup;
-            $crate::trigger::test_cron_execution_history(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_cron_sequential_executions() {
-            let store = $setup;
-            $crate::trigger::test_cron_sequential_executions(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_and_logic() {
-            let store = $setup;
-            $crate::trigger::test_trigger_and_logic(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_get_all_conditions() {
-            let store = $setup;
-            $crate::trigger::test_get_all_conditions(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_monitoring_records() {
-            let store = $setup;
-            $crate::trigger::test_monitoring_records(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_repeated_valid_condition() {
-            let store = $setup;
-            $crate::trigger::test_repeated_valid_condition(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_report_notes() {
-            let store = $setup;
-            $crate::trigger::test_report_notes(&store).await;
-        }
-
-        #[tokio::test]
-        async fn suite_trigger_run_outbox() {
-            let store = $setup;
-            $crate::trigger::test_trigger_run_outbox(&store).await;
-        }
+        $crate::__trigger_tests!([]((), $setup));
     };
 }
 
@@ -867,144 +781,40 @@ macro_rules! trigger_suite {
 #[macro_export]
 macro_rules! async_trigger_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_register_and_get_condition() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_register_and_get_condition(&store).await;
-        }
+        $crate::__trigger_tests!([ignore = "requires Docker"] $setup.await);
+    };
+}
 
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_get_conditions_for_task() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_get_conditions_for_task(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_get_event_conditions() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_get_event_conditions(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_get_cron_conditions() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_get_cron_conditions(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_register_and_get_trigger() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_register_and_get_trigger(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_get_triggers_for_condition() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_get_triggers_for_condition(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_remove_triggers_for_task() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_remove_triggers_for_task(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_valid_condition_lifecycle() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_valid_condition_lifecycle(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_cron_execution_optimistic_lock() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_cron_execution_optimistic_lock(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_claim_trigger_run_dedup() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_claim_trigger_run_dedup(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_purge_clears_all() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_purge_clears_all(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_multiple_cron_conditions() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_multiple_cron_conditions(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_cron_execution_history() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_cron_execution_history(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_cron_sequential_executions() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_cron_sequential_executions(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_and_logic() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_trigger_and_logic(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_get_all_conditions() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_get_all_conditions(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_monitoring_records() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_monitoring_records(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_repeated_valid_condition() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_repeated_valid_condition(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_report_notes() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_report_notes(&store).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_trigger_run_outbox() {
-            let (_c, store) = $setup.await;
-            $crate::trigger::test_trigger_run_outbox(&store).await;
-        }
+/// The tests of [`trigger_suite!`] and [`async_trigger_suite!`]; not for direct use.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __trigger_tests {
+    ($attr:tt $setup:expr) => {
+        $crate::__suite_tests!($attr $setup, store {
+            suite_trigger_register_and_get_condition: $crate::trigger::test_register_and_get_condition(&store),
+            suite_trigger_get_conditions_for_task: $crate::trigger::test_get_conditions_for_task(&store),
+            suite_trigger_get_event_conditions: $crate::trigger::test_get_event_conditions(&store),
+            suite_trigger_get_cron_conditions: $crate::trigger::test_get_cron_conditions(&store),
+            suite_trigger_register_and_get_trigger: $crate::trigger::test_register_and_get_trigger(&store),
+            suite_trigger_get_triggers_for_condition: $crate::trigger::test_get_triggers_for_condition(&store),
+            suite_trigger_remove_triggers_for_task: $crate::trigger::test_remove_triggers_for_task(&store),
+            suite_trigger_valid_condition_lifecycle: $crate::trigger::test_valid_condition_lifecycle(&store),
+            suite_trigger_cron_execution_optimistic_lock: $crate::trigger::test_cron_execution_optimistic_lock(&store),
+            suite_trigger_claim_trigger_run_dedup: $crate::trigger::test_claim_trigger_run_dedup(&store),
+            suite_trigger_purge_clears_all: $crate::trigger::test_purge_clears_all(&store),
+            suite_trigger_multiple_cron_conditions: $crate::trigger::test_multiple_cron_conditions(&store),
+            suite_trigger_cron_execution_history: $crate::trigger::test_cron_execution_history(&store),
+            suite_trigger_cron_sequential_executions: $crate::trigger::test_cron_sequential_executions(&store),
+            suite_trigger_and_logic: $crate::trigger::test_trigger_and_logic(&store),
+            suite_trigger_monitoring_records: $crate::trigger::test_monitoring_records(&store),
+            suite_trigger_repeated_valid_condition: $crate::trigger::test_repeated_valid_condition(&store),
+            suite_trigger_report_notes: $crate::trigger::test_report_notes(&store),
+            suite_trigger_run_outbox: $crate::trigger::test_trigger_run_outbox(&store),
+            suite_trigger_forget_events: $crate::trigger::test_forget_events(&store),
+            suite_trigger_event_pages: $crate::pages::test_event_pages(&store),
+            suite_trigger_run_pages: $crate::pages::test_trigger_run_pages(&store),
+            suite_trigger_pending_run_pages: $crate::pages::test_pending_run_pages(&store),
+            suite_trigger_valid_condition_pages: $crate::pages::test_valid_condition_pages(&store),
+        });
     };
 }

@@ -4,6 +4,7 @@
 //! orchestrator, and state backend working together — the core invocation
 //! lifecycle: register → route → retrieve → execute → store result.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,10 +22,12 @@ use rustvello_core::suspension::{WaitKind, Waiting};
 use rustvello_proto::call::{CallDTO, SerializedArguments};
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory};
+use rustvello_proto::join::{JoinFailurePolicy, JoinId, JoinRecord, JoinStep};
 use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use crate::helpers::test_task_id;
+use crate::whole::{WholeControl, WholeState};
 
 /// Convenience bundle for passing all three backends.
 pub struct BackendTriple {
@@ -369,6 +372,55 @@ pub async fn test_history_notes(b: &BackendTriple) {
     }
 }
 
+/// A process can die after the end of a run and before it reports the run to its join.
+/// The join is ready all the same: nobody else reports it.
+pub async fn test_lost_report_of_a_member(b: &BackendTriple) {
+    use InvocationStatus::{Pending, Running, Success};
+
+    let call = CallDTO::new(test_task_id("member"), SerializedArguments::default());
+    let worker = RunnerId::from_string("worker");
+    let mut members = Vec::new();
+    for _ in 0..2 {
+        let id = b.orchestrator.register_invocation(&call).await.unwrap();
+        let run = InvocationDTO::new(id.clone(), call.task_id.clone(), call.call_id.clone());
+        b.state_backend
+            .upsert_invocation(&run, &call)
+            .await
+            .unwrap();
+        members.push(id);
+    }
+    let callback = JoinStep {
+        task_id: test_task_id("total"),
+        kwargs: BTreeMap::new(),
+        arg_name: "results".to_owned(),
+        queue: "default".to_owned(),
+        priority: 0.0,
+        workflow_root: false,
+        single_result: false,
+    };
+    let policy = JoinFailurePolicy::Call;
+    let join = JoinRecord::new(JoinId::new(), members.clone(), callback, policy, Vec::new());
+    assert!(b.state_backend.create_join(&join).await.unwrap());
+
+    let ready = || async move { b.state_backend.ready_joins(10).await.unwrap() };
+    for (member, expected) in [
+        (&members[0], vec![]),
+        (&members[1], vec![join.join_id.clone()]),
+    ] {
+        for status in [Pending, Running, Success] {
+            assert!(ready().await.is_empty(), "a member still runs");
+            let record = b
+                .orchestrator
+                .set_invocation_status(member, status, Some(&worker))
+                .await
+                .unwrap();
+            let entry = InvocationHistory::new(member.clone(), record, None);
+            b.state_backend.add_history(&entry).await.unwrap();
+        }
+        assert_eq!(ready().await, expected);
+    }
+}
+
 /// Macro to generate all lifecycle suite tests for a given backend triple setup.
 ///
 /// # Example
@@ -388,41 +440,7 @@ pub async fn test_history_notes(b: &BackendTriple) {
 #[macro_export]
 macro_rules! lifecycle_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        async fn suite_lifecycle_full_success() {
-            let triple = $setup;
-            $crate::lifecycle::test_full_lifecycle_success(&triple).await;
-        }
-
-        #[tokio::test]
-        async fn suite_lifecycle_full_failure() {
-            let triple = $setup;
-            $crate::lifecycle::test_full_lifecycle_failure(&triple).await;
-        }
-
-        #[tokio::test]
-        async fn suite_lifecycle_multiple_invocations() {
-            let triple = $setup;
-            $crate::lifecycle::test_multiple_invocations(&triple).await;
-        }
-
-        #[tokio::test]
-        async fn suite_lifecycle_purge_all() {
-            let triple = $setup;
-            $crate::lifecycle::test_purge_all_backends(&triple).await;
-        }
-
-        #[tokio::test]
-        async fn suite_lifecycle_broker_orchestrator_consistency() {
-            let triple = $setup;
-            $crate::lifecycle::test_broker_orchestrator_consistency(&triple).await;
-        }
-
-        #[tokio::test]
-        async fn suite_lifecycle_history_notes() {
-            let triple = $setup;
-            $crate::lifecycle::test_history_notes(&triple).await;
-        }
+        $crate::__lifecycle_tests!([]((), $setup));
     };
 }
 
@@ -433,46 +451,23 @@ macro_rules! lifecycle_suite {
 #[macro_export]
 macro_rules! async_lifecycle_suite {
     ($setup:expr) => {
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_lifecycle_full_success() {
-            let (_c, triple) = $setup.await;
-            $crate::lifecycle::test_full_lifecycle_success(&triple).await;
-        }
+        $crate::__lifecycle_tests!([ignore = "requires Docker"] $setup.await);
+    };
+}
 
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_lifecycle_full_failure() {
-            let (_c, triple) = $setup.await;
-            $crate::lifecycle::test_full_lifecycle_failure(&triple).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_lifecycle_multiple_invocations() {
-            let (_c, triple) = $setup.await;
-            $crate::lifecycle::test_multiple_invocations(&triple).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_lifecycle_purge_all() {
-            let (_c, triple) = $setup.await;
-            $crate::lifecycle::test_purge_all_backends(&triple).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_lifecycle_broker_orchestrator_consistency() {
-            let (_c, triple) = $setup.await;
-            $crate::lifecycle::test_broker_orchestrator_consistency(&triple).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Docker"]
-        async fn suite_lifecycle_history_notes() {
-            let (_c, triple) = $setup.await;
-            $crate::lifecycle::test_history_notes(&triple).await;
-        }
+/// The tests of [`lifecycle_suite!`] and [`async_lifecycle_suite!`]; not for direct use.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __lifecycle_tests {
+    ($attr:tt $setup:expr) => {
+        $crate::__suite_tests!($attr $setup, triple {
+            suite_lifecycle_full_success: $crate::lifecycle::test_full_lifecycle_success(&triple),
+            suite_lifecycle_full_failure: $crate::lifecycle::test_full_lifecycle_failure(&triple),
+            suite_lifecycle_multiple_invocations: $crate::lifecycle::test_multiple_invocations(&triple),
+            suite_lifecycle_purge_all: $crate::lifecycle::test_purge_all_backends(&triple),
+            suite_lifecycle_broker_orchestrator_consistency: $crate::lifecycle::test_broker_orchestrator_consistency(&triple),
+            suite_lifecycle_history_notes: $crate::lifecycle::test_history_notes(&triple),
+            suite_lifecycle_lost_report_of_a_member: $crate::lifecycle::test_lost_report_of_a_member(&triple),
+        });
     };
 }

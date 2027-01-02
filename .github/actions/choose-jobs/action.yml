@@ -1,0 +1,41 @@
+name: Choose the jobs
+description: >-
+  What a run does for its event and, for a pull request, its changed files
+  (scripts/ci_matrix.py). If those cannot be read, everything runs. Needs the
+  permission pull-requests: read.
+
+outputs:
+  text_only:
+    description: "`true` for a pull request that changes only documentation"
+    value: ${{ steps.choose.outputs.text_only }}
+  linux:
+    description: The Python versions for Linux, a JSON list
+    value: ${{ steps.choose.outputs.linux }}
+  macos:
+    description: The Python versions for macOS, a JSON list
+    value: ${{ steps.choose.outputs.macos }}
+  gate:
+    description: The jobs of the release gate, a JSON list
+    value: ${{ steps.choose.outputs.gate }}
+  fuzz:
+    description: "`true` when the fuzz targets run for longer"
+    value: ${{ steps.choose.outputs.fuzz }}
+
+runs:
+  using: composite
+  steps:
+    - name: Choose
+      id: choose
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PULL_REQUEST: ${{ github.event.pull_request.number }}
+      run: |
+        changed="$RUNNER_TEMP/changed.txt"
+        if [ -n "$PULL_REQUEST" ]; then
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > "$changed.part" \
+            && mv "$changed.part" "$changed" || echo "::warning::could not list the changed files"
+        fi
+        python3 scripts/ci_matrix.py --event "$GITHUB_EVENT_NAME" --weekday "$(date -u +%u)" \
+          --changed "$changed" | tee -a "$GITHUB_OUTPUT"

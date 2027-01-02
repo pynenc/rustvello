@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use redis::AsyncCommands;
 use rustvello_core::{
     broker::validate_routing,
     error::{status_machine_error_to_rustvello, RustvelloError, RustvelloResult},
-    execution::IDENTITY_KEY,
+    execution::{next_execution_identity, IDENTITY_KEY},
     orchestrator::{claim_refused, require_not_started, MAX_WAKES_PER_KEY},
+    page::WorkflowRun,
     publication::{
         PublicationChange, PublicationDomain, PublicationRoute, RuntimePublication,
         SubmissionPublication, SuspendPublication,
@@ -19,24 +19,26 @@ use rustvello_core::{
     suspension::{signal_key, SignalOutcome, Waiting, WAITING_KEY},
 };
 use rustvello_proto::{
-    call::SerializedArguments,
     identifiers::{InvocationId, RunnerId, TaskId},
     invocation::{ExecutionAttemptIdentity, InvocationDTO, InvocationHistory, TraceContextCarrier},
     payload::Payload,
     status::{status_record_transition, InvocationStatus, InvocationStatusRecord},
 };
 
-use crate::broker::{delay_millis, line_script};
+use crate::broker::{delay_millis, entry_text, line_script};
 use crate::connection::{redis_err, RedisPool};
 use crate::failpoints::boundary;
-use crate::orchestrator::concurrency::PLACES_LUA;
+use crate::lists::{decode, encode, micros, time};
+use crate::orchestrator::concurrency::{place_name, PLACES_LUA};
 use crate::orchestrator::parking;
-use crate::orchestrator::rate::{joined_at, key_text, policy_args, time, CLAIM_LUA};
+use crate::orchestrator::rate::{joined_at, key_text, policy_args, CLAIM_LUA};
 use crate::state_backend::decode_payload;
 
-/// Body of [`RuntimePublication::submit`]. ARGV 14 is the key of the rate limit,
-/// empty without one; the limit itself follows from 23 on.
-const SUBMIT_LUA: &str = r#"
+/// Body of [`RuntimePublication::submit`]. ARGV 9 is the time of the status and 23 the
+/// one of the submission. ARGV 14 is the key of the rate limit, empty without one; the
+/// limit itself follows from 25 on. ARGV 22 is the [`place_name`] of the run if its
+/// limited arguments count from now on, else empty.
+pub(crate) const SUBMIT_LUA: &str = r#"
 local p = ARGV[1]
 local id = ARGV[2]
 local publication = p .. 'publication:submission:' .. id
@@ -56,36 +58,28 @@ local old_call = redis.call('GET', call_key)
 if old_call and old_call ~= ARGV[6] then return -5 end
 if is_full(p, ARGV[13]) then return -4 end
 
+local at = ARGV[23]
 redis.call('SET', inv_key, ARGV[4])
 redis.call('SET', call_key, ARGV[6])
-redis.call('SET', status_key, ARGV[7])
-redis.call('SADD', p .. 'orch:task_inv:' .. ARGV[10], id)
-redis.call('SADD', p .. 'orch:call_inv:' .. ARGV[5], id)
-redis.call('SADD', p .. 'orch:inv_idx:' .. id,
-    p .. 'orch:task_inv:' .. ARGV[10], p .. 'orch:call_inv:' .. ARGV[5])
+add_run(p, id, ARGV[10], ARGV[5], at)
+set_status(p, id, ARGV[7], ARGV[9])
 redis.call('SADD', p .. 'state:call_inv:' .. ARGV[5], id)
-redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[8])
-redis.call('ZADD', p .. 'state:history_ts', ARGV[9], ARGV[8])
-if ARGV[15] ~= '' then redis.call('SADD', p .. 'state:wf:' .. ARGV[15], id) end
-if ARGV[16] ~= '' then redis.call('SADD', p .. 'state:child:' .. ARGV[16], id) end
+add_history(p, id, ARGV[8], ARGV[9], ARGV[20], 'Registered')
+if ARGV[15] ~= '' then redis.call('ZADD', p .. 'state:wf:' .. ARGV[15], at, id) end
+if ARGV[16] ~= '' then redis.call('ZADD', p .. 'state:child:' .. ARGV[16], at, id) end
 if ARGV[19] == '1' and ARGV[15] ~= '' then
-    redis.call('SADD', p .. 'state:wf_types', ARGV[17])
-    redis.call('HSET', p .. 'state:wf_runs:' .. ARGV[17], ARGV[15], ARGV[18])
+    add_workflow_run(p, ARGV[17], ARGV[15], ARGV[18], at)
 end
-if ARGV[21] ~= '' then redis.call('SETNX', p .. 'state:runner:' .. ARGV[20], ARGV[21]) end
-local pairs = cjson.decode(ARGV[22])
-local reverse = p .. 'orch:cc_rev:' .. id
-for _, pair in ipairs(pairs) do
-    local key = p .. 'orch:cc:' .. ARGV[10] .. '\31' .. pair[1] .. '\31' .. pair[2]
-    redis.call('SADD', key, id)
-    redis.call('SADD', reverse, key)
+if ARGV[21] ~= '' and redis.call('EXISTS', p .. 'state:runner:' .. ARGV[20]) == 0 then
+    save_runner(p, ARGV[20], ARGV[21], ARGV[24])
 end
+if ARGV[22] ~= '' then hold_place(p, id, ARGV[22]) end
 local member = new_member(p, id)
 if ARGV[14] == '' then
     enqueue(p, id, ARGV[11], member, ARGV[12], ARGV[10])
 else
     local entry = {member = member, queue = ARGV[11], priority = ARGV[12]}
-    join_line(p, id, entry, ARGV[14], policy_at(23), server_now_us())
+    join_line(p, id, entry, ARGV[14], policy_at(25), server_now_us())
 end
 add_count(p, 1)
 redis.call('SET', publication, ARGV[3])
@@ -97,37 +91,47 @@ return 1
 /// (the second may be empty), 8 and 9 their times, 10 `result`, `error` or `none`,
 /// 11 that payload, 12 whether it uses a retry, 13 whether it is final, 14 whether to
 /// purge it later, 15 time, 16 task, 17 whether to queue it, 18 queue, 19 priority,
-/// 20 and 21 heartbeat key and the value that was read, 22 delay, 23 whether it gives
-/// its concurrency place back, 24 whether it starts a retry, 25 what a workflow waits
-/// for, 26 the field for it, 27 the signal that ends the wait, 28 to 30 the parked
-/// run ([`parking::StoredParked`]).
+/// 20 the worker that must have died and 21 for how long (µs), 22 delay, 23 whether it
+/// gives its concurrency place back, 24 whether it starts a retry, 25 what a workflow
+/// waits for, 26 the field for it, 27 the signal that ends the wait, 28 to 30 the
+/// parked run ([`parking::StoredParked`]), 31 whether the run has its status for as long
+/// as 21, 32 the queue entry that starts the retry, if the worker names one, 33 who
+/// changes it. The times of 8 and 9 are microseconds, the one of 15 milliseconds.
+///
+/// Returns 1, or another number if nothing changed, and then the keys whose parked runs
+/// may have the place that the run gave back ([`parking::member`]).
+///
+/// The signs of life of a worker are on the clock of the server, so its look at them
+/// here does not depend on how well the clocks of two machines agree.
 ///
 /// The admission limit is not asked: a full queue must not lose a retry or a
 /// recovery of a run that was accepted.
-pub(crate) const CHANGE_LUA: &str = r#"
+const CHANGE_LUA: &str = r#"
 local p, id = ARGV[1], ARGV[2]
-if redis.call('GET', KEYS[1]) ~= ARGV[3] then return 0 end
+if redis.call('GET', KEYS[1]) ~= ARGV[3] then return {0, {}} end
 if ARGV[20] ~= '' then
-    local heartbeat = redis.call('GET', ARGV[20])
-    if ARGV[21] == '__missing__' then
-        if heartbeat then return -2 end
-    elseif heartbeat ~= ARGV[21] then return -2 end
+    local sign = last_sign(p, ARGV[20])
+    if sign then
+        if sign >= server_now_us() - tonumber(ARGV[21]) then return {-2, {}} end
+    elseif ARGV[31] == '0' then
+        -- A worker that just started has not sent one yet.
+        return {-2, {}}
+    end
 end
-if ARGV[24] == '1' and not read_run(p, id) then
-    -- A worker whose delivery is older than this retry must not cut its delay.
-    local entry = find_entry(p, id)
-    if entry and entry.due and entry.due > server_now_ms() then return -5 end
-end
+-- A worker whose delivery is older than this retry must not cut its delay.
+if ARGV[24] == '1' and not may_retry(p, id, ARGV[32]) then return {-5, {}} end
 local queued = ARGV[17] == '1'
 local had = forget_entry(p, id)
 add_count(p, (queued and 1 or 0) - (had and 1 or 0))
-redis.call('SET', KEYS[1], ARGV[4])
+set_status(p, id, ARGV[4], ARGV[9])
 redis.call('SET', p .. 'state:inv:' .. id, ARGV[5])
-redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[6])
-redis.call('ZADD', p .. 'state:history_ts', ARGV[8], ARGV[6])
-if ARGV[7] ~= '' then
-    redis.call('RPUSH', p .. 'state:history:' .. id, ARGV[7])
-    redis.call('ZADD', p .. 'state:history_ts', ARGV[9], ARGV[7])
+-- Of two entries the first one is of a recovery, so only the last can be `Running`.
+local status = status_in(ARGV[4])
+if ARGV[7] == '' then
+    add_history(p, id, ARGV[6], ARGV[8], ARGV[33], status)
+else
+    add_history(p, id, ARGV[6], ARGV[8], ARGV[33], '')
+    add_history(p, id, ARGV[7], ARGV[9], ARGV[33], status)
 end
 if ARGV[10] == 'result' then redis.call('SET', p .. 'state:result:' .. id, ARGV[11]) end
 if ARGV[10] == 'error' then redis.call('SET', p .. 'state:error:' .. id, ARGV[11]) end
@@ -142,17 +146,38 @@ end
 if queued then
     enqueue_after(p, id, ARGV[18], new_member(p, id), ARGV[19], ARGV[16], delay)
 end
-if ARGV[23] == '1' then release_place(p, id) end
+local wake = {}
+if ARGV[23] == '1' then wake = keys_to_wake(p, ARGV[16], release_place(p, id)) end
 if ARGV[28] ~= '' then
     redis.call('ZADD', p .. 'orch:parked:' .. ARGV[28], 'NX', ARGV[29], id)
     redis.call('HSET', p .. 'orch:parked_rec', id, ARGV[30])
-    redis.call('SADD', p .. 'orch:parked_keys', ARGV[28])
+    redis.call('ZADD', p .. 'orch:parked_keys', 0, ARGV[28])
 end
 if ARGV[13] == '1' then
     redis.call('DEL', p .. 'orch:waiters:' .. id)
+    unmark_waited(p, id)
     if ARGV[14] == '1' then redis.call('ZADD', p .. 'orch:auto_purge', ARGV[15], id) end
 end
-return 1
+return {1, wake}
+"#;
+
+/// Lua helper of [`CHANGE_LUA`]. `freed` are the names of the places that a run of `task`
+/// gave back. Parked runs of another key cannot use them, but of a task with few keys all
+/// are looked at, which repairs at once what a crash left. With more than 16 keys that
+/// would cost each run that ends too much, and the maintenance does it.
+const TO_WAKE_LUA: &str = r#"
+local function keys_to_wake(p, task, freed)
+    if #freed == 0 then return {} end
+    local first = '[' .. task .. '\31'
+    local keys = redis.call('ZRANGEBYLEX', p .. 'orch:parked_keys', first, first .. '\255',
+        'LIMIT', 0, 17)
+    if #keys <= 16 then return keys end
+    keys = {}
+    for _, name in ipairs(freed) do
+        if redis.call('EXISTS', p .. 'orch:parked:' .. name) == 1 then table.insert(keys, name) end
+    end
+    return keys
+end
 "#;
 
 /// Body of [`RuntimePublication::send_signal`]. KEYS: the status. ARGV: 1 prefix,
@@ -174,15 +199,51 @@ end
 return stored
 "#;
 
+/// Body of [`RuntimePublication::claim_and_begin`]. ARGV: 1 prefix, 2 id, 3 the queue
+/// entry, 4 the identity of the attempt before as it was read, empty for none, 5 the
+/// field for it, 6 the new one, 7 the status `Running` and 8 its time as the invocation
+/// has it, 9 and 10 the history entries, 11 and 12 their times (µs), 13 the worker, then
+/// the statuses of a run that can start.
+///
+/// Answers `begun`, `again` with the identity that was there instead, `refused` with the
+/// status, `apart` for a run without its invocation here, or `missing`.
+pub(crate) const BEGIN_LUA: &str = r#"
+local p, id = ARGV[1], ARGV[2]
+local record = redis.call('GET', p .. 'orch:status:' .. id)
+if not record then return {'missing'} end
+local invocation = redis.call('GET', p .. 'state:inv:' .. id)
+if not invocation then return {'apart'} end
+local status, can_start = status_in(record), false
+for n = 14, #ARGV do can_start = can_start or ARGV[n] == status end
+if not can_start or (status == 'Retry' and not may_retry(p, id, ARGV[3])) then
+    return {'refused', record}
+end
+local data = p .. 'state:wf_data:' .. id
+local before = redis.call('HGET', data, ARGV[5]) or ''
+if before ~= ARGV[4] then return {'again', before} end
+
+if forget_entry(p, id) then add_count(p, -1) end
+set_status(p, id, ARGV[7], ARGV[12])
+-- A quote inside a text is written \", so the first match is the field itself.
+invocation = string.gsub(invocation, '"status":"%a+"', '"status":"Running"', 1)
+invocation = string.gsub(invocation, '"updated_at":"[^"]*"', '"updated_at":' .. ARGV[8], 1)
+redis.call('SET', p .. 'state:inv:' .. id, invocation)
+add_history(p, id, ARGV[9], ARGV[11], ARGV[13], 'Pending')
+add_history(p, id, ARGV[10], ARGV[12], ARGV[13], 'Running')
+redis.call('HSET', data, ARGV[5], ARGV[6])
+return {'begun'}
+"#;
+
 /// The script of [`CHANGE_LUA`], without the helpers of [`line_script`].
-fn change_body() -> String {
-    [PLACES_LUA, CHANGE_LUA].concat()
+pub(crate) fn change_body() -> String {
+    [PLACES_LUA, TO_WAKE_LUA, CHANGE_LUA].concat()
 }
 
 /// Name of a change in the failpoints.
 fn operation(change: &PublicationChange) -> String {
     let name = match change {
         PublicationChange::Recover { .. } => "recover",
+        PublicationChange::GiveUp { .. } => "give_up",
         PublicationChange::Retry { .. } | PublicationChange::DelayedRetry { .. } => "retry",
         PublicationChange::Suspend(_) => "suspend",
         PublicationChange::Reroute(_) => "reroute",
@@ -191,6 +252,16 @@ fn operation(change: &PublicationChange) -> String {
         PublicationChange::Status(status) => return format!("status.{status}"),
     };
     name.to_owned()
+}
+
+/// Which runs a change may touch besides what the rules of the statuses say.
+#[derive(Clone, Copy)]
+enum Only {
+    Any,
+    /// While no worker has taken the run yet.
+    NotStarted,
+    /// A retry only with this queue entry.
+    Entry(i64),
 }
 
 fn flag(value: bool) -> &'static str {
@@ -218,10 +289,6 @@ impl RedisPublication {
         Self { pool }
     }
 
-    async fn current(&self, id: &InvocationId) -> RustvelloResult<StoredRun> {
-        decode_run(id, self.stored(id).await?)
-    }
-
     /// Status and invocation of a run, as text.
     async fn stored(&self, id: &InvocationId) -> RustvelloResult<(Option<String>, Option<String>)> {
         let mut conn = self.pool.conn().await?;
@@ -240,57 +307,61 @@ impl RedisPublication {
         pipe
     }
 
-    /// Give the places that a run of `task_id` just left to parked runs. A wake lost
+    /// Give the places that a run just left to the parked runs of these keys. A wake lost
     /// here is repeated by the maintenance pass, so a failure is only logged.
-    async fn wake_parked_runs(&self, task_id: &TaskId, runner: &RunnerId) {
-        if let Err(error) = self.try_wake_parked_runs(task_id, runner).await {
-            tracing::warn!(%task_id, "waking parked runs failed (the sweep retries): {error}");
+    async fn wake_parked_keys(&self, keys: &[String], runner: &RunnerId) {
+        for key in keys {
+            let woken = match parking::parse_member(key) {
+                Ok((task, cc_key)) => self.wake_parked_key(&task, &cc_key, runner).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = woken {
+                tracing::warn!("waking parked runs of {key:?} failed (the sweep retries): {error}");
+            }
         }
     }
 
-    async fn try_wake_parked_runs(
+    async fn wake_parked_key(
         &self,
-        task_id: &TaskId,
+        task: &TaskId,
+        cc_key: &str,
         runner: &RunnerId,
     ) -> RustvelloResult<()> {
-        for (task, cc_key) in parking::keys(&self.pool, Some(task_id)).await? {
-            for _ in 0..MAX_WAKES_PER_KEY {
-                let Some(parked) = parking::reserve_next(&self.pool, &task, &cc_key).await? else {
-                    break;
-                };
-                let route = PublicationChange::Reroute(PublicationRoute {
-                    queue: parked.queue,
-                    priority: parked.priority,
-                });
-                match self
-                    .change(&parked.invocation_id, runner, route, false)
-                    .await
-                {
-                    // Cancelled meanwhile, which gave the place back.
-                    Ok(_) | Err(RustvelloError::InvalidStatusTransition { .. }) => {}
-                    Err(error) => return Err(error),
-                }
+        for _ in 0..MAX_WAKES_PER_KEY {
+            let Some(parked) = parking::reserve_next(&self.pool, task, cc_key).await? else {
+                break;
+            };
+            let route = PublicationChange::Reroute(PublicationRoute {
+                queue: parked.queue,
+                priority: parked.priority,
+            });
+            match self
+                .change(&parked.invocation_id, runner, route, false)
+                .await
+            {
+                // Cancelled meanwhile, which gave the place back.
+                Ok(_) | Err(RustvelloError::InvalidStatusTransition { .. }) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(())
     }
 
-    /// [`RuntimePublication::change`]; with `not_started` only while no worker has
-    /// taken the run yet.
+    /// [`RuntimePublication::change`], for the runs that `only` names.
     async fn apply(
         &self,
         id: &InvocationId,
         runner: &RunnerId,
         change: &PublicationChange,
         auto_purge: bool,
-        not_started: bool,
+        only: Only,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
         static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| line_script(&change_body()));
         let operation = operation(change);
         boundary(&format!("{operation}.before_begin"), id.as_str()).await?;
         for _ in 0..8 {
             let stored = self.stored(id).await?;
-            if not_started && matches!(stored, (Some(_), None)) {
+            if !matches!(only, Only::Any) && matches!(stored, (Some(_), None)) {
                 // Registered without the publication: the caller writes step by step.
                 return Ok(None);
             }
@@ -299,89 +370,44 @@ impl RedisPublication {
                 status: old,
                 mut invocation,
             } = decode_run(id, stored)?;
-            if not_started {
+            if matches!(only, Only::NotStarted) {
                 require_not_started(id, old.status)?;
             }
-            let mut heartbeat_key = String::new();
-            let mut heartbeat_value = String::new();
-            let mut records = Vec::with_capacity(2);
-            let route = match change {
-                PublicationChange::Recover {
-                    status,
-                    stale_after_seconds,
-                    route,
-                } => {
-                    let expected = match status {
-                        InvocationStatus::PendingRecovery => InvocationStatus::Pending,
-                        InvocationStatus::RunningRecovery => InvocationStatus::Running,
-                        _ => return Err(configuration("invalid recovery status")),
-                    };
-                    if old.status != expected {
-                        return Ok(None);
-                    }
-                    let cutoff = Utc::now()
-                        - chrono::Duration::seconds((*stale_after_seconds).min(31_536_000) as i64);
-                    let last_seen = if expected == InvocationStatus::Pending {
-                        Some(old.timestamp)
-                    } else {
-                        heartbeat_key = format!(
-                            "{}orch:heartbeat:{}",
-                            self.pool.prefix(),
-                            old.runner_id
-                                .as_ref()
-                                .map(RunnerId::as_str)
-                                .unwrap_or_default()
-                        );
-                        let mut conn = self.pool.conn().await?;
-                        let value: Option<String> =
-                            conn.get(&heartbeat_key).await.map_err(redis_err)?;
-                        heartbeat_value = value.clone().unwrap_or_else(|| "__missing__".into());
-                        value
-                            .as_deref()
-                            .map(chrono::DateTime::parse_from_rfc3339)
-                            .transpose()
-                            .map_err(|_| configuration("invalid runner heartbeat"))?
-                            .map(|value| value.with_timezone(&Utc))
-                            // A worker that just started has not sent one yet.
-                            .or(Some(old.timestamp))
-                    };
-                    if last_seen.is_some_and(|timestamp| timestamp >= cutoff) {
-                        return Ok(None);
-                    }
-                    let recovery = status_record_transition(Some(&old), *status, Some(runner))
-                        .map_err(|error| {
-                            status_machine_error_to_rustvello(error, id, old.status)
-                        })?;
-                    records.push(recovery.clone());
-                    records.push(
-                        status_record_transition(
-                            Some(&recovery),
-                            InvocationStatus::Rerouted,
-                            Some(runner),
-                        )
-                        .map_err(|error| {
-                            status_machine_error_to_rustvello(error, id, recovery.status)
-                        })?,
-                    );
-                    Some(route)
-                }
-                PublicationChange::Retry { route, .. }
-                | PublicationChange::Reroute(route)
-                | PublicationChange::DelayedRetry { route, .. }
-                | PublicationChange::Suspend(SuspendPublication { route, .. }) => Some(route),
-                _ => None,
-            };
             let target = match change {
                 PublicationChange::Status(status) => *status,
                 PublicationChange::Retry { .. }
                 | PublicationChange::DelayedRetry { .. }
                 | PublicationChange::Suspend(_) => InvocationStatus::Retry,
                 PublicationChange::Success(_) => InvocationStatus::Success,
-                PublicationChange::Failure(_) => InvocationStatus::Failed,
-                PublicationChange::Recover { .. } => InvocationStatus::Rerouted,
+                PublicationChange::Failure(_) | PublicationChange::GiveUp { .. } => {
+                    InvocationStatus::Failed
+                }
                 PublicationChange::Park(_) => InvocationStatus::ConcurrencyControlled,
-                PublicationChange::Reroute(_) => InvocationStatus::Rerouted,
+                PublicationChange::Recover { .. } | PublicationChange::Reroute(_) => {
+                    InvocationStatus::Rerouted
+                }
             };
+            let route = match change {
+                PublicationChange::Recover { route, .. }
+                | PublicationChange::Retry { route, .. }
+                | PublicationChange::Reroute(route)
+                | PublicationChange::DelayedRetry { route, .. }
+                | PublicationChange::Suspend(SuspendPublication { route, .. }) => Some(route),
+                _ => None,
+            };
+            let mut records = Vec::with_capacity(2);
+            let mut lost = LostRun::default();
+            if let Some((status, stale_after_seconds)) = change.recovery() {
+                let Some(found) = LostRun::look(&old, status, stale_after_seconds)? else {
+                    return Ok(None);
+                };
+                lost = found;
+                let recovery = status_record_transition(Some(&old), status, Some(runner))
+                    .map_err(|error| status_machine_error_to_rustvello(error, id, old.status))?;
+                let end = status_record_transition(Some(&recovery), target, Some(runner))
+                    .map_err(|error| status_machine_error_to_rustvello(error, id, status))?;
+                records.extend([recovery, end]);
+            }
             if matches!(
                 change,
                 PublicationChange::Success(_) | PublicationChange::Failure(_)
@@ -419,7 +445,9 @@ impl RedisPublication {
                 .collect::<RustvelloResult<Vec<_>>>()?;
             let (payload_mode, payload) = match change {
                 PublicationChange::Success(result) => ("result", result.encode_text()),
-                PublicationChange::Failure(error) => ("error", encode(error, "task error")?),
+                PublicationChange::Failure(error) | PublicationChange::GiveUp { error, .. } => {
+                    ("error", encode(error, "task error")?)
+                }
                 _ => ("none", String::new()),
             };
             if payload.len() > self.pool.options.max_payload_bytes as usize {
@@ -447,6 +475,10 @@ impl RedisPublication {
             // one of the attempt that died, which the next attempt takes over.
             let ends_attempt = uses_retry || matches!(change, PublicationChange::Suspend(_));
             let is_final = final_record.status.is_terminal();
+            let entry = match only {
+                Only::Entry(entry) => entry_text(entry),
+                Only::Any | Only::NotStarted => String::new(),
+            };
             let starts_retry = old.status == InvocationStatus::Retry
                 && final_record.status == InvocationStatus::Pending;
             let (waiting, signal) = match change {
@@ -460,7 +492,7 @@ impl RedisPublication {
                 PublicationChange::Park(parked) => parking::stored(parked)?,
                 _ => parking::StoredParked::default(),
             };
-            let code: i32 = SCRIPT
+            let (code, wake): (i32, Vec<String>) = SCRIPT
                 .key(format!("{}orch:status:{}", self.pool.prefix(), id.as_str()))
                 .arg(self.pool.prefix())
                 .arg(id.as_str())
@@ -469,14 +501,8 @@ impl RedisPublication {
                 .arg(invocation_json)
                 .arg(&histories[0])
                 .arg(histories.get(1).map(String::as_str).unwrap_or_default())
-                .arg(records[0].timestamp.timestamp_millis())
-                .arg(
-                    records
-                        .get(1)
-                        .unwrap_or(&records[0])
-                        .timestamp
-                        .timestamp_millis(),
-                )
+                .arg(records[0].timestamp.timestamp_micros())
+                .arg(final_record.timestamp.timestamp_micros())
                 .arg(payload_mode)
                 .arg(payload)
                 .arg(flag(uses_retry))
@@ -487,8 +513,8 @@ impl RedisPublication {
                 .arg(flag(route.is_some()))
                 .arg(route_queue)
                 .arg(route_priority)
-                .arg(heartbeat_key)
-                .arg(heartbeat_value)
+                .arg(lost.runner)
+                .arg(lost.after_us)
                 .arg(delay_ms)
                 .arg(flag(ends_attempt || is_final))
                 .arg(flag(starts_retry))
@@ -498,20 +524,19 @@ impl RedisPublication {
                 .arg(parked.member)
                 .arg(parked.score)
                 .arg(parked.json)
+                .arg(flag(lost.is_old))
+                .arg(entry)
+                .arg(runner.as_str())
                 .invoke_async(&mut conn)
                 .await
                 .map_err(redis_err)?;
             match code {
                 1 => {
                     boundary(&format!("{operation}.after_commit"), id.as_str()).await?;
-                    if ends_attempt {
-                        // The executor wakes parked runs before this change, when the
-                        // place was still taken.
-                        self.wake_parked_runs(&invocation.task_id, runner).await;
-                    }
+                    self.wake_parked_keys(&wake, runner).await;
                     return Ok(Some(final_record));
                 }
-                0 if matches!(change, PublicationChange::Recover { .. }) => return Ok(None),
+                0 if change.recovery().is_some() => return Ok(None),
                 0 => continue,
                 -2 => return Ok(None),
                 -5 => return Err(claim_refused(id, old.status)),
@@ -520,6 +545,59 @@ impl RedisPublication {
         }
         Err(configuration("status changed concurrently"))
     }
+}
+
+/// What the script looks at again before it changes a lost run.
+#[derive(Default)]
+struct LostRun {
+    /// Whose signs of life count; empty when only the time of the status does.
+    runner: String,
+    after_us: i64,
+    /// Whether the run is in its status for that long, on the clock of the workers.
+    is_old: bool,
+}
+
+impl LostRun {
+    /// `None`: the run is in another status, or not long enough in this one.
+    fn look(
+        old: &InvocationStatusRecord,
+        recovery: InvocationStatus,
+        stale_after_seconds: u64,
+    ) -> RustvelloResult<Option<Self>> {
+        let expected = match recovery {
+            InvocationStatus::PendingRecovery => InvocationStatus::Pending,
+            InvocationStatus::RunningRecovery => InvocationStatus::Running,
+            _ => return Err(configuration("invalid recovery status")),
+        };
+        let after = Duration::from_secs(stale_after_seconds.min(31_536_000));
+        let is_old = old.timestamp < Utc::now() - after;
+        let runner = match &old.runner_id {
+            Some(runner) if expected == InvocationStatus::Running => runner.to_string(),
+            _ => String::new(),
+        };
+        if old.status != expected || (runner.is_empty() && !is_old) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            runner,
+            after_us: micros(after),
+            is_old,
+        }))
+    }
+}
+
+/// The execution identity of the attempt before. Workflow data holds payload text; the
+/// identity is always inline.
+fn decode_identity(text: &str) -> RustvelloResult<ExecutionAttemptIdentity> {
+    let payload = Payload::decode_text(text).map_err(|error| RustvelloError::Serialization {
+        message: format!("execution identity: {error}"),
+    })?;
+    let json = rustvello_core::payload::expect_inline(&payload, IDENTITY_KEY)?;
+    decode(json)
+}
+
+fn encode_identity(identity: &ExecutionAttemptIdentity) -> RustvelloResult<String> {
+    Ok(Payload::Inline(encode(identity, "execution identity")?).encode_text())
 }
 
 fn decode_run(
@@ -532,8 +610,8 @@ fn decode_run(
     let invocation_json =
         invocation_json.ok_or_else(|| configuration("invocation state is incomplete"))?;
     Ok(StoredRun {
-        status: decode(&status_json, "status record")?,
-        invocation: decode(&invocation_json, "invocation")?,
+        status: decode(&status_json)?,
+        invocation: decode(&invocation_json)?,
         status_json,
     })
 }
@@ -542,18 +620,6 @@ fn configuration(message: impl Into<String>) -> RustvelloError {
     RustvelloError::Configuration {
         message: message.into(),
     }
-}
-
-fn encode<T: serde::Serialize>(value: &T, purpose: &str) -> RustvelloResult<String> {
-    serde_json::to_string(value).map_err(|error| RustvelloError::Serialization {
-        message: format!("{purpose}: {error}"),
-    })
-}
-
-fn decode<T: serde::de::DeserializeOwned>(value: &str, purpose: &str) -> RustvelloResult<T> {
-    serde_json::from_str(value).map_err(|error| RustvelloError::Serialization {
-        message: format!("{purpose}: {error}"),
-    })
 }
 
 fn history_json(
@@ -594,8 +660,8 @@ impl RuntimePublication for RedisPublication {
     }
 
     /// One script checks the status, spends the start, sets `Pending` and calls the
-    /// next runs, so nothing is lost or wasted. `entry` is not needed: Redis hands
-    /// out none, and a retry is only taken once its queue entry is due.
+    /// next runs, so nothing is lost or wasted. `entry` is not needed: a retry is only
+    /// taken once its present queue entry is due.
     async fn claim_rated(
         &self,
         id: &InvocationId,
@@ -651,7 +717,8 @@ impl RuntimePublication for RedisPublication {
                 .arg(encode(&record, "status record")?)
                 .arg(encode(&invocation, "invocation")?)
                 .arg(history_json(id, &record, runner, message)?)
-                .arg(record.timestamp.timestamp_millis())
+                .arg(record.timestamp.timestamp_micros())
+                .arg(runner.as_str())
                 .invoke_async(&mut conn)
                 .await
                 .map_err(redis_err)?;
@@ -678,15 +745,22 @@ impl RuntimePublication for RedisPublication {
         retries: u32,
         incoming: &TraceContextCarrier,
     ) -> RustvelloResult<ExecutionAttemptIdentity> {
-        use rustvello_core::execution::next_execution_identity;
-
         boundary("execution.before_begin", id.as_str()).await?;
+        let prefix = self.pool.prefix();
+        let status_key = format!("{prefix}orch:status:{}", id.as_str());
+        let key = format!("{prefix}state:wf_data:{}", id.as_str());
+        let mut conn = self.pool.conn().await?;
         for _ in 0..8 {
-            let StoredRun {
-                status_json,
-                status,
-                ..
-            } = self.current(id).await?;
+            let (status_json, prior_json): (Option<String>, Option<String>) = redis::pipe()
+                .get(&status_key)
+                .hget(&key, IDENTITY_KEY)
+                .query_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            let status_json = status_json.ok_or_else(|| RustvelloError::InvocationNotFound {
+                invocation_id: id.clone(),
+            })?;
+            let status: InvocationStatusRecord = decode(&status_json)?;
             if status.status != InvocationStatus::Running
                 || status.runner_id.as_ref() != Some(runner)
             {
@@ -694,26 +768,9 @@ impl RuntimePublication for RedisPublication {
                     "execution identity requires current Running ownership",
                 ));
             }
-            let key = format!("{}state:wf_data:{}", self.pool.prefix(), id.as_str());
-            let mut conn = self.pool.conn().await?;
-            let prior_json: Option<String> =
-                conn.hget(&key, IDENTITY_KEY).await.map_err(redis_err)?;
-            // Workflow data holds payload text; the identity is always inline.
-            let prior = prior_json
-                .as_deref()
-                .map(|value| {
-                    let payload = Payload::decode_text(value).map_err(|error| {
-                        RustvelloError::Serialization {
-                            message: format!("execution identity: {error}"),
-                        }
-                    })?;
-                    let text = rustvello_core::payload::expect_inline(&payload, IDENTITY_KEY)?;
-                    decode(text, "execution identity")
-                })
-                .transpose()?;
+            let prior = prior_json.as_deref().map(decode_identity).transpose()?;
             let identity = next_execution_identity(prior, retries, incoming)?;
-            let identity_json =
-                Payload::Inline(encode(&identity, "execution identity")?).encode_text();
+            let identity_json = encode_identity(&identity)?;
             let script = redis::Script::new(
                 r#"
                 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -728,8 +785,8 @@ impl RuntimePublication for RedisPublication {
                 "#,
             );
             let changed: i32 = script
-                .key(format!("{}orch:status:{}", self.pool.prefix(), id.as_str()))
-                .key(key)
+                .key(&status_key)
+                .key(&key)
                 .arg(&status_json)
                 .arg(IDENTITY_KEY)
                 .arg(prior_json.as_deref().unwrap_or("missing"))
@@ -745,8 +802,86 @@ impl RuntimePublication for RedisPublication {
         Err(configuration("execution identity changed concurrently"))
     }
 
+    /// One script, and one call for a first attempt: it says what it found when a run
+    /// had an attempt before, and is then called again with the identity after that one.
+    async fn claim_and_begin(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: i64,
+        retries: u32,
+        incoming: &TraceContextCarrier,
+    ) -> RustvelloResult<Option<(InvocationStatusRecord, ExecutionAttemptIdentity)>> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| line_script(BEGIN_LUA));
+        boundary("claim_and_begin.before_begin", id.as_str()).await?;
+        // As in a stored status record.
+        let can_start: Vec<String> = InvocationStatus::available_for_run_statuses()
+            .iter()
+            .map(|status| format!("{status:?}"))
+            .collect();
+        let mut conn = self.pool.conn().await?;
+        let mut before = String::new();
+        for _ in 0..8 {
+            let prior = if before.is_empty() {
+                None
+            } else {
+                Some(decode_identity(&before)?)
+            };
+            let identity = next_execution_identity(prior, retries, incoming)?;
+            let pending = InvocationStatusRecord {
+                status: InvocationStatus::Pending,
+                runner_id: Some(runner.clone()),
+                timestamp: Utc::now(),
+            };
+            let running =
+                status_record_transition(Some(&pending), InvocationStatus::Running, Some(runner))
+                    .map_err(|error| status_machine_error_to_rustvello(error, id, pending.status))?;
+            let answer: Vec<String> = SCRIPT
+                .arg(self.pool.prefix())
+                .arg(id.as_str())
+                .arg(entry_text(entry))
+                .arg(&before)
+                .arg(IDENTITY_KEY)
+                .arg(encode_identity(&identity)?)
+                .arg(encode(&running, "status record")?)
+                .arg(encode(&running.timestamp, "time")?)
+                .arg(history_json(id, &pending, runner, None)?)
+                .arg(history_json(id, &running, runner, None)?)
+                .arg(pending.timestamp.timestamp_micros())
+                .arg(running.timestamp.timestamp_micros())
+                .arg(runner.as_str())
+                .arg(&can_start)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            let mut answer = answer.into_iter();
+            let (what, found) = (answer.next(), answer.next().unwrap_or_default());
+            match what.as_deref() {
+                Some("begun") => {
+                    boundary("claim_and_begin.after_commit", id.as_str()).await?;
+                    return Ok(Some((running, identity)));
+                }
+                Some("again") => before = found,
+                Some("refused") => {
+                    let status: InvocationStatusRecord = decode(&found)?;
+                    return Err(claim_refused(id, status.status));
+                }
+                // Registered without the publication: the caller writes step by step.
+                Some("apart") => return Ok(None),
+                Some("missing") => {
+                    return Err(RustvelloError::InvocationNotFound {
+                        invocation_id: id.clone(),
+                    })
+                }
+                _ => return Err(configuration("unexpected Redis claim response")),
+            }
+        }
+        Err(configuration("execution identity changed concurrently"))
+    }
+
     async fn submit(&self, s: SubmissionPublication) -> RustvelloResult<bool> {
-        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| line_script(SUBMIT_LUA));
+        static SCRIPT: LazyLock<redis::Script> =
+            LazyLock::new(|| line_script(&[PLACES_LUA, SUBMIT_LUA].concat()));
         validate_route(&s.route)?;
         // Where the run is queued.
         let route = s.rate.as_ref().map_or(&s.route, |rate| &rate.route);
@@ -794,7 +929,13 @@ impl RuntimePublication for RedisPublication {
         let workflow_json = inv
             .workflow
             .as_ref()
-            .map(|workflow| encode(workflow, "workflow"))
+            .map(|workflow| {
+                let run = WorkflowRun {
+                    workflow: workflow.clone(),
+                    started: inv.created_at,
+                };
+                encode(&run, "workflow run")
+            })
             .transpose()?
             .unwrap_or_default();
         let parent_id = inv
@@ -808,12 +949,16 @@ impl RuntimePublication for RedisPublication {
             .map(|context| encode(context, "runner context"))
             .transpose()?
             .unwrap_or_default();
-        let cc_pairs = s
+        let runner_parent = s
+            .runner_context
+            .as_ref()
+            .and_then(|context| context.parent_runner_id.as_deref())
+            .unwrap_or_default();
+        let place = s
             .cc_arguments
             .as_ref()
-            .map(SerializedArguments::cc_arg_pairs)
+            .map(|args| place_name(&inv.task_id, args))
             .unwrap_or_default();
-        let cc_json = encode(&cc_pairs, "concurrency keys")?;
         boundary("submit.before_begin", inv.invocation_id.as_str()).await?;
         let mut conn = self.pool.conn().await?;
         let (rate_key, policy) = match &s.rate {
@@ -829,7 +974,7 @@ impl RuntimePublication for RedisPublication {
             .arg(call_json)
             .arg(status_json)
             .arg(history)
-            .arg(status.timestamp.timestamp_millis())
+            .arg(status.timestamp.timestamp_micros())
             .arg(inv.task_id.to_string())
             .arg(&route.queue)
             .arg(route.priority)
@@ -842,7 +987,9 @@ impl RuntimePublication for RedisPublication {
             .arg(if s.workflow_root { "1" } else { "0" })
             .arg(s.runner_id.as_str())
             .arg(runner_json)
-            .arg(cc_json)
+            .arg(place)
+            .arg(inv.created_at.timestamp_micros())
+            .arg(runner_parent)
             .arg(policy)
             .invoke_async(&mut conn)
             .await
@@ -871,7 +1018,7 @@ impl RuntimePublication for RedisPublication {
         change: PublicationChange,
         auto_purge: bool,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
-        self.apply(id, runner, &change, auto_purge, false).await
+        self.apply(id, runner, &change, auto_purge, Only::Any).await
     }
 
     fn suspends_in_transaction(&self) -> bool {
@@ -906,7 +1053,7 @@ impl RuntimePublication for RedisPublication {
             let status_json = status_json.ok_or_else(|| RustvelloError::InvocationNotFound {
                 invocation_id: workflow_id.clone(),
             })?;
-            let status: InvocationStatusRecord = decode(&status_json, "status record")?;
+            let status: InvocationStatusRecord = decode(&status_json)?;
             if status.status.is_terminal() {
                 return Ok(SignalOutcome::Finished);
             }
@@ -944,6 +1091,42 @@ impl RuntimePublication for RedisPublication {
         runner: &RunnerId,
     ) -> RustvelloResult<Option<InvocationStatusRecord>> {
         let change = PublicationChange::Status(InvocationStatus::Pending);
-        self.apply(id, runner, &change, false, true).await
+        self.apply(id, runner, &change, false, Only::NotStarted)
+            .await
+    }
+
+    async fn claim_delivered(
+        &self,
+        id: &InvocationId,
+        runner: &RunnerId,
+        entry: i64,
+    ) -> RustvelloResult<Option<InvocationStatusRecord>> {
+        let change = PublicationChange::Status(InvocationStatus::Pending);
+        self.apply(id, runner, &change, false, Only::Entry(entry))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustvello_proto::call::{CallDTO, SerializedArguments};
+
+    /// [`BEGIN_LUA`] writes these two fields into the text of an invocation, where it
+    /// finds them first.
+    #[test]
+    fn the_status_and_the_time_are_the_first_of_their_name() {
+        let call = CallDTO::new(TaskId::new("shop", "pay"), SerializedArguments::new());
+        let misleading = r#""status":"Failed","updated_at":"never""#;
+        let id = InvocationId::from_string(misleading);
+        let invocation = InvocationDTO::new(id, call.task_id, call.call_id);
+        let json = encode(&invocation, "invocation").unwrap();
+        let first = |field: &str| {
+            let (_, value) = json.split_once(&format!("\"{field}\":")).unwrap();
+            value.split(',').next().unwrap().to_owned()
+        };
+        assert_eq!(first("status"), "\"Registered\"");
+        let time = encode(&invocation.updated_at, "time").unwrap();
+        assert_eq!(first("updated_at"), time);
     }
 }

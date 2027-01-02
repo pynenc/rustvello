@@ -9,6 +9,35 @@
     <a class="bt" href="/tasks">Tasks</a>
     <a class="bt" href="/invocations/timeline">Timeline</a>
   </div>
-  {% include "workflows/partials/list_content.html" %}
+  <section class="cd" aria-label="Workflows">
+    <h2>By workflow{% if !workflow_types.is_empty() %} <span class="q">status and times are of its newest 20 runs</span>{% endif %}</h2>
+    {% if workflow_types.is_empty() && pagination.first.is_some() %}
+    <p class="empty">No workflow comes after this place in the list. <a href="/workflows">See the first page</a></p>
+    {% else if workflow_types.is_empty() %}
+    <p class="empty">No workflows found. A workflow is a task that starts other runs and waits for them; it appears here after its first run. <a href="/tasks">See the tasks</a></p>
+    {% else %}
+    <div class="tw">
+      <table class="t wf-types">
+        <colgroup><col class="c-name"><col class="c-num"><col class="c-bar"><col><col class="c-took"><col class="c-took"><col class="c-time"><col class="c-act"></colgroup>
+        <thead><tr><th>Workflow</th><th class="r">Runs</th><th aria-label="Share of each status"></th><th>Status now</th><th class="r" title="Half of the ended runs took less time">Typical</th><th class="r" title="The longest of the ended runs">Longest</th><th title="UTC">Last started</th><th class="r" aria-label="Links"></th></tr></thead>
+        <tbody>
+          {% for row in workflow_types %}
+          <tr data-href="/workflows/{{ row.workflow_type }}">
+            <td title="{{ row.workflow_type }}"><a href="/workflows/{{ row.workflow_type }}">{{ row.name }}</a></td>
+            <td class="r n">{{ row.run_count }}</td>
+            <td title="{{ row.statuses_title }}"><div class="wf-bar">{% for status in row.statuses %}<span class="{{ status.class }}" style="flex:{{ status.count }}"></span>{% endfor %}</div></td>
+            <td title="{{ row.statuses_title }}">{% for status in row.statuses %}<a class="st {{ status.class }} wf-count" href="{{ status.url }}"><i></i>{{ status.word }} <span class="n">{{ status.count }}</span></a>{% endfor %}{% if row.statuses.is_empty() %}<span class="q">not stored</span>{% endif %}</td>
+            <td class="r n">{{ row.middle }}</td>
+            <td class="r n">{{ row.longest }}</td>
+            <td class="n" title="{{ row.last_full }}">{{ row.last }}</td>
+            <td class="r"><a class="wf-act" href="/tasks/{{ row.workflow_type }}">Task</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% include "components/pager.html" %}
+    {% endif %}
+  </section>
 </div>
 {% endblock %}

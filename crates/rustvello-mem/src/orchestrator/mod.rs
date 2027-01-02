@@ -11,15 +11,24 @@ mod tests;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 
 use chrono::{DateTime, Utc};
 
 use rustvello_core::orchestrator::{AtomicServiceExecution, ParkedInvocation};
+use rustvello_core::page::RunCursor;
 use rustvello_core::queue_intent::QueueIntent;
 use rustvello_proto::identifiers::{InvocationId, TaskId};
 use rustvello_proto::invocation::InvocationDTO;
-use rustvello_proto::status::InvocationStatusRecord;
+use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
+
+/// A run in one of these can be taken by a worker.
+pub(crate) const NOT_STARTED: [InvocationStatus; 3] = [
+    InvocationStatus::Registered,
+    InvocationStatus::Rerouted,
+    InvocationStatus::Retry,
+];
 
 /// In-memory orchestrator implementation.
 ///
@@ -28,6 +37,8 @@ use rustvello_proto::status::InvocationStatusRecord;
 pub struct OrchestratorState {
     pub invocations: HashMap<Arc<str>, InvocationDTO>,
     pub status_records: HashMap<Arc<str>, InvocationStatusRecord>,
+    /// Every run of `invocations`, in the order in which they were submitted.
+    pub(crate) by_submit: BTreeSet<RunCursor>,
     /// task_id string -> set of invocation_id strings
     pub(crate) task_invocations: HashMap<String, HashSet<Arc<str>>>,
     /// call_id string -> set of invocation_id strings
@@ -53,6 +64,8 @@ pub struct OrchestratorState {
     pub(crate) runner_last_service_start: HashMap<Arc<str>, DateTime<Utc>>,
     /// Last atomic service execution end time per runner
     pub(crate) runner_last_service_end: HashMap<Arc<str>, DateTime<Utc>>,
+    /// Who has the turn of each service, and until when.
+    pub(crate) turns: HashMap<String, (Arc<str>, Instant)>,
     /// Full atomic service execution timeline (up to 200 most recent)
     pub(crate) atomic_timeline: Vec<AtomicServiceExecution>,
     /// Auto-purge schedule: invocation_id -> scheduled_at timestamp
@@ -80,6 +93,28 @@ fn remove_edge(edges: &mut HashMap<Arc<str>, HashSet<Arc<str>>>, key: &str, memb
 }
 
 impl OrchestratorState {
+    /// Whether a worker should take this run before others: somebody waits for it, it
+    /// has one of `statuses`, waits for nothing itself and is in no line of a rate limit.
+    pub(crate) fn is_waited_for(&self, id: &str, statuses: &[InvocationStatus]) -> bool {
+        self.waiters.contains_key(id)
+            && !self.waiting_for.contains_key(id)
+            && !self.rates.has(id)
+            && self
+                .status_records
+                .get(id)
+                .is_some_and(|record| statuses.contains(&record.status))
+    }
+
+    /// Everything the store knows of a runner by its signs of life.
+    pub(crate) fn forget_runner(&mut self, runner_id: &str) {
+        self.heartbeats.remove(runner_id);
+        self.runner_created.remove(runner_id);
+        self.runner_atomic_eligible.remove(runner_id);
+        self.runner_last_service_start.remove(runner_id);
+        self.runner_last_service_end.remove(runner_id);
+        self.turns.retain(|_, (holder, _)| **holder != *runner_id);
+    }
+
     pub(crate) fn add_waiting(&mut self, waiter: &Arc<str>, waited_on: &InvocationId) {
         let waited_on: Arc<str> = Arc::from(waited_on.as_str());
         self.waiters
@@ -135,6 +170,8 @@ pub struct MemOrchestrator {
     /// Internal state. Use query/mutation methods instead of direct access.
     /// Shared with the rate limit store.
     pub(crate) state: Arc<Mutex<OrchestratorState>>,
+    /// Told after every run that ends or is removed.
+    pub(crate) ended: Notify,
 }
 
 impl MemOrchestrator {
@@ -143,6 +180,7 @@ impl MemOrchestrator {
             state: Arc::new(Mutex::new(OrchestratorState {
                 invocations: HashMap::with_capacity(64),
                 status_records: HashMap::with_capacity(64),
+                by_submit: BTreeSet::new(),
                 task_invocations: HashMap::with_capacity(8),
                 call_invocations: HashMap::with_capacity(64),
                 waiting_for: HashMap::new(),
@@ -155,6 +193,7 @@ impl MemOrchestrator {
                 runner_atomic_eligible: HashMap::with_capacity(4),
                 runner_last_service_start: HashMap::with_capacity(4),
                 runner_last_service_end: HashMap::with_capacity(4),
+                turns: HashMap::new(),
                 atomic_timeline: Vec::new(),
                 auto_purge_queue: HashMap::new(),
                 parked: HashMap::new(),
@@ -163,6 +202,7 @@ impl MemOrchestrator {
                 rates: rate::RateLines::default(),
                 intents: HashMap::new(),
             })),
+            ended: Notify::new(),
         }
     }
 }

@@ -54,25 +54,6 @@ pub fn format_duration_secs(seconds: f64) -> String {
     }
 }
 
-/// Convert common cron patterns to human-readable English (pynmon-compatible format).
-pub fn cron_to_human(cron: &str) -> String {
-    match cron.trim() {
-        "* * * * *" => "every minute".to_owned(),
-        "*/5 * * * *" => "every 5 min".to_owned(),
-        "*/10 * * * *" => "every 10 min".to_owned(),
-        "*/15 * * * *" => "every 15 min".to_owned(),
-        "*/30 * * * *" => "every 30 min".to_owned(),
-        "0 * * * *" => "every hour".to_owned(),
-        "0 */2 * * *" => "every 2 hours".to_owned(),
-        "0 */6 * * *" => "every 6 hours".to_owned(),
-        "0 */12 * * *" => "every 12 hours".to_owned(),
-        "0 0 * * *" => "daily at midnight".to_owned(),
-        "0 0 * * 0" => "weekly on Sunday".to_owned(),
-        "0 0 1 * *" => "monthly on the 1st".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,14 +94,5 @@ mod tests {
         assert_eq!(format_duration_secs(1.5), "1.5s");
         assert_eq!(format_duration_secs(90.0), "1m 30s");
         assert_eq!(format_duration_secs(3700.0), "1h 1m");
-    }
-
-    #[test]
-    fn test_cron_to_human() {
-        assert_eq!(cron_to_human("* * * * *"), "every minute");
-        assert_eq!(cron_to_human("*/5 * * * *"), "every 5 min");
-        assert_eq!(cron_to_human("*/15 * * * *"), "every 15 min");
-        assert_eq!(cron_to_human("0 0 * * *"), "daily at midnight");
-        assert_eq!(cron_to_human("0 3 * * 1-5"), "0 3 * * 1-5");
     }
 }

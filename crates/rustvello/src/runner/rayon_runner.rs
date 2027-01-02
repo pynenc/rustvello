@@ -24,7 +24,11 @@ use super::control_plane::{lock_workers, RegisteredWorker, RunnerControlPlane, W
 use super::executor::RayonExecutor;
 use super::executor_common::{execute_invocation_common, ExecutionDeps};
 use super::lending::{max_lent_slots, Lender};
+use super::timers::after_errors;
 use crate::orchestration::Candidate;
+
+/// Between two looks at a store that cannot tell of work.
+const IDLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A runner that executes tasks on a rayon thread pool.
 ///
@@ -232,6 +236,7 @@ impl RayonRunner {
             app_config: self.control_plane.config.clone(),
             worker_states: Some(Arc::clone(&self.active_tasks)),
             lender: lender.cloned(),
+            stopping: self.control_plane.stopping(),
         });
 
         execute_invocation_common(
@@ -375,7 +380,7 @@ impl Runner for RayonRunner {
 
             // Until this returns or is dropped. The loop below may stand still, and
             // the last tasks end after it.
-            let _heartbeats = self
+            let heartbeats = self
                 .control_plane
                 .keep_alive(&self.runner_id, &self.active_tasks);
             let lender = Lender::new(
@@ -388,6 +393,7 @@ impl Runner for RayonRunner {
                 &self.lent_slots,
             );
 
+            let mut failures = 0_u32;
             while !self.is_shutdown() {
                 let permit = tokio::select! {
                     p = Arc::clone(&semaphore).acquire_owned() => {
@@ -399,12 +405,32 @@ impl Runner for RayonRunner {
                     _ = self.wait_for_shutdown() => break,
                 };
 
-                let candidate = match self.control_plane.claim_next().await? {
-                    Some(candidate) => candidate,
-                    None => {
+                let claimed = self
+                    .control_plane
+                    .unless_stopped(self.control_plane.claim_next())
+                    .await;
+                let candidate = match claimed.transpose().map(Option::flatten) {
+                    Ok(Some(candidate)) => {
+                        failures = 0;
+                        candidate
+                    }
+                    Ok(None) => {
+                        failures = 0;
                         drop(permit);
-                        if !self.control_plane.broker.wait_for_work(&cancel).await {
+                        if !self.control_plane.wait_for_work(IDLE_PAUSE, &cancel).await {
                             break;
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        // The store is away for a moment, for example. The tasks that
+                        // run go on, and so does this runner.
+                        tracing::warn!(%error, "RayonRunner could not ask for work; it tries again");
+                        drop(permit);
+                        failures = failures.saturating_add(1);
+                        tokio::select! {
+                            () = tokio::time::sleep(after_errors(failures)) => {}
+                            () = cancel.cancelled() => break,
                         }
                         continue;
                     }
@@ -474,8 +500,10 @@ impl Runner for RayonRunner {
             }
 
             tracing::info!("RayonRunner shutting down");
+            let mut gone = self.worker_slot_ids();
+            gone.push(self.runner_id.clone());
             if let Some(lender) = &lender {
-                lender.close();
+                gone.extend(lender.close());
             }
             for worker_runner_id in self.worker_slot_ids() {
                 self.emitter
@@ -489,6 +517,9 @@ impl Runner for RayonRunner {
                 .on_worker_lifecycle(&WorkerLifecycleEvent::stopped(
                     WorkerTelemetryContext::from(&main_ctx),
                 ));
+            // No heartbeat may follow the goodbye.
+            drop(heartbeats);
+            self.control_plane.leave(&gone).await;
             Ok(())
         }
         .instrument(runner_span)
@@ -582,11 +613,12 @@ impl Runner for RayonRunner {
 #[allow(clippy::type_complexity)]
 mod tests {
     use super::*;
+    use rustvello_core::orchestrator::OrchestratorStatus;
     use rustvello_core::runner::Runner;
     use rustvello_core::task::TaskDefinition;
     use rustvello_proto::call::SerializedArguments;
     use rustvello_proto::config::TaskConfig;
-    use rustvello_proto::identifiers::TaskId;
+    use rustvello_proto::identifiers::{InvocationId, TaskId};
     use rustvello_proto::invocation::InvocationDTO;
     use rustvello_proto::status::InvocationStatus;
 
@@ -601,7 +633,19 @@ mod tests {
             Arc::new(rustvello_mem::orchestrator::MemOrchestrator::new());
         let state_backend: Arc<dyn StateBackend> =
             Arc::new(rustvello_mem::state_backend::MemStateBackend::new());
+        let runner = runner_over(
+            Arc::clone(&broker),
+            Arc::clone(&orchestrator),
+            Arc::clone(&state_backend),
+        );
+        (runner, orchestrator, state_backend, broker)
+    }
 
+    fn runner_over(
+        broker: Arc<dyn Broker>,
+        orchestrator: Arc<dyn InvocationControlBackend>,
+        state_backend: Arc<dyn StateBackend>,
+    ) -> RayonRunner {
         let mut registry = TaskRegistry::new();
         registry
             .register(TaskDefinition::new(
@@ -622,17 +666,34 @@ mod tests {
             ))
             .unwrap();
 
-        let runner = RayonRunner::new(
+        RayonRunner::new(
             "test-app".to_string(),
             AppConfig::default(),
-            Arc::clone(&broker),
-            Arc::clone(&orchestrator),
-            Arc::clone(&state_backend),
+            broker,
+            orchestrator,
+            state_backend,
             Arc::new(registry),
         )
-        .expect("test: failed to build RayonRunner");
+        .expect("test: failed to build RayonRunner")
+    }
 
-        (runner, orchestrator, state_backend, broker)
+    /// A queued run of `double`.
+    async fn submit(
+        orchestrator: &dyn InvocationControlBackend,
+        state_backend: &dyn StateBackend,
+        broker: &dyn Broker,
+        x: &str,
+    ) -> InvocationId {
+        let task_id = TaskId::new("test", "double");
+        let mut args = SerializedArguments::new();
+        args.insert("x", x);
+        let call = rustvello_proto::call::CallDTO::new(task_id.clone(), args);
+        let id = orchestrator.register_invocation(&call).await.unwrap();
+        let run = InvocationDTO::new(id.clone(), task_id.clone(), call.call_id.clone());
+        state_backend.upsert_invocation(&run, &call).await.unwrap();
+        let routed = broker.route_invocation_for_task(&id, &task_id).await;
+        routed.unwrap();
+        id
     }
 
     #[tokio::test]
@@ -645,19 +706,7 @@ mod tests {
     #[tokio::test]
     async fn test_full_invocation_cycle() {
         let (runner, orchestrator, state_backend, broker) = make_runner();
-
-        let task_id = TaskId::new("test", "double");
-        let mut args = SerializedArguments::new();
-        args.insert("x", "21");
-        let call = rustvello_proto::call::CallDTO::new(task_id.clone(), args);
-
-        let inv_id = orchestrator.register_invocation(&call).await.unwrap();
-        let inv_dto = InvocationDTO::new(inv_id.clone(), task_id, call.call_id.clone());
-        state_backend
-            .upsert_invocation(&inv_dto, &call)
-            .await
-            .unwrap();
-        broker.route_invocation(&inv_id).await.unwrap();
+        let inv_id = submit(&*orchestrator, &*state_backend, &*broker, "21").await;
 
         let did_work = runner.run_one().await.unwrap();
         assert!(did_work);
@@ -670,6 +719,36 @@ mod tests {
             result,
             Some(rustvello_proto::payload::Payload::inline("42"))
         );
+    }
+
+    /// The store is away for a moment. The runner goes on when it is back.
+    #[tokio::test]
+    async fn a_claim_that_fails_does_not_end_the_runner() {
+        let stores = crate::orchestration::test_store::stores(false);
+        let (control, state, broker) = (&stores.control, &stores.state, &stores.broker);
+        let id = submit(&**control, &**state, &**broker, "4").await;
+        broker.is_away.store(true, Ordering::SeqCst);
+        let runner = runner_over(
+            Arc::clone(broker) as _,
+            Arc::clone(control) as _,
+            Arc::clone(state) as _,
+        );
+        let success = async {
+            let pause = std::time::Duration::from_millis(5);
+            while !stores.calls.take().contains_key("next_delivery") {
+                tokio::time::sleep(pause).await;
+            }
+            broker.is_away.store(false, Ordering::SeqCst);
+            while control.mem.get_invocation_status(&id).await.unwrap().status
+                != InvocationStatus::Success
+            {
+                tokio::time::sleep(pause).await;
+            }
+        };
+        tokio::select! {
+            ended = runner.run() => panic!("the runner ended: {ended:?}"),
+            () = success => {}
+        }
     }
 
     #[test]

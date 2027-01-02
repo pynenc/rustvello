@@ -1,22 +1,22 @@
-use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use redis::AsyncCommands;
+use chrono::DateTime;
 
-use rustvello_core::broker::{validate_routing, Broker, Delivery, DEFAULT_QUEUE};
+use rustvello_core::broker::{
+    validate_routing, Broker, DeliveredRun, Delivery, QueuedRun, DEFAULT_QUEUE,
+};
 use rustvello_core::error::{RustvelloError, RustvelloResult};
 use rustvello_proto::identifiers::{InvocationId, TaskId, TaskLanguage};
 
-use crate::connection::{redis_err, scan_keys, RedisPool};
+use crate::connection::{delete_all, redis_err, RedisPool};
 use crate::failpoints::boundary;
+use crate::lists::{decode, LISTS_LUA};
 use crate::orchestrator::rate::{self, LINE_LUA};
 
-/// Most due delayed entries one claim promotes before it picks work.
-///
-/// Bounds the work of a single claim script; the rest are promoted by the
-/// next claims. Counts promote every due entry before counting.
+/// Most due delayed entries that one script promotes. The rest are promoted by the
+/// next claims, and a count that needs all of them asks again.
 const PROMOTE_BATCH: u32 = 1_000;
 
 /// Longest delay kept exactly: due times stay below 2^53 milliseconds, the
@@ -28,9 +28,11 @@ const MAX_DELAY_MS: u64 = 1 << 52;
 /// Every queued invocation lives in exactly one of three places, indexed by
 /// invocation id:
 ///
-/// - **queued**: `broker:queue:<queue>` (sorted set scored by priority) and
+/// - **queued**: `broker:queue:<queue>\x1f<language>` (sorted set scored by priority, so
+///   that a worker never reads what only another language can run) and
 ///   `broker:metadata:<queue>` (member to task id), indexed by
-///   `broker:queued_by_inv`;
+///   `broker:queued_by_inv`. `broker:by_task:<queue>` counts them per task, and
+///   `broker:waited:<queue>\x1f<language>` has once more those that somebody waits for;
 /// - **leased**: delivered to a worker under a delivery lease
 ///   (`broker:leases`, `broker:lease_payload`), indexed by
 ///   `broker:leased_by_inv`;
@@ -43,8 +45,13 @@ const MAX_DELAY_MS: u64 = 1 << 52;
 /// so due entries are delivered in the same priority-then-FIFO order as
 /// entries routed without a delay. All three places count towards the queue
 /// admission limit (`broker:count`), as do the runs that wait for their rate
-/// ([`crate::orchestrator::rate`]), which are in none of them.
+/// ([`crate::orchestrator::rate`]), which are in none of them. `broker:queues` names
+/// every queue that was used since the last purge.
 pub(crate) const BROKER_LUA: &str = r#"
+-- Most lines that one script looks at: Redis serves nobody else meanwhile. The caller
+-- asks again for more.
+local LOOKS = 1000
+
 local function server_now_us()
     local now = redis.call('TIME')
     return tonumber(now[1]) * 1000000 + tonumber(now[2])
@@ -52,6 +59,11 @@ end
 
 local function server_now_ms()
     return math.floor(server_now_us() / 1000)
+end
+
+-- Lua itself writes only 14 digits of a number.
+local function whole(number)
+    return string.format('%.0f', number)
 end
 
 local function split_once(value)
@@ -80,6 +92,11 @@ local function entry_id(member)
     return string.sub(member, string.find(member, ':', 1, true) + 1)
 end
 
+-- What tells the entries of one run apart: the digits in front of its member.
+local function entry_number(member)
+    return string.sub(member, 1, 19)
+end
+
 local function add_count(p, change)
     if change == 0 then return end
     local count = tonumber(redis.call('GET', p .. 'broker:count') or '0')
@@ -90,12 +107,31 @@ local function is_full(p, limit)
     return tonumber(redis.call('GET', p .. 'broker:count') or '0') >= tonumber(limit)
 end
 
+-- Of a task, by its id. An entry without a task is for Rust.
+local function language_of(task)
+    return string.match(task, '^(%a+)::') or 'rust'
+end
+
+local function queue_key(p, queue, language)
+    return p .. 'broker:queue:' .. queue .. '\31' .. language
+end
+
+local function waited_key(p, queue, language)
+    return p .. 'broker:waited:' .. queue .. '\31' .. language
+end
+
+-- The task of a queued entry, or an empty text.
+local function task_of(p, queue, member)
+    return redis.call('HGET', p .. 'broker:metadata:' .. queue, member) or ''
+end
+
 -- Where a run is queued, leased or delayed; `due` (ms) only if it is delayed.
 local function find_entry(p, id)
     local queued = redis.call('HGET', p .. 'broker:queued_by_inv', id)
     if queued then
         local queue, member = split_once(queued)
-        local priority = redis.call('ZSCORE', p .. 'broker:queue:' .. queue, member) or '0'
+        local key = queue_key(p, queue, language_of(task_of(p, queue, member)))
+        local priority = redis.call('ZSCORE', key, member) or '0'
         return {queue = queue, member = member, priority = priority}
     end
     local leased = redis.call('HGET', p .. 'broker:leased_by_inv', id)
@@ -117,14 +153,28 @@ local function find_entry(p, id)
     return nil
 end
 
+-- Take an entry out of a queue. Returns its task and its priority.
+local function dequeue(p, id, queue, member)
+    local task = task_of(p, queue, member)
+    local language = language_of(task)
+    local key = queue_key(p, queue, language)
+    local priority = redis.call('ZSCORE', key, member) or '0'
+    if redis.call('ZREM', key, member) == 1 then
+        local tasks = p .. 'broker:by_task:' .. queue
+        if redis.call('HINCRBY', tasks, task, -1) <= 0 then redis.call('HDEL', tasks, task) end
+    end
+    redis.call('HDEL', p .. 'broker:metadata:' .. queue, member)
+    redis.call('HDEL', p .. 'broker:queued_by_inv', id)
+    redis.call('ZREM', waited_key(p, queue, language), member)
+    return task, priority
+end
+
 -- Remove a queued, leased or delayed entry. Returns whether there was one.
 local function remove_entry(p, id)
     local queued = redis.call('HGET', p .. 'broker:queued_by_inv', id)
     if queued then
         local queue, member = split_once(queued)
-        redis.call('ZREM', p .. 'broker:queue:' .. queue, member)
-        redis.call('HDEL', p .. 'broker:metadata:' .. queue, member)
-        redis.call('HDEL', p .. 'broker:queued_by_inv', id)
+        dequeue(p, id, queue, member)
     end
     local leased = redis.call('HGET', p .. 'broker:leased_by_inv', id)
     if leased then
@@ -143,15 +193,44 @@ local function remove_entry(p, id)
 end
 
 local function enqueue(p, id, queue, member, priority, task)
-    redis.call('ZADD', p .. 'broker:queue:' .. queue, priority, member)
+    local language = language_of(task)
+    if redis.call('ZADD', queue_key(p, queue, language), priority, member) == 1 then
+        redis.call('HINCRBY', p .. 'broker:by_task:' .. queue, task, 1)
+    end
     redis.call('HSET', p .. 'broker:metadata:' .. queue, member, task)
     redis.call('HSET', p .. 'broker:queued_by_inv', id, queue .. '\31' .. member)
+    redis.call('SADD', p .. 'broker:queues', queue)
+    if redis.call('EXISTS', p .. 'orch:waiters:' .. id) == 1 then
+        redis.call('ZADD', waited_key(p, queue, language), priority, member)
+    end
+end
+
+-- Somebody waits for a run: a queue hands it out before the others.
+local function mark_waited(p, id)
+    redis.call('ZADD', p .. 'orch:waited_for', 0, id)
+    local queued = redis.call('HGET', p .. 'broker:queued_by_inv', id)
+    if not queued then return end
+    local queue, member = split_once(queued)
+    local language = language_of(task_of(p, queue, member))
+    local priority = redis.call('ZSCORE', queue_key(p, queue, language), member)
+    if priority then redis.call('ZADD', waited_key(p, queue, language), priority, member) end
+end
+
+-- Nobody waits for it any more.
+local function unmark_waited(p, id)
+    redis.call('ZREM', p .. 'orch:waited_for', id)
+    local queued = redis.call('HGET', p .. 'broker:queued_by_inv', id)
+    if not queued then return end
+    local queue, member = split_once(queued)
+    local language = language_of(task_of(p, queue, member))
+    redis.call('ZREM', waited_key(p, queue, language), member)
 end
 
 local function enqueue_due(p, id, queue, member, priority, task, due_ms)
     redis.call('ZADD', p .. 'broker:delayed:' .. queue, due_ms, member)
     redis.call('HSET', p .. 'broker:delayed_meta:' .. queue, member, priority .. '\31' .. task)
     redis.call('HSET', p .. 'broker:delayed_by_inv', id, queue .. '\31' .. member)
+    redis.call('SADD', p .. 'broker:queues', queue)
 end
 
 -- Queue a run after `delay_ms`, or now if that is empty.
@@ -186,14 +265,18 @@ local function promote_due(p, queue, limit)
 end
 "#;
 
-/// Lua helpers of the scripts that hand out entries, after [`BROKER_LUA`].
-///
-/// `now` is the worker's clock in milliseconds, on which leases are kept.
+/// Lua helpers of the scripts that hand out entries, after [`BROKER_LUA`]. A lease ends
+/// at a time in milliseconds on the clock of the server.
 const DELIVERY_LUA: &str = r#"
-local function restore_expired(p, now)
+-- Back into their queue; with very many at once, the rest at the next look.
+local function restore_expired(p)
     local leases_key, payload_key = p .. 'broker:leases', p .. 'broker:lease_payload'
-    for _, member in ipairs(redis.call('ZRANGEBYSCORE', leases_key, '-inf', now)) do
+    local expired = redis.call('ZRANGEBYSCORE', leases_key, '-inf', server_now_ms(),
+        'LIMIT', 0, 1000)
+    for _, member in ipairs(expired) do
         local payload = redis.call('HGET', payload_key, member)
+        redis.call('ZREM', leases_key, member)
+        redis.call('HDEL', payload_key, member)
         if payload then
             -- id, queue, member, task (empty: none), priority
             local fields = split_all(payload)
@@ -202,36 +285,108 @@ local function restore_expired(p, now)
                 enqueue(p, fields[1], fields[2], fields[3], fields[5], fields[4])
             end
         end
-        redis.call('ZREM', leases_key, member)
-        redis.call('HDEL', payload_key, member)
     end
 end
 
-local function is_for_language(task, language)
-    if task == '' then return language == 'rust' end
-    return string.sub(task, 1, string.len(language) + 2) == language .. '::'
+-- The first entry of the list `key` of this queue if it comes before `best`, else `best`.
+local function first_of(best, queue, key)
+    local first = redis.call('ZREVRANGE', key, 0, 0, 'WITHSCORES')
+    if not first[1] then return best end
+    local member, score = first[1], tonumber(first[2])
+    if best and (score < best.score or (score == best.score and member < best.member)) then
+        return best
+    end
+    return {queue = queue, member = member, score = score}
 end
 
-local function lease(p, id, queue, member, task, priority, expires)
-    redis.call('ZREM', p .. 'broker:queue:' .. queue, member)
-    redis.call('HDEL', p .. 'broker:metadata:' .. queue, member)
-    redis.call('HDEL', p .. 'broker:queued_by_inv', id)
-    redis.call('ZADD', p .. 'broker:leases', expires, member)
+-- Move an entry from its queue to the worker, for `lease_ms`. Returns its run, and what
+-- names the entry.
+local function lease(p, queue, member, lease_ms)
+    local id = entry_id(member)
+    local task, priority = dequeue(p, id, queue, member)
+    redis.call('ZADD', p .. 'broker:leases', server_now_ms() + tonumber(lease_ms), member)
     redis.call('HSET', p .. 'broker:lease_payload', member,
         id .. '\31' .. queue .. '\31' .. member .. '\31' .. task .. '\31' .. priority)
     redis.call('HSET', p .. 'broker:leased_by_inv', id, member)
+    return id, entry_number(member)
 end
 "#;
 
-/// Body of [`Broker::deliver_waited`]: ARGV has the prefix, the language, the
-/// worker's clock, the lease, the number of queues, the queues, then the ids. It
-/// looks each id up, and reads no queue.
+/// Lease the first entry of a queue. ARGV: prefix, queue, the lease (ms),
+/// [`PROMOTE_BATCH`], then the languages it may have.
+const POP_LUA: &str = r#"
+local p, queue, best = ARGV[1], ARGV[2], nil
+promote_due(p, queue, tonumber(ARGV[4]))
+restore_expired(p)
+for n = 5, #ARGV do best = first_of(best, queue, queue_key(p, queue, ARGV[n])) end
+if not best then return nil end
+return {lease(p, queue, best.member, ARGV[3])}
+"#;
+
+/// Lease the first entry of one task. ARGV: prefix, queue, the lease (ms),
+/// [`PROMOTE_BATCH`], the task, then score and member of the entry to go on behind, or
+/// empty. Returns 1 with the run and what names the entry, 0 with the place to go on
+/// behind, or nothing.
+const POP_TASK_LUA: &str = r#"
+local p, queue, task = ARGV[1], ARGV[2], ARGV[5]
+if ARGV[6] == '' then
+    promote_due(p, queue, tonumber(ARGV[4]))
+    restore_expired(p)
+end
+if redis.call('HEXISTS', p .. 'broker:by_task:' .. queue, task) == 0 then return nil end
+local found = page_after(queue_key(p, queue, language_of(task)), ARGV[6], ARGV[7], LOOKS, true)
+for n = 1, #found, 2 do
+    if task_of(p, queue, found[n]) == task then return {1, lease(p, queue, found[n], ARGV[3])} end
+end
+if #found < 2 * LOOKS then return nil end
+return {0, found[#found], found[#found - 1]}
+"#;
+
+/// Body of [`Broker::queued_runs`]. ARGV: prefix, then the runs. Returns of each that has an
+/// entry its number among them, and the entry; a due time only if it is delayed.
+const ENTRIES_LUA: &str = r#"
+local found = {}
+for n = 2, #ARGV do
+    local entry = find_entry(ARGV[1], ARGV[n])
+    if entry then
+        table.insert(found, {n - 1, entry_number(entry.member), entry.queue,
+            tostring(entry.priority), entry.due or false})
+    end
+end
+return found
+"#;
+
+/// Body of [`Broker::next_delivery`]. ARGV: prefix, language, the lease (ms),
+/// [`PROMOTE_BATCH`], then the queues. Returns the run and what names its entry, then
+/// what this Redis has of the run: itself, its call, and its retries.
+const NEXT_LUA: &str = r#"
+local p, language = ARGV[1], ARGV[2]
+restore_expired(p)
+local best = nil
+for n = 5, #ARGV do
+    promote_due(p, ARGV[n], tonumber(ARGV[4]))
+    best = first_of(best, ARGV[n], waited_key(p, ARGV[n], language))
+end
+for n = 5, #ARGV do
+    if best then break end
+    best = first_of(nil, ARGV[n], queue_key(p, ARGV[n], language))
+end
+if not best then return nil end
+local id, number = lease(p, best.queue, best.member, ARGV[3])
+local call = redis.call('HGET', p .. 'orch:run:' .. id, 'call') or ''
+return {id, number, redis.call('GET', p .. 'state:inv:' .. id),
+    redis.call('GET', p .. 'state:call:' .. call), redis.call('GET', p .. 'orch:retries:' .. id)}
+"#;
+
+/// Body of [`Broker::deliver_waited`]: ARGV has the prefix, the language, the lease
+/// (ms), the number of queues, the queues, then the ids. It looks each id up, and reads
+/// no queue.
 const DELIVER_WAITED_LUA: &str = r#"
-local p, language, now = ARGV[1], ARGV[2], tonumber(ARGV[3])
-local first_id = 6 + tonumber(ARGV[5])
+local p, language = ARGV[1], ARGV[2]
+local first_id = 5 + tonumber(ARGV[4])
 local wanted = {}
-for n = 6, first_id - 1 do wanted[ARGV[n]] = true end
-restore_expired(p, now)
+for n = 5, first_id - 1 do wanted[ARGV[n]] = true end
+restore_expired(p)
 local server_now, best = server_now_ms(), nil
 for n = first_id, #ARGV do
     local id = ARGV[n]
@@ -250,45 +405,122 @@ for n = first_id, #ARGV do
     if place then
         local queue, member = split_once(place)
         if wanted[queue] then
-            local task = redis.call('HGET', p .. 'broker:metadata:' .. queue, member) or ''
-            local priority = redis.call('ZSCORE', p .. 'broker:queue:' .. queue, member)
-            if priority and is_for_language(task, language) then
+            -- Nothing for a run of another language.
+            local priority = redis.call('ZSCORE', queue_key(p, queue, language), member)
+            if priority then
                 local score = tonumber(priority)
                 if not best or score > best.score or (score == best.score and member > best.member) then
-                    best = {id = id, queue = queue, member = member, task = task,
-                        priority = priority, score = score}
+                    best = {queue = queue, member = member, score = score}
                 end
             end
         end
     end
 end
 if not best then return nil end
-lease(p, best.id, best.queue, best.member, best.task, best.priority, now + tonumber(ARGV[4]))
-return best.id
+return {lease(p, best.queue, best.member, ARGV[3])}
+"#;
+
+/// ARGV: prefix, [`PROMOTE_BATCH`], a task or empty for all, then the queues, or none
+/// for all of them. Due entries count as queued: all of them are counted where they are,
+/// those of one task only once they are queued. Returns -1 when more are due than one
+/// script moves; the caller asks again.
+const COUNT_LUA: &str = r#"
+local p, batch, task = ARGV[1], tonumber(ARGV[2]), ARGV[3]
+local queues, count = {}, 0
+for n = 4, #ARGV do table.insert(queues, ARGV[n]) end
+-- short: one name per queue.
+if #queues == 0 then queues = redis.call('SMEMBERS', p .. 'broker:queues') end
+for _, queue in ipairs(queues) do
+    if task == '' then
+        count = count + redis.call('HLEN', p .. 'broker:metadata:' .. queue)
+            + redis.call('ZCOUNT', p .. 'broker:delayed:' .. queue, '-inf', server_now_ms())
+    else
+        batch = batch - promote_due(p, queue, batch)
+        if batch <= 0 then return -1 end
+        count = count + tonumber(redis.call('HGET', p .. 'broker:by_task:' .. queue, task) or '0')
+    end
+end
+return count
+"#;
+
+/// Remove the entries of one task. It walks the entries of all tasks, about 1,000 per
+/// call: only a purge asks. ARGV: prefix, task, then the number of an index below and
+/// the place in it. Returns the next two; after the last index, the number is 4.
+const PURGE_TASK_LUA: &str = r#"
+local p, task = ARGV[1], ARGV[2]
+local index = {'broker:queued_by_inv', 'broker:delayed_by_inv', 'broker:leased_by_inv'}
+local which, cursor = tonumber(ARGV[3]), ARGV[4]
+local step = redis.call('HSCAN', p .. index[which], cursor, 'COUNT', 1000)
+local removed = 0
+for n = 1, #step[2], 2 do
+    local id, place = step[2][n], step[2][n + 1]
+    local found = nil
+    if which == 1 then
+        local queue, member = split_once(place)
+        found = redis.call('HGET', p .. 'broker:metadata:' .. queue, member)
+    elseif which == 2 then
+        local queue, member = split_once(place)
+        local meta = redis.call('HGET', p .. 'broker:delayed_meta:' .. queue, member)
+        if meta then
+            local _, of = split_once(meta)
+            found = of
+        end
+    else
+        local payload = redis.call('HGET', p .. 'broker:lease_payload', place)
+        if payload then found = split_all(payload)[4] end
+    end
+    if found == task and remove_entry(p, id) then removed = removed + 1 end
+end
+add_count(p, 0 - removed)
+if step[1] ~= '0' then return {which, step[1]} end
+return {which + 1, '0'}
+"#;
+
+/// Remove the entry of a run that a worker still has under this number. ARGV: prefix,
+/// id, number.
+const SETTLE_LUA: &str = r#"
+local p, id = ARGV[1], ARGV[2]
+local leased = redis.call('HGET', p .. 'broker:leased_by_inv', id)
+if leased and entry_number(leased) == ARGV[3] and remove_entry(p, id) then add_count(p, -1) end
 "#;
 
 /// Build a script from [`BROKER_LUA`] followed by `body`.
-fn broker_script(body: &str) -> redis::Script {
+pub(crate) fn broker_script(body: &str) -> redis::Script {
     redis::Script::new(&[BROKER_LUA, body].concat())
+}
+
+/// The same for a script that reads or changes a list, with [`LISTS_LUA`].
+pub(crate) fn list_script(body: &str) -> redis::Script {
+    broker_script(&[LISTS_LUA, body].concat())
 }
 
 /// The same for a script that removes entries or changes a line, with
 /// [`LINE_LUA`].
 pub(crate) fn line_script(body: &str) -> redis::Script {
-    broker_script(&[LINE_LUA, body].concat())
+    list_script(&[LINE_LUA, body].concat())
 }
 
 /// The same for a script that hands out entries, with [`DELIVERY_LUA`].
 fn delivery_script(body: &str) -> redis::Script {
-    broker_script(&[DELIVERY_LUA, body].concat())
+    list_script(&[DELIVERY_LUA, body].concat())
 }
 
-/// An id that a script has leased to this worker.
-async fn delivered(id: Option<String>) -> RustvelloResult<Option<InvocationId>> {
-    if let Some(id) = &id {
-        boundary("delivery.after_commit", id).await?;
-    }
-    Ok(id.map(InvocationId::from_string))
+/// The entry that a script has leased to this worker: its run, and its number.
+async fn delivered(leased: Option<(String, String)>) -> RustvelloResult<Option<Delivery>> {
+    let Some((id, number)) = leased else {
+        return Ok(None);
+    };
+    boundary("delivery.after_commit", &id).await?;
+    let number = number.parse().map_err(|_| RustvelloError::Serialization {
+        message: format!("queue entry of {id}: invalid number {number:?}"),
+    })?;
+    let id = InvocationId::from_string(id);
+    Ok(Some(Delivery::new(id, Some(number))))
+}
+
+/// An entry as the scripts name it ([`Delivery::entry`]).
+pub(crate) fn entry_text(entry: i64) -> String {
+    format!("{entry:019}")
 }
 
 /// Delay in whole milliseconds, capped at [`MAX_DELAY_MS`].
@@ -302,69 +534,18 @@ pub(crate) fn delay_millis(delay: Duration) -> u64 {
 ///
 /// Delayed deliveries ([`Broker::route_invocation_after`]) wait in a
 /// per-queue sorted set (`broker:delayed:<queue>`) scored by their due time
-/// on the Redis server clock. Every claim and every count first moves the due
-/// entries of the queues it reads into the normal queue, in the same script,
-/// so a delayed entry is invisible until due and then delivered once. Claims
-/// never SCAN: their cost does not grow with history.
+/// on the Redis server clock. Every claim first moves the due entries of the
+/// queues it reads into the normal queue, in the same script, so a delayed entry
+/// is invisible until due and then delivered once. Claims never SCAN: their cost
+/// does not grow with history, nor with what waits for another language.
 #[non_exhaustive]
 pub struct RedisBroker {
     pool: Arc<RedisPool>,
-    prefix: String,
-    queue_prefix: String,
-    metadata_prefix: String,
-    delayed_prefix: String,
-    delayed_meta_prefix: String,
-    sequence_key: String,
-    queued_by_inv_key: String,
-    leases_key: String,
-    lease_payload_key: String,
-    leased_by_inv_key: String,
-    delayed_by_inv_key: String,
-    count_key: String,
 }
 
 impl RedisBroker {
     pub fn new(pool: Arc<RedisPool>) -> Self {
-        let prefix = pool.prefix().to_owned();
-        Self {
-            queue_prefix: format!("{prefix}broker:queue:"),
-            metadata_prefix: format!("{prefix}broker:metadata:"),
-            delayed_prefix: format!("{prefix}broker:delayed:"),
-            delayed_meta_prefix: format!("{prefix}broker:delayed_meta:"),
-            sequence_key: format!("{prefix}broker:sequence"),
-            queued_by_inv_key: format!("{prefix}broker:queued_by_inv"),
-            leases_key: format!("{prefix}broker:leases"),
-            lease_payload_key: format!("{prefix}broker:lease_payload"),
-            leased_by_inv_key: format!("{prefix}broker:leased_by_inv"),
-            delayed_by_inv_key: format!("{prefix}broker:delayed_by_inv"),
-            count_key: format!("{prefix}broker:count"),
-            prefix,
-            pool,
-        }
-    }
-
-    fn queue_key(&self, queue_name: &str) -> String {
-        format!("{}{queue_name}", self.queue_prefix)
-    }
-
-    fn metadata_key(&self, queue_name: &str) -> String {
-        format!("{}{queue_name}", self.metadata_prefix)
-    }
-
-    /// Names of every queue that has queued or delayed entries.
-    ///
-    /// Uses SCAN; only counts and purges call it, never a claim.
-    async fn known_queues(&self) -> RustvelloResult<BTreeSet<String>> {
-        let mut conn = self.pool.conn().await?;
-        let mut queues = BTreeSet::new();
-        for prefix in [&self.queue_prefix, &self.delayed_prefix] {
-            for key in scan_keys(&mut conn, &format!("{prefix}*")).await? {
-                if let Some(queue_name) = key.strip_prefix(prefix.as_str()) {
-                    queues.insert(queue_name.to_owned());
-                }
-            }
-        }
-        Ok(queues)
+        Self { pool }
     }
 
     /// Queue an invocation now (`delay` is `None`) or after `delay`.
@@ -395,7 +576,7 @@ impl RedisBroker {
         let task_id = task_id.map_or_else(String::new, ToString::to_string);
         let delay_ms = delay.map_or_else(String::new, |delay| delay_millis(delay).to_string());
         let accepted: i32 = SCRIPT
-            .arg(&self.prefix)
+            .arg(self.pool.prefix())
             .arg(invocation_id.as_str())
             .arg(queue_name)
             .arg(task_id)
@@ -414,87 +595,62 @@ impl RedisBroker {
         }
     }
 
-    /// Lease the first entry that matches. The queue is read in growing steps, so
-    /// entries behind it cost nothing.
-    async fn pop_matching(
+    /// Lease the first entry of a queue that is for one of `languages`.
+    async fn pop(
         &self,
         queue_name: &str,
-        mode: &str,
-        value: &str,
-    ) -> RustvelloResult<Option<InvocationId>> {
-        let script = delivery_script(
-            r#"
-            local p, queue, now = ARGV[1], ARGV[2], tonumber(ARGV[3])
-            local mode, value = ARGV[6], ARGV[7]
-            promote_due(p, queue, tonumber(ARGV[5]))
-            restore_expired(p, now)
-            local queue_key = p .. 'broker:queue:' .. queue
-            local metadata_key = p .. 'broker:metadata:' .. queue
-            local start, step = 0, 16
-            while true do
-                local members = redis.call('ZREVRANGE', queue_key, start, start + step - 1)
-                for _, member in ipairs(members) do
-                    local task = redis.call('HGET', metadata_key, member) or ''
-                    if mode == 'all' or (mode == 'task' and task == value)
-                        or (mode == 'language' and is_for_language(task, value)) then
-                        local priority = redis.call('ZSCORE', queue_key, member) or '0'
-                        local id = entry_id(member)
-                        lease(p, id, queue, member, task, priority, now + tonumber(ARGV[4]))
-                        return id
-                    end
-                end
-                if #members < step then return nil end
-                start, step = start + step, math.min(step * 4, 1024)
-            end
-            "#,
-        );
+        languages: &[TaskLanguage],
+    ) -> RustvelloResult<Option<Delivery>> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| delivery_script(POP_LUA));
+        validate_routing(queue_name, 0.0)?;
+        let languages: Vec<&str> = languages
+            .iter()
+            .copied()
+            .map(TaskLanguage::as_str)
+            .collect();
         let mut conn = self.pool.conn().await?;
-        let id: Option<String> = script
-            .arg(&self.prefix)
+        let leased: Option<(String, String)> = SCRIPT
+            .arg(self.pool.prefix())
             .arg(queue_name)
-            .arg(chrono::Utc::now().timestamp_millis())
             .arg(self.pool.options.delivery_lease_ms)
             .arg(PROMOTE_BATCH)
-            .arg(mode)
-            .arg(value)
+            .arg(languages)
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        delivered(id).await
+        delivered(leased).await
     }
 
-    /// Promote every due delayed entry of `queue_name`, then count its queue.
-    async fn count_matching(
+    /// Lease the first entry of one task. No list has them alone, so this walks the
+    /// queue, a stretch per script.
+    async fn pop_task(
         &self,
         queue_name: &str,
-        task_id: Option<&TaskId>,
-    ) -> RustvelloResult<usize> {
+        task_id: &TaskId,
+    ) -> RustvelloResult<Option<Delivery>> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| delivery_script(POP_TASK_LUA));
+        validate_routing(queue_name, 0.0)?;
+        let task_id = task_id.to_string();
+        let mut behind = (String::new(), String::new());
         let mut conn = self.pool.conn().await?;
-        let script = broker_script(
-            r#"
-            local p, queue, limit = ARGV[1], ARGV[2], tonumber(ARGV[3])
-            while promote_due(p, queue, limit) >= limit do end
-            local queue_key = p .. 'broker:queue:' .. queue
-            if ARGV[4] == 'all' then return redis.call('ZCARD', queue_key) end
-            local metadata_key = p .. 'broker:metadata:' .. queue
-            local count = 0
-            for _, member in ipairs(redis.call('ZRANGE', queue_key, 0, -1)) do
-                if redis.call('HGET', metadata_key, member) == ARGV[5] then
-                    count = count + 1
-                end
-            end
-            return count
-            "#,
-        );
-        script
-            .arg(&self.prefix)
-            .arg(queue_name)
-            .arg(PROMOTE_BATCH)
-            .arg(if task_id.is_some() { "task" } else { "all" })
-            .arg(task_id.map_or_else(String::new, ToString::to_string))
-            .invoke_async(&mut conn)
-            .await
-            .map_err(redis_err)
+        loop {
+            let found: Option<(i32, String, String)> = SCRIPT
+                .arg(self.pool.prefix())
+                .arg(queue_name)
+                .arg(self.pool.options.delivery_lease_ms)
+                .arg(PROMOTE_BATCH)
+                .arg(&task_id)
+                .arg(&behind.0)
+                .arg(&behind.1)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            match found {
+                Some((0, score, member)) => behind = (score, member),
+                Some((_, id, number)) => return delivered(Some((id, number))).await,
+                None => return Ok(None),
+            }
+        }
     }
 }
 
@@ -557,14 +713,11 @@ impl Broker for RedisBroker {
         queue_name: &str,
         task_id: Option<&TaskId>,
     ) -> RustvelloResult<Option<InvocationId>> {
-        validate_routing(queue_name, 0.0)?;
-        match task_id {
-            Some(task_id) => {
-                self.pop_matching(queue_name, "task", &task_id.to_string())
-                    .await
-            }
-            None => self.pop_matching(queue_name, "all", "").await,
-        }
+        let delivery = match task_id {
+            Some(task_id) => self.pop_task(queue_name, task_id).await?,
+            None => self.pop(queue_name, &TaskLanguage::ALL).await?,
+        };
+        Ok(delivery.map(|delivery| delivery.invocation_id))
     }
 
     async fn retrieve_invocation(
@@ -580,9 +733,84 @@ impl Broker for RedisBroker {
         language: TaskLanguage,
         queue_name: &str,
     ) -> RustvelloResult<Option<InvocationId>> {
-        validate_routing(queue_name, 0.0)?;
-        self.pop_matching(queue_name, "language", language.as_str())
+        let delivery = self
+            .deliver_for_language_from_queue(language, queue_name)
+            .await?;
+        Ok(delivery.map(|delivery| delivery.invocation_id))
+    }
+
+    async fn deliver_for_language_from_queue(
+        &self,
+        language: TaskLanguage,
+        queue_name: &str,
+    ) -> RustvelloResult<Option<Delivery>> {
+        self.pop(queue_name, &[language]).await
+    }
+
+    /// Removes the entry only while a worker has it under this number: a run that was
+    /// queued again since has another one.
+    async fn settle(&self, invocation_id: &InvocationId, entry: i64) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| broker_script(SETTLE_LUA));
+        let mut conn = self.pool.conn().await?;
+        SCRIPT
+            .arg(self.pool.prefix())
+            .arg(invocation_id.as_str())
+            .arg(entry_text(entry))
+            .invoke_async::<()>(&mut conn)
             .await
+            .map_err(redis_err)
+    }
+
+    async fn forget_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+            line_script("if forget_entry(ARGV[1], ARGV[2]) then add_count(ARGV[1], -1) end")
+        });
+        let mut conn = self.pool.conn().await?;
+        SCRIPT
+            .arg(self.pool.prefix())
+            .arg(invocation_id.as_str())
+            .invoke_async::<()>(&mut conn)
+            .await
+            .map_err(redis_err)
+    }
+
+    fn picks_next(&self) -> bool {
+        true
+    }
+
+    /// One script for all queues. Those that somebody waits for are in lists of their
+    /// own, per queue and language, so it reads the first of each.
+    async fn next_delivery(
+        &self,
+        language: TaskLanguage,
+        queues: &[String],
+    ) -> RustvelloResult<Option<Delivery>> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| delivery_script(NEXT_LUA));
+        for queue_name in queues {
+            validate_routing(queue_name, 0.0)?;
+        }
+        if queues.is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.pool.conn().await?;
+        let next: Option<NextRow> = SCRIPT
+            .arg(self.pool.prefix())
+            .arg(language.as_str())
+            .arg(self.pool.options.delivery_lease_ms)
+            .arg(PROMOTE_BATCH)
+            .arg(queues)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        let Some((id, number, invocation, call, retries)) = next else {
+            return Ok(None);
+        };
+        let run = delivered_run(invocation.as_deref(), call.as_deref(), retries);
+        let delivery = delivered(Some((id, number))).await?;
+        Ok(delivery.map(|delivery| match run {
+            Some(run) => delivery.with_run(run),
+            None => delivery,
+        }))
     }
 
     fn delivers_waited(&self) -> bool {
@@ -604,12 +832,12 @@ impl Broker for RedisBroker {
             return Ok(None);
         }
         let ids: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
-        let script = delivery_script(DELIVER_WAITED_LUA);
+        static SCRIPT: LazyLock<redis::Script> =
+            LazyLock::new(|| delivery_script(DELIVER_WAITED_LUA));
         let mut conn = self.pool.conn().await?;
-        let id: Option<String> = script
-            .arg(&self.prefix)
+        let leased: Option<(String, String)> = SCRIPT
+            .arg(self.pool.prefix())
             .arg(language.as_str())
-            .arg(chrono::Utc::now().timestamp_millis())
             .arg(self.pool.options.delivery_lease_ms)
             .arg(queues.len())
             .arg(queues)
@@ -617,7 +845,7 @@ impl Broker for RedisBroker {
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        Ok(delivered(id).await?.map(|id| Delivery::new(id, None)))
+        delivered(leased).await
     }
 
     async fn retrieve_invocation_for_language(
@@ -628,22 +856,55 @@ impl Broker for RedisBroker {
             .await
     }
 
+    async fn queued_runs(&self, ids: &[InvocationId]) -> RustvelloResult<Option<Vec<QueuedRun>>> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| broker_script(ENTRIES_LUA));
+        let names: Vec<&str> = ids.iter().map(InvocationId::as_str).collect();
+        let mut conn = self.pool.conn().await?;
+        let found: Vec<(usize, String, String, f64, Option<i64>)> = SCRIPT
+            .arg(self.pool.prefix())
+            .arg(names)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        let runs = found.into_iter().map(|(at, number, queue, priority, due)| {
+            // The older entry has the larger number.
+            let number: i64 = number.parse().unwrap_or_default();
+            QueuedRun {
+                invocation_id: ids[at - 1].clone(),
+                place: format!("{:020}", i64::MAX - number),
+                queue,
+                priority,
+                due: due.and_then(DateTime::from_timestamp_millis),
+            }
+        });
+        Ok(Some(runs.collect()))
+    }
+
     async fn count_invocations_in_queues(
         &self,
         queue_names: &[String],
         task_id: Option<&TaskId>,
     ) -> RustvelloResult<usize> {
-        let queues: Vec<String> = if queue_names.is_empty() {
-            self.known_queues().await?.into_iter().collect()
-        } else {
-            queue_names.to_vec()
-        };
-        let mut total = 0;
-        for queue_name in queues {
-            validate_routing(&queue_name, 0.0)?;
-            total += self.count_matching(&queue_name, task_id).await?;
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| broker_script(COUNT_LUA));
+        for queue_name in queue_names {
+            validate_routing(queue_name, 0.0)?;
         }
-        Ok(total)
+        let task_id = task_id.map_or_else(String::new, ToString::to_string);
+        let mut conn = self.pool.conn().await?;
+        loop {
+            let count: i64 = SCRIPT
+                .arg(self.pool.prefix())
+                .arg(PROMOTE_BATCH)
+                .arg(&task_id)
+                .arg(queue_names)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            // Less than nothing: not all due entries are queued yet.
+            if let Ok(count) = usize::try_from(count) {
+                return Ok(count);
+            }
+        }
     }
 
     async fn count_invocations(&self, task_id: Option<&TaskId>) -> RustvelloResult<usize> {
@@ -654,110 +915,43 @@ impl Broker for RedisBroker {
     /// in the line of a rate limit.
     async fn purge(&self, task_id: Option<&TaskId>) -> RustvelloResult<()> {
         rate::empty_lines(&self.pool, task_id).await?;
-        let queues = self.known_queues().await?;
         let mut conn = self.pool.conn().await?;
-        if let Some(task_id) = task_id {
-            let task_id = task_id.to_string();
-            let script = broker_script(
-                r#"
-                local p, task, queue = ARGV[1], ARGV[2], ARGV[3]
-                local removed = 0
-                local queue_key = p .. 'broker:queue:' .. queue
-                local metadata_key = p .. 'broker:metadata:' .. queue
-                for _, member in ipairs(redis.call('ZRANGE', queue_key, 0, -1)) do
-                    if redis.call('HGET', metadata_key, member) == task then
-                        redis.call('ZREM', queue_key, member)
-                        redis.call('HDEL', metadata_key, member)
-                        redis.call('HDEL', p .. 'broker:queued_by_inv', entry_id(member))
-                        removed = removed + 1
-                    end
-                end
-                local delayed_key = p .. 'broker:delayed:' .. queue
-                local delayed_meta_key = p .. 'broker:delayed_meta:' .. queue
-                for _, member in ipairs(redis.call('ZRANGE', delayed_key, 0, -1)) do
-                    local meta = redis.call('HGET', delayed_meta_key, member)
-                    local entry_task = ''
-                    if meta then
-                        local _, value = split_once(meta)
-                        entry_task = value
-                    end
-                    if entry_task == task then
-                        redis.call('ZREM', delayed_key, member)
-                        redis.call('HDEL', delayed_meta_key, member)
-                        local id = entry_id(member)
-                        if redis.call('HGET', p .. 'broker:delayed_by_inv', id) == queue .. '\31' .. member then
-                            redis.call('HDEL', p .. 'broker:delayed_by_inv', id)
-                            removed = removed + 1
-                        end
-                    end
-                end
-                add_count(p, 0 - removed)
-                return removed
-                "#,
-            );
-            for queue_name in &queues {
-                let _: i64 = script
-                    .arg(&self.prefix)
-                    .arg(&task_id)
-                    .arg(queue_name)
-                    .invoke_async(&mut conn)
-                    .await
-                    .map_err(redis_err)?;
-            }
-            let leased_script = redis::Script::new(
-                r#"
-                local removed = 0
-                local entries = redis.call('HGETALL', KEYS[2])
-                for index = 1, #entries, 2 do
-                    local member, payload = entries[index], entries[index + 1]
-                    local fields = {}
-                    for field in string.gmatch(payload, '([^\31]+)') do table.insert(fields, field) end
-                    if #fields == 5 and fields[4] == ARGV[1] then
-                        redis.call('ZREM', KEYS[1], member)
-                        redis.call('HDEL', KEYS[2], member)
-                        redis.call('HDEL', KEYS[3], fields[1])
-                        removed = removed + 1
-                    end
-                end
-                local count = tonumber(redis.call('GET', KEYS[4]) or '0')
-                redis.call('SET', KEYS[4], math.max(0, count - removed))
-                return removed
-                "#,
-            );
-            let _: i64 = leased_script
-                .key(&self.leases_key)
-                .key(&self.lease_payload_key)
-                .key(&self.leased_by_inv_key)
-                .key(&self.count_key)
+        let Some(task_id) = task_id else {
+            return delete_all(&mut conn, &format!("{}broker:", self.pool.prefix())).await;
+        };
+        let script = broker_script(PURGE_TASK_LUA);
+        let task_id = task_id.to_string();
+        let (mut index, mut cursor) = (1, "0".to_owned());
+        while index <= 3 {
+            let next: (i32, String) = script
+                .arg(self.pool.prefix())
                 .arg(&task_id)
+                .arg(index)
+                .arg(&cursor)
                 .invoke_async(&mut conn)
                 .await
                 .map_err(redis_err)?;
-        } else {
-            let mut keys: Vec<String> = queues
-                .iter()
-                .flat_map(|queue_name| {
-                    [
-                        self.queue_key(queue_name),
-                        self.metadata_key(queue_name),
-                        format!("{}{queue_name}", self.delayed_prefix),
-                        format!("{}{queue_name}", self.delayed_meta_prefix),
-                    ]
-                })
-                .collect();
-            keys.extend(scan_keys(&mut conn, &format!("{}*", self.metadata_prefix)).await?);
-            keys.extend(scan_keys(&mut conn, &format!("{}*", self.delayed_meta_prefix)).await?);
-            keys.push(self.sequence_key.clone());
-            keys.push(self.queued_by_inv_key.clone());
-            keys.push(self.leases_key.clone());
-            keys.push(self.lease_payload_key.clone());
-            keys.push(self.leased_by_inv_key.clone());
-            keys.push(self.delayed_by_inv_key.clone());
-            keys.push(self.count_key.clone());
-            conn.del::<_, ()>(keys).await.map_err(redis_err)?;
+            (index, cursor) = next;
         }
         Ok(())
     }
+}
+
+/// A row of [`NEXT_LUA`].
+type NextRow = (String, String, Option<String>, Option<String>, Option<u32>);
+
+/// The run of a delivery, if this Redis has all of it. What cannot be read is left to the
+/// worker, which then says what is wrong with the run.
+fn delivered_run(
+    invocation: Option<&str>,
+    call: Option<&str>,
+    retries: Option<u32>,
+) -> Option<DeliveredRun> {
+    Some(DeliveredRun {
+        invocation: decode(invocation?).ok()?,
+        call: decode(call?).ok()?,
+        retries: retries.unwrap_or(0),
+    })
 }
 
 #[cfg(test)]
@@ -765,20 +959,15 @@ mod tests {
     use super::*;
     use crate::orchestrator::concurrency::{ACQUIRE_LUA, PLACES_LUA};
     use crate::orchestrator::parking::RESERVE_LUA;
-    use crate::publication::{CHANGE_LUA, SIGNAL_LUA};
+    use crate::publication::{change_body, BEGIN_LUA, SIGNAL_LUA, SUBMIT_LUA};
 
-    fn test_pool() -> Arc<RedisPool> {
-        Arc::new(RedisPool::new("redis://localhost/", "test_app").unwrap())
-    }
-
+    /// The scripts compare the digits of a member with the text of an entry.
     #[test]
-    fn queue_name_format() {
-        let broker = RedisBroker::new(test_pool());
-        assert_eq!(
-            broker.queue_key("payments"),
-            "rustvello:test_app:broker:queue:payments"
-        );
-        assert_eq!(broker.delayed_prefix, "rustvello:test_app:broker:delayed:");
+    fn an_entry_has_the_digits_of_its_member() {
+        let first = "9223372036854775806:run-1";
+        let entry: i64 = first[..19].parse().unwrap();
+        assert_eq!(entry_text(entry), first[..19]);
+        assert_eq!(entry_text(42).len(), 19);
     }
 
     #[test]
@@ -793,12 +982,26 @@ mod tests {
     #[test]
     fn script_helpers_are_defined_before_their_use() {
         for script in [
-            [BROKER_LUA, DELIVERY_LUA, DELIVER_WAITED_LUA].concat(),
-            [BROKER_LUA, LINE_LUA, rate::CLAIM_LUA].concat(),
-            [BROKER_LUA, LINE_LUA, SIGNAL_LUA].concat(),
-            [BROKER_LUA, LINE_LUA, PLACES_LUA, CHANGE_LUA].concat(),
-            [BROKER_LUA, LINE_LUA, PLACES_LUA, ACQUIRE_LUA].concat(),
-            [BROKER_LUA, PLACES_LUA, RESERVE_LUA].concat(),
+            [
+                BROKER_LUA,
+                LISTS_LUA,
+                DELIVERY_LUA,
+                POP_LUA,
+                POP_TASK_LUA,
+                NEXT_LUA,
+                DELIVER_WAITED_LUA,
+            ]
+            .concat(),
+            [BROKER_LUA, COUNT_LUA, PURGE_TASK_LUA, SETTLE_LUA].concat(),
+            [BROKER_LUA, LISTS_LUA, LINE_LUA, rate::CLAIM_LUA].concat(),
+            [
+                BROKER_LUA, LISTS_LUA, LINE_LUA, PLACES_LUA, SUBMIT_LUA, SIGNAL_LUA,
+            ]
+            .concat(),
+            [BROKER_LUA, LISTS_LUA, LINE_LUA, BEGIN_LUA].concat(),
+            [BROKER_LUA, LISTS_LUA, LINE_LUA, &change_body()].concat(),
+            [BROKER_LUA, LISTS_LUA, LINE_LUA, PLACES_LUA, ACQUIRE_LUA].concat(),
+            [BROKER_LUA, LISTS_LUA, PLACES_LUA, RESERVE_LUA].concat(),
         ] {
             let mut helpers = 0;
             for (defined_at, _) in script.match_indices("local function ") {

@@ -1,27 +1,24 @@
-//! Suspended workflows and signals: one transaction each, nothing half-written.
+//! Suspended workflows and signals: one transaction each, nothing half-written. What
+//! they promise is in the shared suite.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use rustvello_core::broker::Broker;
-use rustvello_core::error::{RustvelloError, RustvelloResult};
-use rustvello_core::orchestrator::{OrchestratorStatus, ParkedInvocation};
+use rustvello_core::error::RustvelloResult;
+use rustvello_core::orchestrator::ParkedInvocation;
 use rustvello_core::publication::{PublicationChange, RuntimePublication, SuspendPublication};
-use rustvello_core::state_backend::{StateBackendCore, StateBackendQuery};
-use rustvello_core::suspension::{get_waiting, signal_key, SignalOutcome, WaitKind, Waiting};
+use rustvello_core::suspension::{signal_key, SignalOutcome, WaitKind, Waiting};
 use rustvello_proto::call::SerializedArguments;
 use rustvello_proto::identifiers::{InvocationId, RunnerId};
 use rustvello_proto::invocation::TraceContextCarrier;
-use rustvello_proto::payload::Payload;
 use rustvello_proto::status::{InvocationStatus, InvocationStatusRecord};
 
 use super::submission;
 use crate::broker::SqliteBroker;
 use crate::db::Database;
-use crate::orchestrator::SqliteOrchestrator;
 use crate::publication::SqlitePublication;
-use crate::state_backend::SqliteStateBackend;
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -103,25 +100,6 @@ impl Workflow {
             .unwrap()
     }
 
-    async fn retries(&self) -> u32 {
-        SqliteOrchestrator::new(Arc::clone(&self.db))
-            .get_invocation_retries(&self.id)
-            .await
-            .unwrap()
-    }
-
-    async fn status(&self) -> InvocationStatus {
-        SqliteOrchestrator::new(Arc::clone(&self.db))
-            .get_invocation_status(&self.id)
-            .await
-            .unwrap()
-            .status
-    }
-
-    fn state(&self) -> SqliteStateBackend {
-        SqliteStateBackend::new(Arc::clone(&self.db))
-    }
-
     /// Every row a suspension or a signal may write.
     fn rows(&self) -> Vec<String> {
         let conn = self.db.conn.lock().unwrap();
@@ -160,152 +138,6 @@ fn wait_for(kind: WaitKind, name: &str, attempt: u32) -> SuspendPublication {
         waiting: waiting.encode().unwrap(),
         signal_key: (kind == WaitKind::Signal).then(|| signal_key(name)),
     }
-}
-
-#[tokio::test]
-async fn a_suspended_workflow_is_queued_for_later_and_uses_no_retry() {
-    let (w, attempt) = Workflow::running().await;
-    assert!(w.publication.suspends_in_transaction());
-    w.suspend(wait_for(WaitKind::Sleep, "trial", attempt)).await;
-
-    assert_eq!(w.status().await, InvocationStatus::Retry);
-    assert_eq!(w.retries().await, 0);
-    let history = w.state().get_history(&w.id).await.unwrap();
-    assert_eq!(history.len(), 4);
-    assert_eq!(
-        history.last().unwrap().status_record.status,
-        InvocationStatus::Retry
-    );
-    let waiting = get_waiting(&w.state(), &w.id, InvocationStatus::Retry)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!((waiting.name.as_str(), waiting.attempt), ("trial", attempt));
-
-    assert_eq!(w.claim().await, None);
-    let (entries, due_in_ms): (i64, i64) =
-        w.db.conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*), MAX(r.expires_at_ms) - ?1 FROM broker_queue q
-             JOIN broker_reservations r ON r.queue_id = q.id",
-                [Utc::now().timestamp_millis()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-    assert_eq!(entries, 1);
-    let hour = i64::try_from(HOUR.as_millis()).unwrap();
-    assert!((hour - 60_000..=hour).contains(&due_in_ms), "{due_in_ms}");
-}
-
-#[tokio::test]
-async fn a_signal_sent_before_the_wait_makes_it_due_at_once() {
-    let (w, attempt) = Workflow::running().await;
-    assert_eq!(w.signal("approval", "1").await, SignalOutcome::Accepted);
-    assert_eq!(w.status().await, InvocationStatus::Running);
-    assert_eq!(w.claim().await, None);
-    w.suspend(wait_for(WaitKind::Signal, "approval", attempt))
-        .await;
-    assert_eq!(w.claim().await, Some(w.id.clone()));
-}
-
-#[tokio::test]
-async fn the_first_signal_wakes_the_wait_and_keeps_its_value() {
-    let (w, attempt) = Workflow::running().await;
-    w.suspend(wait_for(WaitKind::Signal, "approval", attempt))
-        .await;
-    assert_eq!(w.claim().await, None);
-    assert_eq!(w.signal("approval", "1").await, SignalOutcome::Accepted);
-    assert_eq!(w.signal("approval", "2").await, SignalOutcome::AlreadySent);
-    assert_eq!(
-        w.state()
-            .get_workflow_data(&w.id, &signal_key("approval"))
-            .await
-            .unwrap(),
-        Some(Payload::from("1"))
-    );
-    assert_eq!(w.claim().await, Some(w.id.clone()));
-    assert_eq!(w.claim().await, None, "queued once");
-    assert_eq!(w.status().await, InvocationStatus::Retry);
-}
-
-#[tokio::test]
-async fn a_signal_wakes_only_the_wait_that_asks_for_it() {
-    for (kind, name) in [
-        (WaitKind::Signal, "payment"),
-        // A sleep may have the name of a signal.
-        (WaitKind::Sleep, "approval"),
-    ] {
-        let (w, attempt) = Workflow::running().await;
-        w.suspend(wait_for(kind, name, attempt)).await;
-        assert_eq!(w.signal("approval", "1").await, SignalOutcome::Accepted);
-        assert_eq!(w.claim().await, None, "{kind:?} {name}");
-    }
-}
-
-#[tokio::test]
-async fn a_signal_does_not_shorten_the_backoff_of_a_retry() {
-    let (w, attempt) = Workflow::running().await;
-    let mut wait = wait_for(WaitKind::Signal, "approval", attempt);
-    wait.delay = Duration::ZERO;
-    w.suspend(wait).await;
-    // The wait of the first attempt stays stored while the second one fails.
-    let second = w.start().await;
-    assert!(second > attempt);
-    w.change(PublicationChange::DelayedRetry {
-        route: submission().route,
-        delay: HOUR,
-        error: None,
-    })
-    .await
-    .unwrap();
-    assert_eq!(w.signal("approval", "1").await, SignalOutcome::Accepted);
-    assert_eq!(w.claim().await, None);
-    assert_eq!(w.retries().await, 1);
-}
-
-#[tokio::test]
-async fn a_signal_to_a_finished_or_unknown_workflow_stores_nothing() {
-    let (w, _) = Workflow::running().await;
-    w.change(PublicationChange::Success("1".into()))
-        .await
-        .unwrap();
-    let before = w.rows();
-    assert_eq!(w.signal("approval", "1").await, SignalOutcome::Finished);
-    let unknown = InvocationId::new();
-    assert!(matches!(
-        w.publication
-            .send_signal(&unknown, "approval", &"1".into())
-            .await,
-        Err(RustvelloError::InvocationNotFound { invocation_id }) if invocation_id == unknown
-    ));
-    assert_eq!(w.rows(), before);
-}
-
-#[tokio::test]
-async fn only_the_owner_of_the_run_suspends_it() {
-    let (w, attempt) = Workflow::running().await;
-    let suspend = || PublicationChange::Suspend(wait_for(WaitKind::Signal, "approval", attempt));
-    let before = w.rows();
-    assert!(matches!(
-        w.publication
-            .change(&w.id, &RunnerId::from_string("replaced"), suspend(), false)
-            .await,
-        Err(RustvelloError::OwnershipViolation { .. })
-    ));
-    assert_eq!(w.rows(), before);
-    w.change(PublicationChange::Recover {
-        status: InvocationStatus::RunningRecovery,
-        stale_after_seconds: 0,
-        route: submission().route,
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    let before = w.rows();
-    assert!(w.change(suspend()).await.is_err(), "recovered meanwhile");
-    assert_eq!(w.rows(), before);
 }
 
 #[tokio::test]

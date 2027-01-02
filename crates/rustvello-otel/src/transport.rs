@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
 use opentelemetry_proto::tonic::metrics::v1::{
-    metric, number_data_point, AggregationTemporality, Histogram, HistogramDataPoint, Metric,
-    NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+    metric, number_data_point, AggregationTemporality, Gauge, Histogram, HistogramDataPoint,
+    Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
 };
 use opentelemetry_proto::transform::common::tonic::{Attributes, ResourceAttributesWithSchema};
 use prost::Message;
@@ -258,12 +258,18 @@ impl Transport {
         count: u64,
         remaining: Duration,
     ) -> Result<(u64, bool), String> {
-        let response = self
+        let request = self
             .client
             .as_ref()
             .expect("client initialized")
-            .post(format!("{}/v1/{}", config.endpoint, signal.path()))
-            .bearer_auth(&config.bearer_token)
+            .post(format!("{}/v1/{}", config.endpoint, signal.path()));
+        let request = match &config.headers {
+            Some(headers) => headers.iter().fold(request, |request, (name, value)| {
+                request.header(name, value)
+            }),
+            None => request.bearer_auth(&config.bearer_token),
+        };
+        let response = request
             .header("Content-Type", "application/x-protobuf")
             .timeout(remaining)
             .body(body)
@@ -303,18 +309,18 @@ const WAIT_BOUNDS: [f64; 10] = [
     0.1, 1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3_600.0, 14_400.0, 86_400.0,
 ];
 
-/// One observation, in a worker interval that no other one shares and that does
-/// not depend on how long the attempt ran. The original event timestamps are on
+/// One observation, in an interval that no other one of this process shares and that
+/// does not depend on how long the attempt ran. The original event timestamps are on
 /// logs and spans. Delta values avoid an unbounded SDK metric-series cache and
 /// shutdown re-export.
-struct Observation {
+pub(super) struct Observation {
     attributes: Attributes,
     start_ns: u64,
     end_ns: u64,
 }
 
 impl Observation {
-    fn new(
+    pub(super) fn new(
         attributes: Vec<KeyValue>,
         (start, end): (SystemTime, SystemTime),
     ) -> Result<Self, String> {
@@ -328,6 +334,18 @@ impl Observation {
             attributes: attributes.into(),
             start_ns: nanos(start)?,
             end_ns: nanos(end)?,
+        })
+    }
+
+    /// The value at the end of the interval. A gauge has no start.
+    pub(super) fn gauge(self, value: number_data_point::Value) -> metric::Data {
+        metric::Data::Gauge(Gauge {
+            data_points: vec![NumberDataPoint {
+                attributes: self.attributes.0,
+                time_unix_nano: self.end_ns,
+                value: Some(value),
+                ..Default::default()
+            }],
         })
     }
 
@@ -367,7 +385,7 @@ impl Observation {
     }
 }
 
-fn worker_metric(
+pub(super) fn worker_metric(
     resource: &ResourceAttributesWithSchema,
     name: &str,
     description: &str,

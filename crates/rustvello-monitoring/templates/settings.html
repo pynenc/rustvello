@@ -26,7 +26,7 @@
           <dl class="set-list set-facts">
             <div class="set-row"><dt>Version</dt><dd class="n">{{ version }}</dd></div>
             <div class="set-row"><dt>Tasks</dt><dd><a href="/tasks">{{ tasks }} registered</a></dd></div>
-            <div class="set-row"><dt>Changes</dt>{% if read_only %}<dd>Read-only monitor: no purge, rerun or cancel</dd>{% else %}<dd>Allowed: rerun and cancel, and purge on the pages of the components</dd>{% endif %}</div>
+            <div class="set-row"><dt>Changes</dt>{% if read_only %}<dd>Read-only monitor: no purge and no rerun</dd>{% else %}<dd>Allowed: rerun, and purge on the pages of the components</dd>{% endif %}</div>
           </dl>
         </section>
         {% endif %}

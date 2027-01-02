@@ -1,19 +1,64 @@
+//! Runs, calls, results, errors, histories, workflows and workers on Redis.
+//!
+//! Records are JSON texts under keys of their own; what is listed is in the sorted sets
+//! of [`crate::lists`]. Besides those, under the app prefix:
+//!
+//! - `state:child:<run>` and `state:wf:<workflow>`: the runs that belong to another one,
+//!   by the time they were submitted;
+//! - `state:wf_types`: the tasks that started workflows, by name; `state:wf_runs:<task>`:
+//!   its workflows by the time they started; `state:wf_run:<id>`: one of them;
+//! - `state:call_inv:<call>`: set of the runs of a call; the call goes with the last one.
+
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
+use serde::de::DeserializeOwned;
 
-use rustvello_core::error::{RustvelloError, RustvelloResult};
+use rustvello_core::error::{RustvelloError, RustvelloResult, TaskError};
+use rustvello_core::page::{
+    Count, HistoryCursor, Order, Page, PageSize, RunCursor, RunnerFilter, RunsOf, TimeRange,
+    WorkflowRun, WorkflowRunCursor,
+};
 use rustvello_core::state_backend::{
     StateBackendCore, StateBackendQuery, StateBackendRunner, StoredRunnerContext,
 };
 use rustvello_proto::call::CallDTO;
-use rustvello_proto::identifiers::{CallId, InvocationId, TaskId};
+use rustvello_proto::identifiers::{CallId, InvocationId, RunnerId, TaskId};
 use rustvello_proto::invocation::{InvocationDTO, InvocationHistory, WorkflowIdentity};
 use rustvello_proto::payload::Payload;
 
-use crate::connection::{redis_err, scan_keys, RedisPool};
-use rustvello_core::error::TaskError;
+use crate::broker::list_script;
+use crate::connection::{delete_all, redis_err, RedisPool};
+use crate::lists::{decode, encode, length, names, place, texts, time, Listing, Place};
+
+/// PURGE RECORDS (state, Redis): every key of a run and every line about it, removed in
+/// one script. ARGV: prefix, run, then its call, workflow, workflow type and parent, each
+/// empty if it has none. Stored payloads are released by holder, not here.
+const PURGE_LUA: &str = r#"
+local p, id, call, wf, wf_type, parent = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6]
+if call ~= '' then
+    local users = p .. 'state:call_inv:' .. call
+    redis.call('SREM', users, id)
+    if redis.call('EXISTS', users) == 0 then redis.call('DEL', p .. 'state:call:' .. call) end
+end
+remove_history(p, id)
+if wf ~= '' then
+    redis.call('ZREM', p .. 'state:wf:' .. wf, id)
+    if wf == id then remove_workflow_run(p, wf_type, id) end
+end
+if parent ~= '' then redis.call('ZREM', p .. 'state:child:' .. parent, id) end
+redis.call('DEL',
+    p .. 'state:inv:' .. id,
+    p .. 'state:result:' .. id,
+    p .. 'state:error:' .. id,
+    p .. 'state:retry_carry:' .. id,
+    p .. 'state:wf:' .. id,
+    p .. 'state:wf_data:' .. id,
+    p .. 'state:child:' .. id,
+    p .. 'publication:submission:' .. id)
+"#;
 
 /// A single payload as text: `Payload::encode_text`.
 pub(crate) fn decode_payload(text: Option<String>) -> RustvelloResult<Option<Payload>> {
@@ -25,63 +70,81 @@ pub(crate) fn decode_payload(text: Option<String>) -> RustvelloResult<Option<Pay
     .transpose()
 }
 
-fn prefixed_key(prefix: &str, suffix: &str) -> String {
-    let mut s = String::with_capacity(prefix.len() + suffix.len());
-    s.push_str(prefix);
-    s.push_str(suffix);
-    s
+fn task_id(text: &str) -> RustvelloResult<TaskId> {
+    text.parse::<TaskId>()
+        .map_err(|e| RustvelloError::state_backend(format!("invalid task_id: {e}")))
 }
 
-/// Redis-backed state backend.
-///
-/// Stores invocations, calls, results, errors, and history as JSON strings
-/// in Redis keys with structured prefixes.
+/// When an entry was written, as its lists have it.
+fn written(entry: &InvocationHistory) -> DateTime<Utc> {
+    entry
+        .history_timestamp
+        .unwrap_or(entry.status_record.timestamp)
+}
+
+fn history_page(page: Page<InvocationHistory, Place>) -> Page<InvocationHistory, HistoryCursor> {
+    Page {
+        items: page.items,
+        next: page
+            .next
+            .map(|(at, entry)| HistoryCursor::new(time(at), entry)),
+    }
+}
+
+/// Redis-backed state backend. The module says where it keeps what.
 #[non_exhaustive]
 pub struct RedisStateBackend {
     pub(crate) pool: Arc<RedisPool>,
-    inv_prefix: String,
-    call_prefix: String,
-    /// call_id → invocations using it; the call goes with its last user
-    call_users_prefix: String,
-    result_prefix: String,
-    error_prefix: String,
-    retry_carry_prefix: String,
-    history_prefix: String,
-    wf_prefix: String,
-    child_prefix: String,
-    wf_types_key: String,
-    wf_runs_prefix: String,
-    wf_data_prefix: String,
-    app_infos_key: String,
-    wf_sub_prefix: String,
-    runner_prefix: String,
-    runner_inv_prefix: String,
-    history_ts_key: String,
 }
 
 impl RedisStateBackend {
     pub fn new(pool: Arc<RedisPool>) -> Self {
-        let p = pool.prefix();
-        Self {
-            inv_prefix: format!("{p}state:inv:"),
-            call_prefix: format!("{p}state:call:"),
-            call_users_prefix: format!("{p}state:call_inv:"),
-            result_prefix: format!("{p}state:result:"),
-            error_prefix: format!("{p}state:error:"),
-            retry_carry_prefix: format!("{p}state:retry_carry:"),
-            history_prefix: format!("{p}state:history:"),
-            wf_prefix: format!("{p}state:wf:"),
-            child_prefix: format!("{p}state:child:"),
-            wf_types_key: format!("{p}state:wf_types"),
-            wf_runs_prefix: format!("{p}state:wf_runs:"),
-            wf_data_prefix: format!("{p}state:wf_data:"),
-            app_infos_key: format!("{p}state:app_infos"),
-            wf_sub_prefix: format!("{p}state:wf_sub:"),
-            runner_prefix: format!("{p}state:runner:"),
-            runner_inv_prefix: format!("{p}state:runner_inv:"),
-            history_ts_key: format!("{p}state:history_ts"),
-            pool,
-        }
+        Self { pool }
+    }
+
+    /// The whole key of what `name` is in the state of this app.
+    pub(crate) fn key(&self, name: &str) -> String {
+        format!("{}state:{name}", self.pool.prefix())
+    }
+
+    async fn read(&self, name: &str) -> RustvelloResult<Option<String>> {
+        let mut conn = self.pool.conn().await?;
+        conn.get(self.key(name)).await.map_err(redis_err)
+    }
+
+    async fn write(&self, name: &str, text: String) -> RustvelloResult<()> {
+        let mut conn = self.pool.conn().await?;
+        conn.set::<_, _, ()>(self.key(name), text)
+            .await
+            .map_err(redis_err)
+    }
+
+    /// The records with these names, in their order, in one statement.
+    async fn read_many<T: DeserializeOwned>(
+        &self,
+        names: impl Iterator<Item = String> + Send,
+    ) -> RustvelloResult<Vec<Option<T>>> {
+        let keys: Vec<String> = names.map(|name| self.key(&name)).collect();
+        let mut conn = self.pool.conn().await?;
+        texts(&mut conn, &keys)
+            .await?
+            .iter()
+            .map(|record| record.as_deref().map(decode).transpose())
+            .collect()
+    }
+
+    async fn count(&self, list: &str, most: u64) -> RustvelloResult<Count> {
+        let mut conn = self.pool.conn().await?;
+        let found = length(&mut conn, &self.key(list)).await?;
+        Ok(Count::up_to(found, most))
+    }
+}
+
+/// The list of the runs that belong to another one.
+fn relatives(of: &RunsOf) -> String {
+    match of {
+        RunsOf::Parent(id) => format!("child:{id}"),
+        RunsOf::Workflow(id) => format!("wf:{id}"),
     }
 }
 
@@ -95,75 +158,44 @@ impl StateBackendCore for RedisStateBackend {
         Some(Arc::clone(&self.pool.domain))
     }
 
+    /// One transaction: a purge of the last other run of the call sees this one, or the
+    /// call is written again.
     async fn upsert_invocation(
         &self,
         invocation: &InvocationDTO,
         call: &CallDTO,
     ) -> RustvelloResult<()> {
+        let id = invocation.invocation_id.as_str();
+        let at = invocation.created_at.timestamp_micros();
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .set(
+                self.key(&format!("inv:{id}")),
+                encode(invocation, "invocation")?,
+            )
+            .ignore()
+            .set(
+                self.key(&format!("call:{}", call.call_id)),
+                encode(call, "call")?,
+            )
+            .ignore()
+            .sadd(self.key(&format!("call_inv:{}", call.call_id)), id)
+            .ignore();
+        if let Some(workflow) = &invocation.workflow {
+            let list = self.key(&format!("wf:{}", workflow.workflow_id));
+            pipe.zadd(list, id, at).ignore();
+        }
+        if let Some(parent) = &invocation.parent_invocation_id {
+            pipe.zadd(self.key(&format!("child:{parent}")), id, at)
+                .ignore();
+        }
         let mut conn = self.pool.conn().await?;
-        let inv_json =
-            serde_json::to_string(invocation).map_err(|e| RustvelloError::Serialization {
-                message: e.to_string(),
-            })?;
-        let call_json = serde_json::to_string(call).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-
-        conn.set::<_, _, ()>(
-            prefixed_key(&self.inv_prefix, invocation.invocation_id.as_ref()),
-            &inv_json,
-        )
-        .await
-        .map_err(redis_err)?;
-
-        // Register the user before writing the call: a concurrent purge of the
-        // call's last other user then sees this one and keeps the call.
-        conn.sadd::<_, _, ()>(
-            prefixed_key(&self.call_users_prefix, &call.call_id.to_string()),
-            invocation.invocation_id.as_str(),
-        )
-        .await
-        .map_err(redis_err)?;
-        conn.set::<_, _, ()>(
-            prefixed_key(&self.call_prefix, &call.call_id.to_string()),
-            &call_json,
-        )
-        .await
-        .map_err(redis_err)?;
-
-        // Index by workflow if present
-        if let Some(wf) = &invocation.workflow {
-            conn.sadd::<_, _, ()>(
-                prefixed_key(&self.wf_prefix, wf.workflow_id.as_ref()),
-                invocation.invocation_id.as_str(),
-            )
-            .await
-            .map_err(redis_err)?;
-        }
-
-        // Index by parent
-        if let Some(parent_id) = &invocation.parent_invocation_id {
-            conn.sadd::<_, _, ()>(
-                prefixed_key(&self.child_prefix, parent_id.as_ref()),
-                invocation.invocation_id.as_str(),
-            )
-            .await
-            .map_err(redis_err)?;
-        }
-
-        Ok(())
+        pipe.query_async::<()>(&mut conn).await.map_err(redis_err)
     }
 
     async fn get_invocation(&self, invocation_id: &InvocationId) -> RustvelloResult<InvocationDTO> {
-        let mut conn = self.pool.conn().await?;
-        let val: Option<String> = conn
-            .get(prefixed_key(&self.inv_prefix, invocation_id.as_ref()))
-            .await
-            .map_err(redis_err)?;
-        match val {
-            Some(s) => serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                message: e.to_string(),
-            }),
+        match self.read(&format!("inv:{invocation_id}")).await? {
+            Some(json) => decode(&json),
             None => Err(RustvelloError::InvocationNotFound {
                 invocation_id: invocation_id.clone(),
             }),
@@ -171,15 +203,8 @@ impl StateBackendCore for RedisStateBackend {
     }
 
     async fn get_call(&self, call_id: &CallId) -> RustvelloResult<CallDTO> {
-        let mut conn = self.pool.conn().await?;
-        let val: Option<String> = conn
-            .get(prefixed_key(&self.call_prefix, &call_id.to_string()))
-            .await
-            .map_err(redis_err)?;
-        match val {
-            Some(s) => serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                message: e.to_string(),
-            }),
+        match self.read(&format!("call:{call_id}")).await? {
+            Some(json) => decode(&json),
             None => Err(RustvelloError::state_backend(format!(
                 "call not found: {}",
                 call_id
@@ -187,27 +212,27 @@ impl StateBackendCore for RedisStateBackend {
         }
     }
 
+    async fn get_invocations(&self, ids: &[InvocationId]) -> RustvelloResult<Vec<InvocationDTO>> {
+        let names = ids.iter().map(|id| format!("inv:{id}"));
+        Ok(self.read_many(names).await?.into_iter().flatten().collect())
+    }
+
+    async fn get_calls(&self, ids: &[CallId]) -> RustvelloResult<Vec<CallDTO>> {
+        let names = ids.iter().map(|id| format!("call:{id}"));
+        Ok(self.read_many(names).await?.into_iter().flatten().collect())
+    }
+
     async fn store_result(
         &self,
         invocation_id: &InvocationId,
         result: &Payload,
     ) -> RustvelloResult<()> {
-        let mut conn = self.pool.conn().await?;
-        conn.set::<_, _, ()>(
-            prefixed_key(&self.result_prefix, invocation_id.as_ref()),
-            result.encode_text(),
-        )
-        .await
-        .map_err(redis_err)
+        self.write(&format!("result:{invocation_id}"), result.encode_text())
+            .await
     }
 
     async fn get_result(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<Payload>> {
-        let mut conn = self.pool.conn().await?;
-        let text: Option<String> = conn
-            .get(prefixed_key(&self.result_prefix, invocation_id.as_ref()))
-            .await
-            .map_err(redis_err)?;
-        decode_payload(text)
+        decode_payload(self.read(&format!("result:{invocation_id}")).await?)
     }
 
     async fn store_error(
@@ -215,89 +240,124 @@ impl StateBackendCore for RedisStateBackend {
         invocation_id: &InvocationId,
         error: &TaskError,
     ) -> RustvelloResult<()> {
-        let mut conn = self.pool.conn().await?;
-        let json = serde_json::to_string(error).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        conn.set::<_, _, ()>(
-            prefixed_key(&self.error_prefix, invocation_id.as_ref()),
-            &json,
+        self.write(
+            &format!("error:{invocation_id}"),
+            encode(error, "task error")?,
         )
         .await
-        .map_err(redis_err)
     }
 
     async fn get_error(&self, invocation_id: &InvocationId) -> RustvelloResult<Option<TaskError>> {
-        let mut conn = self.pool.conn().await?;
-        let val: Option<String> = conn
-            .get(prefixed_key(&self.error_prefix, invocation_id.as_ref()))
-            .await
-            .map_err(redis_err)?;
-        match val {
-            Some(s) => {
-                let err: TaskError =
-                    serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                Ok(Some(err))
-            }
-            None => Ok(None),
-        }
+        let error = self.read(&format!("error:{invocation_id}")).await?;
+        error.as_deref().map(decode).transpose()
+    }
+
+    async fn get_errors(
+        &self,
+        ids: &[InvocationId],
+    ) -> RustvelloResult<Vec<(InvocationId, TaskError)>> {
+        let names = ids.iter().map(|id| format!("error:{id}"));
+        let errors = self.read_many(names).await?;
+        Ok(ids
+            .iter()
+            .zip(errors)
+            .filter_map(|(id, error)| Some((id.clone(), error?)))
+            .collect())
     }
 
     async fn add_history(&self, history: &InvocationHistory) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+            list_script("add_history(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6])\n")
+        });
+        let record = &history.status_record;
+        let runner = history.runner_id.as_ref().or(record.runner_id.as_ref());
         let mut conn = self.pool.conn().await?;
-        let json = serde_json::to_string(history).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        // Append to invocation-scoped list
-        conn.rpush::<_, _, ()>(
-            prefixed_key(&self.history_prefix, history.invocation_id.as_ref()),
-            &json,
-        )
-        .await
-        .map_err(redis_err)?;
-        // Index by timestamp for time-range queries
-        let ts = history
-            .history_timestamp
-            .unwrap_or(history.status_record.timestamp);
-        conn.zadd::<_, _, _, ()>(&self.history_ts_key, &json, ts.timestamp_millis() as f64)
+        SCRIPT
+            .arg(self.pool.prefix())
+            .arg(history.invocation_id.as_str())
+            .arg(encode(history, "invocation history")?)
+            .arg(written(history).timestamp_micros())
+            .arg(runner.map_or("", RunnerId::as_str))
+            .arg(format!("{:?}", record.status))
+            .invoke_async::<()>(&mut conn)
             .await
-            .map_err(redis_err)?;
-        // Maintain runner → invocation reverse index
-        let rid = history
-            .runner_id
-            .as_ref()
-            .or(history.status_record.runner_id.as_ref());
-        if let Some(r) = rid {
-            conn.sadd::<_, _, ()>(
-                prefixed_key(&self.runner_inv_prefix, r.as_str()),
-                history.invocation_id.as_str(),
-            )
-            .await
-            .map_err(redis_err)?;
-        }
-        Ok(())
+            .map_err(redis_err)
     }
 
-    async fn get_history(
+    /// The history of a run is a list, and the cursor names an entry by its place in it.
+    async fn list_history(
         &self,
         invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let key = self.key(&format!("history:{invocation_id}"));
+        let after = after.and_then(|cursor| cursor.entry.parse::<usize>().ok());
         let mut conn = self.pool.conn().await?;
-        let vals: Vec<String> = conn
-            .lrange(
-                prefixed_key(&self.history_prefix, invocation_id.as_ref()),
-                0,
-                -1,
-            )
+        // The places from `begin` on, before `end`.
+        let (begin, end) = match (order, after) {
+            (Order::OldestFirst, after) => {
+                let begin = after.map_or(0, |place| place.saturating_add(1));
+                (begin, begin.saturating_add(size.and_one()))
+            }
+            (Order::NewestFirst, Some(place)) => (place.saturating_sub(size.and_one()), place),
+            (Order::NewestFirst, None) => {
+                let end: usize = conn.llen(&key).await.map_err(redis_err)?;
+                (end.saturating_sub(size.and_one()), end)
+            }
+        };
+        if begin == end {
+            return Ok(Page::empty());
+        }
+        let entries: Vec<String> = redis::cmd("LRANGE")
+            .arg(&key)
+            .arg(begin)
+            .arg(end - 1)
+            .query_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        vals.into_iter()
-            .map(|s| {
-                serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })
+        let mut lines = entries
+            .iter()
+            .enumerate()
+            .map(|(n, entry)| Ok((begin + n, decode(entry)?)))
+            .collect::<RustvelloResult<Vec<(usize, InvocationHistory)>>>()?;
+        if order == Order::NewestFirst {
+            lines.reverse();
+        }
+        let page = Page::of(lines, size, |(place, entry)| {
+            HistoryCursor::new(written(entry), place.to_string())
+        });
+        Ok(page.map(|(_, entry)| entry))
+    }
+
+    async fn get_histories(
+        &self,
+        ids: &[InvocationId],
+        most: PageSize,
+    ) -> RustvelloResult<Vec<(InvocationId, Vec<InvocationHistory>)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pipe = redis::pipe();
+        for id in ids {
+            pipe.cmd("LRANGE")
+                .arg(self.key(&format!("history:{id}")))
+                .arg(format!("-{}", most.get()))
+                // short: the last `most` entries.
+                .arg(-1);
+        }
+        let mut conn = self.pool.conn().await?;
+        let found: Vec<Vec<String>> = pipe.query_async(&mut conn).await.map_err(redis_err)?;
+        ids.iter()
+            .zip(found)
+            .filter(|(_, entries)| !entries.is_empty())
+            .map(|(id, entries)| {
+                let entries = entries
+                    .iter()
+                    .map(|entry| decode(entry))
+                    .collect::<RustvelloResult<Vec<_>>>()?;
+                Ok((id.clone(), entries))
             })
             .collect()
     }
@@ -307,14 +367,13 @@ impl StateBackendCore for RedisStateBackend {
         invocation_id: &InvocationId,
         carry: Option<&Payload>,
     ) -> RustvelloResult<()> {
-        let mut conn = self.pool.conn().await?;
-        let key = prefixed_key(&self.retry_carry_prefix, invocation_id.as_ref());
+        let name = format!("retry_carry:{invocation_id}");
         match carry {
-            Some(carry) => conn
-                .set::<_, _, ()>(key, carry.encode_text())
-                .await
-                .map_err(redis_err),
-            None => conn.del::<_, ()>(key).await.map_err(redis_err),
+            Some(carry) => self.write(&name, carry.encode_text()).await,
+            None => {
+                let mut conn = self.pool.conn().await?;
+                conn.del::<_, ()>(self.key(&name)).await.map_err(redis_err)
+            }
         }
     }
 
@@ -322,262 +381,150 @@ impl StateBackendCore for RedisStateBackend {
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<Option<Payload>> {
-        let mut conn = self.pool.conn().await?;
-        let text: Option<String> = conn
-            .get(prefixed_key(
-                &self.retry_carry_prefix,
-                invocation_id.as_ref(),
-            ))
-            .await
-            .map_err(redis_err)?;
-        decode_payload(text)
+        decode_payload(self.read(&format!("retry_carry:{invocation_id}")).await?)
     }
 
     async fn purge_invocation(
         &self,
         invocation_id: &InvocationId,
     ) -> RustvelloResult<rustvello_core::purge::PurgedState> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| list_script(PURGE_LUA));
+        // What it belongs to never changes, so it can be read before.
+        let json = self.read(&format!("inv:{invocation_id}")).await?;
+        let invocation: Option<InvocationDTO> = json.as_deref().and_then(|json| decode(json).ok());
+        let call = invocation.as_ref().map(|run| run.call_id.to_string());
+        let workflow = invocation.as_ref().and_then(|run| run.workflow.as_ref());
+        let parent = invocation
+            .as_ref()
+            .and_then(|run| run.parent_invocation_id.as_ref());
         let mut conn = self.pool.conn().await?;
-        let inv_json: Option<String> = conn
-            .get(prefixed_key(&self.inv_prefix, invocation_id.as_ref()))
-            .await
-            .map_err(redis_err)?;
-        let invocation: Option<InvocationDTO> =
-            inv_json.and_then(|json| serde_json::from_str(&json).ok());
-        let history = self.get_history(invocation_id).await.unwrap_or_default();
-        let mut runners: Vec<String> = history
-            .iter()
-            .filter_map(|h| h.runner_id.as_ref().or(h.status_record.runner_id.as_ref()))
-            .map(|r| r.as_str().to_owned())
-            .collect();
-        runners.sort_unstable();
-        runners.dedup();
-        let (call_id, workflow_id, workflow_type, parent_id) = match &invocation {
-            Some(inv) => (
-                inv.call_id.to_string(),
-                inv.workflow
-                    .as_ref()
-                    .map(|w| w.workflow_id.to_string())
-                    .unwrap_or_default(),
-                inv.workflow
-                    .as_ref()
-                    .map(|w| w.workflow_type.to_string())
-                    .unwrap_or_default(),
-                inv.parent_invocation_id
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-            ),
-            None => Default::default(),
-        };
-        // PURGE RECORDS (state, Redis): every per-invocation key or set member
-        // below, removed in one script. ARGV[7..] are the runners in its history.
-        // Stored payloads are released by holder, not here.
-        let script = redis::Script::new(
-            r#"
-            local p, id, call, wf, wf_type, parent = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6]
-            if call ~= '' then
-                local users = p .. 'state:call_inv:' .. call
-                redis.call('SREM', users, id)
-                if redis.call('SCARD', users) == 0 then
-                    redis.call('DEL', p .. 'state:call:' .. call, users)
-                end
-            end
-            local history = p .. 'state:history:' .. id
-            for _, entry in ipairs(redis.call('LRANGE', history, 0, -1)) do
-                redis.call('ZREM', p .. 'state:history_ts', entry)
-            end
-            for i = 7, #ARGV do redis.call('SREM', p .. 'state:runner_inv:' .. ARGV[i], id) end
-            if wf ~= '' then
-                redis.call('SREM', p .. 'state:wf:' .. wf, id)
-                redis.call('SREM', p .. 'state:wf_sub:' .. wf, id)
-                if wf == id then redis.call('HDEL', p .. 'state:wf_runs:' .. wf_type, id) end
-            end
-            if parent ~= '' then redis.call('SREM', p .. 'state:child:' .. parent, id) end
-            redis.call('DEL',
-                p .. 'state:inv:' .. id,
-                p .. 'state:result:' .. id,
-                p .. 'state:error:' .. id,
-                p .. 'state:retry_carry:' .. id,
-                history,
-                p .. 'state:wf:' .. id,
-                p .. 'state:wf_sub:' .. id,
-                p .. 'state:wf_data:' .. id,
-                p .. 'state:child:' .. id,
-                p .. 'publication:submission:' .. id)
-            return 1
-            "#,
-        );
-        let mut invocation_script = script.prepare_invoke();
-        invocation_script
+        SCRIPT
             .arg(self.pool.prefix())
             .arg(invocation_id.as_str())
-            .arg(&call_id)
-            .arg(&workflow_id)
-            .arg(&workflow_type)
-            .arg(&parent_id);
-        for runner in &runners {
-            invocation_script.arg(runner);
-        }
-        invocation_script
-            .invoke_async::<i64>(&mut conn)
+            .arg(call.unwrap_or_default())
+            .arg(workflow.map_or("", |workflow| workflow.workflow_id.as_str()))
+            .arg(workflow.map_or_else(String::new, |workflow| workflow.workflow_type.to_string()))
+            .arg(parent.map_or("", InvocationId::as_str))
+            .invoke_async::<()>(&mut conn)
             .await
             .map_err(redis_err)?;
         Ok(rustvello_core::purge::PurgedState::default())
     }
 
     async fn purge(&self) -> RustvelloResult<()> {
-        let prefixes = [
-            &self.inv_prefix,
-            &self.call_prefix,
-            &self.call_users_prefix,
-            &self.result_prefix,
-            &self.error_prefix,
-            &self.retry_carry_prefix,
-            &self.history_prefix,
-            &self.wf_prefix,
-            &self.child_prefix,
-            &self.wf_runs_prefix,
-            &self.wf_data_prefix,
-            &self.wf_sub_prefix,
-            &self.runner_prefix,
-            &self.runner_inv_prefix,
-        ];
         let mut conn = self.pool.conn().await?;
-        for prefix in prefixes {
-            let keys = scan_keys(&mut conn, &format!("{}*", prefix)).await?;
-            if !keys.is_empty() {
-                conn.del::<_, ()>(keys).await.map_err(redis_err)?;
-            }
+        // With the notes of what was submitted: those runs are gone.
+        for part in ["state:", "publication:"] {
+            delete_all(&mut conn, &format!("{}{part}", self.pool.prefix())).await?;
         }
-        for key in [
-            &self.wf_types_key,
-            &self.app_infos_key,
-            &self.history_ts_key,
-        ] {
-            conn.del::<_, ()>(key).await.map_err(redis_err)?;
-        }
-        self.purge_joins().await?;
         Ok(())
     }
 }
 
 #[async_trait]
 impl StateBackendQuery for RedisStateBackend {
-    async fn get_workflow_invocations(
+    async fn list_related(
         &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let mut conn = self.pool.conn().await?;
-        let members: Vec<String> = conn
-            .smembers(prefixed_key(&self.wf_prefix, workflow_id.as_ref()))
-            .await
-            .map_err(redis_err)?;
-        Ok(members.into_iter().map(InvocationId::from_string).collect())
-    }
-
-    async fn get_workflow_invocations_page(
-        &self,
-        workflow_id: &InvocationId,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<(Vec<InvocationId>, usize)> {
-        let mut conn = self.pool.conn().await?;
-        let key = prefixed_key(&self.wf_prefix, workflow_id.as_ref());
-        let total: usize = conn.scard(&key).await.map_err(redis_err)?;
-        let ids: Vec<String> = if limit == 0 {
-            Vec::new()
-        } else {
-            redis::cmd("SORT")
-                .arg(&key)
-                .arg("ALPHA")
-                .arg("LIMIT")
-                .arg(offset)
-                .arg(limit)
-                .query_async(&mut conn)
-                .await
-                .map_err(redis_err)?
+        of: &RunsOf,
+        after: Option<&RunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationDTO, RunCursor>> {
+        let listing = Listing {
+            list: format!("state:{}", relatives(of)),
+            records: "state:inv:",
+            order: Order::NewestFirst,
+            start: None,
+            end: None,
         };
-        Ok((
-            ids.into_iter().map(InvocationId::from_string).collect(),
-            total,
-        ))
+        let after = after.map(|after| place(after.submitted, after.id.as_str()));
+        let page = listing
+            .page(&self.pool, after, size, |_: &InvocationDTO| true)
+            .await?;
+        Ok(Page {
+            items: page.items,
+            next: page
+                .next
+                .map(|(at, id)| RunCursor::new(time(at), InvocationId::from_string(id))),
+        })
     }
 
-    async fn get_child_invocations(
-        &self,
-        parent_invocation_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let mut conn = self.pool.conn().await?;
-        let members: Vec<String> = conn
-            .smembers(format!("{}{}", self.child_prefix, parent_invocation_id))
-            .await
-            .map_err(redis_err)?;
-        Ok(members.into_iter().map(InvocationId::from_string).collect())
+    async fn count_related(&self, of: &RunsOf, most: u64) -> RustvelloResult<Count> {
+        self.count(&relatives(of), most).await
     }
 
     async fn store_workflow_run(&self, workflow: &WorkflowIdentity) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+            list_script("add_workflow_run(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5])\n")
+        });
+        let run = WorkflowRun {
+            workflow: workflow.clone(),
+            started: Utc::now(),
+        };
         let mut conn = self.pool.conn().await?;
-        let type_key = workflow.workflow_type.to_string();
-        // Track the workflow type
-        conn.sadd::<_, _, ()>(&self.wf_types_key, &type_key)
+        SCRIPT
+            .arg(self.pool.prefix())
+            .arg(workflow.workflow_type.to_string())
+            .arg(workflow.workflow_id.as_str())
+            .arg(encode(&run, "workflow run")?)
+            .arg(run.started.timestamp_micros())
+            .invoke_async::<()>(&mut conn)
             .await
-            .map_err(redis_err)?;
-        // Store the run under its type (keyed by workflow_id to avoid dupes)
-        let json = serde_json::to_string(workflow).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        conn.hset::<_, _, _, ()>(
-            prefixed_key(&self.wf_runs_prefix, &type_key),
-            workflow.workflow_id.as_str(),
-            &json,
+            .map_err(redis_err)
+    }
+
+    async fn workflow_types(
+        &self,
+        after: Option<&TaskId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<TaskId, TaskId>> {
+        let after = after.map(TaskId::to_string);
+        let mut conn = self.pool.conn().await?;
+        let types = names(
+            &mut conn,
+            &self.key("wf_types"),
+            "",
+            after.as_deref(),
+            size.and_one(),
         )
-        .await
-        .map_err(redis_err)?;
-        Ok(())
+        .await?;
+        let types = types
+            .iter()
+            .map(|task| task_id(task))
+            .collect::<RustvelloResult<Vec<_>>>()?;
+        Ok(Page::of(types, size, TaskId::clone))
     }
 
-    async fn get_all_workflow_types(&self) -> RustvelloResult<Vec<TaskId>> {
-        let mut conn = self.pool.conn().await?;
-        let members: Vec<String> = conn.smembers(&self.wf_types_key).await.map_err(redis_err)?;
-        members
-            .into_iter()
-            .map(|s| {
-                s.parse::<TaskId>()
-                    .map_err(|e| RustvelloError::state_backend(format!("invalid task_id: {e}")))
-            })
-            .collect()
-    }
-
-    async fn count_workflow_runs(&self, workflow_type: &TaskId) -> RustvelloResult<usize> {
-        let mut conn = self.pool.conn().await?;
-        conn.hlen(prefixed_key(
-            &self.wf_runs_prefix,
-            &workflow_type.to_string(),
-        ))
-        .await
-        .map_err(redis_err)
-    }
-
-    async fn get_workflow_runs(
+    async fn list_workflow_runs(
         &self,
         workflow_type: &TaskId,
-    ) -> RustvelloResult<Vec<WorkflowIdentity>> {
-        let mut conn = self.pool.conn().await?;
-        let vals: Vec<String> = conn
-            .hvals(prefixed_key(
-                &self.wf_runs_prefix,
-                &workflow_type.to_string(),
-            ))
-            .await
-            .map_err(redis_err)?;
-        vals.into_iter()
-            .map(|s| {
-                serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })
-            })
-            .collect()
+        after: Option<&WorkflowRunCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<WorkflowRun, WorkflowRunCursor>> {
+        let listing = Listing {
+            list: format!("state:wf_runs:{workflow_type}"),
+            records: "state:wf_run:",
+            order: Order::NewestFirst,
+            start: None,
+            end: None,
+        };
+        let after = after.map(|after| place(after.started, after.id.as_str()));
+        let page = listing
+            .page(&self.pool, after, size, |_: &WorkflowRun| true)
+            .await?;
+        Ok(Page {
+            items: page.items,
+            next: page
+                .next
+                .map(|(at, id)| WorkflowRunCursor::new(time(at), InvocationId::from_string(id))),
+        })
+    }
+
+    async fn count_runs_of_type(
+        &self,
+        workflow_type: &TaskId,
+        most: u64,
+    ) -> RustvelloResult<Count> {
+        self.count(&format!("wf_runs:{workflow_type}"), most).await
     }
 
     async fn set_workflow_data(
@@ -588,13 +535,12 @@ impl StateBackendQuery for RedisStateBackend {
     ) -> RustvelloResult<()> {
         let mut conn = self.pool.conn().await?;
         conn.hset::<_, _, _, ()>(
-            prefixed_key(&self.wf_data_prefix, workflow_id.as_ref()),
+            self.key(&format!("wf_data:{workflow_id}")),
             key,
             value.encode_text(),
         )
         .await
-        .map_err(redis_err)?;
-        Ok(())
+        .map_err(redis_err)
     }
 
     /// The check and the write are one script, so an attempt that was replaced
@@ -618,7 +564,7 @@ impl StateBackendQuery for RedisStateBackend {
         });
         let mut conn = self.pool.conn().await?;
         let written: i32 = SCRIPT
-            .key(prefixed_key(&self.wf_data_prefix, workflow_id.as_ref()))
+            .key(self.key(&format!("wf_data:{workflow_id}")))
             .arg(guard.0)
             .arg(guard.1.encode_text())
             .arg(key)
@@ -636,236 +582,165 @@ impl StateBackendQuery for RedisStateBackend {
     ) -> RustvelloResult<Option<Payload>> {
         let mut conn = self.pool.conn().await?;
         let text: Option<String> = conn
-            .hget(
-                prefixed_key(&self.wf_data_prefix, workflow_id.as_ref()),
-                key,
-            )
+            .hget(self.key(&format!("wf_data:{workflow_id}")), key)
             .await
             .map_err(redis_err)?;
         decode_payload(text)
     }
 
-    async fn store_app_info(&self, app_id: &str, info_json: &str) -> RustvelloResult<()> {
+    async fn list_workflow_data(
+        &self,
+        workflow_id: &InvocationId,
+        after: Option<&str>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<String, String>> {
         let mut conn = self.pool.conn().await?;
-        conn.hset::<_, _, _, ()>(&self.app_infos_key, app_id, info_json)
+        let keys: Vec<String> = conn
+            // short: what one workflow saved, and only the names.
+            .hkeys(self.key(&format!("wf_data:{workflow_id}")))
             .await
             .map_err(redis_err)?;
-        Ok(())
+        let after = after.map(str::to_owned);
+        Ok(Page::pick(
+            keys,
+            after.as_ref(),
+            size,
+            Order::OldestFirst,
+            String::clone,
+        ))
+    }
+
+    async fn store_app_info(&self, app_id: &str, info_json: &str) -> RustvelloResult<()> {
+        let mut conn = self.pool.conn().await?;
+        conn.hset::<_, _, _, ()>(self.key("app_infos"), app_id, info_json)
+            .await
+            .map_err(redis_err)
     }
 
     async fn get_app_info(&self, app_id: &str) -> RustvelloResult<Option<String>> {
         let mut conn = self.pool.conn().await?;
-        conn.hget(&self.app_infos_key, app_id)
+        conn.hget(self.key("app_infos"), app_id)
             .await
             .map_err(redis_err)
     }
 
     async fn get_all_app_infos(&self) -> RustvelloResult<Vec<(String, String)>> {
         let mut conn = self.pool.conn().await?;
-        let map: Vec<(String, String)> =
-            conn.hgetall(&self.app_infos_key).await.map_err(redis_err)?;
-        Ok(map)
-    }
-
-    async fn store_workflow_sub_invocation(
-        &self,
-        workflow_id: &InvocationId,
-        sub_inv_id: &InvocationId,
-    ) -> RustvelloResult<()> {
-        let mut conn = self.pool.conn().await?;
-        conn.sadd::<_, _, ()>(
-            prefixed_key(&self.wf_sub_prefix, workflow_id.as_ref()),
-            sub_inv_id.as_str(),
-        )
-        .await
-        .map_err(redis_err)?;
-        Ok(())
-    }
-
-    async fn get_workflow_sub_invocations(
-        &self,
-        workflow_id: &InvocationId,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let mut conn = self.pool.conn().await?;
-        let members: Vec<String> = conn
-            .smembers(prefixed_key(&self.wf_sub_prefix, workflow_id.as_ref()))
-            .await
-            .map_err(redis_err)?;
-        Ok(members.into_iter().map(InvocationId::from_string).collect())
-    }
-
-    async fn get_all_workflow_runs(&self) -> RustvelloResult<Vec<WorkflowIdentity>> {
-        let mut conn = self.pool.conn().await?;
-        let types: Vec<String> = conn.smembers(&self.wf_types_key).await.map_err(redis_err)?;
-        let mut all = Vec::new();
-        for t in &types {
-            let vals: Vec<String> = conn
-                .hvals(prefixed_key(&self.wf_runs_prefix, t))
-                .await
-                .map_err(redis_err)?;
-            for s in vals {
-                let wf: WorkflowIdentity =
-                    serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                all.push(wf);
-            }
-        }
-        Ok(all)
+        // short: one per app.
+        conn.hgetall(self.key("app_infos")).await.map_err(redis_err)
     }
 }
 
 #[async_trait]
 impl StateBackendRunner for RedisStateBackend {
     async fn store_runner_context(&self, context: &StoredRunnerContext) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> =
+            LazyLock::new(|| list_script("save_runner(ARGV[1], ARGV[2], ARGV[3], ARGV[4])\n"));
         let mut conn = self.pool.conn().await?;
-        let json = serde_json::to_string(context).map_err(|e| RustvelloError::Serialization {
-            message: e.to_string(),
-        })?;
-        conn.set::<_, _, ()>(prefixed_key(&self.runner_prefix, &context.runner_id), &json)
+        SCRIPT
+            .arg(self.pool.prefix())
+            .arg(&context.runner_id)
+            .arg(encode(context, "runner context")?)
+            .arg(context.parent_runner_id.as_deref().unwrap_or_default())
+            .invoke_async::<()>(&mut conn)
             .await
-            .map_err(redis_err)?;
-        Ok(())
+            .map_err(redis_err)
     }
 
     async fn get_runner_context(
         &self,
         runner_id: &str,
     ) -> RustvelloResult<Option<StoredRunnerContext>> {
-        let mut conn = self.pool.conn().await?;
-        let val: Option<String> = conn
-            .get(prefixed_key(&self.runner_prefix, runner_id))
-            .await
-            .map_err(redis_err)?;
-        match val {
-            Some(s) => {
-                let ctx: StoredRunnerContext =
-                    serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                Ok(Some(ctx))
-            }
-            None => Ok(None),
-        }
+        let context = self.read(&format!("runner:{runner_id}")).await?;
+        context.as_deref().map(decode).transpose()
     }
 
-    async fn get_runner_contexts_by_parent(
+    async fn get_runner_contexts(
         &self,
-        parent_runner_id: &str,
+        runner_ids: &[String],
     ) -> RustvelloResult<Vec<StoredRunnerContext>> {
-        let mut conn = self.pool.conn().await?;
-        let keys = scan_keys(&mut conn, &format!("{}*", self.runner_prefix)).await?;
-        let mut result = Vec::new();
-        for key in keys {
-            let val: Option<String> = conn.get(&key).await.map_err(redis_err)?;
-            if let Some(s) = val {
-                let ctx: StoredRunnerContext =
-                    serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                if ctx.parent_runner_id.as_deref() == Some(parent_runner_id) {
-                    result.push(ctx);
-                }
-            }
-        }
-        Ok(result)
+        let names = runner_ids.iter().map(|id| format!("runner:{id}"));
+        Ok(self.read_many(names).await?.into_iter().flatten().collect())
     }
 
-    async fn get_invocation_ids_by_runner(
+    async fn list_runner_contexts(
+        &self,
+        filter: &RunnerFilter,
+        after: Option<&RunnerId>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<StoredRunnerContext, RunnerId>> {
+        let list = match &filter.parent {
+            Some(parent) => self.key(&format!("runner_slots:{parent}")),
+            None => self.key("runners"),
+        };
+        let prefix = filter.id_prefix.as_deref().unwrap_or_default();
+        let after = after.map(RunnerId::as_str);
+        let mut conn = self.pool.conn().await?;
+        let ids = names(&mut conn, &list, prefix, after, size.and_one()).await?;
+        let ids = Page::of(ids, size, |id| RunnerId::from(id.as_str()));
+        Ok(Page {
+            items: self.get_runner_contexts(&ids.items).await?,
+            next: ids.next,
+        })
+    }
+
+    async fn list_attempts(
         &self,
         runner_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationId>> {
-        let mut conn = self.pool.conn().await?;
-        let members: Vec<String> = conn
-            .smembers(prefixed_key(&self.runner_inv_prefix, runner_id))
-            .await
-            .map_err(redis_err)?;
-        let iter = members.into_iter().skip(offset);
-        let ids: Vec<InvocationId> = if limit > 0 {
-            iter.take(limit).map(InvocationId::from_string).collect()
-        } else {
-            iter.map(InvocationId::from_string).collect()
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let listing = Listing {
+            list: format!("state:attempts:{runner_id}"),
+            records: "",
+            order: Order::NewestFirst,
+            start: None,
+            end: None,
         };
-        Ok(ids)
+        let after = after.map(|after| place(after.at, after.entry.as_str()));
+        let page = listing.page(&self.pool, after, size, |_| true).await?;
+        Ok(history_page(page))
+    }
+
+    async fn count_attempts(&self, runner_id: &str, most: u64) -> RustvelloResult<Count> {
+        self.count(&format!("attempts:{runner_id}"), most).await
     }
 
     async fn remove_runner_context(&self, runner_id: &str) -> RustvelloResult<()> {
+        static SCRIPT: LazyLock<redis::Script> =
+            LazyLock::new(|| list_script("drop_runner(ARGV[1], ARGV[2])\n"));
         let mut conn = self.pool.conn().await?;
-        conn.del::<_, ()>(&[
-            prefixed_key(&self.runner_prefix, runner_id),
-            prefixed_key(&self.runner_inv_prefix, runner_id),
-        ])
-        .await
-        .map_err(redis_err)
+        SCRIPT
+            .arg(self.pool.prefix())
+            .arg(runner_id)
+            .invoke_async::<()>(&mut conn)
+            .await
+            .map_err(redis_err)
     }
 
     async fn runner_is_referenced(&self, runner_id: &str) -> RustvelloResult<bool> {
-        Ok(self.count_invocations_by_runner(runner_id).await? > 0)
-    }
-
-    async fn count_invocations_by_runner(&self, runner_id: &str) -> RustvelloResult<usize> {
         let mut conn = self.pool.conn().await?;
-        let count: usize = conn
-            .scard(prefixed_key(&self.runner_inv_prefix, runner_id))
+        conn.hexists(self.key("runner_refs"), runner_id)
             .await
-            .map_err(redis_err)?;
-        Ok(count)
+            .map_err(redis_err)
     }
 
-    async fn get_history_in_timerange(
+    async fn history_page(
         &self,
-        start: chrono::DateTime<chrono::Utc>,
-        end: chrono::DateTime<chrono::Utc>,
-        limit: usize,
-        offset: usize,
-    ) -> RustvelloResult<Vec<InvocationHistory>> {
-        let mut conn = self.pool.conn().await?;
-        let min = start.timestamp_millis() as f64;
-        let max = end.timestamp_millis() as f64;
-        // Fetch all in range, then paginate
-        let vals: Vec<String> = redis::cmd("ZRANGEBYSCORE")
-            .arg(&self.history_ts_key)
-            .arg(min)
-            .arg(max)
-            .query_async(&mut conn)
-            .await
-            .map_err(redis_err)?;
-        let iter = vals.into_iter().skip(offset);
-        let selected: Vec<String> = if limit > 0 {
-            iter.take(limit).collect()
-        } else {
-            iter.collect()
+        range: TimeRange,
+        after: Option<&HistoryCursor>,
+        size: PageSize,
+        order: Order,
+    ) -> RustvelloResult<Page<InvocationHistory, HistoryCursor>> {
+        let listing = Listing {
+            list: "state:history_ts".to_owned(),
+            records: "",
+            order,
+            start: Some(range.start),
+            end: Some(range.end),
         };
-        selected
-            .into_iter()
-            .map(|s| {
-                serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                    message: e.to_string(),
-                })
-            })
-            .collect()
-    }
-
-    async fn get_matching_runner_contexts(
-        &self,
-        partial_id: &str,
-    ) -> RustvelloResult<Vec<StoredRunnerContext>> {
-        let mut conn = self.pool.conn().await?;
-        let pattern = format!("{}*{}*", self.runner_prefix, partial_id);
-        let keys = scan_keys(&mut conn, &pattern).await?;
-        let mut result = Vec::new();
-        for key in keys {
-            let val: Option<String> = conn.get(&key).await.map_err(redis_err)?;
-            if let Some(s) = val {
-                let ctx: StoredRunnerContext =
-                    serde_json::from_str(&s).map_err(|e| RustvelloError::Serialization {
-                        message: e.to_string(),
-                    })?;
-                result.push(ctx);
-            }
-        }
-        Ok(result)
+        let after = after.map(|after| place(after.at, after.entry.as_str()));
+        let page = listing.page(&self.pool, after, size, |_| true).await?;
+        Ok(history_page(page))
     }
 }

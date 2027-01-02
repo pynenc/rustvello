@@ -3,31 +3,33 @@
 import asyncio
 import os
 import time
+from pathlib import Path
 
 from rustvello import App, Invocation, workflow_root
 from rustvello.rustvello import InvocationId
 
 app = App(
     app_id="process_pool_test",
-    backend=os.environ.get("RUSTVELLO_TEST_POOL_BACKEND", "sqlite"),
+    backend="sqlite",
     db_path=os.environ["RUSTVELLO_TEST_POOL_DB"],
     import_path="_pool_app:app",
 )
 
 
 @app.task(queue="cpu")
-def worker_pid(delay: float) -> int:
-    time.sleep(delay)
+def worker_pid() -> int:
     return os.getpid()
 
 
 @app.task(queue="cpu")
-def spin(seconds: float) -> int:
-    # CPU-bound on purpose: with threads the GIL would serialize this, with processes it runs in parallel
-    deadline = time.perf_counter() + seconds
-    count = 0
-    while time.perf_counter() < deadline:
-        count += 1
+def meet(folder: str, processes: int) -> int:
+    """Returns when this many different processes run this task at the same moment."""
+    Path(folder, str(os.getpid())).touch()
+    deadline = time.monotonic() + 60
+    while (seen := len(os.listdir(folder))) < processes:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{seen} of {processes} processes came")
+        time.sleep(0.01)
     return os.getpid()
 
 
@@ -74,7 +76,7 @@ def paged() -> list:
 
 # Tasks that wait for their children, one per way to wait. Used by test_waiting_slots.py.
 
-WAIT_SECONDS = 20.0
+WAIT_SECONDS = 40.0
 
 
 @app.task(queue="cpu")

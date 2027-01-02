@@ -1,4 +1,4 @@
-//! Tests of the parts that need no store. `tests/monitoring_logs.rs` has the others.
+//! Tests of the parts that need no store. `tests/pages/logs.rs` has the others.
 
 use super::parser::{parse_log_line, parse_log_lines};
 use super::refs::{self, Target, BARE};
@@ -75,6 +75,9 @@ fn own_format_of_python_and_without_a_context() {
     assert_eq!(line.module.as_deref(), Some("rustvello::app"));
     assert_eq!(line.message, "Starting up");
     assert!(line.runners.is_empty() && !line.is_valid && line.is_log());
+
+    let line = parse_log_line("2026-03-27T10:23:45.123Z DEBUG [R]");
+    assert_eq!(line.module, None, "no name is not an empty name");
 }
 
 #[test]

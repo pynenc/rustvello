@@ -1,0 +1,742 @@
+/* The store that looks after itself: its page (.sv), its lanes in the timeline
+   (.sv-group) and its mark in the menu (.sv-risk). The rows, the time axis and the
+   signs are those of timeline.css, colours and sizes those of dense.css.
+   A keeper is told by the shape of its band: thick, thin, outline, dashes. What it
+   stands on is told by the pattern: plain or hatched. Colour only repeats it. */
+
+/* How near the store is to losing something: a circle, a diamond, a square */
+.sv-risk {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  background: var(--done);
+  border-radius: 50%;
+}
+.sv-risk.k-watch {
+  border-radius: 0;
+  background: var(--pend);
+  transform: rotate(45deg);
+}
+.sv-risk.k-high {
+  width: 9px;
+  height: 9px;
+  border-radius: 0;
+  background: var(--fail);
+}
+/* Nobody knows it now: a ring */
+.sv-risk.k-unknown {
+  background: none;
+  border: 1.5px solid var(--quiet);
+}
+.side-menu a .sv-risk {
+  margin-left: auto;
+}
+.small-menu .side-menu a[data-menu-store] {
+  position: relative;
+}
+.small-menu .side-menu a .sv-risk {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+}
+.sv-pill.k-none {
+  --s: var(--done);
+  --s-ink: var(--done-ink);
+  --s-soft: var(--done-soft);
+}
+.sv-pill.k-watch {
+  --s: var(--pend);
+  --s-ink: var(--pend-ink);
+  --s-soft: var(--pend-soft);
+}
+.sv-pill.k-high {
+  --s: var(--fail);
+  --s-ink: var(--fail-ink);
+  --s-soft: var(--fail-soft);
+}
+/* A pill gives its mark the shape of a circle: not here */
+.sv-pill > .sv-risk:is(.k-watch, .k-high) {
+  border-radius: 0;
+}
+
+.sv-pill.k-unknown {
+  --s: var(--off);
+  --s-ink: var(--off-ink);
+  --s-soft: var(--off-soft);
+}
+
+/* What the keepers say of themselves */
+.sv-says {
+  display: grid;
+  grid-template-columns: max-content max-content minmax(0, 1fr);
+  gap: 4px 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sv-says > li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: baseline;
+  overflow-wrap: anywhere;
+}
+.sv-now > .sv-says,
+.sv-own {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.sv-own:last-child {
+  border-bottom: 0;
+}
+.sv-own > p {
+  margin: 0;
+}
+
+/* What answers stand on now */
+.sv-say {
+  margin: 0;
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.sv-say > .pill {
+  margin-right: 6px;
+}
+.sv-now .sys-facts {
+  grid-template-columns: repeat(auto-fit, minmax(min(136px, 100%), 1fr));
+  font-variant-numeric: tabular-nums;
+}
+
+/* The shapes in words */
+.sv-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  margin: 0 0 8px;
+  color: var(--quiet);
+  font-size: var(--fs-s);
+}
+.sv-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.sv-legend .sv-band,
+.sv-key .sv-band {
+  position: relative;
+  top: auto;
+  display: inline-block;
+  flex: none;
+  width: 24px;
+}
+.sv-steps b {
+  display: inline-flex;
+  align-items: flex-end;
+  height: 12px;
+}
+.sv-steps i {
+  width: 6px;
+}
+
+/* ===== Bands: what a keeper was ===== */
+.sv-band {
+  position: absolute;
+  z-index: 2;
+  top: calc(var(--mid) - var(--h) / 2);
+  height: var(--h);
+  min-width: 2px;
+  overflow: hidden;
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: var(--h);
+  text-indent: 6px;
+  white-space: nowrap;
+}
+.sv-band.r-writer {
+  --h: 14px;
+  border-radius: 2px;
+  background: var(--quiet);
+  color: #fff;
+}
+.sv-band.r-copy {
+  --h: 5px;
+  background: var(--off);
+}
+.sv-band.r-standby {
+  --h: 9px;
+  border: 1px solid var(--off);
+  border-radius: 2px;
+  background: none;
+}
+.sv-band.r-away {
+  --h: 2px;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--fail) 0 5px,
+    transparent 5px 9px
+  );
+}
+.sv-band.r-stopped {
+  --h: 1px;
+  background: var(--edge);
+}
+/* On memory: hatched, and a little thicker for a copy, so that the hatch is seen */
+.sv-band.r-copy:is(.f-memory, .f-catching) {
+  --h: 8px;
+}
+.sv-band.f-memory {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--pend) 0 3px,
+    var(--pend-soft) 3px 7px
+  );
+  box-shadow: inset 0 0 0 1px var(--pend);
+  color: var(--ink);
+}
+/* The words of a hatched band get a ground of their own */
+.sv-band.r-writer.f-memory {
+  text-shadow:
+    0 0 2px var(--pend-soft),
+    0 0 3px var(--pend-soft),
+    0 0 4px var(--pend-soft);
+}
+/* The disk catches up: the hatch runs out to the right */
+.sv-band.f-catching::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    135deg,
+    var(--pend) 0 3px,
+    var(--pend-soft) 3px 7px
+  );
+  clip-path: polygon(0 0, 100% 100%, 0 100%);
+}
+.sv-band.f-catching {
+  box-shadow: inset 0 0 0 1px var(--pend);
+}
+
+/* ===== Flush times as columns: taller and warmer is slower ===== */
+.fl1 {
+  --up: 2px;
+  background: var(--edge);
+}
+.fl2 {
+  --up: 4px;
+  background: #b5b2c0;
+}
+.fl3 {
+  --up: 6px;
+  background: #c9a86a;
+}
+.fl4 {
+  --up: 8px;
+  background: var(--pend);
+}
+.fl5 {
+  --up: 10px;
+  background: var(--rec);
+}
+.fl6 {
+  --up: 12px;
+  background: var(--fail);
+}
+.sv-steps i,
+.sv-heat {
+  height: var(--up);
+}
+.sv-heat {
+  position: absolute;
+  z-index: 2;
+  bottom: 14px;
+}
+
+/* ===== The picture ===== */
+.tl .sv-lanes {
+  position: relative;
+}
+.tl .ln.sv-lane {
+  --mid: 11px;
+  height: 48px;
+  line-height: 20px;
+}
+.tl .sv-lane .l {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 0;
+}
+.sv-l1,
+.sv-l2 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.sv-l2 {
+  font-size: var(--fs-s);
+  line-height: 18px;
+}
+.tl :is(.sv-lane, .sv-thin) .name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+  font-weight: 600;
+}
+.tl .sv-thin .name {
+  font-weight: 400;
+}
+.tl :is(.sv-lane, .sv-thin) .name:hover {
+  color: var(--link);
+}
+.tl .sv-role {
+  font-weight: 500;
+}
+.tl :is(.sv-lane, .sv-thin) > .p {
+  cursor: pointer;
+}
+.sv .tl :is(.sv-lane, .sv-events, .sv-calls, .sv-care, .axis) > .p {
+  cursor: crosshair;
+}
+.tl :is(.sv-lane, .sv-thin).sel > .l,
+.tl .sv-lane.lit > .l {
+  background: var(--pick);
+}
+.tl .sel:is(.sv-lane, .sv-thin) > .l {
+  box-shadow: inset 4px 0 0 var(--sel);
+}
+/* A number at its place, on the ground of the lane */
+.sv-peak {
+  position: absolute;
+  z-index: 3;
+  bottom: 13px;
+  margin: 0 3px;
+  padding: 0 2px;
+  border-radius: 2px;
+  background: var(--card);
+  color: var(--quiet);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 13px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.sv-peak.low {
+  bottom: 0;
+  color: var(--pend-ink);
+}
+.sv-area {
+  position: absolute;
+  z-index: 2;
+  bottom: 2px;
+  left: 0;
+  width: 100%;
+  height: 10px;
+}
+.sv-area path {
+  fill: var(--line);
+  stroke: var(--faint);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.sv-area.refuge path {
+  fill: var(--pend-soft);
+  stroke: var(--pend);
+}
+.tl .ln.sv-calls {
+  height: 36px;
+  line-height: 35px;
+}
+.sv-calls .sv-area {
+  bottom: 0;
+  height: 30px;
+}
+.sv-calls .sv-peak {
+  top: 3px;
+  bottom: auto;
+}
+.sv-slowed {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  bottom: 0;
+  min-width: 2px;
+  overflow: hidden;
+  border: solid var(--pend);
+  border-width: 0 1px;
+  background: rgb(232 147 12 / 0.12);
+  color: var(--pend-ink);
+  font-size: 11px;
+  font-style: normal;
+  line-height: 14px;
+  text-align: right;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+.tl .sv-care .w {
+  color: var(--quiet);
+}
+.sv-turn {
+  position: absolute;
+  z-index: 1;
+  bottom: 2px;
+  height: 4px;
+  min-width: 3px;
+  border-radius: 1px;
+  background: var(--off);
+}
+
+/* The writer moves: a line from lane to lane, with its head at the new one */
+.sv-moves {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  bottom: 0;
+  left: var(--label);
+  right: var(--right);
+  pointer-events: none;
+}
+.sv-moves svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.sv-moves path {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.sv-moves i {
+  position: absolute;
+  width: 11px;
+  height: 7px;
+  background: var(--ink);
+  pointer-events: auto;
+}
+.sv-moves i.down {
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+  transform: translate(-5.5px, -14px);
+}
+.sv-moves i.up {
+  clip-path: polygon(50% 0, 100% 100%, 0 100%);
+  transform: translate(-5.5px, 7px);
+}
+
+/* Times that concern everything, behind all rows: slanted lines for "on memory", a
+   plain ground between two lines for "nobody wrote" */
+.sv-shades {
+  position: absolute;
+  z-index: 1;
+  top: 24px;
+  bottom: 0;
+  left: var(--label);
+  right: var(--right);
+  pointer-events: none;
+}
+.sv-shades i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.sv-shades .on-memory {
+  background: repeating-linear-gradient(
+    135deg,
+    rgb(232 147 12 / 0.2) 0 1px,
+    transparent 1px 9px
+  );
+}
+.sv-shades .no-writer {
+  min-width: 2px;
+  background: rgb(217 58 50 / 0.14);
+  box-shadow:
+    -1px 0 0 rgb(217 58 50 / 0.5),
+    1px 0 0 rgb(217 58 50 / 0.5);
+}
+.sv-shades .slowed {
+  display: none;
+}
+
+/* ===== Signs of events ===== */
+.tlp .ev-store {
+  background: var(--card);
+  border-color: var(--off);
+  color: var(--ink);
+}
+.tlp .ev-store.k-watch {
+  background: var(--pend-soft);
+  border-color: var(--pend);
+  color: var(--pend-ink);
+}
+/* The thick edge at the left says "high" without its colour */
+.tlp .ev-store.k-high {
+  background: var(--fail-soft);
+  border-color: var(--fail);
+  border-left-width: 4px;
+  color: var(--fail-ink);
+}
+.tl .ev-store[hidden] {
+  display: none;
+}
+.tl .ev-store.lit {
+  z-index: 3;
+  box-shadow: 0 0 0 3px rgb(37 99 235 / 0.3);
+}
+/* From the open event down through all lanes */
+.tl .over .guide {
+  border-left: 1px dashed var(--sel);
+}
+
+/* The moment under the pointer, in words. Always there, so that nothing moves */
+.sv-moment {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  min-height: 20px;
+  margin: -4px 0 12px;
+  padding: 0 2px;
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+.sv-moment b {
+  color: var(--ink);
+}
+.sv-moment.kept b::before {
+  content: "◆ ";
+  color: var(--sel);
+}
+
+/* ===== The list ===== */
+.sv-list > h2 .q + .q {
+  margin-left: auto;
+}
+.sv-line {
+  border-bottom: 1px solid var(--line-soft);
+}
+.sv-line:last-child {
+  border-bottom: 0;
+}
+.sv-line > summary {
+  display: grid;
+  grid-template-columns: 92px 28px 112px 96px minmax(0, 1fr) minmax(0, 0.6fr);
+  gap: 0 10px;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 12px;
+  cursor: pointer;
+  list-style: none;
+}
+.sv-line > summary::-webkit-details-marker {
+  display: none;
+}
+.sv-line > summary > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sv-line > summary:hover,
+.sv-line.lit > summary {
+  background: var(--band);
+}
+.sv-line[open] > summary {
+  background: var(--pick);
+  box-shadow: inset 3px 0 0 var(--sel);
+}
+.dn .sv-line > summary:focus-visible {
+  outline-offset: -2px;
+}
+:is(.sv-line, .sv-past) .ev {
+  display: inline-block;
+  height: 17px;
+  padding: 0 3px;
+  border: 1px solid var(--off);
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 15px;
+  text-align: center;
+}
+.sv-line .sv-name {
+  font-weight: 500;
+}
+.sv-line .sv-brief {
+  font-size: var(--fs-s);
+  text-align: right;
+}
+.sv-more {
+  display: grid;
+  grid-template-columns: minmax(200px, 1fr) minmax(0, 3fr);
+  gap: 4px 24px;
+  padding: 8px 12px 12px 116px;
+}
+.sv-more dl {
+  margin: 0;
+}
+.sv-more dl > div {
+  display: grid;
+  grid-template-columns: minmax(80px, 1fr) minmax(0, 1fr);
+  gap: 0 8px;
+}
+.sv-more :is(dt, dd) {
+  margin: 0;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.sv-more dt {
+  color: var(--quiet);
+}
+.sv-more p {
+  max-width: 88ch;
+  margin: 0 0 4px;
+}
+/* The row shows it already when it has room for it */
+.sv-more .sv-whole {
+  display: none;
+}
+
+@media (max-width: 1180px) {
+  .sv-line > summary {
+    grid-template-columns: 92px 28px 112px 80px minmax(0, 1fr);
+  }
+  .sv-line .sv-brief {
+    display: none;
+  }
+}
+@media (max-width: 640px) {
+  .sv-line > summary {
+    grid-template-columns: 88px 28px minmax(0, 1fr) auto;
+    padding-block: 4px;
+  }
+  .sv-line .sv-text {
+    grid-column: 1 / -1;
+    color: var(--quiet);
+  }
+  .sv-more {
+    grid-template-columns: minmax(0, 1fr);
+    padding-left: 12px;
+  }
+  .sv-more .sv-whole {
+    display: block;
+  }
+}
+
+/* ===== The store in the timeline ===== */
+.tl .sv-group > summary {
+  position: relative;
+}
+.sv-all {
+  position: absolute;
+  z-index: 1;
+  bottom: 0;
+  height: 3px;
+  min-width: 2px;
+}
+.sv-all.on-memory {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--pend) 0 3px,
+    var(--pend-soft) 3px 6px
+  );
+}
+.sv-all.no-writer {
+  z-index: 2;
+  height: 100%;
+  background: rgb(217 58 50 / 0.45);
+}
+.sv-all.slowed {
+  bottom: 3px;
+  height: 0;
+  border-top: 2px dotted var(--pend);
+}
+.tl .ln.sv-thin {
+  --mid: 9.5px;
+  height: 20px;
+  line-height: 19px;
+  background: var(--band);
+  font-size: var(--fs-s);
+}
+.tl .sv-thin .l {
+  padding-left: 28px;
+}
+.tl .sv-thin .facts,
+.tl .sv-thin .facts > *,
+.tl .sv-thin .facts::before {
+  height: 19px;
+  line-height: 19px;
+}
+.tl-help .sv-key {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+}
+/* The panel is on both pages; each hides the way to itself */
+.sv .sv-to-store,
+.tlp:not(.sv) .sv-to-timeline {
+  display: none;
+}
+.sv-past {
+  display: grid;
+  grid-template-columns: max-content max-content minmax(0, 1fr);
+  gap: 4px 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sv-past > li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: baseline;
+}
+
+/* ===== The atomic service ===== */
+.sv-did {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sys-took:has(.sv-did) .trk {
+  flex: 0 1 96px;
+}
+.sv-cares {
+  margin: 0;
+  padding: 8px 12px;
+  list-style: none;
+}
+.sv-cares > li {
+  display: flex;
+  gap: 8px;
+}
+
+/* Little room */
+@container tl-box (max-width: 899.98px) {
+  .tl .sv-thin .l {
+    padding-left: 20px;
+  }
+}
+@container tl-box (max-width: 559.98px) {
+  .tl .sv-thin .l {
+    padding-left: 12px;
+  }
+  .tl .sv-l1 {
+    gap: 4px;
+  }
+  .tl .sv-calls .l > .q:not(.now),
+  .sv-peak.low {
+    display: none;
+  }
+  .tl .sv-lane .l {
+    padding: 0 4px 0 8px;
+  }
+}

@@ -23,6 +23,7 @@ use rustvello_proto::config::{AppConfig, PayloadConfig, TaskConfig};
 use rustvello_proto::identifiers::{InvocationId, RunnerId, TaskId, TaskLanguage};
 use rustvello_proto::rate::RateLimitBy;
 use rustvello_proto::status::{ConcurrencyControlType, InvocationStatus};
+use rustvello_test_suite::whole::WholeState;
 
 use super::RustvelloApp;
 use crate::orchestration::Candidate;
@@ -471,7 +472,7 @@ async fn a_task_without_a_limit_is_left_alone() {
             .unwrap();
         let candidate = app
             .orchestrator
-            .claim_next(&app.config, &app.task_catalog, TaskLanguage::Rust)
+            .claim_next(&app.config, &app.task_catalog, TaskLanguage::Rust, || false)
             .await
             .unwrap()
             .unwrap();

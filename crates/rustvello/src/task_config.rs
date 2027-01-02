@@ -20,7 +20,6 @@ pub struct TaskConfigOverride {
     pub running_concurrency: Option<Option<u32>>,
     pub key_arguments: Option<Vec<String>>,
     pub retry_for_errors: Option<Vec<String>>,
-    pub parallel_batch_size: Option<usize>,
     pub is_workflow_task: Option<bool>,
     pub blocking: Option<bool>,
     #[serde(default)]
@@ -103,9 +102,6 @@ impl TaskConfigOverride {
         }
         if let Some(ref v) = self.retry_for_errors {
             config.retry_for_errors = v.clone();
-        }
-        if let Some(v) = self.parallel_batch_size {
-            config.parallel_batch_size = v;
         }
         if let Some(v) = self.is_workflow_task {
             config.is_workflow_task = v;

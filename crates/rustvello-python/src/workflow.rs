@@ -10,6 +10,7 @@ use rustvello_core::context::get_invocation_context;
 use rustvello_core::error::RustvelloError;
 use rustvello_core::steps::{PendingStep, StepSlot, StepStart};
 use rustvello_core::workflow::WorkflowRoot;
+use tokio::sync::Mutex;
 
 use crate::error::{to_py_err, ConfigurationError};
 
@@ -20,7 +21,10 @@ use crate::error::{to_py_err, ConfigurationError};
 /// construct this handle.
 #[pyclass(name = "WorkflowRoot")]
 pub struct PyWorkflowRoot {
+    /// For steps and waits, which may run side by side.
     pub(crate) inner: WorkflowRoot,
+    /// For `random`, `utc_now` and `uuid`, which count their calls: one after the other.
+    values: Mutex<WorkflowRoot>,
 }
 
 /// The place of one step in its workflow (`WorkflowRoot.step_slot`, `wait_slot`).
@@ -60,25 +64,31 @@ impl PyStepRun {
 #[pymethods]
 impl PyWorkflowRoot {
     /// Return the next deterministic random value in `[0, 1)`.
-    fn random(&mut self) -> PyResult<f64> {
-        crate::runtime::shared_runtime()?
-            .block_on(self.inner.random_async())
-            .map_err(to_py_err)
+    fn random(&self, py: Python<'_>) -> PyResult<f64> {
+        py.detach(|| {
+            crate::runtime::shared_runtime()?
+                .block_on(async { self.values.lock().await.random_async().await })
+                .map_err(to_py_err)
+        })
     }
 
     /// Return the next deterministic UTC timestamp as an RFC 3339 string.
-    fn utc_now(&mut self) -> PyResult<String> {
-        crate::runtime::shared_runtime()?
-            .block_on(self.inner.utc_now_async())
-            .map(|dt| dt.to_rfc3339())
-            .map_err(to_py_err)
+    fn utc_now(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| {
+            crate::runtime::shared_runtime()?
+                .block_on(async { self.values.lock().await.utc_now_async().await })
+                .map(|dt| dt.to_rfc3339())
+                .map_err(to_py_err)
+        })
     }
 
     /// Return the next deterministic UUID string.
-    fn uuid(&mut self) -> PyResult<String> {
-        crate::runtime::shared_runtime()?
-            .block_on(self.inner.uuid_async())
-            .map_err(to_py_err)
+    fn uuid(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| {
+            crate::runtime::shared_runtime()?
+                .block_on(async { self.values.lock().await.uuid_async().await })
+                .map_err(to_py_err)
+        })
     }
 
     /// Take a place in the workflow for a step called `name`; `input` tells
@@ -191,7 +201,10 @@ impl PyWorkflowRoot {
 pub fn workflow_root(py: Python<'_>) -> PyResult<PyWorkflowRoot> {
     let _running = crate::running::adopt(py);
     WorkflowRoot::current()
-        .map(|inner| PyWorkflowRoot { inner })
+        .and_then(|inner| {
+            let values = Mutex::new(WorkflowRoot::current()?);
+            Ok(PyWorkflowRoot { inner, values })
+        })
         .map_err(|error| match error {
             // Only a worker process runs a body without a state backend.
             RustvelloError::WorkflowContextUnavailable if get_invocation_context().is_some() => {
