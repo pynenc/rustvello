@@ -259,7 +259,7 @@ jobs:
         shell: bash
         run: |
           pip install rustvello --no-index --find-links dist/ --force-reinstall
-          cd "$RUNNER_TEMP" && python -c 'import rustvello'
+          python scripts/try_wheel.py
 
       - name: Upload wheel
         uses: actions/upload-artifact@v7

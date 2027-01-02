@@ -1,4 +1,6 @@
 fail_fast: false
+# The bytes of a store that an old version wrote: no hook may change them.
+exclude: ^crates/rustvello-celler/tests/old/
 
 repos:
   - repo: https://github.com/abravalheri/validate-pyproject
